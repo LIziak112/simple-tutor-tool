@@ -9,7 +9,9 @@ import { createExternalPrefStore } from "@/lib/create-external-pref-store";
  *   `version: 1`、`layout?`、`feedback?`、`keyboardShortcuts`）；`layout` / `feedback` 为 `null` 时键缺省不伪造默认值；
  * - 独立伴生键 `ownclass:practice-auto-next:...` 持久化 `autoNextOnChoice`（默认 `false`）；
  * - `getPracticePreference` / `usePracticePreference` 保持 `{ accountId, feedback }` 为自有可枚举属性以兼容全部存量精确断言，
- *   同时挂载只读属性与 `useExtendedPracticePreference` 供工作台外壳与开卷落地页消费。
+ *   同时挂载只读属性与 `useExtendedPracticePreference` 供工作台外壳与开卷落地页消费；
+ * - 单元落地页选配开卷布局走一次性会话意图（`stageOneTimeLaunchLayoutIntent` / `consumeOneTimeLaunchLayoutIntent`），
+ *   绑定到当次启动的 `runId`，绝不静默篡改全局设置页中的默认做题布局。
  */
 
 interface PreferenceFields {
@@ -44,6 +46,210 @@ export interface SavePracticePreferenceInput {
   readonly layout?: PracticeLayout | null | undefined;
   readonly keyboardShortcuts?: boolean | undefined;
   readonly autoNextOnChoice?: boolean | undefined;
+}
+
+export interface LaunchLayoutIntentInput {
+  readonly layout: PracticeLayout;
+  readonly accountId?: string | null | undefined;
+  readonly courseId?: string | undefined;
+  readonly unitId?: string | undefined;
+}
+
+interface StoredLaunchLayoutIntent {
+  readonly layout: PracticeLayout;
+  readonly accountId: string | null;
+  readonly courseId?: string | undefined;
+  readonly unitId?: string | undefined;
+  readonly createdAt: number;
+}
+
+const LAUNCH_INTENT_PENDING_KEY = "ownclass:launch-layout-intent:pending:v1";
+const LAUNCH_INTENT_BOUND_PREFIX = "ownclass:launch-layout-intent:run:v1:";
+const LAUNCH_INTENT_TTL_MS = 5 * 60 * 1000;
+
+let memoryPendingLaunchIntent: StoredLaunchLayoutIntent | null = null;
+const memoryBoundRunLayouts = new Map<string, PracticeLayout>();
+
+function isPracticeLayout(val: unknown): val is PracticeLayout {
+  return val === "single" || val === "list";
+}
+
+function normalizeIntentAccount(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function buildBoundRunLayoutKey(accountId: string | null, runId: string): string {
+  return `${LAUNCH_INTENT_BOUND_PREFIX}${JSON.stringify([accountId ?? "", runId])}`;
+}
+
+function readPendingLaunchIntent(): StoredLaunchLayoutIntent | null {
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem(LAUNCH_INTENT_PENDING_KEY);
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed)
+        ) {
+          const rec = parsed as Record<string, unknown>;
+          const layout = rec["layout"];
+          const createdAt = rec["createdAt"];
+          if (
+            isPracticeLayout(layout) &&
+            typeof createdAt === "number" &&
+            Number.isFinite(createdAt)
+          ) {
+            return {
+              layout,
+              accountId: normalizeIntentAccount(
+                typeof rec["accountId"] === "string" ? rec["accountId"] : null,
+              ),
+              ...(typeof rec["courseId"] === "string"
+                ? { courseId: rec["courseId"] }
+                : {}),
+              ...(typeof rec["unitId"] === "string"
+                ? { unitId: rec["unitId"] }
+                : {}),
+              createdAt,
+            };
+          }
+        }
+      } else {
+        return memoryPendingLaunchIntent;
+      }
+    } catch {
+      // Fall back to in-memory intent when sessionStorage is restricted
+    }
+  }
+  return memoryPendingLaunchIntent;
+}
+
+function writePendingLaunchIntent(intent: StoredLaunchLayoutIntent | null): void {
+  memoryPendingLaunchIntent = intent;
+  if (typeof window === "undefined") return;
+  try {
+    if (intent === null) {
+      window.sessionStorage.removeItem(LAUNCH_INTENT_PENDING_KEY);
+    } else {
+      window.sessionStorage.setItem(
+        LAUNCH_INTENT_PENDING_KEY,
+        JSON.stringify(intent),
+      );
+    }
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+function readBoundRunLayout(
+  accountId: string | null,
+  runId: string,
+): PracticeLayout | null {
+  const key = buildBoundRunLayoutKey(accountId, runId);
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem(key);
+      if (isPracticeLayout(raw)) return raw;
+    } catch {
+      // Fall back to memory map
+    }
+  }
+  return memoryBoundRunLayouts.get(key) ?? null;
+}
+
+function writeBoundRunLayout(
+  accountId: string | null,
+  runId: string,
+  layout: PracticeLayout,
+): void {
+  const key = buildBoundRunLayoutKey(accountId, runId);
+  memoryBoundRunLayouts.set(key, layout);
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(key, layout);
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+/**
+ * 单元开卷落地页发起单次启动布局意图（不污染全局默认布局设置）。
+ */
+export function stageOneTimeLaunchLayoutIntent(
+  input: LaunchLayoutIntentInput,
+): void {
+  const accountId = normalizeIntentAccount(
+    input.accountId !== undefined
+      ? input.accountId
+      : extendedStore.get().accountId,
+  );
+  writePendingLaunchIntent({
+    layout: input.layout,
+    accountId,
+    ...(input.courseId ? { courseId: input.courseId } : {}),
+    ...(input.unitId ? { unitId: input.unitId } : {}),
+    createdAt: Date.now(),
+  });
+}
+
+/**
+ * 工作台挂载时消费一次性开卷布局意图，并将其绑定到当次 `runId`（兼容 StrictMode 双挂载与同卷刷新，不跨卷残留）。
+ */
+export function consumeOneTimeLaunchLayoutIntent(options: {
+  readonly runId: string;
+  readonly accountId?: string | null | undefined;
+}): PracticeLayout | null {
+  const trimmedRunId = options.runId.trim();
+  if (!trimmedRunId) return null;
+  const effectiveAccount = normalizeIntentAccount(
+    options.accountId !== undefined
+      ? options.accountId
+      : extendedStore.get().accountId,
+  );
+
+  const existingBound = readBoundRunLayout(effectiveAccount, trimmedRunId);
+  if (existingBound) return existingBound;
+
+  const pending = readPendingLaunchIntent();
+  if (!pending) return null;
+  if (Date.now() - pending.createdAt > LAUNCH_INTENT_TTL_MS) {
+    writePendingLaunchIntent(null);
+    return null;
+  }
+  if (
+    pending.accountId !== null &&
+    effectiveAccount !== null &&
+    pending.accountId !== effectiveAccount
+  ) {
+    return null;
+  }
+
+  writePendingLaunchIntent(null);
+  writeBoundRunLayout(effectiveAccount, trimmedRunId, pending.layout);
+  return pending.layout;
+}
+
+export function clearOneTimeLaunchLayoutIntents(): void {
+  memoryPendingLaunchIntent = null;
+  memoryBoundRunLayouts.clear();
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(LAUNCH_INTENT_PENDING_KEY);
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith(LAUNCH_INTENT_BOUND_PREFIX)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) window.sessionStorage.removeItem(k);
+  } catch {
+    // Ignore restricted sessionStorage
+  }
 }
 
 function buildCompatSnapshot(
@@ -146,7 +352,11 @@ function commitStores(
 
 /** 登录/身份变化时绑定账号并读取该账号的持久化偏好（存储不可用回默认） */
 export function bindPracticePreferenceAccount(accountId: string | null) {
-  if (extendedStore.get().accountId === accountId) return;
+  const prevAccountId = extendedStore.get().accountId;
+  if (prevAccountId !== accountId) {
+    clearOneTimeLaunchLayoutIntents();
+  }
+  if (prevAccountId === accountId) return;
   let fields: PreferenceFields = { ...defaultFields };
   try {
     if (accountId) {

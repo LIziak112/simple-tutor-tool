@@ -1,9 +1,9 @@
 /**
- * OwnClass v3 Student Attempt Workspace (1120px Focus Cabin + V2 Minimal Header + Wide 196px Left Rail + Unified Bottom Bar)
+ * OwnClass v3 Student Attempt Workspace (Full-Width Focus Cabin + V2 Minimal Header + On-Demand Modal Answer Card + Unified Bottom Bar)
  * - Zero transform / filter / backdrop-filter / contain on any ancestor of handwriting canvases.
  */
 import type {
-  ActorOpaqueId, NamespaceId, NodeId, PrincipalId, ProjectedNodeView, ProjectedView, RunId,
+  ActorOpaqueId, NamespaceId, NodeId, PrincipalId, ProjectedView, RunId,
 } from '@learning-kernel/core';
 import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import {
@@ -12,30 +12,32 @@ import {
 } from '@ownclass/web-sdk';
 import { orderingAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
 import { Sparkles } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
 import { Button } from '@/components/ui/button';
+import { ShortcutsCheatSheetDialog } from '@/features/command-palette/ShortcutsCheatSheetDialog';
 import { useMemoQuickCaptureScope } from '@/features/memos/MemoQuickCapture';
 import {
-  updateWorkspacePracticePreference, useExtendedPracticePreference,
+  consumeOneTimeLaunchLayoutIntent,
+  updateWorkspacePracticePreference,
+  useExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useReadingToolbar } from '@/features/student/use-reading-toolbar';
 import { UI_COPY } from '@/lib/copy';
-import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import type { AttemptSubmitTrigger, KernelWorkspaceDraftBridge } from './attempt-session-adapter.js';
 import { type PreservedHintCacheEntry, preserveSameVersionPreSubmitHints } from './host-projection-gate.js';
 import {
-  type AnswerCardDraftSnapshot, type AnswerCardQuestionItem, buildQuestionStatusItems,
-  hasNonBlankNodeDelivery, KernelAttemptAnswerCard, nodeHasEffectiveAnswer,
+  buildQuestionStatusItems,
+  hasNonBlankNodeDelivery,
+  KernelAttemptAnswerCard,
+  nodeHasEffectiveAnswer,
 } from './KernelAttemptAnswerCard.js';
-import { KernelAttemptBottomBar, type PostFlushInspectionResult } from './KernelAttemptBottomBar.js';
+import { KernelAttemptBottomBar } from './KernelAttemptBottomBar.js';
 import type { AttemptResultFilterKey, AttemptReviewSupplementalState } from './KernelAttemptResultSummary.js';
-import {
-  KernelAttemptMoreMenu, KernelDesktopAnswerRail, OptionalAiQueueButton,
-} from './KernelAttemptShellParts.js';
+import { KernelAttemptMoreMenu, OptionalAiQueueButton } from './KernelAttemptShellParts.js';
 import { type HistoricalDeadlineInfo, KernelAttemptTimerPill } from './KernelAttemptTimerPill.js';
 import {
   KernelReviewWorkspaceContext,
@@ -48,20 +50,33 @@ import { KernelQuestionNodeCard, type KernelWorkspaceSharedProps, SHARED_TOOL_RE
 import { useStudentSubmittedEvidence } from './KernelScratchpadPanel.js';
 import {
   buildToolPlacement, extractScalarDraftsFromView, groupNodeSegments,
-  makeStableOpId, resolveWorkspaceSaveIndicator, SINGLE_CHOICE_TYPES,
+  resolveWorkspaceSaveIndicator, SINGLE_CHOICE_TYPES,
 } from './kernel-attempt-formatters.js';
-import { hasActiveInkStrokes, type KernelDraftJournalController, useKernelDraftJournal } from './kernel-draft-journal.js';
-import { fixedOrderingScalar } from './OrderingSlotInput.js';
+import { type KernelDraftJournalController, useKernelDraftJournal } from './kernel-draft-journal.js';
 import type { KernelToolExtra } from './react-registries.js';
 import { ToolMountHost } from './ToolMountHost.js';
+import {
+  collectNodesNeedingSubmissionFlush,
+  inferLessonLectureTitle,
+  isFocusedNodeWritable,
+  matchesReviewFilter,
+  resolveValidatedLocalScope,
+  useAttemptDraftFlushBridge,
+} from './use-attempt-draft-flush-bridge.js';
 import { useAttemptQuestionFlags } from './use-attempt-question-flags.js';
 import {
-  isInteractiveTypingElement, useLazyQuestionMount, useVisualViewportKeyboardOpen,
-} from './use-attempt-viewport-guards.js';
+  resolveInitialAttemptNodeId,
+  useActiveToolNodeState,
+  useAttemptReadingPosition,
+  useVaultExternalRevision,
+} from './use-attempt-reading-position.js';
+import { useLazyQuestionMount, useVisualViewportKeyboardOpen } from './use-attempt-viewport-guards.js';
+import { useKernelAttemptShortcuts } from './use-kernel-attempt-shortcuts.js';
 import { useKernelAttemptTelemetry } from './use-kernel-attempt-telemetry.js';
 import { useKernelProjectionState, useKernelSubmissionActions } from './use-kernel-submission-actions.js';
 
 export type { KernelWorkspaceDraftBridge };
+export { collectNodesNeedingSubmissionFlush, resolveValidatedLocalScope };
 
 export interface KernelAttemptWorkspaceProps {
   readonly runId: RunId;
@@ -104,124 +119,6 @@ export interface KernelAttemptWorkspaceProps {
   readonly bottomNoticesSlot?: ReactNode | undefined;
 }
 
-function isValidIdentitySegment(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= 128 &&
-    value !== 'undefined' &&
-    value !== 'null' &&
-    KERNEL_ID_PATTERN.test(value)
-  );
-}
-
-export function resolveValidatedLocalScope(input: {
-  readonly namespaceId?: NamespaceId | undefined;
-  readonly principalId?: PrincipalId | undefined;
-  readonly authContextEpoch?: number | undefined;
-  readonly runId: RunId;
-  readonly restoreIncarnation?: number | undefined;
-  readonly learnerOpaqueId?: ActorOpaqueId | undefined;
-  readonly originErasureSeq?: number | undefined;
-  readonly initialViewRunId?: RunId | undefined;
-  readonly latestServerViewRunId?: RunId | undefined;
-  readonly sessionAborted?: boolean | undefined;
-}): string | undefined {
-  if (input.sessionAborted) return undefined;
-  if (!isValidIdentitySegment(input.namespaceId)) return undefined;
-  if (!isValidIdentitySegment(input.principalId)) return undefined;
-  if (!isValidIdentitySegment(input.runId)) return undefined;
-  if (input.initialViewRunId !== undefined && input.initialViewRunId !== input.runId) return undefined;
-  if (input.latestServerViewRunId !== undefined && input.latestServerViewRunId !== input.runId) return undefined;
-
-  const authEpoch = input.authContextEpoch ?? 1;
-  const incarnation = input.restoreIncarnation ?? 1;
-  if (!Number.isSafeInteger(authEpoch) || authEpoch < 1) return undefined;
-  if (!Number.isSafeInteger(incarnation) || incarnation < 1) return undefined;
-
-  const hasOpaque = input.learnerOpaqueId !== undefined;
-  const hasErasureSeq = input.originErasureSeq !== undefined;
-  if (hasOpaque !== hasErasureSeq) return undefined;
-  if (
-    hasOpaque &&
-    (!isValidIdentitySegment(input.learnerOpaqueId) ||
-      typeof input.originErasureSeq !== 'number' ||
-      !Number.isSafeInteger(input.originErasureSeq) ||
-      input.originErasureSeq < 0)
-  ) {
-    return undefined;
-  }
-
-  return JSON.stringify([input.namespaceId, input.principalId, authEpoch, input.runId, incarnation]);
-}
-
-function countNodeDeliveries(nodeView: ProjectedNodeView | undefined): number {
-  return nodeView?.attempts?.at(-1)?.deliveries?.length ?? 0;
-}
-
-function hasNodeLocalDraft(
-  nodeSpec: PublicRunSpec['nodes'][number],
-  publicItems: KernelAttemptWorkspaceProps['publicItems'],
-  drafts: Pick<AnswerCardDraftSnapshot, 'scalarDrafts' | 'inkDrafts' | 'frozenInk'>,
-): boolean {
-  return nodeSpec.slots.some((slot) => {
-    const key = `${nodeSpec.nodeId}:${slot.slotId}`;
-    if (slot.acceptKinds.includes('artifact_ref') && slot.artifactDriverId === 'ownclass.ink' && Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]))) {
-      return true;
-    }
-    if (!slot.acceptKinds.includes('scalar')) return false;
-    const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
-    return Boolean(fixedOrderingScalar(item) ?? drafts.scalarDrafts[key]?.trim());
-  });
-}
-
-export function collectNodesNeedingSubmissionFlush(
-  spec: PublicRunSpec, view: ProjectedView | null,
-  publicItems: KernelAttemptWorkspaceProps['publicItems'], drafts: AnswerCardDraftSnapshot,
-): PublicRunSpec['nodes'][number][] {
-  if (!view) return [];
-  const deliveredScalars = extractScalarDraftsFromView(view);
-  const dirtyNodes: PublicRunSpec['nodes'][number][] = [];
-  for (const nodeSpec of spec.nodes) {
-    const nodeView = view.nodes?.[nodeSpec.nodeId];
-    if (!nodeView) continue;
-    if (!nodeView.allowedCommands.includes('submit_delivery') && !nodeView.allowedCommands.includes('amend_delivery')) continue;
-    if (countNodeDeliveries(nodeView) === 0) {
-      if (hasNodeLocalDraft(nodeSpec, publicItems, drafts)) dirtyNodes.push(nodeSpec);
-      continue;
-    }
-    const hasAmendedSlot = nodeSpec.slots.some((slot) => {
-      const key = `${nodeSpec.nodeId}:${slot.slotId}`;
-      if (slot.acceptKinds.includes('artifact_ref') && slot.artifactDriverId === 'ownclass.ink' && drafts.dirtyInkKeys.has(key)) return true;
-      if (!slot.acceptKinds.includes('scalar')) return false;
-      const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
-      if (fixedOrderingScalar(item) !== undefined) return false;
-      return (drafts.scalarDrafts[key] ?? '') !== (deliveredScalars[key] ?? '');
-    });
-    if (hasAmendedSlot) dirtyNodes.push(nodeSpec);
-  }
-  return dirtyNodes;
-}
-
-function isFocusedNodeWritable(focusedSpec: PublicRunSpec['nodes'][number] | undefined, view: ProjectedView): boolean {
-  const nv = focusedSpec ? view.nodes?.[focusedSpec.nodeId] : undefined;
-  return Boolean(nv && (nv.allowedCommands.includes('submit_delivery') || nv.allowedCommands.includes('amend_delivery')));
-}
-
-function matchesReviewFilter(
-  filterKey: AttemptResultFilterKey, nodeId: string, cardItem: AnswerCardQuestionItem | undefined,
-  unsureSet: ReadonlySet<string>, supplemental: AttemptReviewSupplementalState | undefined,
-): boolean {
-  switch (filterKey) {
-    case 'all': return true;
-    case 'wrong': return cardItem?.outcome === 'incorrect';
-    case 'unanswered': return cardItem ? !cardItem.answered : false;
-    case 'pending': return cardItem?.outcome === 'pending';
-    case 'unsure': return unsureSet.has(nodeId) || Boolean(supplemental?.unsureFromFacts.has(nodeId));
-    case 'corrected': return Boolean(supplemental?.correctedNodeIds.has(nodeId));
-  }
-}
-
 export function KernelAttemptWorkspace(props: KernelAttemptWorkspaceProps) {
   const runtime = useOptionalPortalRuntime();
   const restoreIncarnation = props.initialView?.projectionVersion?.restoreIncarnation ?? 1;
@@ -246,6 +143,7 @@ export function KernelAttemptWorkspace(props: KernelAttemptWorkspaceProps) {
 function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope: string | undefined }) {
   const readOnly = p.readOnly ?? false;
   const isLesson = p.isLesson ?? false;
+  const runtime = useOptionalPortalRuntime();
   const locationSearch = useSafeLocationSearch();
   const extendedPref = useExtendedPracticePreference();
   const keyboardOpen = useVisualViewportKeyboardOpen();
@@ -255,14 +153,31 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     const raw = new URLSearchParams(locationSearch).get('layout');
     return raw === 'single' || raw === 'list' ? raw : null;
   }, [locationSearch]);
-  const [sessionLayout, setSessionLayout] = useState<'single' | 'list' | null>(null);
+  const [sessionLayout, setSessionLayout] = useState<'single' | 'list' | null>(() => {
+    if (isLesson || readOnly) return null;
+    return consumeOneTimeLaunchLayoutIntent({
+      runId: p.runId,
+      accountId: extendedPref.accountId ?? p.principalId,
+    });
+  });
   const layoutMode: 'single' | 'list' = isLesson ? 'list' : (sessionLayout ?? urlLayout ?? extendedPref.layout ?? 'list');
 
-  const [activeNodeId, setActiveNodeId] = useState<NodeId | undefined>(() => p.spec.nodes[0]?.nodeId);
+  const initialReadingRef = useRef<ReturnType<typeof resolveInitialAttemptNodeId> | null>(null);
+  if (initialReadingRef.current === null) {
+    initialReadingRef.current = resolveInitialAttemptNodeId({
+      runId: p.runId,
+      accountId: p.principalId ?? extendedPref.accountId,
+      namespaceId: p.namespaceId,
+      sessionAborted: runtime?.signal.aborted,
+      enabled: !isLesson && !readOnly,
+      nodes: p.spec.nodes,
+      locationSearch,
+    });
+  }
+  const [activeNodeId, setActiveNodeId] = useState<NodeId | undefined>(() => initialReadingRef.current?.initialNodeId);
   const [answerCardOpen, setAnswerCardOpen] = useState(false);
-  const [railCollapsed, setRailCollapsed] = useState(false);
   const [moreOverlayOpen, setMoreOverlayOpen] = useState(false);
-  const [splitMaterialKeys, setSplitMaterialKeys] = useState<Readonly<Record<string, boolean>>>({});
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [externalSubmitSeq, setExternalSubmitSeq] = useState(0);
   const [lessonSubmitting, setLessonSubmitting] = useState(false);
   const [quotedExcerpt, setQuotedExcerpt] = useState<{ readonly nodeId: NodeId; readonly text: string } | null>(null);
@@ -271,7 +186,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const mainColumnRef = useRef<HTMLElement>(null);
   const preservedHintCacheRef = useRef<PreservedHintCacheEntry | null>(null);
 
-  const readingToolbar = useReadingToolbar({ blocked: answerCardOpen || moreOverlayOpen });
+  const readingToolbar = useReadingToolbar({ blocked: answerCardOpen || moreOverlayOpen || shortcutsOpen });
 
   const projection = useKernelProjectionState({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, authContextEpoch: p.authContextEpoch, initialView: p.initialView });
   const drafts = useKernelDraftJournal({ runId: p.runId, localScope: p.localScope, readOnly, spec: p.spec, publicItems: p.publicItems, client: p.client, initialView: p.initialView, view: projection.view, activeNodeId });
@@ -281,10 +196,6 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
   const onActiveViewChangeRef = useRef(p.onActiveViewChange);
   onActiveViewChangeRef.current = p.onActiveViewChange;
-  const onDraftBridgeChangeRef = useRef(p.onDraftBridgeChange);
-  onDraftBridgeChangeRef.current = p.onDraftBridgeChange;
-  const onSubmitAttemptRef = useRef(p.onSubmitAttempt);
-  onSubmitAttemptRef.current = p.onSubmitAttempt;
   const onHostRequestSubmitRef = useRef(p.onHostRequestSubmit);
   onHostRequestSubmitRef.current = p.onHostRequestSubmit;
 
@@ -301,47 +212,67 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   useEffect(() => { if (projection.view) onActiveViewChangeRef.current?.(projection.view); }, [projection.view]);
 
   const draftReady = readOnly || (drafts.draftReceipt !== 'loading' && drafts.draftReceipt !== 'read_error');
-  const currentDraftSnapshot = (): AnswerCardDraftSnapshot => ({
-    scalarDrafts: drafts.latestScalarDraftsRef?.current ?? drafts.scalarDrafts,
-    inkDrafts: drafts.latestInkDraftsRef?.current ?? drafts.inkDrafts,
-    frozenInk: drafts.latestFrozenInkRef?.current ?? drafts.frozenInk,
-    dirtyInkKeys: drafts.dirtyInkKeysRef.current,
+  const readingPos = useAttemptReadingPosition({
+    runId: p.runId,
+    accountId: p.principalId ?? extendedPref.accountId,
+    namespaceId: p.namespaceId,
+    sessionAborted: runtime?.signal.aborted,
+    enabled: !isLesson && !readOnly,
+    ready: draftReady && Boolean(projection.view),
+    layoutMode,
+    nodes: p.spec.nodes,
+    locationSearch,
+    activeNodeId,
+    setActiveNodeId,
+    initialRestoredSnapshot: initialReadingRef.current?.restoredSnapshot ?? null,
   });
-  const snapshotRef = useRef({ readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, telemetry, flagged: flags.flagged });
-  snapshotRef.current = { readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, telemetry, flagged: flags.flagged };
+
+  const flushBridge = useAttemptDraftFlushBridge({
+    runId: p.runId,
+    localScope: p.localScope,
+    readOnly,
+    draftReady,
+    spec: p.spec,
+    publicItems: p.publicItems,
+    client: p.client,
+    projection,
+    drafts,
+    submission,
+    telemetry,
+    flagged: flags.flagged,
+    onCommandComplete: p.onCommandComplete,
+    onSubmitAttempt: p.onSubmitAttempt,
+    onDraftBridgeChange: p.onDraftBridgeChange,
+  });
+
+  const transitionRef = useRef({ readOnly, drafts, submission });
+  transitionRef.current = { readOnly, drafts, submission };
 
   const activateNodeInPlace = useCallback((nextNodeId: NodeId) => {
     setActiveNodeId((prev) => {
-      if (prev && prev !== nextNodeId && !snapshotRef.current.readOnly) {
-        void snapshotRef.current.drafts.cloudDrafts.flush(prev);
-        void snapshotRef.current.submission.scratchFlushers.current.get(prev)?.();
+      if (prev && prev !== nextNodeId && !transitionRef.current.readOnly) {
+        void transitionRef.current.drafts.cloudDrafts.flush(prev);
+        void transitionRef.current.submission.scratchFlushers.current.get(prev)?.();
       }
       return nextNodeId;
     });
   }, []);
 
   const selectAndFocusNode = useCallback((nextNodeId: NodeId) => {
+    readingPos.notifyUserNavigation(nextNodeId);
     activateNodeInPlace(nextNodeId);
     if (layoutMode === 'list' && typeof document !== 'undefined') {
       requestAnimationFrame(() => { document.getElementById(`node-${nextNodeId}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }); });
     }
-  }, [activateNodeInPlace, layoutMode]);
+  }, [activateNodeInPlace, layoutMode, readingPos.notifyUserNavigation]);
 
   const choiceDraftCtxRef = useRef({
-    drafts,
-    readOnly,
-    autoNextOnChoice: extendedPref.autoNextOnChoice,
-    nodes: p.spec.nodes,
-    publicItems: p.publicItems,
-    selectAndFocusNode,
+    drafts, readOnly, autoNextOnChoice: extendedPref.autoNextOnChoice,
+    nodes: p.spec.nodes, publicItems: p.publicItems, selectAndFocusNode,
   });
   choiceDraftCtxRef.current = {
-    drafts,
-    readOnly,
-    autoNextOnChoice: extendedPref.autoNextOnChoice,
-    nodes: p.spec.nodes,
-    publicItems: p.publicItems,
-    selectAndFocusNode,
+    drafts, readOnly, autoNextOnChoice: extendedPref.autoNextOnChoice,
+    nodes: p.spec.nodes, publicItems: p.publicItems, selectAndFocusNode,
   };
 
   const handleWorkspaceScalarChange = useCallback<KernelDraftJournalController['changeScalarDraft']>(
@@ -368,145 +299,29 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     [drafts, handleWorkspaceScalarChange],
   );
 
-  const flushUnsubmittedDraftsRef = useRef(async (): Promise<boolean> => {
-    await snapshotRef.current.drafts.drainVaultWrites?.();
-    await snapshotRef.current.submission.waitForInFlight();
-    const snap = snapshotRef.current;
-    if (snap.readOnly || !snap.draftReady) return true;
-    const latestView = snap.projection.latestViewRef.current ?? snap.projection.view;
-    if (!latestView) return false;
-    const latestDrafts: AnswerCardDraftSnapshot = {
-      scalarDrafts: snap.drafts.latestScalarDraftsRef?.current ?? snap.drafts.scalarDrafts,
-      inkDrafts: snap.drafts.latestInkDraftsRef?.current ?? snap.drafts.inkDrafts,
-      frozenInk: snap.drafts.latestFrozenInkRef?.current ?? snap.drafts.frozenInk,
-      dirtyInkKeys: snap.drafts.dirtyInkKeysRef.current,
-    };
-    const nodesToFlush = collectNodesNeedingSubmissionFlush(snap.spec, latestView, snap.publicItems, latestDrafts);
-    if (nodesToFlush.length === 0) return true;
-    const deliveredScalars = extractScalarDraftsFromView(latestView);
-    for (const nodeSpec of nodesToFlush) {
-      if (!nodeHasEffectiveAnswer(nodeSpec, latestView.nodes?.[nodeSpec.nodeId], deliveredScalars, snap.publicItems, latestDrafts)) {
-        snap.submission.setErrorMsg('请先填写答案或完成手写作答后再提交。');
-        return false;
-      }
-    }
-    for (const nodeSpec of nodesToFlush) {
-      if (!(await snap.submission.submitOrAmendNodeStrict(nodeSpec))) return false;
-    }
-    return true;
-  });
-
-  const inspectPostFlushState = useCallback((): PostFlushInspectionResult => {
-    const snap = snapshotRef.current;
-    const latestView = snap.projection.latestViewRef.current ?? snap.projection.view;
-    const latestDrafts: AnswerCardDraftSnapshot = {
-      scalarDrafts: snap.drafts.latestScalarDraftsRef?.current ?? snap.drafts.scalarDrafts,
-      inkDrafts: snap.drafts.latestInkDraftsRef?.current ?? snap.drafts.inkDrafts,
-      frozenInk: snap.drafts.latestFrozenInkRef?.current ?? snap.drafts.frozenInk,
-      dirtyInkKeys: snap.drafts.dirtyInkKeysRef.current,
-    };
-    const deliveredScalars = latestView ? extractScalarDraftsFromView(latestView) : {};
-    const unansweredQuestionNos: number[] = [];
-    const flaggedQuestionNos: number[] = [];
-    snap.spec.nodes.forEach((nodeSpec, idx) => {
-      const nv = latestView?.nodes?.[nodeSpec.nodeId];
-      if (!(hasNonBlankNodeDelivery(nv) || nodeHasEffectiveAnswer(nodeSpec, nv, deliveredScalars, snap.publicItems, latestDrafts))) unansweredQuestionNos.push(idx + 1);
-      if (snap.flagged.has(nodeSpec.nodeId)) flaggedQuestionNos.push(idx + 1);
-    });
-    return { unansweredQuestionNos, flaggedQuestionNos };
-  }, []);
-
-  const sealBlankNodesOnly = useCallback(async (): Promise<boolean> => {
-    const snap = snapshotRef.current;
-    await snap.submission.waitForInFlight();
-    let latestView = snap.projection.latestViewRef.current ?? snap.projection.view;
-    if (!latestView) return false;
-    for (const nodeSpec of snap.spec.nodes) {
-      const nv = latestView.nodes?.[nodeSpec.nodeId];
-      if (!nv || countNodeDeliveries(nv) > 0 || !nv.allowedCommands.includes('submit_delivery')) continue;
-      const res = await p.client.executeCommand(p.runId, {
-        kind: 'submit_delivery', runId: p.runId, nodeId: nodeSpec.nodeId, operationId: makeStableOpId('blk'),
-        attemptIntent: nv.currentOpenAttemptId ? { mode: 'continue', attemptId: nv.currentOpenAttemptId } : { mode: 'start_new', expectedAttemptCount: nv.attemptCount },
-        entries: nodeSpec.slots.map((slot) => ({ slotId: slot.slotId, payload: { kind: 'explicit_blank' as const } })),
-      });
-      if (!res.ok) { snap.submission.setErrorMsg(res.error.message); return false; }
-      latestView = res.value.view;
-      snap.projection.acceptServerProjection(res.value.view);
-      p.onCommandComplete?.();
-    }
-    await snap.telemetry.flushBeforeAttemptSubmit?.();
-    return true;
-  }, [p.client, p.onCommandComplete, p.runId]);
-
-  const sealBlankNodesAndSubmit = useCallback(async (): Promise<boolean> => {
-    if (!(await flushUnsubmittedDraftsRef.current())) return false;
-    if (!(await sealBlankNodesOnly())) return false;
-    const snap = snapshotRef.current;
-    if (!onSubmitAttemptRef.current) return true;
-    try { await onSubmitAttemptRef.current(); return true; }
-    catch (err) { snap.submission.setErrorMsg(err instanceof Error ? err.message : UI_COPY.attemptGuards.submitFailureFallback); return false; }
-  }, [sealBlankNodesOnly]);
-
-  const { dirtyNodeIds, hasUnsubmittedDraftChanges, canSatisfyAllRequiredOnFlush } = useMemo(() => {
-    if (readOnly || !draftReady || !projection.view) {
-      return { dirtyNodeIds: new Set<string>(), hasUnsubmittedDraftChanges: false, canSatisfyAllRequiredOnFlush: false };
-    }
-    const latestDraftSnap = currentDraftSnapshot();
-    const dirtyNodes = collectNodesNeedingSubmissionFlush(p.spec, projection.view, p.publicItems, latestDraftSnap);
-    const ids = new Set<string>(dirtyNodes.map((n) => n.nodeId));
-    const deliveredScalars = extractScalarDraftsFromView(projection.view);
-    const canSatisfy = p.spec.nodes.length > 0 && p.spec.nodes.every((n) => {
-      const nv = projection.view?.nodes?.[n.nodeId];
-      return ids.has(n.nodeId)
-        ? nodeHasEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, latestDraftSnap)
-        : countNodeDeliveries(nv) > 0 && nodeHasEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, latestDraftSnap);
-    });
-    return { dirtyNodeIds: ids, hasUnsubmittedDraftChanges: dirtyNodes.length > 0, canSatisfyAllRequiredOnFlush: canSatisfy };
-  }, [draftReady, drafts.dirtyInkKeys, drafts.frozenInk, drafts.inkDrafts, drafts.scalarDrafts, p.publicItems, p.spec, projection.view, readOnly]);
-
-  useLayoutEffect(() => {
-    if (readOnly) { onDraftBridgeChangeRef.current?.(null); return; }
-    onDraftBridgeChangeRef.current?.({
-      runId: p.runId,
-      hasUnsubmittedDraftChanges,
-      canSatisfyAllRequiredOnFlush,
-      drainVaultWrites: async () => { await snapshotRef.current.drafts.drainVaultWrites?.(); },
-      flushAllDrafts: () => flushUnsubmittedDraftsRef.current(),
-      flushUnsubmittedDrafts: () => flushUnsubmittedDraftsRef.current(),
-      inspectPostFlushState,
-      sealBlankNodes: sealBlankNodesOnly,
-    });
-  }, [canSatisfyAllRequiredOnFlush, hasUnsubmittedDraftChanges, inspectPostFlushState, p.runId, readOnly, sealBlankNodesOnly]);
-  useLayoutEffect(() => () => { onDraftBridgeChangeRef.current?.(null); }, []);
-
-  usePwaUpdateGuard(async () => {
-    if (!readOnly && p.localScope) { await submission.waitForInFlight(); await drafts.prepareForPwaUpdate(); }
-  }, p.localScope ?? p.runId);
-
   const nodeIds = useMemo(() => p.spec.nodes.map((n) => n.nodeId), [p.spec.nodes]);
   const questionNoByNodeId = useMemo(() => new Map(p.spec.nodes.map((n, idx) => [n.nodeId, idx + 1] as const)), [p.spec.nodes]);
   const focusedSpec = p.spec.nodes.find((n) => n.nodeId === activeNodeId) ?? p.spec.nodes[0];
   const focusedIdx = focusedSpec ? p.spec.nodes.findIndex((n) => n.nodeId === focusedSpec.nodeId) : 0;
-  const lazyMount = useLazyQuestionMount(nodeIds, focusedSpec?.nodeId, dirtyNodeIds, layoutMode);
 
-  useEffect(() => {
-    if (layoutMode !== 'single' || !extendedPref.keyboardShortcuts || answerCardOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-      if (isInteractiveTypingElement(event.target) || isInteractiveTypingElement(document.activeElement)) return;
-      const target = event.key === 'ArrowLeft' ? p.spec.nodes[focusedIdx - 1] : p.spec.nodes[focusedIdx + 1];
-      if (target) { event.preventDefault(); selectAndFocusNode(target.nodeId); }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [answerCardOpen, extendedPref.keyboardShortcuts, focusedIdx, layoutMode, p.spec.nodes, selectAndFocusNode]);
+  const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
+  const { activeToolNodeIds, activeInkEditorNodeIds } = useActiveToolNodeState(toolController, nodeIds);
+  const lazyMount = useLazyQuestionMount(nodeIds, focusedSpec?.nodeId, flushBridge.dirtyNodeIds, layoutMode, activeToolNodeIds);
+  const vaultRevision = useVaultExternalRevision(answerCardOpen);
 
   const reviewData = useMemo(() => releasedKernelReviewSchema.safeParse(submission.reviewUpdate ?? p.releasedReviews), [submission.reviewUpdate, p.releasedReviews]);
   const orderingReferences = useMemo(() => z.record(z.string(), orderingAnswersSchema).safeParse(p.releasedOrderingReferences), [p.releasedOrderingReferences]);
   const deliveryIds = useMemo(() => !projection.view?.nodes ? [] : p.spec.nodes.flatMap(({ nodeId }) => projection.view?.nodes?.[nodeId]?.attempts?.at(-1)?.deliveries.map((d) => d.factId) ?? []), [p.spec.nodes, projection.view]);
   const submittedEvidence = useStudentSubmittedEvidence(p.runId, readOnly || deliveryIds.length > 0 ? JSON.stringify(deliveryIds) : null);
-  const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
+  const sealedScratchNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!submittedEvidence.evidence) return ids;
+    for (const [nid, entry] of submittedEvidence.evidence) {
+      if (entry.scratchEvidence?.state === 'frozen') ids.add(nid);
+    }
+    return ids;
+  }, [submittedEvidence.evidence]);
+
   const materialScopedIdentity = p.localScope
     ? { namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq }
     : { namespaceId: undefined, principalId: undefined, learnerOpaqueId: undefined, originErasureSeq: undefined };
@@ -522,23 +337,14 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     toolController,
   });
   const allScopeKeys = useMemo(
-    () => [
-      ...nodeIds,
-      ...[...materialInkControllers.keys()].map((k) => `material:${k}`),
-    ],
+    () => [...nodeIds, ...[...materialInkControllers.keys()].map((k) => `material:${k}`)],
     [materialInkControllers, nodeIds],
   );
   const registeredToolIds = useMemo(() => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId), []);
   const effectivePlacement = useMemo(() => buildToolPlacement(p.toolPlacement, registeredToolIds), [registeredToolIds, p.toolPlacement]);
 
-  const handleMaterialSplitChange = useCallback((materialKey: string, isSplit: boolean) => {
-    setSplitMaterialKeys((prev) => (prev[materialKey] === isSplit ? prev : { ...prev, [materialKey]: isSplit }));
-  }, []);
-
   const effectiveAnswersReleased = useMemo(() => {
-    if (p.reviewSupplemental?.contextMeta) {
-      return p.reviewSupplemental.contextMeta.answersReleased;
-    }
+    if (p.reviewSupplemental?.contextMeta) return p.reviewSupplemental.contextMeta.answersReleased;
     const v = projection.view;
     if (!v) return false;
     return p.spec.nodes.some((n) => v.nodes?.[n.nodeId]?.feedback !== undefined);
@@ -557,10 +363,54 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     () => (projection.view ? extractScalarDraftsFromView(projection.view) : {}),
     [projection.view],
   );
-  const rawSegments = useMemo(
-    () => groupNodeSegments(p.spec.nodes, p.publicItems),
-    [p.spec.nodes, p.publicItems],
+  const rawSegments = useMemo(() => groupNodeSegments(p.spec.nodes, p.publicItems), [p.spec.nodes, p.publicItems]);
+
+  const canWholeSubmit = Boolean(p.onHostRequestSubmit || p.onSubmitAttempt);
+  const hasUnlockedNodeFeedback = Boolean(
+    projection.view &&
+      p.spec.nodes.some((n) => {
+        const fb = projection.view?.nodes?.[n.nodeId]?.feedback;
+        return Boolean(fb && (fb.verdictFields !== undefined || p.feedbackMode !== 'after_attempt'));
+      }),
   );
+  const isPerQuestionMode =
+    isLesson ||
+    p.feedbackMode === 'per_question' ||
+    hasUnlockedNodeFeedback ||
+    (p.feedbackMode === undefined && !canWholeSubmit);
+
+  const focusedWritable = projection.view ? isFocusedNodeWritable(focusedSpec, projection.view) : false;
+  const focusedSubmitting = Boolean(focusedSpec && submission.pendingKeys.has(`submit:${focusedSpec.nodeId}`));
+  const focusedDelivered = Boolean(focusedSpec && hasNonBlankNodeDelivery(projection.view?.nodes?.[focusedSpec.nodeId]));
+  const focusedHasEffectiveAnswer = Boolean(
+    projection.view &&
+      focusedSpec &&
+      nodeHasEffectiveAnswer(focusedSpec, projection.view.nodes?.[focusedSpec.nodeId], deliveredScalars, p.publicItems, flushBridge.readDraftSnapshot(), readOnly),
+  );
+
+  useKernelAttemptShortcuts({
+    enabled: !isLesson && extendedPref.keyboardShortcuts !== false,
+    isLesson,
+    readOnly,
+    layoutMode,
+    overlayOpen: answerCardOpen || moreOverlayOpen || shortcutsOpen || !draftReady || !projection.view,
+    nodes: p.spec.nodes,
+    publicItems: p.publicItems,
+    focusedIdx,
+    focusedSpec,
+    focusedWritable,
+    isFocusedSubmitting: focusedSubmitting,
+    focusedHasEffectiveAnswer,
+    focusedDelivered,
+    focusedDirty: Boolean(focusedSpec && flushBridge.dirtyNodeIds.has(focusedSpec.nodeId)),
+    isPerQuestionMode,
+    deliveredScalars,
+    drafts: workspaceDrafts,
+    onChangeScalarDraft: handleWorkspaceScalarChange,
+    onSelectAndFocusNode: selectAndFocusNode,
+    onSubmitCurrentNode: () => { if (focusedSpec) void submission.handleSubmitOrAmendNode(focusedSpec); },
+    onOpenShortcutsDialog: () => setShortcutsOpen(true),
+  });
 
   if (!readOnly && (drafts.draftReceipt === 'loading' || drafts.draftReceipt === 'read_error')) {
     return <div role="status" className="w-full py-8 text-sm">{drafts.draftReceipt === 'loading' ? '正在读取本机草稿…' : <button type="button" onClick={drafts.retryDraftRead}>本机草稿读取失败 · 重试</button>}</div>;
@@ -570,22 +420,18 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }
 
   const view = projection.view;
-  const canWholeSubmit = Boolean(p.onHostRequestSubmit || p.onSubmitAttempt);
-  const { cards } = buildQuestionStatusItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly, flags.flagged, flags.unsure, layoutMode, effectiveAnswersReleased);
+  void vaultRevision;
+  const { cards } = buildQuestionStatusItems(
+    p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly,
+    flags.flagged, flags.unsure, layoutMode, effectiveAnswersReleased,
+    submission.reviewUpdate ?? p.releasedReviews,
+    p.reviewSupplemental?.reviewFactByNodeId,
+    { localScope: p.localScope, runId: p.runId, sealedScratchNodeIds },
+  );
   const cardByNodeId = new Map(cards.map((c) => [c.nodeId, c]));
   const answeredCount = cards.filter((c) => c.answered).length;
   const submittedCount = cards.filter((c) => c.submitted).length;
   const unansweredCount = cards.length - answeredCount;
-  const hasUnlockedNodeFeedback = p.spec.nodes.some((n) => {
-    const fb = view.nodes?.[n.nodeId]?.feedback;
-    if (!fb) return false;
-    return fb.verdictFields !== undefined || p.feedbackMode !== 'after_attempt';
-  });
-  const isPerQuestionMode =
-    isLesson ||
-    p.feedbackMode === 'per_question' ||
-    hasUnlockedNodeFeedback ||
-    (p.feedbackMode === undefined && !canWholeSubmit);
   const showCardSubmitBar = isPerQuestionMode && (isLesson || layoutMode === 'list');
   const jumpNextUnanswered = () => {
     for (let offset = 1; offset <= cards.length; offset += 1) {
@@ -599,7 +445,6 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
   const inkSlot = focusedSpec ? (focusedSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? focusedSpec.slots[0]) : undefined;
   const inkKey = focusedSpec && inkSlot ? `${focusedSpec.nodeId}:${inkSlot.slotId}` : undefined;
-  const focusedWritable = isFocusedNodeWritable(focusedSpec, view);
   const pageHeaderContext = {
     scopeKey: focusedSpec ? focusedSpec.nodeId : 'page',
     ...(focusedSpec ? { nodeId: focusedSpec.nodeId, companionDraft: companionDrafts[focusedSpec.nodeId] } : {}),
@@ -634,52 +479,18 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
         items: seg.items.filter((item) => matchesReviewFilter(activeResultFilter, item.nodeSpec.nodeId, cardByNodeId.get(item.nodeSpec.nodeId), flags.unsure, p.reviewSupplemental)),
       })).filter((seg) => seg.items.length > 0);
 
-  const focusedSegment = focusedSpec
-    ? visibleSegments.find((seg) => seg.items.some((it) => it.nodeSpec.nodeId === focusedSpec.nodeId))
-    : undefined;
-  const activeSegmentHasMaterialSplit = Boolean(
-    focusedSegment &&
-      focusedSegment.materialRefs.length > 0 &&
-      (splitMaterialKeys[focusedSegment.materialKey] ?? true),
-  );
-
-  const showDesktopRail = !isLesson && layoutMode === 'list';
-  const effectiveRailCollapsed = railCollapsed || activeSegmentHasMaterialSplit;
-  const wideRailExpanded = showDesktopRail && !effectiveRailCollapsed;
-
-  const saveIndicator = resolveWorkspaceSaveIndicator(
-    readOnly,
-    submission.pendingKeys.size > 0,
-    drafts.draftReceipt,
-  );
-  const inferredLectureTitle = (() => {
-    if (!isLesson) return undefined;
-    for (const item of p.publicItems.values()) {
-      if (item.kind !== 'ownclass.lecture' || typeof item.publicPayload !== 'object' || item.publicPayload === null) continue;
-      const payload = item.publicPayload as Record<string, unknown>;
-      const md = typeof payload['markdown'] === 'string' ? payload['markdown'] : '';
-      const h1 = md.match(/^#\s+(.+)$/m)?.[1]?.trim();
-      if (h1) return h1;
-      const rawTitle = typeof payload['title'] === 'string' ? payload['title'].trim() : '';
-      if (rawTitle) return rawTitle;
-    }
-    return undefined;
-  })();
+  const saveIndicator = resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt);
   const resolvedTitle =
     isLesson && (!p.headerTitle || p.headerTitle === '边学边练')
-      ? (inferredLectureTitle ?? p.headerTitle ?? '边学边练')
+      ? (inferLessonLectureTitle(isLesson, p.publicItems) ?? p.headerTitle ?? '边学边练')
       : (p.headerTitle ?? '专注练习');
   const subtitleNode = (
     <>
       {p.headerSubtitle ? <span>{p.headerSubtitle}</span> : null}
       {!isLesson ? <span>共 {p.spec.nodes.length} 题</span> : null}
-      {!readOnly && submittedCount > 0 ? (
-        <span>已提交 {submittedCount} / {p.spec.nodes.length} 题</span>
-      ) : null}
+      {!readOnly && submittedCount > 0 ? <span>已提交 {submittedCount} / {p.spec.nodes.length} 题</span> : null}
       {view.summary && (readOnly || submittedCount > 0) ? (
-        <span className="font-medium text-foreground">
-          答对 {view.summary.numerator} / {view.summary.denominator}
-        </span>
+        <span className="font-medium text-foreground">答对 {view.summary.numerator} / {view.summary.denominator}</span>
       ) : null}
     </>
   );
@@ -703,9 +514,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
       {visibleSegments.length === 0 ? (
         isLesson && p.spec.nodes.length === 0 ? (
-          <p className="w-full rounded-2xl border border-dashed border-border bg-card px-4 py-3 text-sm text-muted-foreground">
-            这份讲练页暂时没有题目，可以先阅读讲义内容。
-          </p>
+          <p className="w-full rounded-2xl border border-dashed border-border bg-card px-4 py-3 text-sm text-muted-foreground">这份讲练页暂时没有题目，可以先阅读讲义内容。</p>
         ) : (
           <div className="w-full rounded-xl border border-dashed border-[var(--border-subtle)] bg-card px-6 py-10 text-center text-sm text-muted-foreground">当前筛选条件下没有对应题目</div>
         )
@@ -715,18 +524,33 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
             key={seg.materialRefs.length === 0 ? (seg.items[0]?.nodeSpec.nodeId ?? `solo-${segIdx}`) : `mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? segIdx}`}
             seg={seg} publicItems={p.publicItems} readOnly={readOnly}
             materialInkControllers={materialInkControllers} toolController={toolController}
-            onSplitArrangementChange={handleMaterialSplitChange}
             renderQuestionCard={(entry, inMaterialSplit) => {
               const nid = entry.nodeSpec.nodeId;
               if (activeResultFilter === 'all' && !lazyMount.isNodeMounted(nid)) {
-                return <div key={nid} id={`node-${nid}`} ref={lazyMount.observeNodeSlot(nid)} data-lazy-placeholder={nid} className="min-h-[220px] w-full rounded-[8px] border border-border bg-card p-5 text-xs text-muted-foreground">第 {entry.idx + 1} 题加载中…</div>;
+                const cachedHeight = lazyMount.getMeasuredHeight(nid);
+                return (
+                  <div
+                    key={nid}
+                    id={`node-${nid}`}
+                    ref={lazyMount.observeNodeSlot(nid)}
+                    data-lazy-placeholder={nid}
+                    style={cachedHeight ? { minHeight: `${cachedHeight}px`, height: `${cachedHeight}px` } : undefined}
+                    className="min-h-[220px] w-full rounded-[8px] border border-border bg-card p-5 text-xs text-muted-foreground"
+                  >
+                    第 {entry.idx + 1} 题加载中…
+                  </div>
+                );
               }
               const nodeFlagged = flags.flagged.has(nid);
               const nodeUnsure = flags.unsure.has(nid) || Boolean(p.reviewSupplemental?.unsureFromFacts.has(nid));
               const reviewFact = p.reviewSupplemental?.reviewFactByNodeId.get(nid);
               const allowUnsureToggle = !isLesson && (!readOnly || reviewFact?.canFlag !== false);
               return (
-                <div key={nid} ref={lazyMount.isLazyEnabled && activeResultFilter === 'all' ? lazyMount.observeNodeSlot(nid) : undefined}>
+                <div
+                  key={nid}
+                  data-active-ink-editor={activeInkEditorNodeIds.has(nid) ? 'true' : undefined}
+                  ref={lazyMount.isLazyEnabled && activeResultFilter === 'all' ? lazyMount.observeNodeSlot(nid) : undefined}
+                >
                   <KernelQuestionNodeCard
                     entry={entry} inMaterialSplit={inMaterialSplit} shared={shared}
                     isFlagged={!isLesson ? nodeFlagged : undefined} isUnsure={!isLesson ? nodeUnsure : undefined}
@@ -757,7 +581,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
                   setLessonSubmitting(true);
                   const runSubmit = onHostRequestSubmitRef.current
                     ? () => onHostRequestSubmitRef.current!('manual')
-                    : () => sealBlankNodesAndSubmit();
+                    : () => flushBridge.sealBlankNodesAndSubmit();
                   void runSubmit().finally(() => setLessonSubmitting(false));
                 }}
               >
@@ -784,9 +608,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           memoScope
             ? ({ selectedText, questionId }) => {
                 const qNo = questionId ? questionNoByNodeId.get(questionId as NodeId) : undefined;
-                const prefix = qNo
-                  ? `【${resolvedTitle} · 第 ${qNo} 题】\n`
-                  : `【${resolvedTitle}】\n`;
+                const prefix = qNo ? `【${resolvedTitle} · 第 ${qNo} 题】\n` : `【${resolvedTitle}】\n`;
                 memoScope.openCapture({ initialText: `${prefix}> ${selectedText}\n\n` });
               }
             : undefined
@@ -824,7 +646,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
                         if (onHostRequestSubmitRef.current) {
                           void onHostRequestSubmitRef.current('auto_deadline');
                         } else {
-                          void sealBlankNodesAndSubmit();
+                          void flushBridge.sealBlankNodesAndSubmit();
                         }
                       }
                     : undefined
@@ -859,6 +681,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
                   onToggleAutoNextOnChoice={(next) => updateWorkspacePracticePreference({ autoNextOnChoice: next })}
                   keyboardShortcuts={extendedPref.keyboardShortcuts !== false}
                   onToggleKeyboardShortcuts={(next) => updateWorkspacePracticePreference({ keyboardShortcuts: next })}
+                  onOpenShortcutsDialog={() => setShortcutsOpen(true)}
                   onOverlayOpenChange={setMoreOverlayOpen}
                 />
               ) : null}
@@ -867,35 +690,18 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           className="-mx-3 -mt-4 sm:-mx-6"
         />
 
-        {p.wrapMain ? (
-          p.wrapMain(mainColumn)
-        ) : showDesktopRail ? (
-          <div
-            className={`grid min-w-0 grid-cols-1 gap-6 ${
-              effectiveRailCollapsed
-                ? 'lg:grid-cols-[44px_minmax(0,1fr)]'
-                : 'lg:grid-cols-[196px_minmax(0,1fr)]'
-            }`}
-          >
-            <KernelDesktopAnswerRail
-              items={cards}
-              readOnly={readOnly}
-              collapsed={effectiveRailCollapsed}
-              onToggleCollapsed={() => {
-                if (activeSegmentHasMaterialSplit) return;
-                setRailCollapsed((v) => !v);
-              }}
-              onSelectQuestion={(id) => selectAndFocusNode(id as NodeId)}
-              onJumpNextUnanswered={jumpNextUnanswered}
-            />
-            {mainColumn}
-          </div>
-        ) : (
-          mainColumn
-        )}
+        {p.wrapMain ? p.wrapMain(mainColumn) : mainColumn}
 
         {!isLesson ? (
           <>
+            <ShortcutsCheatSheetDialog
+              open={shortcutsOpen}
+              onOpenChange={setShortcutsOpen}
+              portal={runtime?.portal ?? 'student'}
+              view={runtime?.view ?? 'learning'}
+              accountKind={runtime?.accountKind ?? 'class'}
+              focusCabinMode
+            />
             <KernelAttemptAnswerCard
               open={answerCardOpen} onClose={() => setAnswerCardOpen(false)} items={cards} readOnly={readOnly}
               onSelectQuestion={(id) => selectAndFocusNode(id as NodeId)} onJumpNextUnanswered={jumpNextUnanswered}
@@ -907,16 +713,16 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
               layoutMode={layoutMode} readOnly={readOnly} totalCount={p.spec.nodes.length}
               answeredCount={answeredCount} submittedCount={submittedCount} unansweredCount={unansweredCount} flaggedCount={flags.flagged.size}
               showSubmittedProgress={isPerQuestionMode || submittedCount > 0} activeIndex={Math.max(0, focusedIdx)}
-              answerCardOpen={answerCardOpen} wideRailExpanded={wideRailExpanded}
+              answerCardOpen={answerCardOpen} wideRailExpanded={false}
               onToggleAnswerCard={() => setAnswerCardOpen((v) => !v)}
               onPrevQuestion={() => { const prev = p.spec.nodes[focusedIdx - 1]; if (prev) selectAndFocusNode(prev.nodeId); }}
               onNextQuestion={() => { const next = p.spec.nodes[focusedIdx + 1]; if (next) selectAndFocusNode(next.nodeId); }}
               onJumpNextUnanswered={jumpNextUnanswered} showPerQuestionSubmit={isPerQuestionMode}
               canSubmitCurrentNode={Boolean(focusedSpec && focusedWritable)}
-              isCurrentNodeSubmitting={Boolean(focusedSpec && submission.pendingKeys.has(`submit:${focusedSpec.nodeId}`))}
+              isCurrentNodeSubmitting={focusedSubmitting}
               onSubmitCurrentNode={() => { if (focusedSpec) void submission.handleSubmitOrAmendNode(focusedSpec); }}
-              onFlushDirtyNodes={() => flushUnsubmittedDraftsRef.current()} onInspectPostFlushState={inspectPostFlushState}
-              onSealBlankNodesAndSubmit={p.onSubmitAttempt ? sealBlankNodesAndSubmit : undefined}
+              onFlushDirtyNodes={flushBridge.flushUnsubmittedDrafts} onInspectPostFlushState={flushBridge.inspectPostFlushState}
+              onSealBlankNodesAndSubmit={p.onSubmitAttempt ? flushBridge.sealBlankNodesAndSubmit : undefined}
               onHostRequestSubmit={p.onHostRequestSubmit}
               hostSubmitting={p.hostSubmitting}
               onRedoAttempt={p.onRedoAttempt} extraBottomActions={p.extraBottomActions}

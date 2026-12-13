@@ -29,6 +29,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { ShortcutsCheatSheetDialog } from '@/features/command-palette/ShortcutsCheatSheetDialog';
 import {
   MemoQuickCaptureDialog,
   useMemoQuickCaptureScope,
@@ -36,6 +37,9 @@ import {
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { AiQueueButton } from '@/features/student-ai/AiQueueButton';
 import type { AnswerCardQuestionItem } from './KernelAttemptAnswerCard.js';
+import { isEditableKeyboardTarget } from './use-attempt-viewport-guards.js';
+
+const PURE_COARSE_TOUCH_QUERY = '(pointer: coarse) and (hover: none)';
 
 export function useLgViewport(): boolean {
   const [isLg, setIsLg] = useState<boolean>(() => {
@@ -52,11 +56,72 @@ export function useLgViewport(): boolean {
     const mq = window.matchMedia('(min-width: 1024px)');
     const sync = () => setIsLg(mq.matches);
     sync();
-    mq.addEventListener('change', sync);
-    return () => mq.removeEventListener('change', sync);
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
   }, []);
 
   return isLg;
+}
+
+function isLikelyHardwareKeyboardEvent(event: KeyboardEvent): boolean {
+  if (event.key === 'Unidentified' || event.key === 'Process' || event.key === 'Dead') {
+    return false;
+  }
+  if (typeof event.code === 'string' && event.code.length > 0) {
+    return true;
+  }
+  if (
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    event.key === 'Escape' ||
+    event.key === 'Tab' ||
+    event.key.startsWith('Arrow')
+  ) {
+    return true;
+  }
+  const targetEl = event.target instanceof Element ? event.target : null;
+  return !isEditableKeyboardTarget(targetEl);
+}
+
+/**
+ * 纯粗指针无悬停触屏设备（`matchMedia('(pointer: coarse) and (hover: none)')`）默认隐藏键盘快捷键菜单项，
+ * 一旦观测到实体外接键盘按键事件（如 iPad 妙控键盘 / 蓝牙键盘）则自动恢复显示。
+ */
+export function useHardwareKeyboardAvailable(): boolean {
+  const [pureCoarseTouch, setPureCoarseTouch] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia(PURE_COARSE_TOUCH_QUERY).matches;
+  });
+  const [hardwareKeyObserved, setHardwareKeyObserved] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia(PURE_COARSE_TOUCH_QUERY);
+    const sync = () => setPureCoarseTouch(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!pureCoarseTouch || hardwareKeyObserved || typeof window === 'undefined') {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isLikelyHardwareKeyboardEvent(event)) {
+        setHardwareKeyObserved(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+  }, [hardwareKeyObserved, pureCoarseTouch]);
+
+  return !pureCoarseTouch || hardwareKeyObserved;
 }
 
 /** 仅在存在 QueryClient 上下文时挂载顶栏求助记录按钮，避免裸组件单测报错。 */
@@ -102,6 +167,7 @@ export interface KernelAttemptMoreMenuProps {
   readonly onToggleAutoNextOnChoice: (next: boolean) => void;
   readonly keyboardShortcuts: boolean;
   readonly onToggleKeyboardShortcuts: (next: boolean) => void;
+  readonly onOpenShortcutsDialog?: (() => void) | undefined;
   readonly onOverlayOpenChange?: ((open: boolean) => void) | undefined;
 }
 
@@ -116,18 +182,23 @@ export function KernelAttemptMoreMenu({
   onToggleAutoNextOnChoice,
   keyboardShortcuts,
   onToggleKeyboardShortcuts,
+  onOpenShortcutsDialog,
   onOverlayOpenChange,
 }: KernelAttemptMoreMenuProps) {
   const memoScope = useMemoQuickCaptureScope();
+  const portalRuntime = useOptionalPortalRuntime();
+  const showKeyboardShortcutControls = useHardwareKeyboardAvailable();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [localShortcutsOpen, setLocalShortcutsOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [fallbackMemoOpen, setFallbackMemoOpen] = useState(false);
 
-  const anyOpen = menuOpen || shortcutsOpen || infoOpen || fallbackMemoOpen;
+  const anyOpen = menuOpen || localShortcutsOpen || infoOpen || fallbackMemoOpen;
   useEffect(() => {
     onOverlayOpenChange?.(anyOpen);
   }, [anyOpen, onOverlayOpenChange]);
+
+  const hasPracticeTogglesSection = !isLesson && (!readOnly || showKeyboardShortcutControls);
 
   return (
     <>
@@ -165,7 +236,7 @@ export function KernelAttemptMoreMenu({
             </>
           ) : null}
 
-          {!isLesson ? (
+          {hasPracticeTogglesSection ? (
             <>
               {!readOnly ? (
                 <DropdownMenuItem
@@ -177,18 +248,30 @@ export function KernelAttemptMoreMenu({
                   <span>单选自动下一题</span>
                 </DropdownMenuItem>
               ) : null}
-              <DropdownMenuItem
-                role="menuitemcheckbox"
-                aria-checked={keyboardShortcuts}
-                onSelect={() => onToggleKeyboardShortcuts(!keyboardShortcuts)}
-              >
-                <Check aria-hidden className={`size-4 ${keyboardShortcuts ? 'opacity-100' : 'opacity-0'}`} />
-                <span>左右方向键切题</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setShortcutsOpen(true)}>
-                <Keyboard aria-hidden className="size-4" />
-                <span>快捷键</span>
-              </DropdownMenuItem>
+              {showKeyboardShortcutControls ? (
+                <>
+                  <DropdownMenuItem
+                    role="menuitemcheckbox"
+                    aria-checked={keyboardShortcuts}
+                    onSelect={() => onToggleKeyboardShortcuts(!keyboardShortcuts)}
+                  >
+                    <Check aria-hidden className={`size-4 ${keyboardShortcuts ? 'opacity-100' : 'opacity-0'}`} />
+                    <span>键盘快捷键</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      if (onOpenShortcutsDialog) {
+                        onOpenShortcutsDialog();
+                      } else {
+                        setLocalShortcutsOpen(true);
+                      }
+                    }}
+                  >
+                    <Keyboard aria-hidden className="size-4" />
+                    <span>快捷键</span>
+                  </DropdownMenuItem>
+                </>
+              ) : null}
               <DropdownMenuSeparator />
             </>
           ) : null}
@@ -220,26 +303,16 @@ export function KernelAttemptMoreMenu({
         />
       ) : null}
 
-      <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen}>
-        <DialogContent className="max-w-md rounded-xl">
-          <DialogHeader>
-            <DialogTitle>键盘快捷键</DialogTitle>
-            <DialogDescription>
-              单题模式专注作答时可用；输入文字、书写纸面和弹层打开时自动让位。
-            </DialogDescription>
-          </DialogHeader>
-          <dl className="space-y-2.5 text-sm">
-            <div className="flex items-center justify-between gap-3">
-              <dt className="font-medium text-foreground">← / →</dt>
-              <dd className="text-muted-foreground">切换上一题 / 下一题</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3">
-              <dt className="font-medium text-foreground">Esc</dt>
-              <dd className="text-muted-foreground">关闭当前弹层或确认框</dd>
-            </div>
-          </dl>
-        </DialogContent>
-      </Dialog>
+      {!onOpenShortcutsDialog ? (
+        <ShortcutsCheatSheetDialog
+          open={localShortcutsOpen}
+          onOpenChange={setLocalShortcutsOpen}
+          portal={portalRuntime?.portal ?? 'student'}
+          view={portalRuntime?.view ?? 'learning'}
+          accountKind={portalRuntime?.accountKind ?? 'class'}
+          focusCabinMode
+        />
+      ) : null}
 
       <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
         <DialogContent className="max-h-[70dvh] max-w-md overflow-y-auto rounded-xl">
@@ -289,11 +362,6 @@ export interface KernelDesktopAnswerRailProps {
   readonly onJumpNextUnanswered: () => void;
 }
 
-/**
- * 宽屏（lg:）196px 常驻答题卡窄轨（1:1 对齐 V2 ipad-attempt.png）：
- * - 仅含「答题卡 + 收起钮」、「下一道未答 →」、「○ 未填写 / ◐ 部分填写 / ● 已填写」图例与 3 列 44×44px 题号磁贴；
- * - 严禁添加 V2 原图没有的 6 维筛选抽屉入口。
- */
 export function KernelDesktopAnswerRail({
   items,
   readOnly,

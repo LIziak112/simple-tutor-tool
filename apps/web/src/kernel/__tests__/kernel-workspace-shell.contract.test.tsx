@@ -7,6 +7,7 @@ import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearAttemptReadingPositionMemory } from '@/features/practice-prefs/attempt-reading-position-store';
 import {
   bindPracticePreferenceAccount, getExtendedPracticePreference, getPracticePreference,
   savePracticePreference, updateWorkspacePracticePreference,
@@ -108,6 +109,7 @@ function buildThreeQuestionFixture(options?: {
 
 beforeEach(() => {
   localStorage.clear();
+  clearAttemptReadingPositionMemory();
   bindPracticePreferenceAccount(null);
   updateWorkspacePracticePreference({ layout: null, keyboardShortcuts: true, autoNextOnChoice: false });
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
@@ -116,6 +118,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  clearAttemptReadingPositionMemory();
   bindPracticePreferenceAccount(null);
   updateWorkspacePracticePreference({ layout: null, keyboardShortcuts: true, autoNextOnChoice: false });
   vi.useRealTimers();
@@ -167,7 +170,7 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.queryByText(/第一题题干/)).toBeNull();
   });
 
-  it('① 支持 single/list 双布局切换、左右方向键切题（输入框聚焦防误切）与答题卡 6 维状态筛选（含待检查/不会）', async () => {
+  it('① 支持 single/list 双布局切换、左右方向键切题（输入框聚焦防误切）与按需模态答题卡 7 维状态筛选', async () => {
     bindPracticePreferenceAccount('stu-1');
     const fixture = buildThreeQuestionFixture({ q1SubmittedIncorrect: true });
     const attemptId = runIdToUuid(RUN_ID);
@@ -208,13 +211,10 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.getByText(/第二题题干/)).toBeInTheDocument();
     expect(screen.getByText(/第三题题干/)).toBeInTheDocument();
 
-    const rail = screen.getByRole('complementary', { name: '答题定位' });
-    expect(within(rail).getByRole('button', { name: '收起答题卡' })).toHaveAttribute('aria-expanded', 'true');
-    expect(within(rail).getByRole('button', { name: /下一道未答/ })).toBeInTheDocument();
-    expect(within(rail).getByText('○ 未填写')).toBeInTheDocument();
-    expect(within(rail).getByText('◐ 部分填写')).toBeInTheDocument();
-    expect(within(rail).getByText('● 已填写')).toBeInTheDocument();
-    expect(within(rail).queryByRole('group', { name: '答题卡状态筛选' })).toBeNull();
+    // 桌面端移除常驻窄左栏挤压，按需通过顶栏/底栏按钮呼出居中模态答题卡
+    expect(screen.queryByRole('complementary', { name: '答题定位' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: '答题卡' })).toBeNull();
+    expect(screen.getByRole('button', { name: '打开答题卡' })).toHaveAttribute('aria-expanded', 'false');
 
     const moreBtn = screen.getByRole('button', { name: '练习更多' });
     fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
@@ -249,7 +249,7 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     fireEvent.click(screen.getByRole('button', { name: /^答题卡/ }));
     const dialog = screen.getByRole('dialog', { name: '答题卡' });
     const filterGroup = within(dialog).getByRole('group', { name: '答题卡状态筛选' });
-    for (const tab of [/全部/, /未答/, /已答/, /待检查/, /不会/, /错题或待批/]) {
+    for (const tab of [/全部/, /未答/, /部分作答/, /已答/, /待检查/, /不会/, /错题或待批/]) {
       expect(within(filterGroup).getByRole('button', { name: tab })).toBeInTheDocument();
     }
 
@@ -519,25 +519,18 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.includes('/api/v3/cognitive/memories')) {
-        throw new Error(`Unexpected cognitive memories request: ${url}`);
-      }
+      if (url.includes('/api/v3/cognitive/memories')) throw new Error(`Unexpected cognitive memories request: ${url}`);
       if (url.includes('/api/student/ai/status?')) {
         return Response.json({
           ok: true,
           data: {
             resolution: { usable: true, mode: 'guided_only', reason: 'teacher_default' },
-            completed: false,
-            channelDefault: 'inapp',
-            connectionReady: true,
-            firstUseRequired: false,
+            completed: false, channelDefault: 'inapp', connectionReady: true, firstUseRequired: false,
             taskSummary: { total: 0, active: 0, unreadReplies: 0 },
           },
         });
       }
-      if (url.includes('/api/student/ai/tasks?')) {
-        return Response.json({ ok: true, data: { tasks: [], nextCursor: null } });
-      }
+      if (url.includes('/api/student/ai/tasks?')) return Response.json({ ok: true, data: { tasks: [], nextCursor: null } });
       return Response.json({ ok: true, data: { questions: [], revision: 0, value: null }, value: { revision: 0, draft: null } });
     }));
 
@@ -545,50 +538,33 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
       baseUrl: '',
       fetchImpl: async (input) => {
         const url = String(input);
-        if (url.includes('/api/v3/cognitive/memories')) {
-          throw new Error(`Unexpected cognitive memories request: ${url}`);
-        }
+        if (url.includes('/api/v3/cognitive/memories')) throw new Error(`Unexpected cognitive memories request: ${url}`);
         return Response.json({ ok: true, data: { revision: 0, value: null }, value: { revision: 0, draft: null, acceptedCount: 0 } });
       },
     });
 
     const afterAttempt = render(
       <MemoryRouter>
-        <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          feedbackMode="after_attempt"
-          spec={fixture.spec}
-          publicItems={fixture.publicItems}
-          client={client}
-          initialView={fixture.buildView()}
-          onSubmitAttempt={async () => undefined}
-        />
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} feedbackMode="after_attempt"
+          spec={fixture.spec} publicItems={fixture.publicItems} client={client} initialView={fixture.buildView()} onSubmitAttempt={async () => undefined} />
       </MemoryRouter>,
     );
 
     await screen.findByText(/第一题题干/);
     const card1 = document.getElementById(`node-${Q1}`)!;
 
-    // 1. 顶栏无工具栏位置试验按钮组，且默认 0 工具挂载至 page-header 时不渲染空容器
     expect(screen.queryByRole('group', { name: '工具栏位置' })).toBeNull();
     for (const removedPreset of ['题头工具', '顶栏工具', '简洁']) {
       expect(screen.queryByRole('button', { name: removedPreset })).toBeNull();
     }
     expect(afterAttempt.container.querySelector('[data-tool-mount="page-header"]')).toBeNull();
-
-    // 2. 卡外无重复 QuestionQuickFlagBar
     expect(screen.queryByText(/^题号\s*\d+$/)).toBeNull();
     expect(screen.queryByRole('button', { name: '第 1 题待检查' })).toBeNull();
-
-    // 3. 整卷模式卡底无 QuestionActionBar 提交条，但保留独立轻量「查看思路提示」
     expect(screen.queryByRole('button', { name: '提交本题' })).toBeNull();
     expect(screen.queryByRole('button', { name: '保存修改' })).toBeNull();
     expect(screen.queryByText(/支持随时修改重交|本题已锁定提交/)).toBeNull();
     expect(within(card1).getByRole('button', { name: /给我一点提示/ })).toBeVisible();
 
-    // 4. 展开圈画题干：仅渲染紧凑圈画工具栏，无文字批注框
     fireEvent.click(within(card1).getByRole('button', { name: '圈画' }));
     expect(within(card1).queryByRole('toolbar', { name: '题干圈画工具栏' })).toBeNull();
     expect(screen.getByRole('toolbar', { name: '题干圈画工具栏' })).toBeVisible();
@@ -600,7 +576,6 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.queryByPlaceholderText('记下题干关键条件或审题提醒…')).toBeNull();
     expect(screen.queryByRole('button', { name: '保存批注' })).toBeNull();
 
-    // 5. 展开 AI 伴学：标题与无障碍标签净化为 AI 伴学，无分区标签与学习记忆列表
     fireEvent.click(within(card1).getByRole('button', { name: 'AI 伴学' }));
     expect(await screen.findByRole('complementary', { name: 'AI 伴学' })).toBeVisible();
     expect(screen.queryByLabelText('AI 伴学与学习记忆')).toBeNull();
@@ -608,41 +583,21 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.queryByText(/学习记忆（/)).toBeNull();
     afterAttempt.unmount();
 
-    // 6. 程序化传入 toolPlacement 挂载 page-header 时顶栏正常渲染槽位
     const pageHeaderMount = render(
       <MemoryRouter>
-        <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          feedbackMode="after_attempt"
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} feedbackMode="after_attempt"
           toolPlacement={{ 'ownclass.ai_companion': { enabled: true, mount: 'page-header' } }}
-          spec={fixture.spec}
-          publicItems={fixture.publicItems}
-          client={client}
-          initialView={fixture.buildView()}
-          onSubmitAttempt={async () => undefined}
-        />
+          spec={fixture.spec} publicItems={fixture.publicItems} client={client} initialView={fixture.buildView()} onSubmitAttempt={async () => undefined} />
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
     expect(pageHeaderMount.container.querySelector('[data-tool-mount="page-header"]')).not.toBeNull();
     pageHeaderMount.unmount();
 
-    // 7. 逐题模式切至「单题」布局时：底栏仅出现唯一 1 个「提交本题」（卡底零重复叠压），且保留卡内独立「查看思路提示」
     const perQuestionSingle = render(
       <MemoryRouter>
-        <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          feedbackMode="per_question"
-          spec={fixture.spec}
-          publicItems={fixture.publicItems}
-          client={client}
-          initialView={fixture.buildView()}
-          onSubmitAttempt={async () => undefined}
-        />
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} feedbackMode="per_question"
+          spec={fixture.spec} publicItems={fixture.publicItems} client={client} initialView={fixture.buildView()} onSubmitAttempt={async () => undefined} />
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
@@ -745,21 +700,11 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
       return Response.json({ ok: true, data: { questions: [], tasks: [], nextCursor: null }, value: { acceptedCount: 0, items: {} } });
     }));
 
-    // L3-A：对齐个人端 PersonalAttemptReviewPage（isLesson=true, feedbackMode=undefined, onSubmitAttempt 存在）
     const personalLessonDraft = render(
       <MemoryRouter>
-        <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          isLesson
-          feedbackMode={undefined}
-          spec={freshFixture.spec}
-          publicItems={freshFixture.publicItems}
-          client={client}
-          initialView={freshFixture.buildView()}
-          onSubmitAttempt={async () => undefined}
-        />
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} isLesson feedbackMode={undefined}
+          spec={freshFixture.spec} publicItems={freshFixture.publicItems} client={client}
+          initialView={freshFixture.buildView()} onSubmitAttempt={async () => undefined} />
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
@@ -768,42 +713,22 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(personalLessonDraft.container.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
     personalLessonDraft.unmount();
 
-    // L3-B：已解锁节点级 feedback 的未交卷逐题草稿（即使 feedbackMode="after_attempt" 或 undefined 且存在 onSubmitAttempt）
     const unlockedWorkspaceDraft = render(
       <MemoryRouter>
-        <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          isLesson={false}
-          feedbackMode={undefined}
-          spec={unlockedFixture.spec}
-          publicItems={unlockedFixture.publicItems}
-          client={client}
-          initialView={unlockedFixture.buildView()}
-          onSubmitAttempt={async () => undefined}
-        />
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} isLesson={false} feedbackMode={undefined}
+          spec={unlockedFixture.spec} publicItems={unlockedFixture.publicItems} client={client}
+          initialView={unlockedFixture.buildView()} onSubmitAttempt={async () => undefined} />
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
     expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
     unlockedWorkspaceDraft.unmount();
 
-    // L3-C：普通整卷未交卷草稿（isLesson=false, hasUnlockedNodeFeedback=false, feedbackMode=undefined, onSubmitAttempt 存在）
     const wholeWorkspaceDraft = render(
       <MemoryRouter>
-        <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          isLesson={false}
-          feedbackMode={undefined}
-          spec={freshFixture.spec}
-          publicItems={freshFixture.publicItems}
-          client={client}
-          initialView={freshFixture.buildView()}
-          onSubmitAttempt={async () => undefined}
-        />
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} isLesson={false} feedbackMode={undefined}
+          spec={freshFixture.spec} publicItems={freshFixture.publicItems} client={client}
+          initialView={freshFixture.buildView()} onSubmitAttempt={async () => undefined} />
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
@@ -811,7 +736,6 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.queryByRole('button', { name: '保存修改' })).toBeNull();
     wholeWorkspaceDraft.unmount();
 
-    // L4-A：学生端记录页 `/s/attempts/:attemptId` 打开未交卷讲练草稿（含 lectureId）
     const studentLessonPage = render(
       <TestPortalProvider runtime={createTestRuntime()}>
         <MemoryRouter initialEntries={[`/s/attempts/${lessonAttemptId}`]}>
@@ -824,47 +748,33 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(studentLessonPage.container.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
     studentLessonPage.unmount();
 
-    // 宽屏 lg: 列表态下，左轨默认展开，吸底栏同步隐藏重复的 [答题卡] 与 [下一未答] 按钮
+    // 宽屏 lg: 列表态下无常驻左轨挤压，吸底栏保留 [答题卡] 与 [下一未答] 入口按需开启居中模态答题卡
     const origMatchMedia = window.matchMedia;
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: (q: string) => ({
         matches: q.includes('1024px'),
-        media: q,
-        onchange: null,
-        addListener: () => {},
-        removeListener: () => {},
-        addEventListener: () => {},
-        removeEventListener: () => {},
-        dispatchEvent: () => false,
+        media: q, onchange: null,
+        addListener: () => {}, removeListener: () => {},
+        addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
       }),
     });
     const wideList = render(
       <MemoryRouter>
-        <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          spec={freshFixture.spec}
-          publicItems={freshFixture.publicItems}
-          client={client}
-          initialView={freshFixture.buildView()}
-          onSubmitAttempt={async () => undefined}
-        />
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID}
+          spec={freshFixture.spec} publicItems={freshFixture.publicItems} client={client}
+          initialView={freshFixture.buildView()} onSubmitAttempt={async () => undefined} />
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
+    expect(screen.queryByRole('complementary', { name: '答题定位' })).toBeNull();
     const wideBottomBar = wideList.container.querySelector('[data-slot="attempt-bottom-bar"]') as HTMLElement;
-    expect(within(wideBottomBar).queryByRole('button', { name: /^答题卡/ })).toBeNull();
-    expect(within(wideBottomBar).queryByRole('button', { name: '下一未答' })).toBeNull();
-    expect(within(wideBottomBar).getByRole('button', { name: '交卷' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '收起答题卡' }));
     expect(within(wideBottomBar).getByRole('button', { name: /^答题卡/ })).toBeInTheDocument();
     expect(within(wideBottomBar).getByRole('button', { name: '下一未答' })).toBeInTheDocument();
+    expect(within(wideBottomBar).getByRole('button', { name: '交卷' })).toBeInTheDocument();
     wideList.unmount();
     Object.defineProperty(window, 'matchMedia', { configurable: true, value: origMatchMedia });
 
-    // L4-B：学生端记录页 `/s/attempts/:attemptId` 打开已解锁单题反馈的逐题课程草稿
     const studentUnlockedPage = render(
       <TestPortalProvider runtime={createTestRuntime()}>
         <MemoryRouter initialEntries={[`/s/attempts/${unlockedAttemptId}`]}>
@@ -876,7 +786,6 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
     studentUnlockedPage.unmount();
 
-    // L4-C：学生端记录页 `/s/attempts/:attemptId` 打开普通整卷未交卷草稿（isLesson=false, hasUnlockedNodeFeedback=false）
     const studentWholePaperPage = render(
       <TestPortalProvider runtime={createTestRuntime()}>
         <MemoryRouter initialEntries={[`/s/attempts/${wholePaperAttemptId}`]}>

@@ -6,6 +6,7 @@ import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from 
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { clearAttemptReadingPositionMemory } from '@/features/practice-prefs/attempt-reading-position-store';
 import { preparePwaUpdate } from '@/lib/pwa-update-safety';
 import {
   collectNodesNeedingSubmissionFlush,
@@ -66,9 +67,7 @@ function workspace(
       return options.onFreeze(JSON.parse(String(init?.body)));
     }
     if (url.pathname.includes('/answer-drafts/')) {
-      if (init?.method === 'PUT' && putDraft) {
-        return putDraft(url, JSON.parse(String(init.body)));
-      }
+      if (init?.method === 'PUT' && putDraft) return putDraft(url, JSON.parse(String(init.body)));
       if (init?.method === 'PUT') {
         const parsed = JSON.parse(String(init.body)) as { expectedRevision: number; value: unknown };
         return Response.json({ ok: true, data: { revision: parsed.expectedRevision + 1, value: parsed.value } });
@@ -101,6 +100,7 @@ function workspace(
 
 beforeEach(() => {
   localStorage.clear();
+  clearAttemptReadingPositionMemory();
   resetInkDraftVaultForTest();
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 })));
@@ -109,6 +109,7 @@ beforeEach(() => {
 afterEach(() => {
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   localStorage.clear();
+  clearAttemptReadingPositionMemory();
   resetInkDraftVaultForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -157,8 +158,7 @@ it('replays the exact projected amendment after losing the server acknowledgemen
     kind: 'submit_delivery', runId, nodeId, operationId: expect.any(String),
     attemptIntent: { mode: 'continue', attemptId },
     entries: [{ slotId: response, amendsDeliveryId: target, payload: { kind: 'scalar', value: 'old' } }],
-    companionInk: frozen,
-    clientElapsedMs: expect.any(Number),
+    companionInk: frozen, clientElapsedMs: expect.any(Number),
   });
   first.unmount();
 
@@ -176,9 +176,7 @@ it('flushes debounced scalar drafts to kernel-draft-journal local storage and aw
   const send = vi.fn((): Response => Response.json({ ok: true, value: { fact: null, view } }));
   const { mount, view } = workspace(openNode, send, (_url, body) => {
     putStarted(body);
-    return new Promise<Response>((resolve) => {
-      resolvePut = resolve;
-    });
+    return new Promise<Response>((resolve) => { resolvePut = resolve; });
   });
 
   const viewHandle = mount();
@@ -194,10 +192,7 @@ it('flushes debounced scalar drafts to kernel-draft-journal local storage and aw
   expect(localStorage.getItem(scalarKey)).toBeNull();
 
   let settled = false;
-  const preparing = preparePwaUpdate().then((prepared) => {
-    settled = true;
-    return prepared;
-  });
+  const preparing = preparePwaUpdate().then((prepared) => { settled = true; return prepared; });
 
   await waitFor(() => expect(putStarted).toHaveBeenCalledWith({ expectedRevision: 0, value: 'x = 12' }));
   expect(settled).toBe(false);
@@ -215,13 +210,9 @@ it('submits scalar answer and freezes companionInk together when both textbox an
   localStorage.setItem(
     draftStorageKey(localScope, 'ink', `${nodeId}:${response}`),
     JSON.stringify({
-      engine: 'ink-kit',
-      logicalWidth: 1000,
+      engine: 'ink-kit', logicalWidth: 1000,
       strokes: [{
-        strokeId: 'stk_active_42',
-        tool: 'pen',
-        color: '#1c1b1a',
-        width: 3,
+        strokeId: 'stk_active_42', tool: 'pen', color: '#1c1b1a', width: 3,
         points: [{ x: 20, y: 30, pressure: 0.5, timestampMs: 0 }, { x: 80, y: 90, pressure: 0.6, timestampMs: 16 }],
       }],
     }),
@@ -240,8 +231,7 @@ it('submits scalar answer and freezes companionInk together when both textbox an
     kind: 'submit_delivery', runId, nodeId, operationId: expect.any(String),
     attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
     entries: [{ slotId: response, payload: { kind: 'scalar', value: '42' } }],
-    companionInk: frozen,
-    clientElapsedMs: expect.any(Number),
+    companionInk: frozen, clientElapsedMs: expect.any(Number),
   }));
 });
 
@@ -250,14 +240,9 @@ it('submits scalar only without freezing or flashing old ink when all local stro
   localStorage.setItem(
     draftStorageKey(localScope, 'ink', `${nodeId}:${response}`),
     JSON.stringify({
-      engine: 'ink-kit',
-      logicalWidth: 1000,
+      engine: 'ink-kit', logicalWidth: 1000,
       strokes: [{
-        strokeId: 'stk_erased_only',
-        tool: 'pen',
-        color: '#1c1b1a',
-        width: 3,
-        deleted: true,
+        strokeId: 'stk_erased_only', tool: 'pen', color: '#1c1b1a', width: 3, deleted: true,
         points: [{ x: 20, y: 30, pressure: 0.5, timestampMs: 0 }, { x: 80, y: 90, pressure: 0.6, timestampMs: 16 }],
       }],
     }),
@@ -265,11 +250,9 @@ it('submits scalar only without freezing or flashing old ink when all local stro
   const onFreeze = vi.fn(() => Response.json({ ok: true, value: frozen }));
   const send = vi.fn((): Response => Response.json({ ok: true, value: { fact: null, view } }));
   const priorInkNode: ProjectedNodeView = {
-    ...openNode,
-    attemptCount: 1,
+    ...openNode, attemptCount: 1,
     attempts: [{
-      attemptId,
-      sequence: 1,
+      attemptId, sequence: 1,
       deliveries: [{
         envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: 'dlv_prev_ink' as DeliveryId, runSeq: 1, runId,
         operationId: 'op_prev_ink' as OperationId, payloadHash: digest,
@@ -303,23 +286,15 @@ it('tracks focus/visibility/offline telemetry without advancing clientAt past Da
   vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
 
   const twoNodeSpec: PublicRunSpec = {
-    specId: 'telemetry_spec',
-    version: '1.0.0',
+    specId: 'telemetry_spec', version: '1.0.0',
     nodes: [
       { nodeId: nodeA, slots: [{ slotId: response, acceptKinds: ['scalar'] }], materialRefs: [] },
       { nodeId: nodeB, slots: [{ slotId: response, acceptKinds: ['scalar'] }], materialRefs: [] },
     ],
   };
   const twoNodeView: ProjectedView = {
-    runId,
-    runCompleted: false,
-    deadlinePassed: false,
-    policyRevision: 1,
-    deadlineRevision: 1,
-    nodes: {
-      [nodeA]: { ...openNode, nodeId: nodeA },
-      [nodeB]: { ...openNode, nodeId: nodeB },
-    },
+    runId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
+    nodes: { [nodeA]: { ...openNode, nodeId: nodeA }, [nodeB]: { ...openNode, nodeId: nodeB } },
   };
 
   const telemetryBatches: TelemetryEventInput[][] = [];
@@ -338,9 +313,7 @@ it('tracks focus/visibility/offline telemetry without advancing clientAt past Da
     if (url.pathname === '/api/kernel/telemetry') {
       callOrder.push('telemetry');
       const parsed = JSON.parse(String(init?.body)) as { events: TelemetryEventInput[] };
-      for (const ev of parsed.events) {
-        expect(Date.parse(ev.clientAt)).toBeLessThanOrEqual(fakeNow);
-      }
+      for (const ev of parsed.events) expect(Date.parse(ev.clientAt)).toBeLessThanOrEqual(fakeNow);
       telemetryBatches.push(parsed.events);
       return Response.json({ ok: true, value: { acceptedCount: parsed.events.length } });
     }
@@ -357,36 +330,24 @@ it('tracks focus/visibility/offline telemetry without advancing clientAt past Da
   const viewHandle = render(
     <MemoryRouter>
       <KernelAttemptWorkspace
-        runId={runId}
-        namespaceId={'migration_namespace' as NamespaceId}
-        principalId={'migration_learner' as PrincipalId}
-        feedbackMode="per_question"
-        spec={twoNodeSpec}
-        publicItems={publicItems}
-        client={client}
-        initialView={twoNodeView}
+        runId={runId} namespaceId={'migration_namespace' as NamespaceId} principalId={'migration_learner' as PrincipalId}
+        feedbackMode="per_question" spec={twoNodeSpec} publicItems={publicItems} client={client} initialView={twoNodeView}
       />
     </MemoryRouter>,
   );
 
-  const cardA = await screen.findByRole('button', { name: /^第 1 题，/ });
-  expect(cardA).toBeVisible();
+  await screen.findByRole('button', { name: '打开答题卡' });
+  expect(document.getElementById(`node-${nodeA}`)).toBeVisible();
   expect(telemetryBatches).toHaveLength(0);
 
   fakeNow += 1000;
-  act(() => {
-    window.dispatchEvent(new Event('offline'));
-  });
+  act(() => { window.dispatchEvent(new Event('offline')); });
   fakeNow += 3000;
   Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
-  await act(async () => {
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
   await waitFor(() => expect(telemetryBatches).toHaveLength(1));
   expect(telemetryBatches[0]?.map((e) => [e.eventType, e.nodeId])).toEqual([
-    ['question_focus', nodeA],
-    ['net_offline', nodeA],
-    ['page_hidden', nodeA],
+    ['question_focus', nodeA], ['net_offline', nodeA], ['page_hidden', nodeA],
   ]);
 
   fakeNow += 6000;
@@ -412,11 +373,7 @@ it('tracks focus/visibility/offline telemetry without advancing clientAt past Da
 
   await waitFor(() => expect(submittedCommands).toHaveLength(1));
   expect(callOrder).toEqual(['telemetry', 'commands']);
-  expect(submittedCommands[0]).toMatchObject({
-    kind: 'submit_delivery',
-    nodeId: nodeA,
-    clientElapsedMs: 7000,
-  });
+  expect(submittedCommands[0]).toMatchObject({ kind: 'submit_delivery', nodeId: nodeA, clientElapsedMs: 7000 });
 
   const telemetryCountBeforeUnmount = telemetryBatches.length;
   viewHandle.unmount();
@@ -443,7 +400,7 @@ it('stays completely silent in readOnly mode and degrades safely when client lac
       <KernelAttemptWorkspace runId={runId} spec={spec} publicItems={publicItems} client={roClient} initialView={roView} readOnly />
     </MemoryRouter>,
   );
-  await screen.findByRole('button', { name: /^第 1 题，/ });
+  await screen.findByRole('button', { name: '打开答题卡' });
   act(() => {
     window.dispatchEvent(new Event('offline'));
     document.dispatchEvent(new Event('visibilitychange'));
@@ -468,14 +425,8 @@ it('stays completely silent in readOnly mode and degrades safely when client lac
   const partialHandle = render(
     <MemoryRouter>
       <KernelAttemptWorkspace
-        runId={runId}
-        namespaceId={'migration_namespace' as NamespaceId}
-        principalId={'migration_learner' as PrincipalId}
-        feedbackMode="per_question"
-        spec={spec}
-        publicItems={publicItems}
-        client={partialClient}
-        initialView={{ ...roView, runCompleted: false }}
+        runId={runId} namespaceId={'migration_namespace' as NamespaceId} principalId={'migration_learner' as PrincipalId}
+        feedbackMode="per_question" spec={spec} publicItems={publicItems} client={partialClient} initialView={{ ...roView, runCompleted: false }}
       />
     </MemoryRouter>,
   );
@@ -483,10 +434,7 @@ it('stays completely silent in readOnly mode and degrades safely when client lac
   fireEvent.change(input, { target: { value: 'safe-submit' } });
   fireEvent.click(screen.getByRole('button', { name: '提交本题' }));
   await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-  expect(send.mock.calls[0]?.[0]).toMatchObject({
-    kind: 'submit_delivery',
-    clientElapsedMs: expect.any(Number),
-  });
+  expect(send.mock.calls[0]?.[0]).toMatchObject({ kind: 'submit_delivery', clientElapsedMs: expect.any(Number) });
   partialHandle.unmount();
 });
 
@@ -503,21 +451,16 @@ it('F-06: batch-registers all 4 offline-hydrated questions on reload and syncs q
   localStorage.setItem(
     draftStorageKey(localScope, 'ink', `${q4}:${response}`),
     JSON.stringify({
-      engine: 'ink-kit',
-      logicalWidth: 1000,
+      engine: 'ink-kit', logicalWidth: 1000,
       strokes: [{
-        strokeId: 'stk_q4',
-        tool: 'pen',
-        color: '#1c1b1a',
-        width: 3,
+        strokeId: 'stk_q4', tool: 'pen', color: '#1c1b1a', width: 3,
         points: [{ x: 12, y: 18, pressure: 0.5, timestampMs: 0 }, { x: 40, y: 60, pressure: 0.6, timestampMs: 12 }],
       }],
     }),
   );
 
   const fourNodeSpec: PublicRunSpec = {
-    specId: 'offline_4q_spec',
-    version: '1.0.0',
+    specId: 'offline_4q_spec', version: '1.0.0',
     nodes: [
       { nodeId: q1, slots: [{ slotId: response, acceptKinds: ['scalar'] }], materialRefs: [] },
       { nodeId: q2, slots: [{ slotId: response, acceptKinds: ['scalar'] }], materialRefs: [] },
@@ -526,16 +469,10 @@ it('F-06: batch-registers all 4 offline-hydrated questions on reload and syncs q
     ],
   };
   const fourNodeView: ProjectedView = {
-    runId,
-    runCompleted: false,
-    deadlinePassed: false,
-    policyRevision: 1,
-    deadlineRevision: 1,
+    runId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
     nodes: {
-      [q1]: { ...openNode, nodeId: q1 },
-      [q2]: { ...openNode, nodeId: q2 },
-      [q3]: { ...openNode, nodeId: q3 },
-      [q4]: { ...openNode, nodeId: q4 },
+      [q1]: { ...openNode, nodeId: q1 }, [q2]: { ...openNode, nodeId: q2 },
+      [q3]: { ...openNode, nodeId: q3 }, [q4]: { ...openNode, nodeId: q4 },
     },
   };
 
@@ -544,16 +481,10 @@ it('F-06: batch-registers all 4 offline-hydrated questions on reload and syncs q
 
   const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input), 'http://kernel.test');
-    if (url.pathname === '/api/kernel/telemetry') {
-      return Response.json({ ok: true, value: { acceptedCount: 0 } });
-    }
+    if (url.pathname === '/api/kernel/telemetry') return Response.json({ ok: true, value: { acceptedCount: 0 } });
     if (url.pathname.includes('/answer-drafts/')) {
-      if (!isOnline) {
-        throw new Error('Offline network down');
-      }
-      if (init?.method === 'GET') {
-        return Response.json({ ok: true, data: { revision: 0, value: null } });
-      }
+      if (!isOnline) throw new Error('Offline network down');
+      if (init?.method === 'GET') return Response.json({ ok: true, data: { revision: 0, value: null } });
       if (init?.method === 'PUT') {
         const parts = url.pathname.split('/');
         const targetNode = parts[parts.length - 2] ?? '';
@@ -569,26 +500,21 @@ it('F-06: batch-registers all 4 offline-hydrated questions on reload and syncs q
   const handle = render(
     <MemoryRouter>
       <KernelAttemptWorkspace
-        runId={runId}
-        namespaceId={'migration_namespace' as NamespaceId}
-        principalId={'migration_learner' as PrincipalId}
-        spec={fourNodeSpec}
-        publicItems={publicItems}
-        client={client}
-        initialView={fourNodeView}
+        runId={runId} namespaceId={'migration_namespace' as NamespaceId} principalId={'migration_learner' as PrincipalId}
+        spec={fourNodeSpec} publicItems={publicItems} client={client} initialView={fourNodeView}
       />
     </MemoryRouter>,
   );
 
-  // Page reloads while offline; student stays focused on question 1 only
-  expect(await screen.findByRole('button', { name: /^第 1 题，/ })).toHaveAttribute('aria-current', 'location');
+  // Page reloads while offline; student stays focused on question 1 only (verified via on-demand modal answer card)
+  fireEvent.click(await screen.findByRole('button', { name: '打开答题卡' }));
+  const cardDialog = screen.getByRole('dialog', { name: '答题卡' });
+  expect(within(cardDialog).getByRole('button', { name: /^第 1 题（/ })).toHaveAttribute('aria-current', 'location');
+  fireEvent.keyDown(window, { key: 'Escape' });
   expect(savedByNode.size).toBe(0);
 
-  // Reconnect network and emit 'online' without touching questions 2, 3, or 4
   isOnline = true;
-  act(() => {
-    window.dispatchEvent(new Event('online'));
-  });
+  act(() => { window.dispatchEvent(new Event('online')); });
 
   await waitFor(() => {
     expect(savedByNode.get(q1)).toBe('ans_1');
@@ -603,16 +529,11 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
   const localScope = JSON.stringify(['migration_namespace', 'migration_learner', 1, runId, 1]);
   const journalKey = draftStorageKey(localScope, 'submission', nodeId);
   const spec: PublicRunSpec = {
-    specId: 'timeout_spec',
-    version: '1.0.0',
+    specId: 'timeout_spec', version: '1.0.0',
     nodes: [{ nodeId, slots: [{ slotId: response, acceptKinds: ['scalar'] }], materialRefs: [] }],
   };
   const view: ProjectedView = {
-    runId,
-    runCompleted: false,
-    deadlinePassed: false,
-    policyRevision: 1,
-    deadlineRevision: 1,
+    runId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
     nodes: { [nodeId]: openNode },
   };
 
@@ -621,9 +542,7 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
 
   const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input), 'http://kernel.test');
-    if (url.pathname === '/api/kernel/telemetry') {
-      return Response.json({ ok: true, value: { acceptedCount: 0 } });
-    }
+    if (url.pathname === '/api/kernel/telemetry') return Response.json({ ok: true, value: { acceptedCount: 0 } });
     if (url.pathname.includes('/answer-drafts/')) {
       if (init?.method === 'PUT') {
         const body = JSON.parse(String(init.body)) as { expectedRevision: number; value: unknown };
@@ -634,9 +553,7 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
     if (url.pathname.endsWith('/commands')) {
       const cmd = JSON.parse(String(init?.body)) as { operationId: string };
       commandCalls.push({ operationId: cmd.operationId });
-      if (shouldHangCommand) {
-        return new Promise<Response>(() => {});
-      }
+      if (shouldHangCommand) return new Promise<Response>(() => {});
       return Response.json({ ok: true, value: { fact: null, view } });
     }
     throw new Error('Unexpected request ' + url.pathname);
@@ -646,14 +563,8 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
   const handle = render(
     <MemoryRouter>
       <KernelAttemptWorkspace
-        runId={runId}
-        namespaceId={'migration_namespace' as NamespaceId}
-        principalId={'migration_learner' as PrincipalId}
-        feedbackMode="per_question"
-        spec={spec}
-        publicItems={publicItems}
-        client={client}
-        initialView={view}
+        runId={runId} namespaceId={'migration_namespace' as NamespaceId} principalId={'migration_learner' as PrincipalId}
+        feedbackMode="per_question" spec={spec} publicItems={publicItems} client={client} initialView={view}
       />
     </MemoryRouter>,
   );
@@ -662,7 +573,6 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
   fireEvent.change(input, { target: { value: 'x = 99' } });
   fireEvent.click(screen.getByRole('button', { name: '提交本题' }));
 
-  // Hung request hits the timeout, surfaces alert, unlocks button, and preserves FrozenSubmissionJournal
   await waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
   const submitBtn = screen.getByRole('button', { name: '提交本题' });
   expect(submitBtn).toBeEnabled();
@@ -674,7 +584,6 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
   expect(commandCalls).toHaveLength(1);
   expect(parsedJournal.operationId).toBe(commandCalls[0]?.operationId);
 
-  // Retry after network recovers: reuses the exact same operationId and clears journal on success
   shouldHangCommand = false;
   fireEvent.click(submitBtn);
   await waitFor(() => expect(commandCalls).toHaveLength(2));
@@ -691,33 +600,20 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
   const fixedItemId = 'item_fixed_ord' as ItemId;
   const v1 = '1.0.0' as ItemVersion;
 
-  const items = new Map<string, RunBootstrapData['publicItems'][number]>([
-    [
-      `${fixedItemId}@${v1}`,
-      {
-        schemaVersion: 1,
-        namespaceId: 'migration_namespace' as NamespaceId,
-        itemId: fixedItemId,
-        version: v1,
-        kind: 'ownclass.question.ordering',
-        visibility: 'public',
-        createdAt: '2026-12-01T00:00:00.000Z',
-        publicPayload: {
-          type: 'ordering',
-          stem: '全部固定项排序题',
-          sortableCount: 0,
-          orderingItems: [
-            { id: 'step_a', text: '第一步', fixedPosition: 1 },
-            { id: 'step_b', text: '第二步', fixedPosition: 2 },
-          ],
-        },
+  const items = new Map<string, RunBootstrapData['publicItems'][number]>([[
+    `${fixedItemId}@${v1}`,
+    {
+      schemaVersion: 1, namespaceId: 'migration_namespace' as NamespaceId, itemId: fixedItemId,
+      version: v1, kind: 'ownclass.question.ordering', visibility: 'public', createdAt: '2026-12-01T00:00:00.000Z',
+      publicPayload: {
+        type: 'ordering', stem: '全部固定项排序题', sortableCount: 0,
+        orderingItems: [{ id: 'step_a', text: '第一步', fixedPosition: 1 }, { id: 'step_b', text: '第二步', fixedPosition: 2 }],
       },
-    ],
-  ]);
+    },
+  ]]);
 
   const spec: PublicRunSpec = {
-    specId: 'f05_quadrant_spec',
-    version: '1.0.0',
+    specId: 'f05_quadrant_spec', version: '1.0.0',
     nodes: [
       { nodeId: qCloudInk, slots: [{ slotId: response, acceptKinds: ['artifact_ref'], artifactDriverId: 'ownclass.ink' }], materialRefs: [] },
       { nodeId: qFixedOrder, slots: [{ slotId: response, itemRef: { itemId: fixedItemId, version: v1 }, acceptKinds: ['scalar'] }], materialRefs: [] },
@@ -727,22 +623,14 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
   };
 
   const view: ProjectedView = {
-    runId,
-    runCompleted: false,
-    deadlinePassed: false,
-    policyRevision: 1,
-    deadlineRevision: 1,
+    runId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
     nodes: {
       [qCloudInk]: { ...openNode, nodeId: qCloudInk },
       [qFixedOrder]: { ...openNode, nodeId: qFixedOrder },
       [qCleanInk]: {
-        ...openNode,
-        nodeId: qCleanInk,
-        attemptCount: 1,
-        allowedCommands: ['submit_delivery', 'amend_delivery'],
+        ...openNode, nodeId: qCleanInk, attemptCount: 1, allowedCommands: ['submit_delivery', 'amend_delivery'],
         attempts: [{
-          attemptId: 'att_clean_ink' as AttemptId,
-          sequence: 1,
+          attemptId: 'att_clean_ink' as AttemptId, sequence: 1,
           deliveries: [{
             envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: 'dlv_clean_ink' as DeliveryId, runSeq: 1, runId,
             operationId: 'op_clean_ink' as OperationId, payloadHash: digest,
@@ -753,13 +641,9 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
         }],
       },
       [qAmendedScalar]: {
-        ...openNode,
-        nodeId: qAmendedScalar,
-        attemptCount: 1,
-        allowedCommands: ['submit_delivery', 'amend_delivery'],
+        ...openNode, nodeId: qAmendedScalar, attemptCount: 1, allowedCommands: ['submit_delivery', 'amend_delivery'],
         attempts: [{
-          attemptId: 'att_scalar' as AttemptId,
-          sequence: 1,
+          attemptId: 'att_scalar' as AttemptId, sequence: 1,
           deliveries: [{
             envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: 'dlv_scalar_v1' as DeliveryId, runSeq: 2, runId,
             operationId: 'op_scalar_v1' as OperationId, payloadHash: digest,
@@ -772,11 +656,9 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
     },
   };
 
-  // Pure function check before mounting
   const pureDirty = collectNodesNeedingSubmissionFlush(spec, view, items, {
     scalarDrafts: { [`${qAmendedScalar}:${response}`]: 'v2_ans' },
-    inkDrafts: {},
-    frozenInk: { [`${qCloudInk}:${response}`]: frozen, [`${qCleanInk}:${response}`]: frozen },
+    inkDrafts: {}, frozenInk: { [`${qCloudInk}:${response}`]: frozen, [`${qCleanInk}:${response}`]: frozen },
     dirtyInkKeys: new Set(),
   });
   expect(pureDirty.map((n) => n.nodeId)).toEqual([qCloudInk, qFixedOrder, qAmendedScalar]);
@@ -788,9 +670,7 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
 
   const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input), 'http://kernel.test');
-    if (url.pathname === '/api/kernel/telemetry') {
-      return Response.json({ ok: true, value: { acceptedCount: 0 } });
-    }
+    if (url.pathname === '/api/kernel/telemetry') return Response.json({ ok: true, value: { acceptedCount: 0 } });
     if (url.pathname.includes('/artifacts/ownclass.ink/')) {
       return Response.json({ ok: true, value: { representation: { engine: 'atrament', strokes: [{ points: [{ x: 1, y: 2 }, { x: 4, y: 5 }] }] } } });
     }
@@ -810,9 +690,7 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
         return Response.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: '单题补交模拟失败', retryable: true } }, { status: 503 });
       }
       const parsedCmd = JSON.parse(String(init?.body)) as {
-        nodeId: NodeId;
-        operationId: OperationId;
-        entries: DeliveryFact['entries'];
+        nodeId: NodeId; operationId: OperationId; entries: DeliveryFact['entries'];
       };
       submittedNodes.push(parsedCmd.nodeId);
       const nextSeq = ++seqCounter;
@@ -831,8 +709,7 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
         nodes: {
           ...currentView.nodes,
           [parsedCmd.nodeId]: {
-            ...prevNode,
-            attemptCount: Math.max(1, prevNode.attemptCount),
+            ...prevNode, attemptCount: Math.max(1, prevNode.attemptCount),
             allowedCommands: ['submit_delivery', 'amend_delivery'],
             attempts: [{ attemptId: (`att_${parsedCmd.nodeId}`) as AttemptId, sequence: 1, deliveries: [...prevDeliveries, nextDelivery] }],
           },
@@ -848,57 +725,39 @@ it('F-05: flushes unsubmitted cloud-hydrated ink, fixed-ordering, and amended sc
   const handle = render(
     <MemoryRouter>
       <KernelAttemptWorkspace
-        runId={runId}
-        namespaceId={'migration_namespace' as NamespaceId}
-        principalId={'migration_learner' as PrincipalId}
-        spec={spec}
-        publicItems={items}
-        client={client}
-        initialView={view}
-        onDraftBridgeChange={(bridge) => {
-          bridgeBox.current = bridge;
-        }}
+        runId={runId} namespaceId={'migration_namespace' as NamespaceId} principalId={'migration_learner' as PrincipalId}
+        spec={spec} publicItems={items} client={client} initialView={view}
+        onDraftBridgeChange={(bridge) => { bridgeBox.current = bridge; }}
       />
     </MemoryRouter>,
   );
 
-  // Wait for qCloudInk cloud draft to hydrate on default focus (node 0)
   expect(await screen.findByText('已填入 2 个固定项')).toBeVisible();
   await waitFor(() => expect(bridgeBox.current?.canSatisfyAllRequiredOnFlush).toBe(true));
 
-  // Modify already-submitted scalar question without clicking per-question save
   const amendedCard = document.getElementById(`node-${qAmendedScalar}`) as HTMLElement;
   const amendedInput = within(amendedCard).getByRole('textbox');
   fireEvent.change(amendedInput, { target: { value: 'v2_ans' } });
   await waitFor(() => expect(bridgeBox.current?.hasUnsubmittedDraftChanges).toBe(true));
   expect(bridgeBox.current?.canSatisfyAllRequiredOnFlush).toBe(true);
 
-  // Flush when qAmendedScalar fails -> returns false immediately and never re-submits qCleanInk
   let flushOk = true;
-  await act(async () => {
-    flushOk = Boolean(await bridgeBox.current?.flushUnsubmittedDrafts());
-  });
+  await act(async () => { flushOk = Boolean(await bridgeBox.current?.flushUnsubmittedDrafts()); });
   expect(flushOk).toBe(false);
   expect(submittedNodes).toEqual([qCloudInk, qFixedOrder]);
   expect(submittedNodes).not.toContain(qCleanInk);
 
-  // Retry after failure clears -> completes remaining dirty node and returns true
   failTargetNode = null;
   submittedNodes.length = 0;
-  await act(async () => {
-    flushOk = Boolean(await bridgeBox.current?.flushUnsubmittedDrafts());
-  });
+  await act(async () => { flushOk = Boolean(await bridgeBox.current?.flushUnsubmittedDrafts()); });
   expect(flushOk).toBe(true);
   expect(submittedNodes).toEqual([qAmendedScalar]);
 
-  // Clearing an already-submitted answer to empty string marks it dirty, disables canSatisfyAllRequiredOnFlush, and blocks flush
   submittedNodes.length = 0;
   fireEvent.change(amendedInput, { target: { value: '   ' } });
   await waitFor(() => expect(bridgeBox.current?.hasUnsubmittedDraftChanges).toBe(true));
   expect(bridgeBox.current?.canSatisfyAllRequiredOnFlush).toBe(false);
-  await act(async () => {
-    flushOk = Boolean(await bridgeBox.current?.flushUnsubmittedDrafts());
-  });
+  await act(async () => { flushOk = Boolean(await bridgeBox.current?.flushUnsubmittedDrafts()); });
   expect(flushOk).toBe(false);
   expect(submittedNodes).toHaveLength(0);
   handle.unmount();

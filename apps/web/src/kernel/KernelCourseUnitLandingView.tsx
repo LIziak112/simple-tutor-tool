@@ -1,7 +1,7 @@
 /**
  * 课程单元开卷选配落地页（双门户 `/s/courses/:id/units/:unitId` 与 `/p/learn/courses/:id/units/:unitId` 共用）：
  * - 基于 StudentPracticeLandingShell 展示单元标题、题量与题型分布、首次/最近/最佳成绩摘要与倒序历次作答记录；
- * - 提供做题方式、反馈节奏、单选自动下一题开关与 1–600 分钟可选限时选择器，透传 `timeLimitMinutes`。
+ * - 提供做题方式（一次性开卷会话意图，不篡改全局默认设置）、反馈节奏、单选自动下一题开关与 1–600 分钟可选限时选择器，透传 `timeLimitMinutes`。
  */
 import {
   type PracticeFeedbackMode,
@@ -16,6 +16,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   savePracticePreference,
+  stageOneTimeLaunchLayoutIntent,
   updateWorkspacePracticePreference,
   useExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
@@ -159,7 +160,6 @@ export function KernelCourseUnitLandingView({
 
   function handleLayoutPick(next: PracticeLayout) {
     setSelectedLayout(next);
-    updateWorkspacePracticePreference({ layout: next });
   }
 
   function handleFeedbackPick(next: PracticeFeedbackMode) {
@@ -187,6 +187,18 @@ export function KernelCourseUnitLandingView({
       feedbackMode: selectedFeedback,
       ...(effectiveMinutes !== undefined ? { timeLimitMinutes: effectiveMinutes } : {}),
     };
+  }
+
+  function launchAttemptWithIntent(trigger: (opts: CourseUnitStartOptionsPayload) => void) {
+    const opts = resolveValidatedOptions();
+    if (!opts) return;
+    stageOneTimeLaunchLayoutIntent({
+      layout: selectedLayout,
+      accountId: extendedPref.accountId,
+      courseId: landing.courseId,
+      unitId: landing.unitId,
+    });
+    trigger(opts);
   }
 
   return (
@@ -280,12 +292,12 @@ export function KernelCourseUnitLandingView({
 
         <div className="flex flex-wrap items-center gap-2.5">
           {hasDraft ? (
-            <Button type="button" disabled={busy} className="min-h-11 gap-1.5 px-6 text-sm font-semibold" onClick={() => { const opts = resolveValidatedOptions(); if (opts) onStartOrContinue(opts); }}>
+            <Button type="button" disabled={busy} className="min-h-11 gap-1.5 px-6 text-sm font-semibold" onClick={() => launchAttemptWithIntent(onStartOrContinue)}>
               <Play aria-hidden className="size-4" /><span>{busy ? '正在打开…' : '继续上次作答'}</span>
             </Button>
           ) : submittedCount > 0 ? (
             <>
-              <Button type="button" disabled={busy} className="min-h-11 gap-1.5 px-6 text-sm font-semibold" onClick={() => { const opts = resolveValidatedOptions(); if (opts) onRedo(opts); }}>
+              <Button type="button" disabled={busy} className="min-h-11 gap-1.5 px-6 text-sm font-semibold" onClick={() => launchAttemptWithIntent(onRedo)}>
                 <RotateCcw aria-hidden className="size-4" /><span>{busy ? '正在开始…' : '再做一次'}</span>
               </Button>
               {onOpenLatestSubmitted || sortedAttempts[0] ? (
@@ -296,7 +308,7 @@ export function KernelCourseUnitLandingView({
               ) : null}
             </>
           ) : (
-            <Button type="button" disabled={busy} className="min-h-11 gap-1.5 px-6 text-sm font-semibold" onClick={() => { const opts = resolveValidatedOptions(); if (opts) onStartOrContinue(opts); }}>
+            <Button type="button" disabled={busy} className="min-h-11 gap-1.5 px-6 text-sm font-semibold" onClick={() => launchAttemptWithIntent(onStartOrContinue)}>
               <Play aria-hidden className="size-4" /><span>{busy ? '正在准备…' : '开始练习'}</span>
             </Button>
           )}
@@ -310,8 +322,7 @@ export function KernelCourseUnitLandingView({
         itemAriaLabel={(attempt) => `${attempt.status === 'draft' ? '继续作答' : '查看复盘'}第 ${attempt.attemptNo} 次`}
         onSelectAttempt={(attempt) => {
           if (attempt.status === 'draft') {
-            const opts = resolveValidatedOptions();
-            if (opts) onStartOrContinue(opts);
+            launchAttemptWithIntent(onStartOrContinue);
           } else {
             onViewSubmittedAttempt(attempt.attemptId);
           }
