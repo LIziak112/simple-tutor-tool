@@ -26,6 +26,7 @@ import { useReadingToolbar } from '@/features/student/use-reading-toolbar';
 import { UI_COPY } from '@/lib/copy';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import type { AttemptSubmitTrigger, KernelWorkspaceDraftBridge } from './attempt-session-adapter.js';
+import { type PreservedHintCacheEntry, preserveSameVersionPreSubmitHints } from './host-projection-gate.js';
 import {
   type AnswerCardDraftSnapshot, type AnswerCardQuestionItem, buildQuestionStatusItems,
   hasNonBlankNodeDelivery, KernelAttemptAnswerCard, nodeHasEffectiveAnswer,
@@ -268,6 +269,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const [companionDrafts, setCompanionDrafts] = useState<Record<string, { readonly text: string; readonly seq: number }>>({});
   const companionSeqRef = useRef(0);
   const mainColumnRef = useRef<HTMLElement>(null);
+  const preservedHintCacheRef = useRef<PreservedHintCacheEntry | null>(null);
 
   const readingToolbar = useReadingToolbar({ blocked: answerCardOpen || moreOverlayOpen });
 
@@ -287,7 +289,14 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   onHostRequestSubmitRef.current = p.onHostRequestSubmit;
 
   useEffect(() => {
-    if (p.latestServerView && p.latestServerView.runId === p.runId) projection.acceptServerProjection(p.latestServerView);
+    if (p.latestServerView && p.latestServerView.runId === p.runId) {
+      const nextView = preserveSameVersionPreSubmitHints(
+        p.latestServerView,
+        projection.latestViewRef.current ?? projection.view,
+        preservedHintCacheRef,
+      );
+      if (nextView) projection.acceptServerProjection(nextView);
+    }
   }, [p.latestServerView, p.runId]);
   useEffect(() => { if (projection.view) onActiveViewChangeRef.current?.(projection.view); }, [projection.view]);
 

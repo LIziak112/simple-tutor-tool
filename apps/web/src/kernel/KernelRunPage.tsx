@@ -4,11 +4,8 @@
  */
 import {
   KERNEL_ID_PATTERN,
-  type NodeId,
-  type ProjectedNodeView,
   type ProjectedView,
   type RunId,
-  type ServerProjectionVersion,
 } from '@learning-kernel/core';
 import {
   OwnClassKernelClient,
@@ -26,6 +23,11 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
 import type { AttemptSubmitTrigger } from './attempt-session-adapter.js';
+import {
+  deriveComparableVersion,
+  type PreservedHintCacheEntry,
+  preserveSameVersionPreSubmitHints,
+} from './host-projection-gate.js';
 import {
   type AttemptResultFilterKey,
   KernelAttemptResultSummary,
@@ -48,8 +50,6 @@ export {
   type KernelWorkspaceFrameContext,
   projectedViewPayloadSchema,
 };
-
-const STRICT_HINT_ASSET_KEY_RE = /^hint_\d+$/;
 
 const historicalDeadlineSchema = z.object({
   at: z.string(),
@@ -78,37 +78,6 @@ function countNodesWithFeedback(view: ProjectedView): number {
     if (nv.feedback !== undefined) count += 1;
   }
   return count;
-}
-
-function deriveComparableVersion(view: ProjectedView): ServerProjectionVersion {
-  if (view.projectionVersion) return view.projectionVersion;
-  let maxRunSeq = 0;
-  for (const node of Object.values(view.nodes ?? {})) {
-    for (const att of node.attempts ?? []) {
-      for (const del of att.deliveries) {
-        if (typeof del.runSeq === 'number' && del.runSeq > maxRunSeq) maxRunSeq = del.runSeq;
-      }
-    }
-  }
-  return {
-    restoreIncarnation: 1,
-    authContextEpoch: 1,
-    runSeq: maxRunSeq,
-    policyRevision: view.policyRevision ?? 0,
-    deadlineRevision: view.deadlineRevision ?? 0,
-  };
-}
-
-function isSameProjectionVersion(a: ProjectedView, b: ProjectedView): boolean {
-  const va = deriveComparableVersion(a);
-  const vb = deriveComparableVersion(b);
-  return (
-    va.restoreIncarnation === vb.restoreIncarnation &&
-    va.authContextEpoch === vb.authContextEpoch &&
-    va.runSeq === vb.runSeq &&
-    va.policyRevision === vb.policyRevision &&
-    va.deadlineRevision === vb.deadlineRevision
-  );
 }
 
 function shouldPreferCandidateView(current: ProjectedView, candidate: ProjectedView): boolean {
@@ -152,71 +121,6 @@ function selectFreshestViewForRun(
     }
   }
   return best;
-}
-
-interface PreservedHintCacheEntry {
-  readonly source: ProjectedView;
-  readonly hintSignature: string;
-  readonly merged: ProjectedView;
-}
-
-function preserveSameVersionPreSubmitHints(
-  incoming: ProjectedView | undefined,
-  active: ProjectedView | null,
-  cacheRef: { current: PreservedHintCacheEntry | null },
-): ProjectedView | undefined {
-  if (
-    !incoming ||
-    !active ||
-    incoming === active ||
-    incoming.runId !== active.runId ||
-    incoming.runCompleted ||
-    incoming.summary !== undefined ||
-    !incoming.nodes ||
-    !active.nodes ||
-    !isSameProjectionVersion(incoming, active)
-  ) {
-    return incoming;
-  }
-
-  let mutated = false;
-  const preservedHintsByNode: Record<string, Record<string, unknown>> = {};
-  const nextNodes: Record<NodeId, ProjectedNodeView> = { ...incoming.nodes };
-  for (const [rawNodeId, activeNode] of Object.entries(active.nodes)) {
-    const nodeId = rawNodeId as NodeId;
-    const incomingNode = nextNodes[nodeId];
-    if (
-      !incomingNode ||
-      incomingNode.feedback !== undefined ||
-      !activeNode.feedback ||
-      activeNode.feedback.verdictFields !== undefined
-    ) {
-      continue;
-    }
-    const hintAssets: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(activeNode.feedback.assets ?? {})) {
-      if (STRICT_HINT_ASSET_KEY_RE.test(key)) {
-        hintAssets[key] = val;
-      }
-    }
-    if (Object.keys(hintAssets).length > 0) {
-      preservedHintsByNode[nodeId] = hintAssets;
-      nextNodes[nodeId] = { ...incomingNode, feedback: { assets: hintAssets } };
-      mutated = true;
-    }
-  }
-  if (!mutated) return incoming;
-  const hintSignature = JSON.stringify(preservedHintsByNode);
-  if (
-    cacheRef.current &&
-    cacheRef.current.source === incoming &&
-    cacheRef.current.hintSignature === hintSignature
-  ) {
-    return cacheRef.current.merged;
-  }
-  const merged: ProjectedView = { ...incoming, nodes: nextNodes };
-  cacheRef.current = { source: incoming, hintSignature, merged };
-  return merged;
 }
 
 export interface KernelRunPageProps {

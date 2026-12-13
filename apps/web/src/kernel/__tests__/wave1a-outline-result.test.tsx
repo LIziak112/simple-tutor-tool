@@ -5,7 +5,7 @@ import type {
   ProjectedView,
   RunId,
 } from '@learning-kernel/core';
-import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
 import { aggregateSealedTime } from '@tutor/contract';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
@@ -21,6 +21,7 @@ import {
   type AttemptReviewSupplementalState,
   KernelAttemptResultSummary,
 } from '../KernelAttemptResultSummary.js';
+import { KernelAttemptWorkspace } from '../KernelAttemptWorkspace.js';
 import { KernelLessonOutlineFrame } from '../KernelLessonOutlineFrame.js';
 import { KernelRunPage } from '../KernelRunPage.js';
 
@@ -30,6 +31,8 @@ type ItemRefType = NonNullable<PublicRunSpec['nodes'][number]['slots'][number]['
 type ItemIdBrand = ItemRefType['itemId'];
 type SemVerBrand = ItemRefType['version'];
 type PublicItem = RunBootstrapData['publicItems'][number];
+type PrincipalIdBrand = NonNullable<RunBootstrapData['principalId']>;
+type OpaqueIdBrand = NonNullable<RunBootstrapData['learnerOpaqueId']>;
 
 const NS_FIXTURE = 'ns_wave1a' as PublicItem['namespaceId'];
 
@@ -630,6 +633,78 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
     );
 
     expect(document.body.textContent).toContain('提示一_PRESERVED_ON_REFRESH');
+    expect(screen.getByRole('button', { name: /给我一点提示/ }).textContent).toContain('剩余 1 条');
+  });
+
+  it('H1-UI-standalone: 独立挂载 KernelAttemptWorkspace 时，同投影版本未带提示的 latestServerView 刷新不会抹除交卷前已解锁的 hint_1', async () => {
+    const runId = 'run_h1_ui_standalone' as RunId;
+    const nodeId = 'node_hint_standalone' as NodeIdBrand;
+    const item = makePublicItem('item_h1_sa', 'ownclass.question.choice', {
+      id: 'q_h1_sa', type: 'choice', stemMd: '解方程 $x + 2 = 5$。', options: ['$1$', '$3$'], hintCount: 2,
+    });
+    const spec: PublicRunSpec = {
+      specId: 'spec_h1_sa' as PublicRunSpec['specId'],
+      version: '1.0.0' as SemVerBrand,
+      nodes: [{ nodeId, materialRefs: [], slots: [{ slotId: 'response' as SlotIdBrand, acceptKinds: ['scalar'], itemRef: { itemId: item.itemId, version: item.version } }] }],
+    };
+    const publicItems = new Map([[`${item.itemId}@${item.version}`, item]]);
+    const baseVersion = { restoreIncarnation: 1, authContextEpoch: 1, runSeq: 0, policyRevision: 0, deadlineRevision: 0 };
+    const initialView: ProjectedView = {
+      runId, runCompleted: false, deadlinePassed: false, policyRevision: 0, deadlineRevision: 0,
+      projectionVersion: baseVersion,
+      nodes: makeNodesMap({
+        [nodeId]: {
+          nodeId, active: true, unlocked: true, completed: false, hasPendingEval: false,
+          attemptCount: 0, canStartNewAttempt: true, allowedCommands: ['submit_delivery', 'request_hint'],
+        },
+      }),
+    };
+    const hintedView: ProjectedView = {
+      ...initialView,
+      projectionVersion: { ...baseVersion, runSeq: 1 },
+      nodes: makeNodesMap({
+        [nodeId]: { ...initialView.nodes![nodeId]!, feedback: { assets: { hint_1: '提示一_STANDALONE_PRESERVED' } } },
+      }),
+    };
+    const unhintedSameSeqHostView: ProjectedView = {
+      ...initialView,
+      projectionVersion: { ...baseVersion, runSeq: 1 },
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/commands')) return jsonRes({ ok: true, value: { applied: true, view: hintedView } });
+      return jsonRes({ ok: true, value: unhintedSameSeqHostView });
+    }));
+    const client = new OwnClassKernelClient({ baseUrl: '' });
+
+    let latestServerView: ProjectedView | undefined;
+    const { rerender } = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={runId} namespaceId={NS_FIXTURE} principalId={'stu_1' as PrincipalIdBrand}
+          learnerOpaqueId={'op_1' as OpaqueIdBrand} originErasureSeq={1}
+          spec={spec} publicItems={publicItems} client={client}
+          initialView={initialView} latestServerView={latestServerView} feedbackMode="per_question"
+          onCommandComplete={() => { latestServerView = unhintedSameSeqHostView; }}
+        />
+      </MemoryRouter>,
+    );
+
+    const hintBtn = await screen.findByRole('button', { name: /给我一点提示（剩余 2 条）/ });
+    await act(async () => { fireEvent.click(hintBtn); });
+    rerender(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={runId} namespaceId={NS_FIXTURE} principalId={'stu_1' as PrincipalIdBrand}
+          learnerOpaqueId={'op_1' as OpaqueIdBrand} originErasureSeq={1}
+          spec={spec} publicItems={publicItems} client={client}
+          initialView={initialView} latestServerView={latestServerView} feedbackMode="per_question"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(document.body.textContent).toContain('提示一_STANDALONE_PRESERVED');
     expect(screen.getByRole('button', { name: /给我一点提示/ }).textContent).toContain('剩余 1 条');
   });
 
