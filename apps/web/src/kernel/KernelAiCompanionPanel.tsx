@@ -2,18 +2,20 @@
  * Student AI Companion Panel
  *
  * - Focuses purely on per-question formal AI help tasks when `runId` + `questionId` are provided.
- * - Falls back to standalone companion chat transcripts (`/api/v3/cognitive/chats/*`) otherwise.
+ * - Falls back to standalone companion note/question transcripts (`/api/v3/cognitive/chats/*`) otherwise,
+ *   honestly indicating record persistence without fake AI reasoning spinners.
  */
 import type { OwnClassKernelClient } from "@ownclass/web-sdk";
 import {
-  Clock3,
   MessageSquareText,
   PanelRight,
   Send,
+  Settings,
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
+import { Link, UNSAFE_LocationContext } from "react-router";
 import {
   TutorDrawerSurface,
   TutorMessageBubble,
@@ -31,6 +33,7 @@ export interface KernelAiCompanionPanelProps {
   readonly transcriptId: string;
   readonly runId?: string | undefined;
   readonly questionId?: string | undefined;
+  readonly accountId?: string | null | undefined;
   readonly isActive?: boolean | undefined;
   readonly readOnly?: boolean | undefined;
   readonly externalDraft?:
@@ -54,6 +57,7 @@ export function KernelAiCompanionPanel({
   transcriptId,
   runId,
   questionId,
+  accountId,
   isActive = true,
   readOnly = false,
   externalDraft,
@@ -62,7 +66,9 @@ export function KernelAiCompanionPanel({
   onClose,
 }: KernelAiCompanionPanelProps) {
   const isFormalQuestionMode = Boolean(runId && questionId);
-  const [storedDisplayMode, setStoredDisplayMode] = useAiCompanionDisplayMode();
+  const hasRouter = useContext(UNSAFE_LocationContext) !== null;
+  const [storedDisplayMode, setStoredDisplayMode] =
+    useAiCompanionDisplayMode(accountId);
   const effectiveDisplayMode = controlledDisplayMode ?? storedDisplayMode;
   const handleToggleDisplayMode = () => {
     const next: AiCompanionDisplayMode =
@@ -72,19 +78,23 @@ export function KernelAiCompanionPanel({
   };
 
   const [turns, setTurns] = useState<readonly ChatTurn[]>([]);
-  const [promptInput, setPromptInput] = useState(() => externalDraft?.text ?? "");
+  const [promptInput, setPromptInput] = useState(
+    () => externalDraft?.text ?? "",
+  );
   const appliedDraftSeqRef = useRef<number | null>(externalDraft?.seq ?? null);
   useEffect(() => {
-    if (externalDraft !== undefined && externalDraft.seq !== appliedDraftSeqRef.current) {
+    if (
+      externalDraft !== undefined &&
+      externalDraft.seq !== appliedDraftSeqRef.current
+    ) {
       appliedDraftSeqRef.current = externalDraft.seq;
       if (!isFormalQuestionMode) setPromptInput(externalDraft.text);
     }
   }, [externalDraft, isFormalQuestionMode]);
+
   const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [warmBusy, setWarmBusy] = useState(false);
-  const warmTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const sessionEpochRef = useRef(0);
 
@@ -108,7 +118,13 @@ export function KernelAiCompanionPanel({
     const ac = new AbortController();
     void (async () => {
       const chatRes = await client.getCognitiveChat(transcriptId, ac.signal);
-      if (ac.signal.aborted || !mountedRef.current || sessionEpochRef.current !== epoch) return;
+      if (
+        ac.signal.aborted ||
+        !mountedRef.current ||
+        sessionEpochRef.current !== epoch
+      ) {
+        return;
+      }
       if (
         chatRes.ok &&
         chatRes.value.content &&
@@ -123,24 +139,6 @@ export function KernelAiCompanionPanel({
     return () => ac.abort();
   }, [client, isFormalQuestionMode, transcriptId]);
 
-  useEffect(() => {
-    if (!busy) {
-      setWarmBusy(false);
-      if (warmTimerRef.current !== null) {
-        window.clearTimeout(warmTimerRef.current);
-        warmTimerRef.current = null;
-      }
-      return;
-    }
-    warmTimerRef.current = window.setTimeout(() => setWarmBusy(true), 10_000);
-    return () => {
-      if (warmTimerRef.current !== null) {
-        window.clearTimeout(warmTimerRef.current);
-        warmTimerRef.current = null;
-      }
-    };
-  }, [busy]);
-
   const persistTurnText = async (
     baseTurns: readonly ChatTurn[],
     textToSend: string,
@@ -149,13 +147,23 @@ export function KernelAiCompanionPanel({
   ): Promise<readonly ChatTurn[] | null> => {
     const nextTurns: readonly ChatTurn[] = [
       ...baseTurns,
-      { role: "student", text: textToSend, createdAt: new Date().toISOString() },
+      {
+        role: "student",
+        text: textToSend,
+        createdAt: new Date().toISOString(),
+      },
     ];
-    const res = await client.saveCognitiveChat(capturedTranscriptId, { turns: nextTurns });
-    if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return null;
+    const res = await client.saveCognitiveChat(capturedTranscriptId, {
+      turns: nextTurns,
+    });
+    if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) {
+      return null;
+    }
     if (res.ok) {
       setTurns(nextTurns);
-      setStatusMsg("提问已保存至伴学记录");
+      setStatusMsg(
+        "提问已保存至伴学记录（当前为问题记录模式，未触发实时 AI 回复；如需 AI 辅导请进入具体题目使用正式助教通道）",
+      );
       return nextTurns;
     }
     setStatusMsg(res.error.message);
@@ -168,7 +176,7 @@ export function KernelAiCompanionPanel({
     if (busy) {
       setQueuedPrompt(trimmed);
       setPromptInput("");
-      setStatusMsg("已加入发送队列，当前请求完成后自动发出");
+      setStatusMsg("已加入保存队列，上一条记录写入完成后自动保存");
       return;
     }
     const capturedEpoch = sessionEpochRef.current;
@@ -177,7 +185,12 @@ export function KernelAiCompanionPanel({
     setStatusMsg(null);
     setPromptInput("");
     try {
-      await persistTurnText(turns, trimmed, capturedEpoch, capturedTranscriptId);
+      await persistTurnText(
+        turns,
+        trimmed,
+        capturedEpoch,
+        capturedTranscriptId,
+      );
     } finally {
       if (mountedRef.current && sessionEpochRef.current === capturedEpoch) {
         setBusy(false);
@@ -192,7 +205,12 @@ export function KernelAiCompanionPanel({
       const capturedTranscriptId = transcriptId;
       setQueuedPrompt(null);
       setBusy(true);
-      void persistTurnText(turns, nextText, capturedEpoch, capturedTranscriptId).finally(() => {
+      void persistTurnText(
+        turns,
+        nextText,
+        capturedEpoch,
+        capturedTranscriptId,
+      ).finally(() => {
         if (mountedRef.current && sessionEpochRef.current === capturedEpoch) {
           setBusy(false);
         }
@@ -252,32 +270,49 @@ export function KernelAiCompanionPanel({
         </TutorStatusBanner>
       ) : null}
 
-      {busy && warmBusy ? (
-        <TutorStatusBanner
-          tone="warning"
-          role="status"
-          icon={<Clock3 aria-hidden className="size-3.5 shrink-0" />}
-        >
-          伴学推理耗时较长，你可以先在下方输入下一问排队…
-        </TutorStatusBanner>
-      ) : null}
-
       {runId && questionId ? (
         <KernelFormalQuestionAiSection
           runId={runId}
           questionId={questionId}
+          accountId={accountId}
           isActive={isActive}
           externalDraft={externalDraft}
         />
       ) : (
         <div className="space-y-2.5">
+          <div
+            data-slot="companion-offline-note-notice"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground"
+          >
+            <span>
+              当前为独立伴学记录页：输入的问题仅保存至学习记录，不直接调用在线大模型。如需实时 AI 辅导，请在具体题目中发起正式助教求助。
+            </span>
+            {hasRouter ? (
+              <Link
+                to="/s/settings"
+                className="inline-flex min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 font-medium text-primary hover:underline"
+              >
+                <Settings aria-hidden className="size-3" />
+                <span>AI 连接设置</span>
+              </Link>
+            ) : (
+              <a
+                href="/s/settings"
+                className="inline-flex min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 font-medium text-primary hover:underline"
+              >
+                <Settings aria-hidden className="size-3" />
+                <span>AI 连接设置</span>
+              </a>
+            )}
+          </div>
+
           <div className="flex items-center gap-1.5 font-medium text-muted-foreground">
             <MessageSquareText aria-hidden className="size-3.5 shrink-0" />
             <span>伴学对话记录（{turns.length}）</span>
           </div>
           {turns.length === 0 ? (
             <div className="rounded-lg bg-[var(--surface-subtle)]/45 px-3 py-2.5 leading-relaxed text-muted-foreground">
-              写下当前卡住的步骤或划选题干句子提问，伴学对话会自动保存在本机。
+              写下当前卡住的步骤或疑问先留存记录，稍后可在题目正式助教通道中整理提问。
             </div>
           ) : (
             <div className="max-h-56 space-y-2 overflow-y-auto pr-0.5">
@@ -299,7 +334,7 @@ export function KernelAiCompanionPanel({
           {queuedPrompt ? (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--border-control)] bg-[var(--surface-subtle)]/50 px-2.5 py-1.5">
               <span className="truncate text-muted-foreground">
-                排队待发：{queuedPrompt}
+                排队待存：{queuedPrompt}
               </span>
               <button
                 type="button"
@@ -326,7 +361,7 @@ export function KernelAiCompanionPanel({
                     void handleSubmitPrompt();
                   }
                 }}
-                placeholder={busy ? "继续输入下一问排队…" : "输入伴学提问…"}
+                placeholder={busy ? "继续输入下一条记录排队…" : "输入伴学提问…"}
                 className="min-h-10 flex-1 rounded-xl border border-[var(--border-control)] bg-card px-3 py-1.5 text-foreground shadow-2xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
               />
               <button

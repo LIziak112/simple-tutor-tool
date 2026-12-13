@@ -8,18 +8,24 @@ import {
   type AiMaterialUploadReceiptData,
 } from '@tutor/contract';
 import { callApiData } from '@/lib/api-response';
+import {
+  AiCaptureError,
+  type AiCaptureErrorCode,
+  computeStemHeaderBandHeight,
+  extractVisibleQuestionStemContext,
+  type MaterialPageSliceSpec,
+  type QuestionStemContext,
+  type RasterPoint,
+  type RasterStroke,
+  renderMaterialPageSliceToPng,
+} from './ai-material-png-encoder.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 
-/**
- * 经过 `readableInkPngSize`（IHDR + zlib IDAT + CRC32）完整校验的 1×1 纯白 RGB PNG。
- * 仅在 `HTMLCanvasElement.getContext('2d')` 返回 `null` 的无头测试环境（如 jsdom）且画布存在真实笔画时回退使用。
- */
-export const FALLBACK_1X1_WHITE_PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC';
-const FALLBACK_1X1_WHITE_PNG_BYTES = 69;
+export { AiCaptureError, type AiCaptureErrorCode };
 
+export const MAX_MATERIAL_PAGE_HEIGHT_PX = 4096;
 const MIN_RASTER_HEIGHT = 400;
-const MAX_RASTER_HEIGHT = 4200;
+const MIN_TRAILING_SLICE_HEIGHT = 180;
 const DEFAULT_LOGICAL_WIDTH = 1000;
 const STROKE_PADDING_Y = 48;
 
@@ -29,25 +35,18 @@ export interface AiMaterialSelection {
   readonly formalInk: boolean;
 }
 
-export interface CaptureAiQuestionMaterialsInput {
+export interface CaptureAiQuestionMaterialItemsInput {
   readonly runId: string;
   readonly questionId: string;
-  readonly taskId: string;
   readonly selection: AiMaterialSelection;
+  readonly stemContextText?: string | undefined;
+  readonly onBeforeCaptureFlush?: (() => Promise<void> | void) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
-interface RasterPoint {
-  readonly x: number;
-  readonly y: number;
-}
-
-interface RasterStroke {
-  readonly tool: 'pen' | 'highlighter';
-  readonly color: string;
-  readonly weight: number;
-  readonly points: readonly RasterPoint[];
+export interface CaptureAiQuestionMaterialsInput extends CaptureAiQuestionMaterialItemsInput {
+  readonly taskId: string;
 }
 
 interface LayerVectorSnapshot {
@@ -55,6 +54,67 @@ interface LayerVectorSnapshot {
   readonly logicalWidth: number;
   readonly logicalHeight: number;
   readonly strokes: readonly RasterStroke[];
+}
+
+interface RegisteredCaptureFlushHook {
+  readonly runId: string;
+  readonly questionId?: string | undefined;
+  readonly flush: () => Promise<void> | void;
+}
+
+const captureFlushHooks = new Set<RegisteredCaptureFlushHook>();
+
+/**
+ * 注册题面圈画 / 演算草稿 / 正式手写活动画布在 AI 截图前的显式刷盘钩子。
+ * 在采集任何笔迹层前统一触发并等待落盘完成，防止刚落笔的最后一笔丢失。
+ */
+export function registerAiMaterialCaptureFlushHook(
+  scope: { readonly runId: string; readonly questionId?: string | undefined },
+  flush: () => Promise<void> | void,
+): () => void {
+  const entry: RegisteredCaptureFlushHook = {
+    runId: scope.runId,
+    questionId: scope.questionId,
+    flush,
+  };
+  captureFlushHooks.add(entry);
+  return () => {
+    captureFlushHooks.delete(entry);
+  };
+}
+
+async function flushActiveInkBeforeCapture(
+  runId: string,
+  questionId: string,
+  onBeforeCaptureFlush?: (() => Promise<void> | void) | undefined,
+): Promise<void> {
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(
+        new CustomEvent('ownclass:ai-capture-flush', {
+          detail: { runId, questionId },
+        }),
+      );
+    }
+    if (onBeforeCaptureFlush) {
+      await onBeforeCaptureFlush();
+    }
+    for (const hook of [...captureFlushHooks]) {
+      if (hook.runId !== runId) continue;
+      if (hook.questionId !== undefined && hook.questionId !== questionId) continue;
+      await hook.flush();
+    }
+    inkDraftVault.flushSyncOnTeardown();
+    await inkDraftVault.drainVaultWrites();
+    await inkDraftVault.ensureHydrated();
+  } catch (err) {
+    if (err instanceof AiCaptureError) throw err;
+    throw new AiCaptureError(
+      'FLUSH_FAILED',
+      '同步最新手写笔迹失败，请稍后重试。',
+      { cause: err },
+    );
+  }
 }
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
@@ -100,22 +160,28 @@ function parseStrokeList(raw: unknown): RasterStroke[] {
   return out;
 }
 
-function computeLogicalHeight(strokes: readonly RasterStroke[], explicitHeight?: number): number {
-  let maxY = 0;
+function computeUnclampedLogicalHeight(
+  strokes: readonly RasterStroke[],
+  explicitHeight?: number,
+): number {
+  let maxBottomY = 0;
   for (const s of strokes) {
+    const halfWeight = s.weight / 2;
     for (const pt of s.points) {
-      if (pt.y > maxY) maxY = pt.y;
+      const bottom = pt.y + halfWeight;
+      if (bottom > maxBottomY) maxBottomY = bottom;
     }
   }
-  const base = Math.max(
+  return Math.max(
     MIN_RASTER_HEIGHT,
     isFiniteNum(explicitHeight) && explicitHeight > 0 ? Math.ceil(explicitHeight) : 0,
-    Math.ceil(maxY + STROKE_PADDING_Y),
+    Math.ceil(maxBottomY + STROKE_PADDING_Y),
   );
-  return Math.min(MAX_RASTER_HEIGHT, base);
 }
 
-function readVaultOrLegacyEntries(prefix: string): Array<{ readonly suffix: string; readonly rawValue: string }> {
+function readVaultOrLegacyEntries(
+  prefix: string,
+): Array<{ readonly suffix: string; readonly rawValue: string }> {
   const bySuffix = new Map<string, string>();
   for (const entry of inkDraftVault.listEntriesByPrefix(prefix)) {
     bySuffix.set(entry.suffix, entry.rawValue);
@@ -171,9 +237,10 @@ async function collectAnnotationLayer(
       if (!Array.isArray(keyTuple) || keyTuple[1] !== runId || keyTuple[2] !== questionId) continue;
       const stored: unknown = JSON.parse(entry.rawValue);
       if (!isPlainObject(stored)) continue;
-      const pendingDraft = isPlainObject(stored['pending']) && isPlainObject(stored['pending']['draft'])
-        ? stored['pending']['draft']
-        : null;
+      const pendingDraft =
+        isPlainObject(stored['pending']) && isPlainObject(stored['pending']['draft'])
+          ? stored['pending']['draft']
+          : null;
       const confirmedDraft = isPlainObject(stored['confirmed']) ? stored['confirmed'] : null;
       const activeDraft = pendingDraft ?? confirmedDraft;
       const strokes = activeDraft ? parseStrokeList(activeDraft['strokes']) : [];
@@ -181,7 +248,7 @@ async function collectAnnotationLayer(
         return {
           kind: 'annotation',
           logicalWidth: DEFAULT_LOGICAL_WIDTH,
-          logicalHeight: computeLogicalHeight(strokes),
+          logicalHeight: computeUnclampedLogicalHeight(strokes),
           strokes,
         };
       }
@@ -195,29 +262,38 @@ async function collectAnnotationLayer(
     `/api/v3/annotations/${encodeURIComponent(runId)}/${encodeURIComponent(questionId)}`,
     signal,
   );
-  const payload = isPlainObject(remote) && isPlainObject(remote['value']) ? remote['value'] : remote;
+  const payload =
+    isPlainObject(remote) && isPlainObject(remote['value']) ? remote['value'] : remote;
   if (!isPlainObject(payload) || !isPlainObject(payload['draft'])) return null;
   const draft = payload['draft'];
 
   if (isPlainObject(draft['ink']) && Array.isArray(draft['ink']['strokes'])) {
     const strokes = parseStrokeList(draft['ink']['strokes']);
     if (strokes.length === 0) return null;
-    const width = isFiniteNum(draft['baseWidth']) && draft['baseWidth'] > 0 ? draft['baseWidth'] : DEFAULT_LOGICAL_WIDTH;
-    const height = isFiniteNum(draft['baseHeight']) && draft['baseHeight'] > 0 ? draft['baseHeight'] : undefined;
+    const width =
+      isFiniteNum(draft['baseWidth']) && draft['baseWidth'] > 0
+        ? draft['baseWidth']
+        : DEFAULT_LOGICAL_WIDTH;
+    const height =
+      isFiniteNum(draft['baseHeight']) && draft['baseHeight'] > 0
+        ? draft['baseHeight']
+        : undefined;
     return {
       kind: 'annotation',
       logicalWidth: width,
-      logicalHeight: computeLogicalHeight(strokes, height),
+      logicalHeight: computeUnclampedLogicalHeight(strokes, height),
       strokes,
     };
   }
 
-  const strokes = parseStrokeList(Array.isArray(draft['strokes']) ? draft['strokes'] : draft['marks']);
+  const strokes = parseStrokeList(
+    Array.isArray(draft['strokes']) ? draft['strokes'] : draft['marks'],
+  );
   if (strokes.length === 0) return null;
   return {
     kind: 'annotation',
     logicalWidth: DEFAULT_LOGICAL_WIDTH,
-    logicalHeight: computeLogicalHeight(strokes),
+    logicalHeight: computeUnclampedLogicalHeight(strokes),
     strokes,
   };
 }
@@ -241,12 +317,13 @@ async function collectDraftScratchLayer(
       const ink = isPlainObject(doc['ink']) ? doc['ink'] : null;
       const strokes = ink ? parseStrokeList(ink['strokes']) : [];
       if (strokes.length === 0) continue;
-      const width = ink && isFiniteNum(ink['width']) && ink['width'] > 0 ? ink['width'] : DEFAULT_LOGICAL_WIDTH;
+      const width =
+        ink && isFiniteNum(ink['width']) && ink['width'] > 0 ? ink['width'] : DEFAULT_LOGICAL_WIDTH;
       const height = isFiniteNum(doc['paperHeightLogical']) ? doc['paperHeightLogical'] : undefined;
       const snap: LayerVectorSnapshot = {
         kind: 'draft',
         logicalWidth: width,
-        logicalHeight: computeLogicalHeight(strokes, height),
+        logicalHeight: computeUnclampedLogicalHeight(strokes, height),
         strokes,
       };
       if (scopeStr.includes(runId)) return snap;
@@ -262,17 +339,22 @@ async function collectDraftScratchLayer(
     `/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(questionId)}`,
     signal,
   );
-  if (isPlainObject(remote) && isPlainObject(remote['value']) && isPlainObject(remote['value']['document'])) {
+  if (
+    isPlainObject(remote) &&
+    isPlainObject(remote['value']) &&
+    isPlainObject(remote['value']['document'])
+  ) {
     const doc = remote['value']['document'];
     const ink = isPlainObject(doc['ink']) ? doc['ink'] : null;
     const strokes = ink ? parseStrokeList(ink['strokes']) : [];
     if (strokes.length > 0) {
-      const width = ink && isFiniteNum(ink['width']) && ink['width'] > 0 ? ink['width'] : DEFAULT_LOGICAL_WIDTH;
+      const width =
+        ink && isFiniteNum(ink['width']) && ink['width'] > 0 ? ink['width'] : DEFAULT_LOGICAL_WIDTH;
       const height = isFiniteNum(doc['paperHeightLogical']) ? doc['paperHeightLogical'] : undefined;
       return {
         kind: 'draft',
         logicalWidth: width,
-        logicalHeight: computeLogicalHeight(strokes, height),
+        logicalHeight: computeUnclampedLogicalHeight(strokes, height),
         strokes,
       };
     }
@@ -286,20 +368,27 @@ async function fetchStrokesFromInkDocumentUrl(
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
   const artifactJson = await fetchJsonSafely(fetchFn, documentUrl, signal);
-  if (!isPlainObject(artifactJson) || artifactJson['ok'] !== true || !isPlainObject(artifactJson['value'])) {
+  if (
+    !isPlainObject(artifactJson) ||
+    artifactJson['ok'] !== true ||
+    !isPlainObject(artifactJson['value'])
+  ) {
     return null;
   }
   const rep = artifactJson['value']['representation'];
   if (!isPlainObject(rep)) return null;
   const strokes = parseStrokeList(rep['strokes']);
   if (strokes.length === 0) return null;
-  const width = isFiniteNum(rep['logicalWidth']) && rep['logicalWidth'] > 0 ? rep['logicalWidth'] : DEFAULT_LOGICAL_WIDTH;
+  const width =
+    isFiniteNum(rep['logicalWidth']) && rep['logicalWidth'] > 0
+      ? rep['logicalWidth']
+      : DEFAULT_LOGICAL_WIDTH;
   const pngSize = isPlainObject(rep['pngSize']) ? rep['pngSize'] : null;
   const height = pngSize && isFiniteNum(pngSize['height']) ? pngSize['height'] : undefined;
   return {
     kind: 'formal_ink',
     logicalWidth: width,
-    logicalHeight: computeLogicalHeight(strokes, height),
+    logicalHeight: computeUnclampedLogicalHeight(strokes, height),
     strokes,
   };
 }
@@ -316,7 +405,9 @@ async function collectFormalInkLayer(
   for (const entry of readVaultOrLegacyEntries('ownclass:formal-answer:v1:')) {
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
-      if (!Array.isArray(keyTuple) || keyTuple[1] !== 'ink' || typeof keyTuple[2] !== 'string') continue;
+      if (!Array.isArray(keyTuple) || keyTuple[1] !== 'ink' || typeof keyTuple[2] !== 'string') {
+        continue;
+      }
       const slotKey = keyTuple[2];
       if (slotKey !== questionId && !slotKey.startsWith(`${questionId}:`)) continue;
       const scopeStr = typeof keyTuple[0] === 'string' ? keyTuple[0] : '';
@@ -334,13 +425,14 @@ async function collectFormalInkLayer(
 
       const strokes = parseStrokeList(stored['strokes']);
       if (strokes.length === 0) continue;
-      const width = isFiniteNum(stored['logicalWidth']) && stored['logicalWidth'] > 0
-        ? stored['logicalWidth']
-        : DEFAULT_LOGICAL_WIDTH;
+      const width =
+        isFiniteNum(stored['logicalWidth']) && stored['logicalWidth'] > 0
+          ? stored['logicalWidth']
+          : DEFAULT_LOGICAL_WIDTH;
       const snap: LayerVectorSnapshot = {
         kind: 'formal_ink',
         logicalWidth: width,
-        logicalHeight: computeLogicalHeight(strokes),
+        logicalHeight: computeUnclampedLogicalHeight(strokes),
         strokes,
       };
       if (scopeStr.includes(runId)) return snap;
@@ -361,11 +453,19 @@ async function collectFormalInkLayer(
     `/api/student/attempts/${encodeURIComponent(runId)}/context`,
     signal,
   );
-  if (isPlainObject(ctxJson) && isPlainObject(ctxJson['data']) && Array.isArray(ctxJson['data']['questionFacts'])) {
+  if (
+    isPlainObject(ctxJson) &&
+    isPlainObject(ctxJson['data']) &&
+    Array.isArray(ctxJson['data']['questionFacts'])
+  ) {
     for (const fact of ctxJson['data']['questionFacts']) {
       if (!isPlainObject(fact) || fact['nodeId'] !== questionId) continue;
       if (isPlainObject(fact['ink']) && typeof fact['ink']['documentUrl'] === 'string') {
-        const fromSubmitted = await fetchStrokesFromInkDocumentUrl(fact['ink']['documentUrl'], fetchFn, signal);
+        const fromSubmitted = await fetchStrokesFromInkDocumentUrl(
+          fact['ink']['documentUrl'],
+          fetchFn,
+          signal,
+        );
         if (fromSubmitted) return fromSubmitted;
       }
     }
@@ -373,157 +473,78 @@ async function collectFormalInkLayer(
   return null;
 }
 
-function estimateBase64Bytes(base64Body: string): number {
-  const clean = base64Body.replace(/\s+/g, '');
-  if (clean.length === 0) return 0;
-  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
-  return Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
-}
-
-function hasValidPngSignature(base64Body: string): boolean {
-  try {
-    const head = atob(base64Body.slice(0, 16));
-    if (head.length < 8) return false;
-    const expected = [137, 80, 78, 71, 13, 10, 26, 10];
-    return expected.every((byte, idx) => head.charCodeAt(idx) === byte);
-  } catch {
-    return false;
-  }
-}
-
-function releaseOffscreenCanvas(canvas: HTMLCanvasElement): void {
-  canvas.width = 0;
-  canvas.height = 0;
-}
-
-function renderStrokesOnWhiteCanvas(
+function sliceSnapshotIntoPages(
   snapshot: LayerVectorSnapshot,
-  maxBytes: number,
-): { readonly pixelWidth: number; readonly pixelHeight: number; readonly pngBase64: string; readonly byteSize: number } | null {
-  if (typeof document === 'undefined') {
-    return {
-      pixelWidth: 1,
-      pixelHeight: 1,
-      pngBase64: FALLBACK_1X1_WHITE_PNG_BASE64,
-      byteSize: FALLBACK_1X1_WHITE_PNG_BYTES,
-    };
+  stemContext: QuestionStemContext | null,
+): readonly MaterialPageSliceSpec[] {
+  const headerBandHeight = computeStemHeaderBandHeight(snapshot.kind, stemContext);
+  const strokeYOffset = headerBandHeight;
+  const totalVirtualHeight = snapshot.logicalHeight + headerBandHeight;
+  const totalPages = Math.max(1, Math.ceil(totalVirtualHeight / MAX_MATERIAL_PAGE_HEIGHT_PX));
+
+  if (totalPages > AI_MATERIAL_MAX_COUNT) {
+    throw new AiCaptureError(
+      'PAGE_LIMIT_EXCEEDED',
+      `手写长图分页超出 ${AI_MATERIAL_MAX_COUNT} 张上限，请精简勾选图层后重试。`,
+      { kind: snapshot.kind },
+    );
   }
 
-  let scale = 1;
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    const pixelWidth = Math.max(1, Math.min(4096, Math.round(snapshot.logicalWidth * scale)));
-    const pixelHeight = Math.max(1, Math.min(4096, Math.round(snapshot.logicalHeight * scale)));
-    const canvas = document.createElement('canvas');
-    canvas.width = pixelWidth;
-    canvas.height = pixelHeight;
+  const specs: MaterialPageSliceSpec[] = [];
+  for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
+    const sliceStartY = pageIndex * MAX_MATERIAL_PAGE_HEIGHT_PX;
+    const rawRemaining = totalVirtualHeight - sliceStartY;
+    const sliceHeight = Math.min(
+      MAX_MATERIAL_PAGE_HEIGHT_PX,
+      Math.max(pageIndex === 0 ? MIN_RASTER_HEIGHT : MIN_TRAILING_SLICE_HEIGHT, rawRemaining),
+    );
+    const sliceEndY = sliceStartY + sliceHeight;
 
-    let ctx: CanvasRenderingContext2D | null = null;
-    try {
-      ctx = typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
-    } catch {
-      ctx = null;
-    }
-
-    if (!ctx) {
-      releaseOffscreenCanvas(canvas);
-      return maxBytes >= FALLBACK_1X1_WHITE_PNG_BYTES
-        ? {
-            pixelWidth: 1,
-            pixelHeight: 1,
-            pngBase64: FALLBACK_1X1_WHITE_PNG_BASE64,
-            byteSize: FALLBACK_1X1_WHITE_PNG_BYTES,
-          }
-        : null;
-    }
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, pixelWidth, pixelHeight);
-
-    for (const stroke of snapshot.strokes) {
-      const first = stroke.points[0];
-      if (!first) continue;
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.strokeStyle = stroke.color;
-      ctx.fillStyle = stroke.color;
-      ctx.lineWidth = Math.max(1, stroke.weight * scale);
-      ctx.globalAlpha = stroke.tool === 'highlighter' ? 0.38 : 1;
-      if (stroke.points.length === 1) {
-        ctx.beginPath();
-        ctx.arc(first.x * scale, first.y * scale, Math.max(1, (stroke.weight * scale) / 2), 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.beginPath();
-        ctx.moveTo(first.x * scale, first.y * scale);
-        for (let i = 1; i < stroke.points.length; i += 1) {
-          const pt = stroke.points[i];
-          if (pt) ctx.lineTo(pt.x * scale, pt.y * scale);
-        }
-        ctx.stroke();
+    const intersectingStrokes = snapshot.strokes.filter((stroke) => {
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (const pt of stroke.points) {
+        const vy = pt.y + strokeYOffset;
+        if (vy < minY) minY = vy;
+        if (vy > maxY) maxY = vy;
       }
-      ctx.restore();
-    }
+      const pad = stroke.weight;
+      return maxY + pad >= sliceStartY && minY - pad <= sliceEndY;
+    });
 
-    let dataUrl = '';
-    try {
-      dataUrl = canvas.toDataURL('image/png');
-    } catch {
-      dataUrl = '';
-    }
-    releaseOffscreenCanvas(canvas);
-
-    const prefix = 'data:image/png;base64,';
-    if (!dataUrl.startsWith(prefix)) {
-      return maxBytes >= FALLBACK_1X1_WHITE_PNG_BYTES
-        ? {
-            pixelWidth: 1,
-            pixelHeight: 1,
-            pngBase64: FALLBACK_1X1_WHITE_PNG_BASE64,
-            byteSize: FALLBACK_1X1_WHITE_PNG_BYTES,
-          }
-        : null;
-    }
-
-    const base64Body = dataUrl.slice(prefix.length).trim();
-    const byteSize = estimateBase64Bytes(base64Body);
-    if (byteSize <= 0 || !hasValidPngSignature(base64Body)) {
-      return maxBytes >= FALLBACK_1X1_WHITE_PNG_BYTES
-        ? {
-            pixelWidth: 1,
-            pixelHeight: 1,
-            pngBase64: FALLBACK_1X1_WHITE_PNG_BASE64,
-            byteSize: FALLBACK_1X1_WHITE_PNG_BYTES,
-          }
-        : null;
-    }
-
-    if (byteSize <= Math.min(AI_MATERIAL_PNG_MAX_BYTES, maxBytes)) {
-      return { pixelWidth, pixelHeight, pngBase64: base64Body, byteSize };
-    }
-    scale *= 0.72;
+    specs.push({
+      kind: snapshot.kind,
+      pageIndex,
+      totalPages,
+      logicalWidth: snapshot.logicalWidth,
+      sliceStartY,
+      sliceHeight,
+      headerBandHeight,
+      strokeYOffset,
+      strokes: intersectingStrokes,
+      stemContext,
+    });
   }
-
-  return null;
+  return specs;
 }
 
 /**
- * 收集勾选的三层单题笔迹并离线栅格化为高清白底 PNG，发起单次原子上传：
- * `POST /api/student/ai/tasks/:taskId/materials`（`{ items, finalize: true }`）。
- * 即使勾选的画布当前尚无有效笔画，也必定发送 `{ items: [], finalize: true }` 以立即释放服务端 15s 等待锁。
+ * 本地采集并离线栅格化已勾选的单题手写图层（支持 >4096px 自动按 pageIndex 0,1... 纵向分页与题干头部合成）。
+ * 画布异常或超出限额时直接抛出强类型 `AiCaptureError`，绝不静默伪造 1×1 空白 PNG。
  */
-export async function captureAndUploadAiQuestionMaterials({
+export async function captureAiQuestionMaterialItems({
   runId,
   questionId,
-  taskId,
   selection,
+  stemContextText,
+  onBeforeCaptureFlush,
   fetchImpl,
   signal,
-}: CaptureAiQuestionMaterialsInput): Promise<AiMaterialUploadReceiptData> {
+}: CaptureAiQuestionMaterialItemsInput): Promise<readonly AiMaterialBatchUploadItem[]> {
   const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
-  await inkDraftVault.ensureHydrated().catch(() => {});
-  const snapshots: LayerVectorSnapshot[] = [];
+  await flushActiveInkBeforeCapture(runId, questionId, onBeforeCaptureFlush);
 
+  const snapshots: LayerVectorSnapshot[] = [];
   if (selection.annotation) {
     const snap = await collectAnnotationLayer(runId, questionId, fetchFn, signal);
     if (snap) snapshots.push(snap);
@@ -537,29 +558,95 @@ export async function captureAndUploadAiQuestionMaterials({
     if (snap) snapshots.push(snap);
   }
 
+  if (snapshots.length === 0) {
+    return [];
+  }
+
+  const stemContext = extractVisibleQuestionStemContext(questionId, stemContextText);
+  const allSliceSpecs: MaterialPageSliceSpec[] = [];
+  for (const snap of snapshots) {
+    const pages = sliceSnapshotIntoPages(snap, stemContext);
+    allSliceSpecs.push(...pages);
+  }
+
+  if (allSliceSpecs.length > AI_MATERIAL_MAX_COUNT) {
+    throw new AiCaptureError(
+      'PAGE_LIMIT_EXCEEDED',
+      `已勾选的手写材料共生成 ${allSliceSpecs.length} 页，超过单次 ${AI_MATERIAL_MAX_COUNT} 张上限，请取消部分勾选图层后重试。`,
+    );
+  }
+
   const items: AiMaterialBatchUploadItem[] = [];
   let accumulatedBytes = 0;
 
-  for (const snap of snapshots) {
-    if (items.length >= AI_MATERIAL_MAX_COUNT) break;
+  for (const sliceSpec of allSliceSpecs) {
     const remainingBudget = AI_MATERIAL_TOTAL_MAX_BYTES - accumulatedBytes;
-    if (remainingBudget < FALLBACK_1X1_WHITE_PNG_BYTES) break;
-
-    const rasterized = renderStrokesOnWhiteCanvas(
-      snap,
+    const rasterized = renderMaterialPageSliceToPng(
+      sliceSpec,
       Math.min(AI_MATERIAL_PNG_MAX_BYTES, remainingBudget),
     );
-    if (!rasterized) continue;
-
     items.push({
-      kind: snap.kind,
-      pageIndex: 0,
+      kind: sliceSpec.kind,
+      pageIndex: sliceSpec.pageIndex,
       pixelWidth: rasterized.pixelWidth,
       pixelHeight: rasterized.pixelHeight,
       pngBase64: rasterized.pngBase64,
     });
     accumulatedBytes += rasterized.byteSize;
   }
+
+  return items;
+}
+
+/**
+ * 显式发送 `{ items: [], finalize: true }` 释放任务材料等待态（用于学生选择「仅按纯文字继续」降级）。
+ */
+export async function finalizeEmptyAiQuestionMaterials(
+  taskId: string,
+  options?: { readonly fetchImpl?: typeof fetch | undefined; readonly signal?: AbortSignal | undefined },
+): Promise<AiMaterialUploadReceiptData> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  return callApiData(aiMaterialUploadReceiptDataSchema, () =>
+    fetchFn(`/api/student/ai/tasks/${encodeURIComponent(taskId)}/materials`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-portal': 'student',
+      },
+      body: JSON.stringify({ items: [], finalize: true }),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }),
+  );
+}
+
+/**
+ * 收集勾选的三层单题笔迹并离线栅格化为分页高清纸底 PNG，发起单次原子上传：
+ * `POST /api/student/ai/tasks/:taskId/materials`（`{ items, finalize: true }`）。
+ * - 适用于全部三通道（`inapp` / `mcp` / `link`）；
+ * - 若勾选的图层尚无任何笔画，则发送 `{ items: [], finalize: true }` 立即释放服务端等待锁；
+ * - 若存在笔画但栅格化失败，抛出 `AiCaptureError`，绝不上传假 1×1 空白图片。
+ */
+export async function captureAndUploadAiQuestionMaterials({
+  runId,
+  questionId,
+  taskId,
+  selection,
+  stemContextText,
+  onBeforeCaptureFlush,
+  fetchImpl,
+  signal,
+}: CaptureAiQuestionMaterialsInput): Promise<AiMaterialUploadReceiptData> {
+  const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const items = await captureAiQuestionMaterialItems({
+    runId,
+    questionId,
+    selection,
+    stemContextText,
+    onBeforeCaptureFlush,
+    fetchImpl: fetchFn,
+    signal,
+  });
 
   return callApiData(aiMaterialUploadReceiptDataSchema, () =>
     fetchFn(`/api/student/ai/tasks/${encodeURIComponent(taskId)}/materials`, {

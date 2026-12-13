@@ -1,29 +1,61 @@
-import { type ReactNode, useCallback, useSyncExternalStore } from 'react';
+import { type ReactNode, useCallback, useEffect, useSyncExternalStore } from 'react';
+import {
+  getExtendedPracticePreference,
+  useExtendedPracticePreference,
+} from '@/features/practice-prefs/practice-preference-store';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 
 export type AiCompanionDisplayMode = 'floating' | 'docked';
 
-const DISPLAY_MODE_STORAGE_KEY = 'ownclass:ai-companion-display-mode:v1';
+const DISPLAY_MODE_KEY_PREFIX = 'ownclass:ai-companion-display-mode:v1:';
+const ANONYMOUS_ACCOUNT_BUCKET = 'anonymous';
 
 const modeListeners = new Set<() => void>();
-let cachedMode: AiCompanionDisplayMode | null = null;
+let storageListenerBound = false;
 
-function readStoredDisplayMode(): AiCompanionDisplayMode {
-  if (cachedMode !== null) return cachedMode;
+function normalizeAccountScope(
+  explicitAccountId?: string | null | undefined,
+  runtimeSubjectId?: string | null | undefined,
+  practiceAccountId?: string | null | undefined,
+): string {
+  const fromExplicit = explicitAccountId?.trim();
+  if (fromExplicit) return fromExplicit;
+  const fromRuntime = runtimeSubjectId?.trim();
+  if (fromRuntime) return fromRuntime;
+  const fromPractice = practiceAccountId?.trim();
+  if (fromPractice) return fromPractice;
+  return ANONYMOUS_ACCOUNT_BUCKET;
+}
+
+export function getAiCompanionDisplayModeStorageKey(
+  accountId?: string | null | undefined,
+): string {
+  const fallbackPracticeId = getExtendedPracticePreference().accountId;
+  const scope = normalizeAccountScope(accountId, null, fallbackPracticeId);
+  return `${DISPLAY_MODE_KEY_PREFIX}${scope}`;
+}
+
+export function readAiCompanionDisplayMode(
+  accountId?: string | null | undefined,
+): AiCompanionDisplayMode {
   if (typeof window === 'undefined') return 'floating';
   try {
-    const raw = window.localStorage.getItem(DISPLAY_MODE_STORAGE_KEY);
-    cachedMode = raw === 'docked' ? 'docked' : 'floating';
-    return cachedMode;
+    const key = getAiCompanionDisplayModeStorageKey(accountId);
+    const raw = window.localStorage.getItem(key);
+    return raw === 'docked' ? 'docked' : 'floating';
   } catch {
     return 'floating';
   }
 }
 
-export function setAiCompanionDisplayMode(next: AiCompanionDisplayMode): void {
-  cachedMode = next;
+export function setAiCompanionDisplayMode(
+  next: AiCompanionDisplayMode,
+  accountId?: string | null | undefined,
+): void {
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(DISPLAY_MODE_STORAGE_KEY, next);
+      const key = getAiCompanionDisplayModeStorageKey(accountId);
+      window.localStorage.setItem(key, next);
     } catch {
       // Ignore storage quota or private-browsing errors
     }
@@ -31,25 +63,60 @@ export function setAiCompanionDisplayMode(next: AiCompanionDisplayMode): void {
   for (const listener of modeListeners) listener();
 }
 
+function ensureWindowStorageListener(): void {
+  if (storageListenerBound || typeof window === 'undefined') return;
+  storageListenerBound = true;
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || event.key.startsWith(DISPLAY_MODE_KEY_PREFIX)) {
+      for (const listener of modeListeners) listener();
+    }
+  });
+}
+
 function subscribeDisplayMode(onStoreChange: () => void): () => void {
+  ensureWindowStorageListener();
   modeListeners.add(onStoreChange);
   return () => {
     modeListeners.delete(onStoreChange);
   };
 }
 
-export function useAiCompanionDisplayMode(): readonly [
-  AiCompanionDisplayMode,
-  (next: AiCompanionDisplayMode) => void,
-] {
+export function useAiCompanionDisplayMode(
+  accountId?: string | null | undefined,
+): readonly [AiCompanionDisplayMode, (next: AiCompanionDisplayMode) => void] {
+  const runtime = useOptionalPortalRuntime();
+  const practicePref = useExtendedPracticePreference();
+  const runtimeAccountId = runtime?.subject
+    ? `${runtime.subject.type}:${runtime.subject.id}`
+    : null;
+  const resolvedAccountId = normalizeAccountScope(
+    accountId,
+    runtimeAccountId,
+    practicePref.accountId,
+  );
+
+  const getSnapshot = useCallback(
+    () => readAiCompanionDisplayMode(resolvedAccountId),
+    [resolvedAccountId],
+  );
+
   const mode = useSyncExternalStore(
     subscribeDisplayMode,
-    readStoredDisplayMode,
+    getSnapshot,
     () => 'floating' as const,
   );
-  const update = useCallback((next: AiCompanionDisplayMode) => {
-    setAiCompanionDisplayMode(next);
-  }, []);
+
+  useEffect(() => {
+    for (const listener of modeListeners) listener();
+  }, [resolvedAccountId]);
+
+  const update = useCallback(
+    (next: AiCompanionDisplayMode) => {
+      setAiCompanionDisplayMode(next, resolvedAccountId);
+    },
+    [resolvedAccountId],
+  );
+
   return [mode, update] as const;
 }
 
@@ -58,6 +125,7 @@ export interface KernelAiCompanionDockProps {
   readonly companion: ReactNode | null;
   readonly open?: boolean | undefined;
   readonly mode?: AiCompanionDisplayMode | undefined;
+  readonly accountId?: string | null | undefined;
   readonly className?: string | undefined;
 }
 
@@ -65,6 +133,7 @@ export interface KernelAiCompanionDockProps {
  * 桌面宽屏（`>= 1280px`）可切换的右侧粘性并排 / 真浮层抽屉伴学容器：
  * - `floating` 模式下保持主内容自然居中，以 `fixed` 浮层抽屉挂载伴学面板；
  * - `docked` 模式下切换为 `xl:grid-cols-[minmax(0,1fr)_380px]` 同级流式并排与 `sticky top-16`；
+ * - 按 `accountId` 隔离本地偏好，杜绝同设备切换账号串味；
  * - 保持恒定 React Fiber 子树结构（切换模式时不卸载主画布与伴学输入框）且全程零 `transform / filter / backdrop-filter / contain`。
  */
 export function KernelAiCompanionDock({
@@ -72,9 +141,10 @@ export function KernelAiCompanionDock({
   companion,
   open = Boolean(companion),
   mode: controlledMode,
+  accountId,
   className,
 }: KernelAiCompanionDockProps) {
-  const [storedMode] = useAiCompanionDisplayMode();
+  const [storedMode] = useAiCompanionDisplayMode(accountId);
   const effectiveMode = controlledMode ?? storedMode;
   const hasCompanion = open && companion !== null;
   const isDockedOpen = hasCompanion && effectiveMode === 'docked';
