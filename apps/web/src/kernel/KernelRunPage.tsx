@@ -2,12 +2,8 @@
  * Route-Level Kernel Run Page (Focus Cabin, Unified Result Summary & Teacher Grading Desk)
  * - 受保护手写祖先容器：严禁引入任何位移缩放滤镜或布局隔离类。
  */
-import {
-  KERNEL_ID_PATTERN,
-  type NodeId,
-  type ProjectedView,
-  type RunId,
-} from '@learning-kernel/core';
+import type { NodeId, ProjectedView, RunId } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import {
   OwnClassKernelClient,
   type RunBootstrapData,
