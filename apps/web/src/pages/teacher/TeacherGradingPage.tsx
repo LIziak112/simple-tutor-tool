@@ -3,7 +3,7 @@ import {
   type TeacherAttemptDetailData,
   teacherAttemptDetailDataSchema,
 } from "@tutor/contract";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Download } from "lucide-react";
 import { useContext, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router";
 import { ErrorState } from "@/components/patterns/ErrorState";
@@ -11,6 +11,7 @@ import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useOptionalPortalRuntime } from "@/features/runtime/portal-runtime";
+import { downloadSingleAttemptDetailCsv } from "@/features/teacher-grading/export-single-attempt-csv";
 import { invalidateMarkCaches } from "@/features/teacher-grading/mark-queries";
 import { KernelRunPage } from "@/kernel/KernelRunPage";
 import { ApiError, callApiData, isAbortReason } from "@/lib/api-response";
@@ -52,6 +53,8 @@ function TeacherAttemptDetailContent({
     ? runtime.routes.management("data/pending")
     : "/t/data/pending";
   const [reloadTick, setReloadTick] = useState(0);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const dirtySinceLoadRef = useRef(false);
   const [state, setState] = useState<TeacherAttemptRouteState>({
     kind: "loading",
   });
@@ -64,6 +67,7 @@ function TeacherAttemptDetailContent({
     void reloadTick;
     let active = true;
     const ac = new AbortController();
+    dirtySinceLoadRef.current = false;
     setState({ kind: "loading" });
 
     void (async () => {
@@ -85,6 +89,7 @@ function TeacherAttemptDetailContent({
                 ),
               );
         if (!active || ac.signal.aborted) return;
+        dirtySinceLoadRef.current = false;
         setState({
           kind: "ready",
           resolvedRunId: meta.runId ?? attemptOrRunId,
@@ -120,6 +125,48 @@ function TeacherAttemptDetailContent({
       ac.abort();
     };
   }, [attemptOrRunId, reloadTick]);
+
+  async function handleExportSingleAttemptCsv(): Promise<void> {
+    if (state.kind !== "ready" || state.meta === null) return;
+    setExportingCsv(true);
+    try {
+      let targetMeta = state.meta;
+      if (dirtySinceLoadRef.current && attemptOrRunId) {
+        try {
+          const currentRuntime = runtimeRef.current;
+          const refreshed =
+            currentRuntime !== null
+              ? await currentRuntime.clients.fetchTeacherAttemptDetailApi(
+                  attemptOrRunId,
+                )
+              : await callApiData(teacherAttemptDetailDataSchema, () =>
+                  fetch(
+                    `/api/teacher/attempts/${encodeURIComponent(attemptOrRunId)}`,
+                    {
+                      credentials: "include",
+                      headers: { "x-portal": "teacher" },
+                    },
+                  ),
+                );
+          targetMeta = refreshed;
+          dirtySinceLoadRef.current = false;
+          setState((prev) =>
+            prev.kind === "ready" ? { ...prev, meta: refreshed } : prev,
+          );
+        } catch {
+          // 刷新单卷元数据失败时回退使用当前已加载快照继续导出
+        }
+      }
+      downloadSingleAttemptDetailCsv(
+        targetMeta,
+        runtimeRef.current?.clients.saveBlobAs,
+      );
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : "导出失败，请稍后重试");
+    } finally {
+      setExportingCsv(false);
+    }
+  }
 
   if (state.kind === "loading") {
     return (
@@ -181,17 +228,36 @@ function TeacherAttemptDetailContent({
   }
 
   return (
-    <KernelRunPage
-      portal="teacher"
-      runIdOverride={state.resolvedRunId}
-      attemptMeta={state.meta}
-      onCommandComplete={
-        queryClient ? () => invalidateMarkCaches(queryClient) : undefined
-      }
-      backHref={dataHref}
-      backLabel="返回数据页"
-      pendingQueueHref={pendingQueueHref}
-    />
+    <>
+      {state.meta !== null ? (
+        <PageShellContainer width="wide" className="pb-0">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-11"
+              disabled={exportingCsv}
+              onClick={() => void handleExportSingleAttemptCsv()}
+            >
+              <Download aria-hidden className="size-4" />
+              {exportingCsv ? "正在导出…" : "导出本卷明细 CSV"}
+            </Button>
+          </div>
+        </PageShellContainer>
+      ) : null}
+      <KernelRunPage
+        portal="teacher"
+        runIdOverride={state.resolvedRunId}
+        attemptMeta={state.meta}
+        onCommandComplete={() => {
+          dirtySinceLoadRef.current = true;
+          if (queryClient) invalidateMarkCaches(queryClient);
+        }}
+        backHref={dataHref}
+        backLabel="返回数据页"
+        pendingQueueHref={pendingQueueHref}
+      />
+    </>
   );
 }
 

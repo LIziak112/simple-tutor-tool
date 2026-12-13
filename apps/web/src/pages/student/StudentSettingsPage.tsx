@@ -17,7 +17,7 @@ import { StudentPracticePreferenceSection } from "@/features/practice-prefs/Stud
 import { useStudentMe } from "@/features/auth/student-auth";
 import { DeviceSettingsSection } from "@/features/devices/DeviceSettingsSection";
 import { useInkProfileSelection } from "@/features/ink/ink-profile-store";
-import { usePortalRuntime } from "@/features/runtime/portal-runtime";
+import { type PortalRoutes, usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { aiDisplayReturnTo } from "@/features/student-ai/ai-display-return";
 import { useTheme } from "@/features/theme/ThemeProvider";
 import type { ThemeId } from "@/features/theme/theme-registry";
@@ -28,12 +28,77 @@ const THEME_ICON_MAP: Record<ThemeId, typeof Sun> = {
   dark: Moon,
 };
 
+/**
+ * 严格校验设置页 `?from=` 返回地址为同源学生端安全相对路径（如 `/s/runs/...`、`/s/courses/.../units/...`、`/s/attempts/...`），
+ * 严禁 `//evil.com`、外站协议、路径穿越（`..` / `\` / `%2f`）以及指向设置/登录自身的循环跳转。
+ */
+export function resolveSafeStudentReturnFrom(
+  routes: PortalRoutes,
+  source: string | null,
+): string | null {
+  if (!source) return null;
+  const learningPrefix = routes.learning("/");
+  if (
+    !source.startsWith(learningPrefix) ||
+    source.startsWith("//") ||
+    source.includes("\\") ||
+    Array.from(source).some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || code === 127;
+    })
+  ) {
+    return null;
+  }
+
+  const rawPath = source.split(/[?#]/, 1)[0] ?? "";
+  if (/%2f|%5c/i.test(rawPath)) {
+    return null;
+  }
+  try {
+    if (
+      decodeURIComponent(rawPath)
+        .split("/")
+        .some((seg) => seg === "." || seg === "..")
+    ) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const strictKnown = aiDisplayReturnTo(routes, source);
+  if (strictKnown !== null) {
+    return strictKnown;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(source, window.location.origin);
+  } catch {
+    return null;
+  }
+  if (
+    url.origin !== window.location.origin ||
+    !url.pathname.startsWith(learningPrefix) ||
+    url.pathname.startsWith("//") ||
+    routes
+      .learningPattern("(?:settings|login|logout|register|setup)(?:\\/|$)", "i")
+      .test(url.pathname)
+  ) {
+    return null;
+  }
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 export default function StudentSettingsPage() {
   const { routes, capabilities } = usePortalRuntime();
   const { themeId, themes, setTheme } = useTheme();
   const { data: student } = useStudentMe();
   const [params] = useSearchParams();
-  const from = aiDisplayReturnTo(routes, params.get("from"));
+  const from = resolveSafeStudentReturnFrom(routes, params.get("from"));
+  const aiConnectionHref = from
+    ? `${routes.learning("settings/ai")}?from=${encodeURIComponent(from)}`
+    : routes.learning("settings/ai");
   const profile = useInkProfileSelection();
 
   return (
@@ -60,7 +125,7 @@ export default function StudentSettingsPage() {
             {from ? (
               <Link
                 to={from}
-                className="inline-flex min-h-9 items-center text-xs font-medium text-muted-foreground hover:text-foreground"
+                className="inline-flex min-h-11 items-center text-xs font-medium text-muted-foreground hover:text-foreground"
               >
                 ← 返回本题
               </Link>
@@ -179,7 +244,7 @@ export default function StudentSettingsPage() {
               </div>
 
               <Link
-                to={routes.learning("settings/ai")}
+                to={aiConnectionHref}
                 className="flex min-h-12 items-center gap-3.5 p-4 outline-none transition-colors hover:bg-[var(--surface-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-5"
               >
                 <span
@@ -209,7 +274,7 @@ export default function StudentSettingsPage() {
               key={`student:${student.id}`}
               owner={{ type: "student", id: student.id }}
               accountKind={student.accountKind}
-              connectionSettingsHref={routes.learning("settings/ai")}
+              connectionSettingsHref={aiConnectionHref}
             />
           )}
         </div>

@@ -9,7 +9,7 @@ import { buildMcpServersConfig, learnerMcpEndpoint } from "@/lib/mcp-config";
 export const CHANNEL_LABEL: Record<AiChannel, string> = {
   inapp: "页内 AI",
   mcp: "MCP 工具",
-  link: "上下文链接",
+  link: "分享链接",
 };
 
 function McpConnectionDetails({ token }: { token: string | null }) {
@@ -163,7 +163,7 @@ export function AiConnectionCard({
         )}
         {detail && connection.channel === "link" && (
           <p className="text-sm leading-relaxed text-muted-foreground">
-            在题目旁生成上下文链接，复制给能够联网读网页的
+            在题目旁生成分享链接，复制给能够联网读网页的
             AI。回复在外部查看；每条链接只包含一道题，可随时在题目旁撤销。
           </p>
         )}

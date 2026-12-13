@@ -37,11 +37,12 @@ import { extractMcpBearerToken, resolveAnyMcpIdentity } from './mcp-auth.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
+import { mountTeacherAttemptAiHelpRoutes, pngBytesResponse } from './teacher-attempt-ai-help-routes.js';
 
 const AI_MATERIAL_JSON_MAX_BYTES = 12 * 1024 * 1024;
 
 type OptionalOriginDeps = Partial<
-  Pick<MountStudentPortalDeps, 'handle' | 'authorizeLearningRead' | 'formalAiTasks' | 'clock'>
+  Pick<MountStudentPortalDeps, 'handle' | 'authorizeLearningRead' | 'formalAiTasks' | 'clock' | 'sessionStore'>
 >;
 type TaskStore = Pick<MountStudentPortalDeps, 'cognitiveStore'> &
   Partial<Pick<MountStudentPortalDeps, 'handle' | 'formalAiTasks' | 'clock'>>;
@@ -136,28 +137,6 @@ function companionTasks(records: TaskRecords) {
     ];
   });
   return tasks.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
-}
-
-function queueCounts(records: TaskRecords, nowIso: string) {
-  let pendingCount = 0;
-  let processingCount = 0;
-  let unreadReplyCount = 0;
-  for (const record of records) {
-    const formal = formalTask(record.content, nowIso);
-    if (formal !== null) {
-      pendingCount += Number(AI_TASK_QUEUE_BUCKETS.pending.includes(formal.status));
-      processingCount += Number(AI_TASK_QUEUE_BUCKETS.processing.includes(formal.status));
-      unreadReplyCount += Number(formal.status === 'replied' && formal.replyDeliveredAt === null);
-      continue;
-    }
-    const companion = companionAiTaskSummaryRecordSchema.safeParse(record.content);
-    if (!companion.success) continue;
-    const { status, openedAt } = companion.data;
-    pendingCount += Number(status === 'queued');
-    processingCount += Number(status === 'running');
-    unreadReplyCount += Number(status === 'completed' && openedAt == null);
-  }
-  return { pendingCount, processingCount, unreadReplyCount };
 }
 
 const aiTaskListCursorPayloadSchema = z
@@ -525,19 +504,6 @@ async function uploadTaskMaterials(
   );
 }
 
-function pngBytesResponse(pngBytes: Buffer, extraHeaders?: Record<string, string>): Response {
-  return new Response(new Uint8Array(pngBytes), {
-    status: 200,
-    headers: {
-      'Content-Type': 'image/png',
-      'Content-Length': String(pngBytes.byteLength),
-      'Cache-Control': 'private, no-store',
-      'X-Content-Type-Options': 'nosniff',
-      ...extraHeaders,
-    },
-  });
-}
-
 async function getAuthorizedTaskMaterialFile(
   c: Context,
   deps: TaskDeps,
@@ -699,6 +665,7 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
 
   app.get('/api/student/ai/status', requireStudent, requireFormalTasks, (c) => getStatus(c, deps));
   mountStudentAiQueueRoutes(deps, requireStudent);
+  mountTeacherAttemptAiHelpRoutes(deps, studentActor);
   app.post('/api/student/ai/tasks', requireStudent, requireFormalTasks, (c) =>
     taskWithBody(
       c,

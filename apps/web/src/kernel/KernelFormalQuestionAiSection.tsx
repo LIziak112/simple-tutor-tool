@@ -4,6 +4,8 @@ import { useContext, useId, useRef, useState } from 'react';
 import { Link, UNSAFE_LocationContext } from 'react-router';
 import { TutorMessageBubble, TutorStatusBanner } from '@/components/patterns/AiTutorPrimitives';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import { CHANNEL_LABEL } from '@/features/student-ai/AiConnectionCard';
 import { aiTaskStatusLabelOf } from '@/features/student-ai/ai-queue-groups';
 import type { AiQueueAction } from '@/features/student-ai/ai-queue-queries';
 import { InkLightbox } from '@/features/teacher-grading/InkLightbox';
@@ -19,6 +21,32 @@ export function useSafeLocationSearch(): string {
   return typeof window !== 'undefined' ? window.location.search : '';
 }
 
+function buildStudentSettingsReturnHref(
+  ctxLocation: { readonly pathname: string; readonly search: string } | null,
+  learningPrefix: string,
+  settingsBasePath: string,
+): string {
+  const pathname = ctxLocation
+    ? ctxLocation.pathname
+    : typeof window !== 'undefined'
+      ? window.location.pathname
+      : '';
+  const search = ctxLocation
+    ? ctxLocation.search
+    : typeof window !== 'undefined'
+      ? window.location.search
+      : '';
+  if (
+    pathname.startsWith(learningPrefix) &&
+    !pathname.startsWith('//') &&
+    pathname !== settingsBasePath &&
+    !pathname.startsWith(`${settingsBasePath}/`)
+  ) {
+    return `${settingsBasePath}?from=${encodeURIComponent(`${pathname}${search}`)}`;
+  }
+  return settingsBasePath;
+}
+
 export interface KernelFormalQuestionAiSectionProps {
   readonly runId: string;
   readonly questionId: string;
@@ -30,9 +58,9 @@ export interface KernelFormalQuestionAiSectionProps {
 }
 
 const CHANNEL_OPTIONS: readonly { readonly value: AiTaskPublic['channel']; readonly label: string }[] = [
-  { value: 'inapp', label: '页内助教' },
-  { value: 'mcp', label: '外部工具领取' },
-  { value: 'link', label: '分享链接' },
+  { value: 'inapp', label: CHANNEL_LABEL.inapp },
+  { value: 'mcp', label: CHANNEL_LABEL.mcp },
+  { value: 'link', label: CHANNEL_LABEL.link },
 ];
 
 const QUEUE_ACTION_LABELS: Readonly<Record<AiQueueAction, string>> = {
@@ -101,7 +129,16 @@ export function KernelFormalQuestionAiSection({
   onBeforeCaptureFlush,
   className,
 }: KernelFormalQuestionAiSectionProps) {
-  const hasRouter = useContext(UNSAFE_LocationContext) !== null;
+  const locationCtx = useContext(UNSAFE_LocationContext);
+  const hasRouter = locationCtx !== null;
+  const runtime = useOptionalPortalRuntime();
+  const learningPrefix = runtime ? runtime.routes.learning('/') : '/s/';
+  const settingsBasePath = runtime ? runtime.routes.learning('settings') : '/s/settings';
+  const settingsHref = buildStudentSettingsReturnHref(
+    locationCtx?.location ?? null,
+    learningPrefix,
+    settingsBasePath,
+  );
   const locationSearch = useSafeLocationSearch();
   const inputId = useId();
   const attemptId = runIdToUuid(runId);
@@ -183,16 +220,16 @@ export function KernelFormalQuestionAiSection({
           <div className="flex flex-wrap items-center gap-2">
             {hasRouter ? (
               <Link
-                to="/s/settings"
-                className="inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg bg-primary px-3 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
+                to={settingsHref}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-primary px-3 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
               >
                 <Settings aria-hidden className="size-3.5" />
                 <span>前往设置配置 AI 连接</span>
               </Link>
             ) : (
               <a
-                href="/s/settings"
-                className="inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg bg-primary px-3 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
+                href={settingsHref}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-primary px-3 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
               >
                 <Settings aria-hidden className="size-3.5" />
                 <span>前往设置配置 AI 连接</span>

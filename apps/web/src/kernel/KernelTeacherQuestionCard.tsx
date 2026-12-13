@@ -22,6 +22,7 @@ import { KernelAnnotationPanel, optionInkAnchor } from './KernelAnnotationPanel.
 import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
+import { KernelTeacherAiHelpDrawer } from './KernelTeacherAiHelpDrawer.js';
 import {
   KernelTeacherSlotGradingPanel, resolveInitialSlotLedger,
   type SlotManualLedgerState, type SlotReceiptMeta,
@@ -145,7 +146,15 @@ function TeacherQuestionAnnotation({ runId, nodeId, client, targetId }: {
   );
 }
 
-function QuestionTelemetryBadges({ row }: { readonly row: QuestionMetaRow | undefined }) {
+function QuestionTelemetryBadges({
+  row,
+  aiHelpOpen,
+  onOpenAiHelp,
+}: {
+  readonly row: QuestionMetaRow | undefined;
+  readonly aiHelpOpen: boolean;
+  readonly onOpenAiHelp: () => void;
+}) {
   if (!row) return null;
   const hasActiveSec = typeof row.activeSec === 'number' && row.activeSec > 0;
   const hasChangeCount = typeof row.changeCount === 'number' && row.changeCount > 0;
@@ -166,9 +175,16 @@ function QuestionTelemetryBadges({ row }: { readonly row: QuestionMetaRow | unde
         </span>
       ) : null}
       {hasAiHelp ? (
-        <span className="inline-flex items-center gap-1 rounded-md border border-primary/35 bg-[var(--surface-selected)] px-2 py-0.5 font-medium text-primary">
-          <Sparkles aria-hidden className="size-3 shrink-0" />曾向 AI 求助
-        </span>
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded={aiHelpOpen}
+          onClick={onOpenAiHelp}
+          className="inline-flex min-h-11 min-w-11 cursor-pointer items-center gap-1 rounded-md border border-primary/35 bg-[var(--surface-selected)] px-2.5 py-1 font-medium text-primary transition-colors hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Sparkles aria-hidden className="size-3 shrink-0" />
+          <span>曾向 AI 求助</span>
+        </button>
       ) : null}
     </div>
   );
@@ -200,6 +216,7 @@ export function KernelTeacherQuestionCard({
   runId, idx, nodeSpec, nodeView, publicItems, client, attemptMeta,
   parsedTeacherReview, receiptMetaBySlot, pendingKeys, onManualGrade, onRevokeManualGrade,
 }: KernelTeacherQuestionCardProps) {
+  const [aiHelpDrawerOpen, setAiHelpDrawerOpen] = useState(false);
   const canRecordVerdict = nodeView.allowedCommands.includes('record_verdict');
   const deliveries = nodeView.attempts?.at(-1)?.deliveries ?? [];
   const primaryItem = nodeSpec.slots[0]?.itemRef
@@ -295,7 +312,11 @@ export function KernelTeacherQuestionCard({
             </span>
           )}
         </div>
-        <QuestionTelemetryBadges row={questionMetaRow} />
+        <QuestionTelemetryBadges
+          row={questionMetaRow}
+          aiHelpOpen={aiHelpDrawerOpen}
+          onOpenAiHelp={() => setAiHelpDrawerOpen(true)}
+        />
       </div>
 
       {nodeSpec.materialRefs.length > 0 ? (
@@ -450,6 +471,15 @@ export function KernelTeacherQuestionCard({
           );
         })}
       </div>
+      {questionMetaRow?.hasAiHelp === true ? (
+        <KernelTeacherAiHelpDrawer
+          open={aiHelpDrawerOpen}
+          onOpenChange={setAiHelpDrawerOpen}
+          attemptOrRunId={attemptMeta?.attemptId ?? runId}
+          questionId={questionMetaRow.questionId}
+          questionNo={idx + 1}
+        />
+      ) : null}
     </section>
   );
 }

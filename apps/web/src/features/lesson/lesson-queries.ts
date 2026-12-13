@@ -58,6 +58,9 @@ export function useRedoCourseLesson(lectureId: string) {
         queryKey: ["student", "lesson-landing"],
       });
       void queryClient.invalidateQueries({ queryKey: ["student", "records"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["student", "wrong-questions"],
+      });
     },
   });
 }
