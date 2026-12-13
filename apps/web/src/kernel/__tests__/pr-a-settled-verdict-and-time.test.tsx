@@ -328,7 +328,11 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
     expect(summary).not.toHaveTextContent('30 分 44 秒');
     expect(summary).toHaveTextContent('活动用时未完整记录（0/2 题；已知 0 秒）');
     expect(screen.queryByLabelText('各题型模块得分明细')).toBeNull();
-    expect(screen.queryByRole('group', { name: '交卷结果筛选' })).toBeNull();
+    const preReleaseFilter = screen.getByRole('group', { name: '交卷结果筛选' });
+    expect(preReleaseFilter).toHaveTextContent('全部');
+    expect(preReleaseFilter).toHaveTextContent('未作答');
+    expect(preReleaseFilter).not.toHaveTextContent('错题');
+    expect(preReleaseFilter).not.toHaveTextContent('待批');
 
     cleanup();
 

@@ -214,6 +214,7 @@ function matchesReviewFilter(
   switch (filterKey) {
     case 'all': return true;
     case 'wrong': return cardItem?.outcome === 'incorrect';
+    case 'unanswered': return cardItem ? !cardItem.answered : false;
     case 'pending': return cardItem?.outcome === 'pending';
     case 'unsure': return unsureSet.has(nodeId) || Boolean(supplemental?.unsureFromFacts.has(nodeId));
     case 'corrected': return Boolean(supplemental?.correctedNodeIds.has(nodeId));

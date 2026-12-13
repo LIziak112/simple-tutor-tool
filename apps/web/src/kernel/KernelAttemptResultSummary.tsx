@@ -32,11 +32,9 @@ import { classifySettledNodeOutcome, KERNEL_QUESTION_TYPE_LABELS } from './kerne
 import { projectedViewPayloadSchema } from './kernel-view-schema.js';
 import { KernelPendingReleaseBanner } from './KernelPendingReleaseBanner.js';
 
-export type AttemptResultFilterKey = 'all' | 'wrong' | 'pending' | 'unsure' | 'corrected';
-export type AttemptResultSummaryFilterKey = AttemptResultFilterKey | 'unanswered';
-export type AttemptResultFilterChangeHandler =
-  | ((next: AttemptResultSummaryFilterKey) => void)
-  | ((next: AttemptResultFilterKey) => void);
+export type AttemptResultFilterKey = 'all' | 'wrong' | 'unanswered' | 'pending' | 'unsure' | 'corrected';
+export type AttemptResultSummaryFilterKey = AttemptResultFilterKey;
+export type AttemptResultFilterChangeHandler = (next: AttemptResultFilterKey) => void;
 
 const STUDENT_HEADERS = { 'x-portal': 'student' } as const;
 const wrongLaunchResponseSchema = z.object({
@@ -65,17 +63,6 @@ function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
     val !== null &&
     typeof Reflect.get(val, 'then') === 'function'
   );
-}
-
-function invokeFilterChange(
-  handler: AttemptResultFilterChangeHandler,
-  next: AttemptResultSummaryFilterKey,
-): void {
-  if (next === 'unanswered') {
-    Reflect.apply(handler, undefined, [next]);
-    return;
-  }
-  handler(next);
 }
 
 export interface AttemptReviewSupplementalState {
@@ -677,7 +664,7 @@ function ResultSummaryBody({
           {filterTabs.map((tab) => {
             const selected = activeFilter === tab.key;
             return (
-              <button key={tab.key} type="button" aria-pressed={selected} onClick={() => invokeFilterChange(onFilterChange, tab.key)}
+              <button key={tab.key} type="button" aria-pressed={selected} onClick={() => onFilterChange(tab.key)}
                 className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium tabular-nums transition-colors ${selected ? 'border-primary bg-[var(--surface-selected)] font-semibold text-foreground' : 'border-[var(--border-hairline)] bg-[var(--surface-subtle)]/55 text-muted-foreground hover:bg-card hover:text-foreground'}`}>
                 <span>{tab.label}</span><span className="text-[11px] opacity-80">({tab.count})</span>
               </button>
