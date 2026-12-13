@@ -2,7 +2,7 @@
  * 选择题/多选题题干末尾重复选项列表去重工具（`C-D12`）：
  * - 当结构化选项（`options.length >= 2`）已由下方选项槽位渲染器负责呈现，且 `rawStemMd` 末尾仍残留
  *   与结构化选项逐项匹配的 `A./B./C.` 或 `- [ ]` / `- [x]` 列表时，剥离该末尾重复块；
- * - 严格跳过围栏代码块（``` / ~~~）与 Markdown 表格行，非匹配列表与正文 100% 原样保留。
+ * - 严格跳过围栏代码块（``` / ~~~）与 Markdown 表格行，且绝不截断项数多于 `structuredOptions.length` 的更长连续清单。
  */
 
 interface ParsedOptionCandidate {
@@ -12,6 +12,7 @@ interface ParsedOptionCandidate {
 
 const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
 const TABLE_ROW_RE = /^\s*\|.*\|\s*$/;
+const TASK_LIST_PREFIX_RE = /^\s*[-*+]\s+\[[ xX]\]/;
 const TASK_LIST_LINE_RE = /^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$/;
 const LETTERED_LINE_RE =
   /^\s*(?:[-*+]\s+)?(?:[（(]([A-Za-z])[)）]|([A-Za-z])\s*[.、．:：)）])\s*(.+?)\s*$/;
@@ -125,6 +126,15 @@ function parseInlineOptionRow(line: string): ParsedOptionCandidate[] | null {
   return out;
 }
 
+function isOptionOrTaskListLine(line: string): boolean {
+  if (TABLE_ROW_RE.test(line)) return false;
+  return (
+    TASK_LIST_PREFIX_RE.test(line) ||
+    parseSingleOptionLine(line) !== null ||
+    parseInlineOptionRow(line) !== null
+  );
+}
+
 function candidatesMatchStructuredOptions(
   candidates: readonly ParsedOptionCandidate[],
   structuredOptions: readonly string[],
@@ -173,10 +183,6 @@ export function stripDuplicateTrailingChoiceOptions(
     }
     const line = lines[cursor] ?? '';
     if (line.trim().length === 0) {
-      if (collectedReversed.length === 0) {
-        cursor -= 1;
-        continue;
-      }
       cursor -= 1;
       continue;
     }
@@ -206,6 +212,23 @@ export function stripDuplicateTrailingChoiceOptions(
 
   const candidates = collectedReversed.reverse();
   if (!candidatesMatchStructuredOptions(candidates, structuredOptions)) {
+    return rawStemMd;
+  }
+
+  // 若紧邻上方非空行同样属于选项/任务清单项，说明末尾匹配仅是更长连续清单的底部子集，严禁截断！
+  let prevNonEmptyIdx = blockStartLine - 1;
+  while (
+    prevNonEmptyIdx >= 0 &&
+    !fenceMask[prevNonEmptyIdx] &&
+    (lines[prevNonEmptyIdx] ?? '').trim().length === 0
+  ) {
+    prevNonEmptyIdx -= 1;
+  }
+  if (
+    prevNonEmptyIdx >= 0 &&
+    !fenceMask[prevNonEmptyIdx] &&
+    isOptionOrTaskListLine(lines[prevNonEmptyIdx] ?? '')
+  ) {
     return rawStemMd;
   }
 

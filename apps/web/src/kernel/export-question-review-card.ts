@@ -22,6 +22,7 @@ import {
   type ReviewCardInkPanel,
   type ReviewCardVectorPoint,
   type ReviewCardVectorStroke,
+  stripClosedDirectiveBlocksForReviewCard,
 } from './review-card-ink-and-math.js';
 import { readMatchingInput } from './slot-input-renderers.js';
 
@@ -29,6 +30,7 @@ export {
   collectAccountScopedReviewInkPanels,
   formatMathMarkdownForReviewCard,
   REVIEW_CARD_MAX_CANVAS_HEIGHT_PX,
+  stripClosedDirectiveBlocksForReviewCard,
   type ReviewCardInkPanel,
   type ReviewCardPagePlan,
   type ReviewCardVectorPoint,
@@ -90,8 +92,10 @@ export function buildStructuredReviewCardOptions(
 /** 将题面 Markdown / 填空槽位 / 行内公式简化为单行纯文本摘要 */
 export function stripMarkdownForReviewCard(raw: string): string {
   if (!raw) return '';
-  const stripped = raw
+  const ESCAPED_DOLLAR_TOKEN = '\uE002DLR\uE003';
+  const cleaned = stripClosedDirectiveBlocksForReviewCard(raw, { stripSpoilers: true, stripFold: false })
     .replace(/```[\s\S]*?```/g, (block) => block.replace(/```\w*\n?|```/g, ' '))
+    .replace(/(?<!\\)\\\$/g, ESCAPED_DOLLAR_TOKEN)
     .replace(/\$\$([\s\S]*?)\$\$/g, (_m, inner: string) => convertLatexCommandsToReadableText(inner, false))
     .replace(/\$([^$\n]+)\$/g, (_m, inner: string) => convertLatexCommandsToReadableText(inner, false))
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -100,7 +104,10 @@ export function stripMarkdownForReviewCard(raw: string): string {
     .replace(/(\*\*|__)(.*?)\1/g, '$2')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\[\[[^\]]*\]\]/g, '____');
-  return convertLatexCommandsToReadableText(stripped, false).replace(/\s+/g, ' ').trim();
+  return convertLatexCommandsToReadableText(cleaned, false)
+    .replace(/\uE002DLR\uE003/g, () => '$')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function buildReviewCardSections(
@@ -109,9 +116,10 @@ function buildReviewCardSections(
   bodyMaxWidth: number,
 ): ReviewCardSectionSpec[] {
   const released = input.answersReleased !== false;
-  const stemFormatted = formatMathMarkdownForReviewCard(input.stemMd);
+  const stemFormatOptions = { stripSpoilers: true, stripFold: !released };
+  const stemFormatted = formatMathMarkdownForReviewCard(input.stemMd, stemFormatOptions);
   const optionLines = (input.structuredOptions ?? [])
-    .map((opt) => formatMathMarkdownForReviewCard(opt))
+    .map((opt) => formatMathMarkdownForReviewCard(opt, stemFormatOptions))
     .filter((opt) => opt.length > 0);
   const fullStemText =
     optionLines.length > 0 ? [stemFormatted, optionLines.join('\n')].filter(Boolean).join('\n\n') : stemFormatted;
@@ -130,7 +138,7 @@ function buildReviewCardSections(
       label: safeOutcomeLabel ? `本人作答（${safeOutcomeLabel}）` : '本人作答',
       accent: safeOutcomeLabel ? '#b91c1c' : '#475569',
       bg: safeOutcomeLabel ? '#fef2f2' : '#f8fafc',
-      lines: wrapFullParagraphLines(ctx, formatMathMarkdownForReviewCard(input.studentAnswerText), bodyMaxWidth),
+      lines: wrapFullParagraphLines(ctx, formatMathMarkdownForReviewCard(input.studentAnswerText, stemFormatOptions), bodyMaxWidth),
     },
   ];
 
@@ -140,18 +148,30 @@ function buildReviewCardSections(
       label: '参考答案',
       accent: '#15803d',
       bg: '#f0fdf4',
-      lines: wrapFullParagraphLines(ctx, formatMathMarkdownForReviewCard(input.referenceAnswerText), bodyMaxWidth),
+      lines: wrapFullParagraphLines(
+        ctx,
+        formatMathMarkdownForReviewCard(input.referenceAnswerText, { stripSpoilers: false, stripFold: false }),
+        bodyMaxWidth,
+      ),
     });
   }
 
   if (released) {
     const solutionParts: string[] = [];
-    if (input.solutionText?.trim()) solutionParts.push(formatMathMarkdownForReviewCard(input.solutionText));
-    if (input.teacherCommentText?.trim()) solutionParts.push(`教师评语：${formatMathMarkdownForReviewCard(input.teacherCommentText)}`);
+    if (input.solutionText?.trim()) {
+      solutionParts.push(
+        formatMathMarkdownForReviewCard(input.solutionText, { stripSpoilers: false, stripFold: false }),
+      );
+    }
+    if (input.teacherCommentText?.trim()) {
+      solutionParts.push(
+        `教师评语：${formatMathMarkdownForReviewCard(input.teacherCommentText, { stripSpoilers: false, stripFold: false })}`,
+      );
+    }
     if (solutionParts.length > 0) {
       sections.push({
         kind: 'text',
-      label: '解析与评语',
+        label: '解析与评语',
         accent: '#0369a1',
         bg: '#f0f9ff',
         lines: wrapFullParagraphLines(ctx, solutionParts.join('\n\n'), bodyMaxWidth),
@@ -165,7 +185,11 @@ function buildReviewCardSections(
       label: '错因反思与订正笔记',
       accent: '#1d4ed8',
       bg: '#eff6ff',
-      lines: wrapFullParagraphLines(ctx, formatMathMarkdownForReviewCard(input.correctionNoteText), bodyMaxWidth),
+      lines: wrapFullParagraphLines(
+        ctx,
+        formatMathMarkdownForReviewCard(input.correctionNoteText, { stripSpoilers: false, stripFold: false }),
+        bodyMaxWidth,
+      ),
     });
   }
   return sections;

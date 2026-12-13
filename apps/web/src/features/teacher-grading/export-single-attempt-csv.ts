@@ -2,6 +2,9 @@ import {
   dispatchBehavior,
   effectiveVerdictOf,
   emptyPublicStructure,
+  matchingPublicStructureOf,
+  optionsPublicStructureOf,
+  orderingPublicStructureOf,
   type TeacherAttemptDetailData,
 } from "@tutor/contract";
 
@@ -55,6 +58,7 @@ export function escapeSingleAttemptCsvCell(raw: string | number): string {
 }
 
 type QuestionRow = TeacherAttemptDetailData["questions"][number];
+type AnswerPublicStructure = typeof emptyPublicStructure;
 
 function resolveAnswerStatusLabel(
   meta: TeacherAttemptDetailData,
@@ -80,60 +84,124 @@ function resolveVerdictAndScore(
   );
 
   const rubricReview = q.rubricReview ?? null;
-  const rubricScoreOverride = (() => {
-    if (!rubricReview) return null;
-    const maxScore =
-      rubricReview.rubric.items.length * rubricReview.rubric.levels;
-    const activeRatings =
-      rubricReview.final?.ratings ?? rubricReview.self?.ratings ?? null;
-    if (!activeRatings || activeRatings.length === 0) {
-      return `待评/${maxScore}`;
-    }
-    const earned = activeRatings.reduce((sum, item) => sum + item.level, 0);
-    return `${earned}/${maxScore}`;
-  })();
+  const rawMaxScore = rubricReview
+    ? rubricReview.rubric.items.length * rubricReview.rubric.levels
+    : 0;
+  const rubricMax = rawMaxScore > 0 ? rawMaxScore : null;
+  const settledRubricRatings =
+    rubricReview?.final?.ratings && rubricReview.final.ratings.length > 0
+      ? rubricReview.final.ratings
+      : q.gradingPolicy === "reference_self" &&
+          rubricReview?.self?.ratings &&
+          rubricReview.self.ratings.length > 0
+        ? rubricReview.self.ratings
+        : null;
+  const rubricEarned =
+    rubricMax !== null && settledRubricRatings !== null
+      ? settledRubricRatings.reduce((sum, item) => sum + item.level, 0)
+      : null;
 
   if (isDraft) {
     return {
       verdictLabel: "未交卷",
-      scoreLabel: rubricScoreOverride ?? "—/1",
+      scoreLabel: rubricMax !== null ? `—/${rubricMax}` : "—/1",
     };
   }
-  if (!q.answered && q.teacherMark === null && !q.selfReview) {
+  if (
+    !q.answered &&
+    q.teacherMark === null &&
+    !q.selfReview &&
+    rubricEarned === null
+  ) {
     return {
       verdictLabel: "未作答",
-      scoreLabel: rubricScoreOverride ?? "0/1",
+      scoreLabel: rubricMax !== null ? `0/${rubricMax}` : "0/1",
     };
   }
   if (verdict?.value === true) {
     return {
       verdictLabel: "已判对",
-      scoreLabel: rubricScoreOverride ?? "1/1",
+      scoreLabel:
+        rubricMax !== null
+          ? `${rubricEarned ?? rubricMax}/${rubricMax}`
+          : "1/1",
     };
   }
   if (verdict?.value === false) {
     return {
       verdictLabel: "已判错",
-      scoreLabel: rubricScoreOverride ?? "0/1",
+      scoreLabel:
+        rubricMax !== null ? `${rubricEarned ?? 0}/${rubricMax}` : "0/1",
     };
   }
+  if (rubricMax !== null && rubricEarned !== null) {
+    const derivedVerdict =
+      rubricEarned >= rubricMax
+        ? "已判对"
+        : rubricEarned <= 0
+          ? "已判错"
+          : "部分得分";
+    return {
+      verdictLabel: derivedVerdict,
+      scoreLabel: `${rubricEarned}/${rubricMax}`,
+    };
+  }
+  const pendingScore = rubricMax !== null ? `待评/${rubricMax}` : "待评/1";
   if (q.gradingPolicy === "reference_self") {
     return {
       verdictLabel: "待自评",
-      scoreLabel: rubricScoreOverride ?? "待评/1",
+      scoreLabel: pendingScore,
     };
   }
   return {
     verdictLabel: "待人工批改",
-    scoreLabel: rubricScoreOverride ?? "待评/1",
+    scoreLabel: pendingScore,
+  };
+}
+
+function buildQuestionPublicStructure(q: QuestionRow): AnswerPublicStructure {
+  const pub = q.publicQuestion;
+  const optionTexts =
+    pub?.options && pub.options.length > 0 ? pub.options : (q.options ?? []);
+  const optionsStructure =
+    optionTexts.length > 0
+      ? optionsPublicStructureOf(optionTexts)
+      : emptyPublicStructure.choice;
+  const slots = pub?.matchingSlots ?? [];
+  const matchingStructure = pub?.matchingOptions
+    ? matchingPublicStructureOf(
+        pub.matchingOptions,
+        slots.map((slot) => slot.id),
+        slots.length > 0
+          ? Object.fromEntries(slots.map((slot) => [slot.id, slot.ordinal]))
+          : undefined,
+      )
+    : emptyPublicStructure.matching;
+  const orderingStructure = pub?.orderingItems
+    ? orderingPublicStructureOf(pub.orderingItems)
+    : emptyPublicStructure.ordering;
+
+  return {
+    ...emptyPublicStructure,
+    choice: optionsStructure,
+    multi: optionsStructure,
+    matching: matchingStructure,
+    ordering: orderingStructure,
   };
 }
 
 function resolveStudentAnswerSummary(q: QuestionRow): string {
-  const scalarSummary =
+  const structure = buildQuestionPublicStructure(q);
+  let scalarSummary =
     q.answer !== null
-      ? (dispatchBehavior(q.answer, "teacher-queue", emptyPublicStructure) ?? "").trim()
+      ? (dispatchBehavior(q.answer, "teacher-queue", structure) ?? "").trim()
       : "";
+  if (!scalarSummary && q.answer?.kind === "response") {
+    const legacyText: unknown = Reflect.get(q.answer, "text");
+    if (typeof legacyText === "string") {
+      scalarSummary = legacyText.trim();
+    }
+  }
   const hasInk = q.ink !== null;
   if (scalarSummary && hasInk) return `${scalarSummary}（含手写笔迹）`;
   if (scalarSummary) return scalarSummary;

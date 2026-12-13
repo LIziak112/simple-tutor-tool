@@ -66,6 +66,117 @@ const SUBSCRIPT_MAP: Readonly<Record<string, string>> = {
   '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', '+': '₊', '-': '₋',
 };
 
+const CLOSED_SPOILER_DIRECTIVES: ReadonlySet<string> = new Set([
+  'answer',
+  'solution',
+  'hint',
+  'variant',
+]);
+
+const CODE_FENCE_LINE_RE = /^\s*(`{3,}|~{3,})/;
+const DIRECTIVE_OPEN_LINE_RE =
+  /^\s*(:{3,})([A-Za-z][A-Za-z0-9_-]*)(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?\s*$/;
+const DIRECTIVE_CLOSE_LINE_RE = /^\s*(:{3,})\s*$/;
+
+function encodeAlphaIndex(idx: number): string {
+  let n = idx;
+  let out = '';
+  do {
+    out = String.fromCharCode(65 + (n % 26)) + out;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return out;
+}
+
+export interface FormatReviewCardMathOptions {
+  readonly stripSpoilers?: boolean | undefined;
+  readonly stripFold?: boolean | undefined;
+}
+
+/**
+ * 在进入 Canvas 文本格式化前剥离闭合剧透容器指令块（`:::answer`、`:::solution`、`:::hint`、`:::variant`
+ * 以及未公布态下的 `:::fold`），完整支持 `:{3,}` 嵌套深度且不误伤围栏代码块内的 `:::`。
+ */
+export function stripClosedDirectiveBlocksForReviewCard(
+  raw: string,
+  options?: FormatReviewCardMathOptions,
+): string {
+  if (!raw) return '';
+  const stripSpoilers = options?.stripSpoilers ?? true;
+  const stripFold = options?.stripFold ?? false;
+
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const outLines: string[] = [];
+  const directiveStack: Array<{ readonly colonCount: number; readonly hidden: boolean }> = [];
+  let activeFenceChar: string | null = null;
+  let activeFenceLen = 0;
+
+  const isHidden = () => directiveStack.some((frame) => frame.hidden);
+
+  for (const line of lines) {
+    const fenceMatch = CODE_FENCE_LINE_RE.exec(line);
+    if (!activeFenceChar) {
+      if (fenceMatch?.[1]) {
+        activeFenceChar = fenceMatch[1][0] ?? '`';
+        activeFenceLen = fenceMatch[1].length;
+        if (!isHidden()) outLines.push(line);
+        continue;
+      }
+    } else {
+      if (!isHidden()) outLines.push(line);
+      if (
+        fenceMatch?.[1] &&
+        fenceMatch[1][0] === activeFenceChar &&
+        fenceMatch[1].length >= activeFenceLen &&
+        line.slice(fenceMatch[0].length).trim().length === 0
+      ) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = DIRECTIVE_OPEN_LINE_RE.exec(line);
+    if (openMatch?.[1] && openMatch[2]) {
+      const colonCount = openMatch[1].length;
+      const name = openMatch[2].toLowerCase();
+      const selfHidden =
+        (stripSpoilers && CLOSED_SPOILER_DIRECTIVES.has(name)) ||
+        (stripFold && name === 'fold');
+      directiveStack.push({ colonCount, hidden: isHidden() || selfHidden });
+      continue;
+    }
+
+    const closeMatch = DIRECTIVE_CLOSE_LINE_RE.exec(line);
+    if (closeMatch?.[1]) {
+      const closeColons = closeMatch[1].length;
+      if (directiveStack.length > 0) {
+        let matchedIdx = -1;
+        for (let k = directiveStack.length - 1; k >= 0; k -= 1) {
+          const frame = directiveStack[k]!;
+          if (frame.colonCount > closeColons) break;
+          if (frame.colonCount === closeColons) {
+            matchedIdx = k;
+            break;
+          }
+        }
+        if (matchedIdx >= 0) {
+          directiveStack.length = matchedIdx;
+        } else if (directiveStack[directiveStack.length - 1]!.colonCount <= closeColons) {
+          directiveStack.pop();
+        }
+      }
+      continue;
+    }
+
+    if (!isHidden()) {
+      outLines.push(line);
+    }
+  }
+
+  return outLines.join('\n');
+}
+
 function readBalancedGroup(src: string, openPos: number, openCh: string, closeCh: string) {
   if (src[openPos] !== openCh) return null;
   let depth = 1;
@@ -157,13 +268,41 @@ export function convertLatexCommandsToReadableText(input: string, convertSuperSu
   return text;
 }
 
-export function formatMathMarkdownForReviewCard(raw: string): string {
+export function formatMathMarkdownForReviewCard(
+  raw: string,
+  options?: FormatReviewCardMathOptions,
+): string {
   if (!raw) return '';
-  const normalized = raw
-    .replace(/\r\n?/g, '\n')
-    .replace(/```(\w*)\n?([\s\S]*?)```/g, (_b, _lang, code: string) => `\n${code.trim()}\n`)
-    .replace(/^:{3,4}[a-zA-Z0-9_-]+(?:\{[^}\n]*\})?\s*$/gm, '')
-    .replace(/^:{3,4}\s*$/gm, '')
+  const directiveCleaned = stripClosedDirectiveBlocksForReviewCard(raw, options);
+
+  const fencedCodeSlots = new Map<string, string>();
+  const inlineCodeSlots = new Map<string, string>();
+  const ESCAPED_DOLLAR_TOKEN = '\uE002DLR\uE003';
+
+  const withProtectedFences = directiveCleaned.replace(
+    /(`{3,}|~{3,})[^\n]*\n?([\s\S]*?)\1/g,
+    (_block, _fence: string, code: string) => {
+      const token = `\uE000F${encodeAlphaIndex(fencedCodeSlots.size)}\uE001`;
+      fencedCodeSlots.set(token, code.replace(/^\n+|\n+$/g, ''));
+      return `\n${token}\n`;
+    },
+  );
+
+  const withProtectedInlineCode = withProtectedFences.replace(
+    /(`+)([^\n`]+?)\1/g,
+    (_span, _ticks: string, code: string) => {
+      const token = `\uE000C${encodeAlphaIndex(inlineCodeSlots.size)}\uE001`;
+      inlineCodeSlots.set(token, code);
+      return token;
+    },
+  );
+
+  const withProtectedDollars = withProtectedInlineCode.replace(
+    /(?<!\\)\\\$/g,
+    ESCAPED_DOLLAR_TOKEN,
+  );
+
+  const normalized = withProtectedDollars
     .replace(/\$\$([\s\S]*?)\$\$/g, (_m, inner: string) => convertLatexCommandsToReadableText(inner.trim(), true))
     .replace(/\$([^$\n]+)\$/g, (_m, inner: string) => convertLatexCommandsToReadableText(inner, true))
     .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => convertLatexCommandsToReadableText(inner, true))
@@ -172,11 +311,21 @@ export function formatMathMarkdownForReviewCard(raw: string): string {
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/(\*\*|__)(.*?)\1/g, '$2')
-    .replace(/`([^`]+)`/g, '$1')
     .replace(/\[\[[^\]]*\]\]/g, '____');
-  return convertLatexCommandsToReadableText(normalized, true)
+
+  const readable = convertLatexCommandsToReadableText(normalized, true)
     .split('\n')
     .map((line) => line.replace(/[ \t]+/g, ' ').trimEnd())
+    .join('\n');
+
+  const restored = readable
+    .replace(/\uE002DLR\uE003/g, () => '$')
+    .replace(/\uE000C[A-Z]+\uE001/g, (tok) => inlineCodeSlots.get(tok) ?? '')
+    .replace(/\uE000F[A-Z]+\uE001/g, (tok) => fencedCodeSlots.get(tok) ?? '');
+
+  return restored
+    .split('\n')
+    .map((line) => line.trimEnd())
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

@@ -18,7 +18,7 @@ import { useStudentMe } from "@/features/auth/student-auth";
 import { DeviceSettingsSection } from "@/features/devices/DeviceSettingsSection";
 import { useInkProfileSelection } from "@/features/ink/ink-profile-store";
 import { type PortalRoutes, usePortalRuntime } from "@/features/runtime/portal-runtime";
-import { aiDisplayReturnTo } from "@/features/student-ai/ai-display-return";
+import { resolveSafeStudentReturnFrom as resolveSafeStudentReturnTarget } from "@/features/student-ai/ai-display-return";
 import { useTheme } from "@/features/theme/ThemeProvider";
 import type { ThemeId } from "@/features/theme/theme-registry";
 
@@ -30,64 +30,13 @@ const THEME_ICON_MAP: Record<ThemeId, typeof Sun> = {
 
 /**
  * 严格校验设置页 `?from=` 返回地址为同源学生端安全相对路径（如 `/s/runs/...`、`/s/courses/.../units/...`、`/s/attempts/...`），
- * 严禁 `//evil.com`、外站协议、路径穿越（`..` / `\` / `%2f`）以及指向设置/登录自身的循环跳转。
+ * 严禁 `//evil.com`、`/s//...`、外站协议、路径穿越（`..` / `\` / `%2f`）以及指向设置/登录自身的循环跳转。
  */
 export function resolveSafeStudentReturnFrom(
   routes: PortalRoutes,
   source: string | null,
 ): string | null {
-  if (!source) return null;
-  const learningPrefix = routes.learning("/");
-  if (
-    !source.startsWith(learningPrefix) ||
-    source.startsWith("//") ||
-    source.includes("\\") ||
-    Array.from(source).some((ch) => {
-      const code = ch.charCodeAt(0);
-      return code < 32 || code === 127;
-    })
-  ) {
-    return null;
-  }
-
-  const rawPath = source.split(/[?#]/, 1)[0] ?? "";
-  if (/%2f|%5c/i.test(rawPath)) {
-    return null;
-  }
-  try {
-    if (
-      decodeURIComponent(rawPath)
-        .split("/")
-        .some((seg) => seg === "." || seg === "..")
-    ) {
-      return null;
-    }
-  } catch {
-    return null;
-  }
-
-  const strictKnown = aiDisplayReturnTo(routes, source);
-  if (strictKnown !== null) {
-    return strictKnown;
-  }
-
-  let url: URL;
-  try {
-    url = new URL(source, window.location.origin);
-  } catch {
-    return null;
-  }
-  if (
-    url.origin !== window.location.origin ||
-    !url.pathname.startsWith(learningPrefix) ||
-    url.pathname.startsWith("//") ||
-    routes
-      .learningPattern("(?:settings|login|logout|register|setup)(?:\\/|$)", "i")
-      .test(url.pathname)
-  ) {
-    return null;
-  }
-  return `${url.pathname}${url.search}${url.hash}`;
+  return resolveSafeStudentReturnTarget(routes, source);
 }
 
 export default function StudentSettingsPage() {

@@ -18,6 +18,7 @@ import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { OptionComparisonList, optionCorrectOf } from '@/features/question-display/views/choice-comparison';
+import { stripDuplicateTrailingChoiceOptions } from './choice-stem-dedup.js';
 import { KernelAnnotationPanel, optionInkAnchor } from './KernelAnnotationPanel.js';
 import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
@@ -124,9 +125,21 @@ function resolveChoiceOptions(
   return [];
 }
 
-function stripOptionsFromStemItem(item: PublicItem | undefined, strip: boolean): PublicItem | undefined {
-  if (!item || !strip || !isPlainRecord(item.publicPayload) || item.publicPayload['options'] === undefined) return item;
-  return { ...item, publicPayload: { ...item.publicPayload, options: undefined } };
+function stripOptionsFromStemItem(
+  item: PublicItem | undefined,
+  strip: boolean,
+  optionTexts: readonly string[],
+): PublicItem | undefined {
+  if (!item || !strip || !isPlainRecord(item.publicPayload)) return item;
+  if (item.publicPayload['options'] === undefined && optionTexts.length < 2) return item;
+  return {
+    ...item,
+    publicPayload: {
+      ...item.publicPayload,
+      options: undefined,
+      ...(optionTexts.length >= 2 ? { slotOptions: [...optionTexts] } : {}),
+    },
+  };
 }
 
 function TeacherQuestionAnnotation({ runId, nodeId, client, targetId }: {
@@ -198,6 +211,8 @@ export interface KernelTeacherQuestionCardProps {
   readonly publicItems: ReadonlyMap<string, PublicItem>;
   readonly client: OwnClassKernelClient;
   readonly attemptMeta?: TeacherAttemptDetailData | null | undefined;
+  readonly questionMetaRow?: QuestionMetaRow | undefined;
+  readonly canRecordVerdict?: boolean | undefined;
   readonly parsedTeacherReview: Readonly<Record<string, SlotManualLedgerState>>;
   readonly receiptMetaBySlot: Readonly<Record<string, SlotReceiptMeta>>;
   readonly pendingKeys: ReadonlySet<string>;
@@ -214,10 +229,11 @@ export interface KernelTeacherQuestionCardProps {
 
 export function KernelTeacherQuestionCard({
   runId, idx, nodeSpec, nodeView, publicItems, client, attemptMeta,
+  questionMetaRow: questionMetaRowProp, canRecordVerdict: canRecordVerdictProp,
   parsedTeacherReview, receiptMetaBySlot, pendingKeys, onManualGrade, onRevokeManualGrade,
 }: KernelTeacherQuestionCardProps) {
   const [aiHelpDrawerOpen, setAiHelpDrawerOpen] = useState(false);
-  const canRecordVerdict = nodeView.allowedCommands.includes('record_verdict');
+  const canRecordVerdict = canRecordVerdictProp ?? nodeView.allowedCommands.includes('record_verdict');
   const deliveries = nodeView.attempts?.at(-1)?.deliveries ?? [];
   const primaryItem = nodeSpec.slots[0]?.itemRef
     ? publicItems.get(`${nodeSpec.slots[0].itemRef.itemId}@${nodeSpec.slots[0].itemRef.version}`)
@@ -234,10 +250,10 @@ export function KernelTeacherQuestionCard({
 
   const currentOutcome = nodeView.feedback?.verdictFields?.outcome;
   const hasNonBlankSub = hasNonBlankNodeDelivery(nodeView);
-  const questionMetaRow = attemptMeta?.questions.find(
+  const questionMetaRow = questionMetaRowProp ?? attemptMeta?.questions.find(
     (q) => q.questionId === nodeSpec.nodeId || (meta.questionType !== 'matching' && q.no === idx + 1),
   );
-  const scratchEvidence = attemptMeta?.questions.find((q) => q.questionId === nodeSpec.nodeId)?.scratchEvidence;
+  const scratchEvidence = questionMetaRow?.scratchEvidence ?? attemptMeta?.questions.find((q) => q.questionId === nodeSpec.nodeId)?.scratchEvidence;
   const annotationTargetId = `grade-annotation-target-${nodeSpec.nodeId}`;
   const refAnswerSummary = questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
     ? formatQuestionAnswers(questionMetaRow.answers, {
@@ -345,7 +361,13 @@ export function KernelTeacherQuestionCard({
             ? resolveChoiceOptions(questionMetaRow, anchorSourceItem, slotMeta.options) : [];
           const hasChoiceComparison = choiceOptions.length > 0;
           const anchorOptionTexts = slotMeta.options.length > 0 ? slotMeta.options : choiceOptions.map((o) => o.text);
-          const stemRenderItem = stripOptionsFromStemItem(slotItem, hasChoiceComparison);
+          const stemRenderItem = stripOptionsFromStemItem(slotItem, hasChoiceComparison, anchorOptionTexts);
+          const fallbackRowStemMd =
+            slotIndex === 0 && questionMetaRow?.stemMd
+              ? (hasChoiceComparison && anchorOptionTexts.length >= 2
+                  ? stripDuplicateTrailingChoiceOptions(questionMetaRow.stemMd, anchorOptionTexts)
+                  : questionMetaRow.stemMd)
+              : null;
 
           const sub = latestBySlot.get(slot.slotId);
           const slotKey = sub ? `${sub.deliveryId}:${slot.slotId}` : '';
@@ -371,12 +393,12 @@ export function KernelTeacherQuestionCard({
 
           return (
             <div key={slot.slotId} className="space-y-3.5">
-              {stemRenderItem || (slotIndex === 0 && questionMetaRow?.stemMd) || hasChoiceComparison ? (
+              {stemRenderItem || fallbackRowStemMd || hasChoiceComparison ? (
                 <div id={slotIndex === 0 ? annotationTargetId : undefined} className="relative space-y-2.5 text-sm leading-relaxed">
                   {stemRenderItem
                     ? SHARED_BLOCK_REGISTRY.render({ item: stemRenderItem, mode: 'readonly' })
-                    : slotIndex === 0 && questionMetaRow?.stemMd
-                      ? <RichMarkdown source={questionMetaRow.stemMd} />
+                    : fallbackRowStemMd
+                      ? <RichMarkdown source={fallbackRowStemMd} />
                       : null}
                   {hasChoiceComparison ? (
                     <OptionComparisonList

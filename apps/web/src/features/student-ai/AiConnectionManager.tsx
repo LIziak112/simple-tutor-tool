@@ -28,7 +28,7 @@ import {
   useStudentAiConnections,
   useTestStudentAiConnection,
 } from "./ai-connection-queries";
-import { aiDisplayReturnTo } from "./ai-display-return";
+import { resolveSafeStudentReturnFrom } from "./ai-display-return";
 import { errorMessageOf } from "./error-text";
 
 interface Notice {
@@ -47,7 +47,10 @@ export function AiConnectionManager() {
   const testMutation = useTestStudentAiConnection();
 
   const [searchParams] = useSearchParams();
-  const from = aiDisplayReturnTo(routes, searchParams.get("from"));
+  const from = resolveSafeStudentReturnFrom(routes, searchParams.get("from"));
+  const settingsBackHref = from
+    ? `${routes.learning("settings")}?from=${encodeURIComponent(from)}`
+    : routes.learning("settings");
 
   const initialCachedDraft = queryClient.getQueryData<ConnectionDraft>(
     studentAiConnectionDraftKey,
@@ -213,7 +216,7 @@ export function AiConnectionManager() {
   return (
     <div className="min-w-0 space-y-6">
       <Link
-        to={routes.learning("settings")}
+        to={settingsBackHref}
         aria-label="返回设置"
         onClick={guardNavigate}
         className="inline-flex min-h-11 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"

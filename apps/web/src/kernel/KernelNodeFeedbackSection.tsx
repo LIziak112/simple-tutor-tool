@@ -218,7 +218,7 @@ export interface KernelNodeFeedbackSectionProps {
   readonly primarySlot: SpecNodeSlot;
   readonly primaryItem: PublicItem | undefined;
   readonly publicItems: PublicItemMap;
-  readonly outcomeBadge: OutcomeBadge | null;
+  readonly outcomeBadge?: OutcomeBadge | null | undefined;
   readonly reviewEntry?: NodeReviewEntry | undefined;
   readonly view?: Pick<ProjectedView, 'effectiveDeadline' | 'deadlinePassed'> | undefined;
   readonly effectiveDeadline?: string | undefined;
@@ -261,7 +261,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const feedbackReleased = p.nodeView.feedback !== undefined;
   const effectiveAnswersReleased = feedbackReleased && reviewCtx?.answersReleased !== false;
   const rawTeacherComment = p.reviewEntry?.teacherComment?.trim() || null;
-  const teacherComment = !feedbackReleased && reviewCtx?.answersReleased === false ? null : rawTeacherComment;
+  const teacherComment = effectiveAnswersReleased ? rawTeacherComment : null;
 
   const hasDeliveries = (p.nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0;
   const isActivelyUnsubmitted =
@@ -273,6 +273,10 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const explicitPayloadQuestionId = typeof payload?.['id'] === 'string' && payload['id'].trim() ? payload['id'].trim() : undefined;
   const questionId = explicitPayloadQuestionId ?? p.nodeSpec.nodeId;
   const stemMd = typeof payload?.['stemMd'] === 'string' ? payload['stemMd'] : '';
+  const cleanStemMd =
+    OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length >= 2
+      ? stripDuplicateTrailingChoiceOptions(stemMd, meta.options)
+      : stemMd;
   const gradingPolicy = typeof payload?.['gradingPolicy'] === 'string' ? payload['gradingPolicy'] : undefined;
   const payloadAnswerRelease = typeof payload?.['answerRelease'] === 'string' ? payload['answerRelease'] : undefined;
   const parsedRubric = payload ? rubricSchema.safeParse(payload['rubric']) : null;
@@ -346,10 +350,6 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   });
 
   function buildCardExportInput(): QuestionReviewCardInput {
-    const cleanStemMd =
-      OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length >= 2
-        ? stripDuplicateTrailingChoiceOptions(stemMd, meta.options)
-        : stemMd;
     const fullRefText =
       effectiveAnswersReleased && referenceMarkdown
         ? [referenceMarkdown, ...(responseVariants ? responseVariants.map((v, i) => `参考表达 ${i + 1}：${v}`) : [])].join('\n')
@@ -501,7 +501,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
           </div>
         ) : null}
 
-        {teacherComment ? (
+        {teacherComment && !hideOuterSpoilers ? (
           <div className="flex flex-col gap-1 border-l-2 border-sky-500 pl-3">
             <p className="flex items-center gap-1.5 text-sm font-medium text-sky-800 dark:text-sky-300">
               <PenLine aria-hidden className="size-4 shrink-0" /><span>教师评语</span>
@@ -553,7 +553,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
         {feedbackReleased && correctionOpen && reviewCtx ? (
           <KernelCorrectionWorkspace
             runId={reviewCtx.runId} nodeId={p.nodeSpec.nodeId} attemptId={reviewCtx.reviewAttemptId}
-            questionId={notebookQuestionKey} questionNo={questionNo} stemMd={stemMd} meta={meta}
+            questionId={notebookQuestionKey} questionNo={questionNo} stemMd={cleanStemMd} meta={meta}
             releasedAnswers={parsedAnswers} fallbackAnswerText={referenceMarkdown} studentOriginalDisplay={studentDisplay}
             solutionMarkdowns={solutionMarkdowns} initialFact={reviewFact} canSaveCorrectionNote={canSaveCorrectionNote}
             spoilerVisible={spoilerVisible} onSpoilerVisibleChange={setSpoilerVisible}
