@@ -14,7 +14,7 @@ import {
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
 import { slotNumberedContentOf } from '@tutor/md-dsl';
-import { NotebookPen, Pencil, RotateCcw, Sparkles, TriangleAlert } from 'lucide-react';
+import { Eye, NotebookPen, Pencil, RotateCcw, Sparkles, TriangleAlert } from 'lucide-react';
 import { Component, Fragment, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
@@ -391,8 +391,32 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
     defaultOrder: 10,
     isAvailable: (ctx) => Boolean(ctx.nodeId),
     renderTrigger: (ctx) => {
-      if (ctx.readOnly) return null;
       const strokeCount = ctx.extra?.annotationStrokeCount ?? 0;
+      if (ctx.readOnly) {
+        if (strokeCount <= 0 && !ctx.isActive) return null;
+        return (
+          <Button
+            type="button"
+            variant="ghost"
+            title="回看题干圈画"
+            aria-pressed={ctx.isActive}
+            aria-expanded={ctx.isActive}
+            data-annotation-trigger=""
+            data-readonly-annotation-trigger=""
+            onClick={() => {
+              ctx.extra?.onShowAnnotation?.();
+              ctx.toggle();
+            }}
+            className={`h-11 min-w-11 pointer-coarse:min-h-11 gap-1.5 px-2 text-sm font-medium ${
+              ctx.isActive ? 'bg-accent text-primary' : ''
+            }`}
+          >
+            <Eye aria-hidden className="size-4 text-primary" />
+            <span className="sr-only sm:not-sr-only">查看圈画</span>
+            <span aria-hidden className="size-1.5 rounded-full bg-primary" />
+          </Button>
+        );
+      }
       const highlighted = ctx.isActive || strokeCount > 0;
       return (
         <Button

@@ -1,5 +1,5 @@
 import type { KernelInkDoc, NoteBackground } from '@tutor/contract';
-import { Check, ChevronUp, Maximize2, Minimize2, Plus } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Maximize2, Minimize2, Plus } from 'lucide-react';
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
@@ -123,6 +123,9 @@ export function KernelFormalInkWorkspace({
   const [size, setSize] = useState<InkPenSize>(profile.config.size);
   const [history, setHistory] = useState({ canUndo: false, canRedo: false });
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [committedDoc, setCommittedDoc] = useState<KernelInkDoc>(
+    () => initial ?? { engine: 'ink-kit', logicalWidth: 1000, strokes: [] },
+  );
   const [paperHeightLogical, setPaperHeightLogical] = useState<number>(() =>
     readStoredPaperHeight(draftKey, initial),
   );
@@ -138,15 +141,18 @@ export function KernelFormalInkWorkspace({
   useEffect(() => {
     let cancelled = false;
     setPaperHeightLogical(readStoredPaperHeight(draftKey, latestKernelDocRef.current));
-    void inkDraftVault.ensureHydrated().then(() => {
-      if (cancelled) return;
-      setPaperHeightLogical((cur) =>
-        Math.max(cur, readStoredPaperHeight(draftKey, latestKernelDocRef.current)),
-      );
-      setBackground(readStoredBackground());
-    }).catch(() => {
-      // Ignore restricted IDB read errors
-    });
+    void inkDraftVault
+      .ensureHydrated()
+      .then(() => {
+        if (cancelled) return;
+        setPaperHeightLogical((cur) =>
+          Math.max(cur, readStoredPaperHeight(draftKey, latestKernelDocRef.current)),
+        );
+        setBackground(readStoredBackground());
+      })
+      .catch(() => {
+        // Ignore restricted IDB read errors
+      });
     return () => {
       cancelled = true;
       inkDraftVault.flushSyncOnTeardown(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`);
@@ -156,11 +162,13 @@ export function KernelFormalInkWorkspace({
   useEffect(() => {
     if (!initial) return;
     latestKernelDocRef.current = initial;
+    setCommittedDoc(initial);
     const inferred = inferLogicalHeightFromStrokes(initial);
     setPaperHeightLogical((cur) => Math.max(cur, inferred));
   }, [initial]);
 
   useLayoutEffect(() => {
+    if (!isExpanded) return;
     const ctrl = controllerRef.current;
     if (!ctrl) return;
     if (tool === 'eraser') {
@@ -172,20 +180,22 @@ export function KernelFormalInkWorkspace({
         width: INK_PEN_SIZES[size],
       });
     }
-  }, [color, size, tool]);
+  }, [color, isExpanded, size, tool]);
 
-  const activeStrokeCount = (initial ?? latestKernelDocRef.current).strokes.filter(
+  const effectiveDoc = initial ?? committedDoc;
+  const activeStrokeCount = effectiveDoc.strokes.filter(
     (s) => !s.deleted && s.points.length > 0,
   ).length;
   const effectiveEnabled = inputEnabled && isExpanded;
 
   useEffect(() => {
     if (!effectiveEnabled) setConfirmClearOpen(false);
-  }, [effectiveEnabled]);
+    if (!isExpanded && fullscreen) setFullscreen(false);
+  }, [effectiveEnabled, fullscreen, isExpanded]);
 
-  const collapseWorkspace = () => {
-    if (controlledExpanded === undefined) setUncontrolledExpanded(false);
-    onExpandedChange?.(false);
+  const setWorkspaceExpanded = (next: boolean) => {
+    if (controlledExpanded === undefined) setUncontrolledExpanded(next);
+    onExpandedChange?.(next);
   };
 
   const persistHeight = (nextHeight: number, emitChange = true) => {
@@ -205,12 +215,51 @@ export function KernelFormalInkWorkspace({
     void inkDraftVault.write(FORMAL_BG_KEY, nextBg);
   };
 
+  // B-D3: Never mount a live 2000x1280 <canvas> in DOM while collapsed (!isExpanded)
+  if (!isExpanded) {
+    if (activeStrokeCount === 0) {
+      return (
+        <section
+          aria-label="正式手写答题区"
+          data-formal-ink-workspace={draftKey}
+          data-expanded="false"
+          hidden
+          className="space-y-2.5 rounded-xl border border-border bg-muted/25 p-3"
+        />
+      );
+    }
+    return (
+      <section
+        aria-label="正式手写答题区"
+        data-formal-ink-workspace={draftKey}
+        data-expanded="false"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/25 px-3 py-2"
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-semibold text-foreground">手写答题区</span>
+          <span className="rounded-md bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+            {activeStrokeCount} 笔
+          </span>
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          aria-expanded={false}
+          onClick={() => setWorkspaceExpanded(true)}
+          className="h-11 gap-1 px-2.5 text-xs font-medium"
+        >
+          <ChevronDown aria-hidden className="size-4" />
+          <span>展开作答纸</span>
+        </Button>
+      </section>
+    );
+  }
+
   return (
     <section
       aria-label="正式手写答题区"
       data-formal-ink-workspace={draftKey}
-      data-expanded={isExpanded ? 'true' : 'false'}
-      hidden={!isExpanded}
+      data-expanded="true"
       className="space-y-2.5 rounded-xl border border-border bg-muted/25 p-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -237,8 +286,8 @@ export function KernelFormalInkWorkspace({
           <Button
             type="button"
             variant="ghost"
-            aria-expanded={isExpanded}
-            onClick={collapseWorkspace}
+            aria-expanded={true}
+            onClick={() => setWorkspaceExpanded(false)}
             className="h-11 gap-1 px-2.5 text-xs font-medium"
           >
             <ChevronUp aria-hidden className="size-4" />
@@ -322,7 +371,7 @@ export function KernelFormalInkWorkspace({
               showToolbar={false}
               canvasAriaLabel={label}
               inputEnabled={effectiveEnabled}
-              initial={initial}
+              initial={effectiveDoc}
               logicalHeight={paperHeightLogical}
               paperBackground={background}
               autoAspectHeight
@@ -330,6 +379,7 @@ export function KernelFormalInkWorkspace({
               onHistoryChange={setHistory}
               onDocChange={(doc) => {
                 latestKernelDocRef.current = doc;
+                setCommittedDoc(doc);
                 const grown = computeKernelInkAutoGrowHeight(doc, paperHeightLogical);
                 if (grown > paperHeightLogical) {
                   persistHeight(grown, false);

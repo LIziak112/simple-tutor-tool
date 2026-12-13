@@ -1,4 +1,5 @@
 import { type PointerEvent, useCallback, useEffect, useRef } from 'react';
+import { attachStylusTouchScrollGuard } from '@/features/ink/annotation-brush-preset-store';
 import { drawCanvasStroke } from '@/features/ink/engine/canvas-stroke';
 import {
   captureCanvasPointerSafely,
@@ -61,6 +62,10 @@ export function KernelEvidenceCanvas({
   const ref = useRef<HTMLCanvasElement>(null);
   const gesture = useRef<{ pointer: number; startedAt: number; points: EvidencePoint[] } | null>(null);
   const seenPenRef = useRef(false);
+  const onStrokeRef = useRef(onStroke);
+  onStrokeRef.current = onStroke;
+  const latestToolStateRef = useRef({ tool, color, weight, eraserMode });
+  latestToolStateRef.current = { tool, color, weight, eraserMode };
 
   const paint = useCallback(
     (live?: EvidenceStroke, activeEraserPoints?: readonly EvidencePoint[]) => {
@@ -91,6 +96,9 @@ export function KernelEvidenceCanvas({
     [adaptToTheme, height, isErasedByPath, strokes, width],
   );
 
+  const paintRef = useRef(paint);
+  paintRef.current = paint;
+
   const repaintCurrent = useCallback(() => {
     const live = gesture.current;
     if (!live) {
@@ -109,6 +117,52 @@ export function KernelEvidenceCanvas({
     onRepaint: repaintCurrent,
     adaptToTheme,
   });
+
+  const finalizeInterruptedGesture = useCallback(
+    (pointerId?: number, targetCanvas?: HTMLCanvasElement | null) => {
+      const live = gesture.current;
+      if (!live) return;
+      if (pointerId !== undefined && live.pointer !== pointerId) return;
+      gesture.current = null;
+      const surface = targetCanvas ?? ref.current;
+      if (surface) {
+        releaseCanvasPointerSafely(surface, live.pointer);
+      }
+      const { tool: curTool, color: curColor, weight: curWeight, eraserMode: curEraser } =
+        latestToolStateRef.current;
+      const commitFn = onStrokeRef.current;
+      if (!curEraser && commitFn && live.points.length >= 2) {
+        commitFn({
+          tool: curTool,
+          color: curColor,
+          weight: curWeight,
+          points: [...live.points],
+        });
+      }
+      paintRef.current();
+    },
+    [],
+  );
+
+  const interactive = Boolean(onStroke);
+
+  useEffect(() => {
+    if (!interactive) return;
+    const canvas = ref.current;
+    const detachStylusGuard = canvas ? attachStylusTouchScrollGuard(canvas) : undefined;
+    const onWindowBlur = () => {
+      finalizeInterruptedGesture();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', onWindowBlur);
+    }
+    return () => {
+      detachStylusGuard?.();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', onWindowBlur);
+      }
+    };
+  }, [finalizeInterruptedGesture, interactive]);
 
   useEffect(() => {
     if (!onStroke) gesture.current = null;
@@ -159,7 +213,10 @@ export function KernelEvidenceCanvas({
         touchAction: onStroke ? (allowTouchDraw ? 'none' : 'pan-y') : undefined,
       }}
       onPointerDown={onStroke ? (e) => {
-        if (!e.isPrimary || e.button !== 0 || gesture.current) return;
+        if (!e.isPrimary || e.button !== 0) return;
+        if (gesture.current) {
+          finalizeInterruptedGesture(gesture.current.pointer, e.currentTarget);
+        }
         if (e.pointerType === 'pen') {
           seenPenRef.current = true;
         } else if (e.pointerType === 'touch') {
@@ -213,15 +270,10 @@ export function KernelEvidenceCanvas({
         onStroke(ink(live.points));
       } : undefined}
       onPointerCancel={(e) => {
-        if (gesture.current?.pointer !== e.pointerId) return;
-        gesture.current = null;
-        releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
-        paint();
+        finalizeInterruptedGesture(e.pointerId, e.currentTarget);
       }}
       onLostPointerCapture={(e) => {
-        if (gesture.current?.pointer !== e.pointerId) return;
-        gesture.current = null;
-        paint();
+        finalizeInterruptedGesture(e.pointerId, e.currentTarget);
       }}
     />
   );

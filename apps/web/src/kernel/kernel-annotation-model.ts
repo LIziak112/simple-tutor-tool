@@ -1,3 +1,4 @@
+import { MAX_DELETED_POINTS } from '@ownclass/ink-kit';
 import {
   type AnnotationDoc,
   annotationDocSchema,
@@ -10,6 +11,10 @@ import { questionInkAnchor } from './question-ink-anchors.js';
 
 export const QUESTION_INK_SIZE = 1000;
 const ANNOTATION_ERASE_RADIUS = 18;
+const NEARBY_ANCHOR_MARGIN_LOGICAL = 32;
+
+export const annotationSyncStatusSchema = z.enum(['synced', 'pending', 'failed', 'denied']);
+export type AnnotationSyncStatus = z.infer<typeof annotationSyncStatusSchema>;
 
 const legacyMarkSchema = z.strictObject({
   id: z.string(),
@@ -92,6 +97,7 @@ const pendingInkSchema = z.strictObject({
 export const storedInkSchema = z.strictObject({
   confirmed: nativeDraftSchema,
   pending: pendingInkSchema.optional(),
+  syncStatus: annotationSyncStatusSchema.optional(),
 });
 
 export type NativeDraft = z.infer<typeof nativeDraftSchema>;
@@ -125,26 +131,69 @@ export function inkChange({ draft, mutationId }: PendingInk): AnnotationChange {
   };
 }
 
+/**
+ * 服务端已确认版本后的软删除笔迹阈值压实：
+ * 仅在服务端成功返回新 `revision` 后对超出点数预算的最老已删除笔迹按 FIFO 回收，
+ * 确保未确认冲突合并期间所有 `deleted: true` 删除记录完整保留、绝不复活。
+ */
+export function compactConfirmedNativeStrokes(
+  strokes: readonly NativeStroke[],
+  maxDeletedPoints = MAX_DELETED_POINTS,
+): NativeStroke[] {
+  let deletedPoints = 0;
+  for (const stroke of strokes) {
+    if (stroke.deleted) deletedPoints += stroke.points.length;
+  }
+  if (deletedPoints <= maxDeletedPoints) return [...strokes];
+  const evicted = new Set<string>();
+  for (const stroke of strokes) {
+    if (!stroke.deleted) continue;
+    if (deletedPoints <= maxDeletedPoints) break;
+    evicted.add(stroke.strokeId);
+    deletedPoints -= stroke.points.length;
+  }
+  return strokes.filter((stroke) => !evicted.has(stroke.strokeId));
+}
+
+/**
+ * 并发版本冲突三路合并：
+ * 同一 `strokeId` 只要在 `local` 或 `remote` 任一侧标记为 `deleted: true`，
+ * 删除状态必定胜出，彻底杜绝擦除或清空后的远端笔迹复活。
+ */
 export function mergeStrokes(
   base: NativeDraft | undefined,
   local: NativeDraft,
   remote: NativeDraft,
 ): NativeStroke[] {
   const original = new Set(base?.strokes.map((stroke) => stroke.strokeId));
-  const localIds = new Set(local.strokes.map((stroke) => stroke.strokeId));
-  const next = new Map(
-    remote.strokes
-      .filter(
-        (stroke) =>
-          !original.has(stroke.strokeId) || localIds.has(stroke.strokeId),
-      )
-      .map((stroke) => [stroke.strokeId, stroke]),
-  );
-  for (const stroke of local.strokes) {
-    if (!original.has(stroke.strokeId) && !next.has(stroke.strokeId)) {
-      next.set(stroke.strokeId, stroke);
+  const localById = new Map(local.strokes.map((stroke) => [stroke.strokeId, stroke]));
+  const next = new Map<string, NativeStroke>();
+
+  for (const remoteStroke of remote.strokes) {
+    const localStroke = localById.get(remoteStroke.strokeId);
+    if (original.has(remoteStroke.strokeId) && !localStroke) {
+      continue;
+    }
+    if (remoteStroke.deleted === true) {
+      next.set(remoteStroke.strokeId, remoteStroke);
+    } else if (localStroke?.deleted === true) {
+      next.set(remoteStroke.strokeId, localStroke);
+    } else {
+      next.set(remoteStroke.strokeId, remoteStroke);
     }
   }
+
+  for (const localStroke of local.strokes) {
+    const existing = next.get(localStroke.strokeId);
+    if (!existing) {
+      if (!original.has(localStroke.strokeId) || localStroke.deleted === true) {
+        next.set(localStroke.strokeId, localStroke);
+      }
+    } else if (localStroke.deleted === true && existing.deleted !== true) {
+      next.set(localStroke.strokeId, localStroke);
+    }
+  }
+
   return [...next.values()];
 }
 
@@ -255,7 +304,7 @@ export function measureAnchors(target: HTMLElement): {
   return { anchors, height };
 }
 
-function strokeCentre(points: readonly { x: number; y: number }[]) {
+function strokeBounds(points: readonly { x: number; y: number }[]) {
   let minX = points[0]?.x ?? 0;
   let maxX = minX;
   let minY = points[0]?.y ?? 0;
@@ -266,22 +315,155 @@ function strokeCentre(points: readonly { x: number; y: number }[]) {
     minY = Math.min(minY, y);
     maxY = Math.max(maxY, y);
   }
-  return { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+  return {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    cx: (minX + maxX) / 2,
+    cy: (minY + maxY) / 2,
+  };
 }
 
+function strokeCentre(points: readonly { x: number; y: number }[]) {
+  const { cx, cy } = strokeBounds(points);
+  return { x: cx, y: cy };
+}
+
+function rectContainsAnchor(outer: InkPlacement, inner: InkPlacement): boolean {
+  const eps = 0.5;
+  return (
+    outer.x <= inner.x + eps &&
+    outer.y <= inner.y + eps &&
+    outer.x + outer.width >= inner.x + inner.width - eps &&
+    outer.y + outer.height >= inner.y + inner.height - eps &&
+    outer.width * outer.height > inner.width * inner.height + 1
+  );
+}
+
+interface AnchorCandidateScore {
+  readonly anchor: InkPlacement;
+  readonly overlapArea: number;
+  readonly strokeCoverage: number;
+  readonly anchorArea: number;
+  readonly containsCenter: boolean;
+  readonly centerDistSq: number;
+  readonly rectDistSq: number;
+}
+
+function scoreAnchorCandidate(
+  anchor: InkPlacement,
+  sMinX: number,
+  sMinY: number,
+  sMaxX: number,
+  sMaxY: number,
+  strokeArea: number,
+  cx: number,
+  cy: number,
+): AnchorCandidateScore {
+  const ix = Math.max(0, Math.min(sMaxX, anchor.x + anchor.width) - Math.max(sMinX, anchor.x));
+  const iy = Math.max(0, Math.min(sMaxY, anchor.y + anchor.height) - Math.max(sMinY, anchor.y));
+  const overlapArea = ix * iy;
+  const strokeCoverage = strokeArea > 0 ? overlapArea / strokeArea : 0;
+  const anchorArea = anchor.width * anchor.height;
+  const containsCenter =
+    anchor.x <= cx &&
+    cx <= anchor.x + anchor.width &&
+    anchor.y <= cy &&
+    cy <= anchor.y + anchor.height;
+  const acx = anchor.x + anchor.width / 2;
+  const acy = anchor.y + anchor.height / 2;
+  const centerDistSq = (acx - cx) ** 2 + (acy - cy) ** 2;
+  const dx = Math.max(0, anchor.x - cx, cx - (anchor.x + anchor.width));
+  const dy = Math.max(0, anchor.y - cy, cy - (anchor.y + anchor.height));
+  const rectDistSq = dx * dx + dy * dy;
+  return {
+    anchor,
+    overlapArea,
+    strokeCoverage,
+    anchorArea,
+    containsCenter,
+    centerDistSq,
+    rectDistSq,
+  };
+}
+
+/**
+ * 最优锚点匹配（`A-D3`）：
+ * 1. 计算膨胀线宽后的笔迹包围盒与各候选锚点的交集面积、笔迹覆盖率与包含关系；
+ * 2. 若外层包裹容器包含内层子块且内层子块已承载该笔迹主要覆盖面积（`>= 45%` 或含中心且 `>= 25%`），
+ *    剔除外层大容器抢锚，优先命中最小内层具体块；
+ * 3. 在非被支配候选块中按最大包围盒重叠 -> 含中心点 -> 最小锚点面积 -> 最近中心距离择优；
+ * 4. 无直接交集时，若紧邻具体锚点边缘（`<= 32` 逻辑像素）则吸附最近锚点，否则回退 `root` 锚点。
+ */
 export function choosePlacement(
   target: HTMLElement,
   stroke: EvidenceStroke,
 ): InkPlacement | undefined {
-  const centre = strokeCentre(stroke.points);
   const { anchors } = measureAnchors(target);
-  return anchors.find(
-    ({ x, y, width, height }) =>
-      x <= centre.x &&
-      centre.x <= x + width &&
-      y <= centre.y &&
-      centre.y <= y + height,
+  if (anchors.length === 0) return undefined;
+
+  const { minX, maxX, minY, maxY, cx, cy } = strokeBounds(stroke.points);
+  const pad = Math.max(1, (stroke.weight || 4) / 2);
+  const sMinX = minX - pad;
+  const sMaxX = maxX + pad;
+  const sMinY = minY - pad;
+  const sMaxY = maxY + pad;
+  const strokeArea = Math.max(1, (sMaxX - sMinX) * (sMaxY - sMinY));
+
+  const rootKey = questionInkAnchor({ itemId: target.id }, 'root', '');
+  const specificAnchors = anchors.filter((a) => a.key !== rootKey);
+  const rootAnchor = anchors.find((a) => a.key === rootKey);
+
+  const scoredSpecific = specificAnchors.map((a) =>
+    scoreAnchorCandidate(a, sMinX, sMinY, sMaxX, sMaxY, strokeArea, cx, cy),
   );
+  const overlapping = scoredSpecific.filter((c) => c.overlapArea > 0);
+
+  if (overlapping.length > 0) {
+    const nonDominated = overlapping.filter(
+      (candidate) =>
+        !overlapping.some(
+          (inner) =>
+            inner !== candidate &&
+            rectContainsAnchor(candidate.anchor, inner.anchor) &&
+            (inner.strokeCoverage >= 0.45 || (inner.containsCenter && inner.strokeCoverage >= 0.25)),
+        ),
+    );
+    const pool = nonDominated.length > 0 ? nonDominated : overlapping;
+    pool.sort((a, b) => {
+      if (Math.abs(b.strokeCoverage - a.strokeCoverage) > 0.02) {
+        return b.overlapArea - a.overlapArea;
+      }
+      if (a.containsCenter !== b.containsCenter) {
+        return a.containsCenter ? -1 : 1;
+      }
+      if (Math.abs(a.anchorArea - b.anchorArea) > 1) {
+        return a.anchorArea - b.anchorArea;
+      }
+      return a.centerDistSq - b.centerDistSq;
+    });
+    return pool[0]?.anchor;
+  }
+
+  const nearby = scoredSpecific
+    .filter((c) => c.rectDistSq <= NEARBY_ANCHOR_MARGIN_LOGICAL ** 2)
+    .sort((a, b) => a.rectDistSq - b.rectDistSq || a.anchorArea - b.anchorArea || a.centerDistSq - b.centerDistSq);
+  if (nearby[0]) {
+    return nearby[0].anchor;
+  }
+
+  if (rootAnchor) {
+    const rootScore = scoreAnchorCandidate(rootAnchor, sMinX, sMinY, sMaxX, sMaxY, strokeArea, cx, cy);
+    if (rootScore.overlapArea > 0 || rootScore.containsCenter) {
+      return rootAnchor;
+    }
+  }
+
+  const allScored = anchors
+    .map((a) => scoreAnchorCandidate(a, sMinX, sMinY, sMaxX, sMaxY, strokeArea, cx, cy))
+    .sort((a, b) => a.rectDistSq - b.rectDistSq || a.centerDistSq - b.centerDistSq);
+  return allScored[0]?.anchor;
 }
 
 export function replayStroke(

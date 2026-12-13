@@ -1,22 +1,14 @@
-import type { NamespaceId, PrincipalId } from '@learning-kernel/core';
+import type { PointerSample } from '@ownclass/ink-kit';
+import type { BlockHostSurface } from '@ownclass/workspace-shell';
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import {
-  type ActiveInkStrokeSnapshot,
-  DEFAULT_INK_TOOLBAR,
-  InkCanvasEngine,
-  type InkKitStroke,
-  type InkStrokePoint,
-  type InkToolbarState,
-  type PointerSample,
-} from '@ownclass/ink-kit';
-import type { BlockHostSurface, OfflineSaveResult, StoredDraftRecord } from '@ownclass/workspace-shell';
-import { ScopeKeySchema, validateDraftWithApprovedCodec } from '@ownclass/workspace-shell/core';
-import { kernelInkStrokeSchema } from '@tutor/contract';
-import { z } from 'zod';
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
-import { appliesOfflineTombstone, type BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
-import type { KernelInkPreferences } from './use-kernel-ink-preferences.js';
+  attachStylusTouchScrollGuard,
+  isEditableKeyboardTarget,
+  MATERIAL_PEN_WIDTH_BY_SIZE,
+  materialWidthToInkPenSize,
+  useSharedAnnotationBrushPreset,
+} from '@/features/ink/annotation-brush-preset-store';
 import { createDryCanvasCache, type DryCanvasCache } from '@/features/ink/engine/canvas-stroke';
-import { blockHostViewportScheduler } from './block-host-scheduler.js';
 import {
   captureCanvasPointerSafely,
   extractCoalescedPointerSamples,
@@ -27,423 +19,46 @@ import {
   syncCanvasBackingSize,
   useInkCanvasSurface,
 } from '@/features/ink/engine/use-ink-canvas-surface';
+import { blockHostViewportScheduler } from './block-host-scheduler.js';
+import {
+  MATERIAL_SWATCHES,
+  MaterialInkController,
+  type MaterialInkSnapshot,
+  useMaterialInkSnapshot,
+} from './material-ink-controller.js';
 import './material-ink.css';
 
-type MaterialInkStore = Pick<BrowserIndexedDbOfflineStore, 'loadDraft' | 'saveDraft' | 'onTombstone'>;
+export { MaterialInkController, type MaterialInkSnapshot };
 
 const LOGICAL_WIDTH = 1000;
 const LEGACY_LOGICAL_HEIGHT = 1000;
 const MAX_CANVAS_HEIGHT = 4096;
 
-const MATERIAL_INK_CODEC_BUDGET = {
-  maxBytes: 256 * 1024,
-  maxNodes: 60_000,
-} as const;
+const MATERIAL_SIZE_OPTIONS = [
+  { id: 'thin', label: '细' },
+  { id: 'medium', label: '中' },
+  { id: 'thick', label: '粗' },
+] as const;
 
-const MATERIAL_SWATCHES: ReadonlyArray<{
-  readonly id: string;
-  readonly label: string;
-  readonly color: string;
-  readonly tool: InkToolbarState['activeTool'];
-}> = [
-  { id: 'red', label: '朱砂', color: '#C83E37', tool: 'pen' },
-  { id: 'ink', label: '墨黑', color: '#1C1B1A', tool: 'pen' },
-  { id: 'blue', label: '靛蓝', color: '#2563EB', tool: 'pen' },
-  { id: 'yellow', label: '荧光黄', color: '#EAB308', tool: 'highlighter' },
-];
-
-interface StoredLocalMaterialInkEnvelope {
-  readonly kind: 'shared_material_ink_local_v3';
-  readonly frozenMaterialKey: string;
-  readonly cssWidth: number;
-  readonly strokes: readonly InkKitStroke[];
-  readonly updatedAtMs: number;
-}
-
-interface LegacyMaterialInk {
-  readonly cssWidth: number | null;
-  readonly strokes: readonly InkKitStroke[];
-}
-
-export interface MaterialInkSnapshot {
-  readonly frozenMaterialKey: string;
-  readonly strokes: readonly InkKitStroke[];
-  readonly visibleStrokeCount: number;
-  readonly activeStroke: ActiveInkStrokeSnapshot | null;
-  readonly toolbar: InkToolbarState;
-  readonly allowTouchDraw: boolean;
-  readonly hydrated: boolean;
-  readonly erased: boolean;
-  readonly cssWidth: number | null;
-  readonly localSaved: boolean;
-  readonly localSavePending: boolean;
-  readonly legacy: LegacyMaterialInk | null;
-  readonly showLegacy: boolean;
-  readonly localSaveError: string | null;
-}
-
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function isLayoutWidth(width: unknown): width is number {
-  return typeof width === 'number' && Number.isFinite(width) && width >= 1;
-}
-
-function parseMaterialStrokes(rawStrokes: unknown): readonly InkKitStroke[] {
-  if (!Array.isArray(rawStrokes)) return [];
-  const out: InkKitStroke[] = [];
-  for (const s of rawStrokes) {
-    if (!isPlainRecord(s) || !Array.isArray(s['points'])) continue;
-    const pts: InkStrokePoint[] = [];
-    for (const pt of s['points']) {
-      if (!isPlainRecord(pt)) continue;
-      const x = Number(pt['x']);
-      const y = Number(pt['y']);
-      const pressure = Number(pt['pressure'] ?? pt['p'] ?? 0.5);
-      const timestampMs = Number(pt['timestampMs'] ?? pt['t'] ?? 0);
-      if (
-        Number.isFinite(x) &&
-        Number.isFinite(y) &&
-        Number.isFinite(pressure) &&
-        Number.isFinite(timestampMs)
-      ) {
-        pts.push({ x, y, pressure, timestampMs });
+function useMaterialUndoRedoHotkeys(controller: MaterialInkController, active: boolean) {
+  useEffect(() => {
+    if (!active || typeof window === 'undefined') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.isComposing) return;
+      if (!(event.metaKey || event.ctrlKey)) return;
+      if (isEditableKeyboardTarget(event)) return;
+      const key = event.key.toLowerCase();
+      if (key === 'z' && !event.shiftKey) {
+        event.preventDefault();
+        controller.undo();
+      } else if ((key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey)) {
+        event.preventDefault();
+        controller.redo();
       }
-    }
-    if (pts.length === 0) continue;
-    out.push({
-      strokeId: typeof s['strokeId'] === 'string' ? s['strokeId'] : `matstk_${out.length + 1}`,
-      tool: s['tool'] === 'highlighter' ? 'highlighter' : 'pen',
-      color: typeof s['color'] === 'string' && s['color'].length > 0 ? s['color'] : '#C83E37',
-      width: typeof s['width'] === 'number' && Number.isFinite(s['width']) ? s['width'] : 2.5,
-      points: pts,
-      ...(s['deleted'] === true ? { deleted: true } : {}),
-    });
-  }
-  return out;
-}
-
-export class MaterialInkController {
-  readonly engine: InkCanvasEngine;
-  readonly frozenMaterialKey: string;
-  private readonly namespaceId: NamespaceId;
-  private readonly principalId: PrincipalId;
-  private readonly origin: StoredDraftRecord['meta'];
-  private readonly offlineStore: MaterialInkStore;
-  private readonly readOnly: boolean;
-
-  private hydrated = false;
-  private erased = false;
-  private unwatchTombstone: (() => void) | undefined;
-  private cssWidth: number | null = null;
-  private localSavePending = false;
-  private legacy: LegacyMaterialInk | null = null;
-  private showLegacy = false;
-  private saveRevision = 0;
-  private savedRevision = 0;
-  private hasPersistedStrokes = false;
-  private loadRevision = 0;
-  private saveQueue = Promise.resolve();
-  private localSaveError: string | null = null;
-  private disposed = false;
-  private userCustomizedToolbar = false;
-  private penWidth = 2.5;
-  private appliedProfileKey = 'default';
-  private readonly listeners = new Set<() => void>();
-  private snapshotCache: MaterialInkSnapshot;
-
-  constructor(deps: {
-    readonly namespaceId: NamespaceId;
-    readonly principalId: PrincipalId;
-    readonly origin: StoredDraftRecord['meta'];
-    readonly frozenMaterialKey: string;
-    readonly offlineStore: MaterialInkStore;
-    readonly readOnly?: boolean;
-  }) {
-    this.namespaceId = deps.namespaceId;
-    this.principalId = deps.principalId;
-    this.origin = deps.origin;
-    this.frozenMaterialKey = deps.frozenMaterialKey;
-    this.offlineStore = deps.offlineStore;
-    this.readOnly = deps.readOnly ?? false;
-    this.engine = new InkCanvasEngine({
-      toolbar: { ...DEFAULT_INK_TOOLBAR, color: '#C83E37', width: 2.5 },
-      allowTouchDraw: false,
-      deferEraseUntilPointerUp: true,
-    });
-    this.snapshotCache = this.computeSnapshot();
-  }
-
-  private localScopeKey(version: 1 | 2) {
-    const safeKey = this.frozenMaterialKey.replace(/\|/g, '_');
-    return ScopeKeySchema.parse(
-      `mat_local_ink:v${version}|${this.namespaceId}|${this.principalId}|${this.origin.runId}|${safeKey}`
-    );
-  }
-
-  private hasUnpersistedChange(): boolean {
-    return (
-      !this.disposed &&
-      !this.erased &&
-      this.savedRevision !== this.saveRevision &&
-      (this.hasPersistedStrokes || this.engine.getVisibleStrokes().length > 0)
-    );
-  }
-
-  private computeSnapshot(): MaterialInkSnapshot {
-    const strokes = this.engine.getStrokes();
-    const visibleStrokes = this.engine.getVisibleStrokes();
-    return {
-      frozenMaterialKey: this.frozenMaterialKey,
-      strokes,
-      visibleStrokeCount: visibleStrokes.length,
-      activeStroke: this.engine.getActiveStroke(),
-      toolbar: this.engine.getToolbar(),
-      allowTouchDraw: this.engine.getAllowTouchDraw(),
-      hydrated: this.hydrated,
-      erased: this.erased,
-      cssWidth: this.cssWidth,
-      localSaved:
-        this.savedRevision === this.saveRevision &&
-        this.localSaveError === null &&
-        (this.hasPersistedStrokes || visibleStrokes.length === 0),
-      localSavePending: this.localSavePending,
-      legacy: this.legacy,
-      showLegacy: this.showLegacy,
-      localSaveError: this.localSaveError,
     };
-  }
-
-  hasUnsavedMemoryStrokes(): boolean {
-    return this.localSaveError !== null && this.hasUnpersistedChange();
-  }
-
-  async prepareForPwaUpdate(): Promise<void> {
-    if (this.readOnly || this.disposed || this.erased) return;
-    await this.saveQueue;
-    if (this.hasUnpersistedChange()) {
-      throw new Error(this.localSaveError ?? '阅读材料圈画本机保存未完成，请保持页面打开并重试');
-    }
-  }
-
-  getPenWidth(): number {
-    return this.penWidth;
-  }
-
-  applyInkPreferences(prefs: Pick<KernelInkPreferences, 'profileKey' | 'allowTouchDraw' | 'materialInk'>): void {
-    if (this.disposed) return;
-    let changed = false;
-    if (this.engine.getAllowTouchDraw() !== prefs.allowTouchDraw) {
-      this.engine.setAllowTouchDraw(prefs.allowTouchDraw);
-      changed = true;
-    }
-    if (this.appliedProfileKey !== prefs.profileKey) {
-      this.appliedProfileKey = prefs.profileKey;
-      if (!this.userCustomizedToolbar) {
-        this.penWidth = prefs.materialInk.width;
-        const cur = this.engine.getToolbar();
-        this.engine.setToolbar({
-          color: prefs.materialInk.color,
-          ...(cur.activeTool === 'highlighter' ? {} : { width: prefs.materialInk.width }),
-        });
-        changed = true;
-      }
-    }
-    if (changed) this.emit();
-  }
-
-  notifyLivePointerFrame(): void {
-    this.emit();
-  }
-
-  private emit(): void {
-    if (this.disposed) return;
-    this.snapshotCache = this.computeSnapshot();
-    for (const fn of this.listeners) fn();
-  }
-
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  getSnapshot = (): MaterialInkSnapshot => this.snapshotCache;
-
-  async hydrate(): Promise<void> {
-    this.disposed = false;
-    this.unwatchTombstone ??= this.offlineStore.onTombstone(signal => {
-      if (appliesOfflineTombstone(signal, this.origin)) this.clearErasedDraft();
-    });
-    if (this.hydrated) return;
-    const revision = ++this.loadRevision;
-    try {
-      const [current, prior] = await Promise.allSettled([
-        this.offlineStore.loadDraft(this.localScopeKey(2), this.origin, this.principalId),
-        this.offlineStore.loadDraft(this.localScopeKey(1), this.origin, this.principalId),
-      ]);
-      if (this.disposed || revision !== this.loadRevision) return;
-      if (prior.status === 'fulfilled') {
-        const draft = prior.value?.draft;
-        if (isPlainRecord(draft) && draft['frozenMaterialKey'] === this.frozenMaterialKey) {
-          const kind = draft['kind'];
-          const width = draft['cssWidth'];
-          if (kind === 'shared_material_ink_local_v1' || kind === 'shared_material_ink_local_v2') {
-            const strokes = parseMaterialStrokes(draft['strokes']).filter((stroke) => !stroke.deleted);
-            if (strokes.length > 0) {
-              this.legacy = {
-                strokes,
-                cssWidth: kind === 'shared_material_ink_local_v2' && isLayoutWidth(width) ? width : null,
-              };
-            }
-          }
-        }
-      }
-      if (current.status === 'rejected') throw current.reason;
-      const draft = current.value?.draft;
-      if (
-        isPlainRecord(draft) &&
-        draft['frozenMaterialKey'] === this.frozenMaterialKey &&
-        draft['kind'] === 'shared_material_ink_local_v3' &&
-        isLayoutWidth(draft['cssWidth'])
-      ) {
-        const strokes = z.array(kernelInkStrokeSchema).parse(draft['strokes']);
-        this.engine.replaceStrokes(strokes);
-        this.hasPersistedStrokes = strokes.some((s) => !s.deleted);
-        this.savedRevision = this.saveRevision;
-        if (strokes.length > 0) this.cssWidth = draft['cssWidth'];
-      }
-    } catch {
-      if (this.disposed || revision !== this.loadRevision) return;
-      this.localSaveError = '本机存储读取受限，当前材料圈画仅保留在内存中';
-    }
-    this.hydrated = true;
-    this.emit();
-  }
-
-  freezeLayout(cssWidth: number): void {
-    if (this.cssWidth !== null || !isLayoutWidth(cssWidth)) return;
-    this.cssWidth = cssWidth;
-    this.emit();
-  }
-
-  setLegacyPreview(visible: boolean): void {
-    if (!this.legacy || this.showLegacy === visible) return;
-    this.showLegacy = visible;
-    this.emit();
-  }
-
-  setToolbar(patch: Partial<InkToolbarState>): void {
-    if (this.readOnly) return;
-    this.userCustomizedToolbar = true;
-    if (patch.activeTool === 'pen' && patch.width !== undefined) {
-      this.penWidth = patch.width;
-    }
-    this.engine.setToolbar(patch);
-    this.emit();
-  }
-
-  commitStrokesMutation(): void {
-    if (this.disposed || this.erased || this.readOnly || this.cssWidth === null) return;
-    const revision = ++this.saveRevision;
-    const allStrokes = this.engine.getStrokes();
-    const codecCheck = validateDraftWithApprovedCodec(
-      'codec.scratchpad_local.v1',
-      { strokes: allStrokes },
-      MATERIAL_INK_CODEC_BUDGET
-    );
-    if (!codecCheck.ok) {
-      this.localSavePending = false;
-      this.localSaveError = '材料圈画笔迹超出单篇容量上限，请适当擦除后继续。';
-      this.emit();
-      return;
-    }
-    const draft: StoredLocalMaterialInkEnvelope = {
-      kind: 'shared_material_ink_local_v3',
-      frozenMaterialKey: this.frozenMaterialKey,
-      cssWidth: this.cssWidth,
-      strokes: allStrokes,
-      updatedAtMs: Date.now(),
-    };
-    this.localSavePending = true;
-    this.localSaveError = null;
-    this.emit();
-    this.saveQueue = this.saveQueue.then(() => this.persistLocal(draft, revision));
-  }
-
-  undo(): void {
-    if (this.readOnly || !this.engine.undo()) return;
-    this.commitStrokesMutation();
-  }
-
-  redo(): void {
-    if (this.readOnly || !this.engine.redo()) return;
-    this.commitStrokesMutation();
-  }
-
-  clearAll(): void {
-    if (this.readOnly || this.engine.getVisibleStrokes().length === 0) return;
-    this.engine.replaceStrokes([]);
-    this.commitStrokesMutation();
-  }
-
-  private async persistLocal(draft: StoredLocalMaterialInkEnvelope, revision: number): Promise<void> {
-    if (this.erased) return;
-    let result: OfflineSaveResult;
-    try {
-      result = await this.offlineStore.saveDraft({
-        scopeKey: this.localScopeKey(2),
-        draft,
-        meta: this.origin,
-      });
-    } catch (error) {
-      if (this.disposed || revision !== this.saveRevision) return;
-      this.localSavePending = false;
-      this.localSaveError =
-        error instanceof Error && error.name === 'QuotaExceededError'
-          ? '本机存储空间已满，当前材料圈画仅保留在内存中'
-          : '本机存储写入失败，当前材料圈画仅保留在内存中';
-      this.emit();
-      return;
-    }
-    if (this.disposed || revision !== this.saveRevision) return;
-    this.localSavePending = false;
-    if (result.status === 'saved') {
-      this.savedRevision = revision;
-      this.hasPersistedStrokes = draft.strokes.some((s) => !s.deleted);
-    } else {
-      this.clearErasedDraft();
-      return;
-    }
-    this.emit();
-  }
-
-  private clearErasedDraft(): void {
-    this.erased = true;
-    this.loadRevision += 1;
-    this.saveRevision += 1;
-    this.engine.replaceStrokes([]);
-    this.hasPersistedStrokes = false;
-    this.savedRevision = this.saveRevision;
-    this.legacy = null;
-    this.showLegacy = false;
-    this.localSavePending = false;
-    this.localSaveError = '该作答的本机材料圈画已擦除';
-    this.emit();
-  }
-
-  dispose(): void {
-    this.disposed = true;
-    this.unwatchTombstone?.();
-    this.unwatchTombstone = undefined;
-    this.listeners.clear();
-  }
-}
-
-function useMaterialInkSnapshot(controller: MaterialInkController): MaterialInkSnapshot {
-  return useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, controller]);
 }
 
 export interface KernelMaterialInkToolbarProps {
@@ -462,6 +77,13 @@ export function KernelMaterialInkToolbar({
   hidden = false,
 }: KernelMaterialInkToolbarProps) {
   const snap = useMaterialInkSnapshot(controller);
+  const sharedPreset = useSharedAnnotationBrushPreset(controller.runId);
+
+  useEffect(() => {
+    controller.applySharedBrushPreset(sharedPreset);
+  }, [controller, sharedPreset]);
+
+  useMaterialUndoRedoHotkeys(controller, captureActive && !readOnly && !hidden);
 
   const legacyNotice = snap.legacy ? (
     <div className="space-y-1 text-xs text-muted-foreground">
@@ -503,6 +125,8 @@ export function KernelMaterialInkToolbar({
       </>
     );
   }
+
+  const currentPenSize = materialWidthToInkPenSize(controller.getPenWidth());
 
   return (
     <div className="space-y-2">
@@ -596,6 +220,33 @@ export function KernelMaterialInkToolbar({
             >
               橡皮擦
             </button>
+            {MATERIAL_SIZE_OPTIONS.map((sz) => {
+              const selectedSize = snap.toolbar.activeTool === 'pen' && currentPenSize === sz.id;
+              return (
+                <button
+                  key={sz.id}
+                  type="button"
+                  aria-label={`笔迹${sz.label}`}
+                  aria-pressed={selectedSize}
+                  onClick={() =>
+                    controller.setToolbar({
+                      ...(snap.toolbar.activeTool === 'eraser' ? { activeTool: 'pen' as const } : {}),
+                      width:
+                        snap.toolbar.activeTool === 'highlighter'
+                          ? 12
+                          : MATERIAL_PEN_WIDTH_BY_SIZE[sz.id],
+                    })
+                  }
+                  className={`min-h-6 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5 rounded-md border px-1.5 text-[11px] font-medium transition-colors ${
+                    selectedSize
+                      ? 'border-foreground bg-card text-foreground shadow-2xs'
+                      : 'border-transparent text-muted-foreground hover:bg-card/80 hover:text-foreground'
+                  }`}
+                >
+                  {sz.label}
+                </button>
+              );
+            })}
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -652,7 +303,6 @@ function logicalHeightFor(rect: DOMRect): number {
 
 function freezeCanvasLayout(controller: MaterialInkController, canvas: HTMLCanvasElement, rect: DOMRect) {
   if (controller.getSnapshot().cssWidth !== null) return;
-  // Computed CSS width excludes browser zoom and keeps the original subpixel line breaks.
   const width = getComputedStyle(canvas).width;
   const cssWidth = width.endsWith('px') ? Number.parseFloat(width) : rect.width;
   controller.freezeLayout(cssWidth);
@@ -672,7 +322,13 @@ export function KernelMaterialInkOverlay({
   surface,
 }: KernelMaterialInkOverlayProps) {
   const snap = useMaterialInkSnapshot(controller);
+  const sharedPreset = useSharedAnnotationBrushPreset(controller.runId);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    controller.applySharedBrushPreset(sharedPreset);
+  }, [controller, sharedPreset]);
 
   const dryCacheRef = useRef<DryCanvasCache | null>(null);
   if (!dryCacheRef.current) {
@@ -687,8 +343,8 @@ export function KernelMaterialInkOverlay({
       return swatchColorsRef.current;
     }
     const style = getComputedStyle(canvas);
-    const entries = MATERIAL_SWATCHES.map(({ id, color }) =>
-      [color, style.getPropertyValue(`--material-ink-${id}`).trim() || color] as const,
+    const entries = MATERIAL_SWATCHES.map(
+      ({ id, color }) => [color, style.getPropertyValue(`--material-ink-${id}`).trim() || color] as const,
     );
     const key = entries.map(([, v]) => v).join('|');
     const resolved = { colors: new Map(entries), key };
@@ -769,6 +425,44 @@ export function KernelMaterialInkOverlay({
   const interactive = captureActive && !readOnly && snap.hydrated && !snap.erased && !snap.showLegacy;
   const hasCanvas = interactive || snap.showLegacy || snap.visibleStrokeCount > 0 || snap.activeStroke !== null;
 
+  useMaterialUndoRedoHotkeys(controller, interactive);
+
+  const handleInterruptedGesture = useCallback(
+    (pointerId?: number, targetCanvas?: HTMLCanvasElement | null) => {
+      const pid = pointerId ?? activePointerIdRef.current;
+      if (pid === null) return;
+      if (activePointerIdRef.current === pid) {
+        activePointerIdRef.current = null;
+      }
+      gestureRectRef.current = null;
+      const canvasEl = targetCanvas ?? canvasRef.current;
+      if (canvasEl) {
+        releaseCanvasPointerSafely(canvasEl, pid);
+      }
+      controller.commitOrCancelInterruptedPointer(pid);
+      repaint();
+    },
+    [controller, repaint],
+  );
+
+  useEffect(() => {
+    if (!interactive) return;
+    const canvas = canvasRef.current;
+    const detachStylusGuard = canvas ? attachStylusTouchScrollGuard(canvas) : undefined;
+    const onWindowBlur = () => {
+      handleInterruptedGesture();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', onWindowBlur);
+    }
+    return () => {
+      detachStylusGuard?.();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', onWindowBlur);
+      }
+    };
+  }, [handleInterruptedGesture, interactive]);
+
   useLayoutEffect(() => {
     if (hasCanvas) repaint();
   }, [hasCanvas, repaint, snap.strokes, snap.activeStroke, snap.showLegacy, layoutRev]);
@@ -821,11 +515,15 @@ export function KernelMaterialInkOverlay({
       }`}
       onPointerDown={(e) => {
         if (!interactive) return;
+        if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
+          handleInterruptedGesture(activePointerIdRef.current, e.currentTarget);
+        }
         const rect = e.currentTarget.getBoundingClientRect();
         if (logicalHeightFor(rect) <= 0) return;
         freezeCanvasLayout(controller, e.currentTarget, rect);
         const down = controller.engine.onPointerDown(toSample(rect, e, e));
         if (!down.accepted) return;
+        activePointerIdRef.current = e.pointerId;
         gestureRectRef.current = rect;
         captureCanvasPointerSafely(e.currentTarget, e.pointerId);
         controller.notifyLivePointerFrame();
@@ -855,6 +553,9 @@ export function KernelMaterialInkOverlay({
       }}
       onPointerUp={(e) => {
         gestureRectRef.current = null;
+        if (activePointerIdRef.current === e.pointerId) {
+          activePointerIdRef.current = null;
+        }
         if (!interactive) return;
         releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         if (controller.engine.finishPointerGesture(e.pointerId)) {
@@ -865,17 +566,10 @@ export function KernelMaterialInkOverlay({
         repaint();
       }}
       onPointerCancel={(e) => {
-        gestureRectRef.current = null;
-        releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
-        controller.engine.onPointerCancel(e.pointerId);
-        controller.notifyLivePointerFrame();
-        repaint();
+        handleInterruptedGesture(e.pointerId, e.currentTarget);
       }}
       onLostPointerCapture={(e) => {
-        gestureRectRef.current = null;
-        controller.engine.onPointerCancel(e.pointerId);
-        controller.notifyLivePointerFrame();
-        repaint();
+        handleInterruptedGesture(e.pointerId, e.currentTarget);
       }}
     />
   );

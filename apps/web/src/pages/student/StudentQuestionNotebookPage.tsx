@@ -28,6 +28,12 @@ import {
 import { SolutionFold } from "@/features/question-display/SolutionFold";
 import { usePortalClients, usePortalRoutes } from "@/features/runtime/portal-runtime";
 import {
+  extractNotebookInkPreview,
+  HistoricalNoteVersionInkBlock,
+  NotebookReadOnlyInkPreview,
+  useRoundCorrectionPadPreview,
+} from "@/features/student/NotebookHistoricalInkPreview";
+import {
   StudentEmptyState,
   StudentErrorPanel,
   StudentListSkeleton,
@@ -36,6 +42,8 @@ import {
 import { KernelSealedScratchpad } from "@/kernel/KernelScratchpadPanel";
 import { ApiError } from "@/lib/api-response";
 import { formatCnTime } from "@/lib/time";
+
+export { extractNotebookInkPreview };
 
 /** 笔记本查询键 */
 export const studentNotebookKey = (questionId: string) =>
@@ -310,7 +318,12 @@ function RoundCard({ round }: { readonly round: NotebookRound }) {
   const openRows = round.corrections.filter((row) => row.sealedAt == null);
   const v3Correction =
     round.correctionNote && round.correctionNote.text.trim().length > 0 ? round.correctionNote : null;
-  const correctionCount = (v3Correction ? 1 : 0) + round.corrections.length;
+  const v3CorrectionPad = useRoundCorrectionPadPreview(round.kernelEvidence);
+  const hasV3CorrectionPad = v3CorrectionPad.preview !== null;
+  const correctionCount =
+    (v3Correction ? 1 : 0) +
+    (hasV3CorrectionPad && !v3Correction ? 1 : 0) +
+    round.corrections.length;
   const hasVisibleScratch = round.scratchEvidence !== undefined && round.scratchEvidence.state !== "none";
 
   return (
@@ -419,6 +432,20 @@ function RoundCard({ round }: { readonly round: NotebookRound }) {
                 <RichMarkdown source={v3Correction.text} className="min-w-0 text-sm" />
               </div>
             )}
+            {v3CorrectionPad.preview !== null && (
+              <div className="flex flex-col gap-2 rounded-lg border border-border px-3 py-2.5">
+                <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <span className="rounded-full bg-muted px-2 py-0.5 font-medium text-foreground">
+                    订正演算纸{v3CorrectionPad.revision > 0 ? ` · v${v3CorrectionPad.revision}` : ""}
+                  </span>
+                  <span>{v3CorrectionPad.preview.strokes.length} 笔 · 只读回看</span>
+                </p>
+                <NotebookReadOnlyInkPreview
+                  preview={v3CorrectionPad.preview}
+                  label="订正演算纸历史手写笔迹"
+                />
+              </div>
+            )}
             {sealed.map((row) => (
               <div key={row.noteId} className="flex flex-col gap-2 rounded-lg border border-border px-3 py-2.5">
                 <p className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -426,17 +453,33 @@ function RoundCard({ round }: { readonly round: NotebookRound }) {
                   {row.revision > 0 && <span>第 {row.revision} 版</span>}
                 </p>
                 <ReflectionSummary row={row} />
+                <HistoricalNoteVersionInkBlock
+                  row={row}
+                  label={`历史订正第 ${row.revision} 版手写笔迹`}
+                />
               </div>
             ))}
             {openRows.map((row) => (
               <div key={row.noteId} className="flex flex-col gap-2 rounded-lg border border-dashed border-border px-3 py-2.5">
-                <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  <span className="rounded-full bg-amber-100 px-2.5 py-1 font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
-                    编辑中
-                  </span>
-                  <span>还没保存定格的订正，去这份卷子的结果页继续编辑。</span>
-                  {row.serverSavedAt !== null && <span>保存于 {safeCnTime(row.serverSavedAt)}</span>}
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <p className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-amber-100 px-2.5 py-1 font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                      编辑中
+                    </span>
+                    <span>该轮历史订正草稿未封存，可前往本轮作答结果页的「原题重做订正台」继续完成订正。</span>
+                    {row.serverSavedAt !== null && <span>保存于 {safeCnTime(row.serverSavedAt)}</span>}
+                  </p>
+                  <Link
+                    to={roundHref}
+                    className="inline-flex min-h-11 items-center font-medium text-primary underline outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  >
+                    打开结果页订正台
+                  </Link>
+                </div>
+                <HistoricalNoteVersionInkBlock
+                  row={row}
+                  label="未封存历史订正手写笔迹"
+                />
               </div>
             ))}
           </div>
@@ -458,6 +501,10 @@ function RoundCard({ round }: { readonly round: NotebookRound }) {
                     <span className="rounded-full bg-muted px-2 py-0.5 font-medium text-foreground">补充稿</span>
                     {savedLabel !== "" && <span>保存于 {savedLabel}</span>}
                   </p>
+                  <HistoricalNoteVersionInkBlock
+                    row={row}
+                    label="历史补充稿手写笔迹"
+                  />
                 </div>
               );
             })}

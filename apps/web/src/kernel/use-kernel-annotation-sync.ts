@@ -3,11 +3,24 @@ import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
+import {
+  ANNOTATION_RETRY_BASE_MS,
+  ANNOTATION_RETRY_MAX_MS,
+  ANNOTATION_SYNC_DEBOUNCE_MS,
+  ANNOTATION_SYNC_MAX_WAIT_MS,
+  clearAnnotationSyncEntry,
+  computeAnnotationRetryDelayMs,
+  isTerminalAnnotationDeniedError,
+  setAnnotationSyncStatus,
+  useAnnotationImmediateFlushListeners,
+} from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import {
   type AnnotationChange,
   type AnnotationState,
+  type AnnotationSyncStatus,
   annotationResponseSchema,
+  compactConfirmedNativeStrokes,
   inkChange,
   mergeStrokes,
   type NativeDraft,
@@ -15,6 +28,13 @@ import {
   readAnnotationDraft,
   storedInkSchema,
 } from './kernel-annotation-model.js';
+
+export {
+  ANNOTATION_RETRY_BASE_MS,
+  ANNOTATION_RETRY_MAX_MS,
+  ANNOTATION_SYNC_DEBOUNCE_MS,
+  ANNOTATION_SYNC_MAX_WAIT_MS,
+};
 
 export function useKernelAnnotationSync({
   runId,
@@ -35,10 +55,15 @@ export function useKernelAnnotationSync({
     kind: 'loading',
     message: '正在读取题干圈画…',
   });
+  const stateRef = useRef<AnnotationState>(state);
+  stateRef.current = state;
+
   const [phase, setPhase] = useState<'scratch' | 'correction'>('scratch');
   const [correctionState, setCorrectionState] = useState<AnnotationState | null>(null);
   const probedCorrectionKeyRef = useRef<string | null>(null);
   const [status, setStatus] = useState('');
+  const [syncStatus, setSyncStatusState] = useState<AnnotationSyncStatus>('synced');
+  const syncStatusRef = useRef<AnnotationSyncStatus>('synced');
   const [retry, setRetry] = useState(() => 0);
 
   const localKey =
@@ -48,10 +73,18 @@ export function useKernelAnnotationSync({
   const [pending, setPendingState] = useState<AnnotationChange | null>(null);
   const [localSaved, setLocalSaved] = useState<boolean>();
   const [saving, setSaving] = useState(false);
+
   const request = useRef<AbortController | null>(null);
   const locked = useRef(false);
   const inFlightRef = useRef<Promise<void> | null>(null);
   const queuedSaveRef = useRef<{ change: AnnotationChange; confirmed?: NativeDraft | undefined } | null>(null);
+  const debouncedSaveRef = useRef<{ change: AnnotationChange; confirmed?: NativeDraft | undefined } | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const maxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const retryAttemptRef = useRef(0);
+  const flushRef = useRef<() => Promise<void>>(async () => {});
+
   const pendingRef = useRef<AnnotationChange | null>(null);
   const pendingScopeRef = useRef<string | null>(null);
   const lastNativeRef = useRef<{ key: string; draft: NativeDraft } | null>(null);
@@ -61,15 +94,47 @@ export function useKernelAnnotationSync({
   activeRef.current = active;
   const prevActiveRef = useRef(active);
 
-  useEffect(() => {
-    const becameActive = active && !prevActiveRef.current;
-    prevActiveRef.current = active;
-    if (!active) return;
-    const change = pendingRef.current;
-    if (becameActive && localKey && !locked.current && change?.draft.kind === 'native') {
-      setRetry((value) => value + 1);
+  const clearDebounceTimers = useCallback(() => {
+    if (debounceTimerRef.current !== undefined) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = undefined;
     }
-  }, [active, localKey]);
+    if (maxWaitTimerRef.current !== undefined) {
+      clearTimeout(maxWaitTimerRef.current);
+      maxWaitTimerRef.current = undefined;
+    }
+  }, []);
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== undefined) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = undefined;
+    }
+  }, []);
+
+  const updateSyncStatus = useCallback(
+    (next: AnnotationSyncStatus) => {
+      syncStatusRef.current = next;
+      setSyncStatusState(next);
+      if (!readOnly) {
+        setAnnotationSyncStatus(runId, nodeId, next, () => flushRef.current());
+      }
+    },
+    [nodeId, readOnly, runId],
+  );
+
+  useEffect(() => {
+    if (readOnly) {
+      clearAnnotationSyncEntry(runId, nodeId);
+      return;
+    }
+    setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, () => flushRef.current());
+    return () => {
+      if (syncStatusRef.current === 'synced') {
+        clearAnnotationSyncEntry(runId, nodeId);
+      }
+    };
+  }, [nodeId, readOnly, runId]);
 
   const setPending = useCallback(
     (change: AnnotationChange | null) => {
@@ -81,12 +146,20 @@ export function useKernelAnnotationSync({
   );
 
   const remember = useCallback(
-    async (confirmed: NativeDraft, unconfirmed?: PendingInk): Promise<boolean> => {
+    async (
+      confirmed: NativeDraft,
+      unconfirmed?: PendingInk,
+      persistedStatus: AnnotationSyncStatus = unconfirmed ? 'pending' : 'synced',
+    ): Promise<boolean> => {
       const copy = localCopy.current;
       if (!copy || copy.key !== localKey) return false;
       try {
         if ((inkDraftVault.readSync(copy.key) ?? null) !== copy.raw) return false;
-        const raw = JSON.stringify({ confirmed, pending: unconfirmed });
+        const raw = JSON.stringify({
+          confirmed,
+          ...(unconfirmed ? { pending: unconfirmed } : {}),
+          syncStatus: persistedStatus,
+        });
         copy.raw = raw;
         return await inkDraftVault.write(copy.key, raw);
       } catch {
@@ -102,27 +175,48 @@ export function useKernelAnnotationSync({
       const ac = request.current;
       if (!ac || ac.signal.aborted) return;
 
-      // Non-blocking consecutive strokes: coalesce edits arriving while an HTTP save is in-flight
+      clearDebounceTimers();
+      clearRetryTimer();
+      debouncedSaveRef.current = null;
+
       if (locked.current) {
         queuedSaveRef.current = { change: initialChange, confirmed: initialConfirmed };
         setPending(initialChange);
+        updateSyncStatus('pending');
         if (localKey && initialConfirmed && initialChange.draft.kind === 'native') {
-          void remember(initialConfirmed, {
-            draft: initialChange.draft,
-            mutationId: initialChange.mutationId,
-          }).then((ok) => {
+          void remember(
+            initialConfirmed,
+            { draft: initialChange.draft, mutationId: initialChange.mutationId },
+            'pending',
+          ).then((ok) => {
             if (!ac.signal.aborted) setLocalSaved(ok);
           });
         }
+        if (inFlightRef.current) await inFlightRef.current;
         return;
       }
 
       locked.current = true;
       queuedSaveRef.current = null;
+      const scheduleBackoffRetry = (fallbackConfirmed?: NativeDraft) => {
+        const delayMs = computeAnnotationRetryDelayMs(retryAttemptRef.current);
+        retryAttemptRef.current += 1;
+        clearRetryTimer();
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = undefined;
+          const latestPending = pendingRef.current;
+          if (!ac.signal.aborted && !locked.current && latestPending) {
+            const curState = stateRef.current;
+            void save(latestPending, curState.kind === 'native' ? curState : fallbackConfirmed);
+          }
+        }, delayMs);
+      };
+
       const work = (async () => {
         let change = initialChange;
         let confirmed = initialConfirmed;
         setSaving(true);
+        updateSyncStatus('pending');
         setStatus('正在保存…');
 
         const send = (next: AnnotationChange) =>
@@ -138,15 +232,15 @@ export function useKernelAnnotationSync({
           );
 
         try {
-          // Process initial change and any coalesced consecutive strokes drawn during server RTT
           for (;;) {
             setPending(change);
             const localInk = Boolean(localKey && confirmed && change.draft.kind === 'native');
             if (localKey && confirmed && change.draft.kind === 'native') {
-              const savedOk = await remember(confirmed, {
-                draft: change.draft,
-                mutationId: change.mutationId,
-              });
+              const savedOk = await remember(
+                confirmed,
+                { draft: change.draft, mutationId: change.mutationId },
+                'pending',
+              );
               if (!ac.signal.aborted) setLocalSaved(savedOk);
             }
             let result = await send(change);
@@ -164,7 +258,12 @@ export function useKernelAnnotationSync({
               if (ac.signal.aborted) return;
               const remote = latest.ok ? readAnnotationDraft(latest.value, nodeId) : undefined;
               if (remote?.kind === 'native') {
-                const latestDesired = queuedSaveRef.current?.change ?? change;
+                const latestDesired =
+                  debouncedSaveRef.current?.change ?? queuedSaveRef.current?.change ?? change;
+                if (debouncedSaveRef.current) {
+                  clearDebounceTimers();
+                  debouncedSaveRef.current = null;
+                }
                 queuedSaveRef.current = null;
                 change = inkChange({
                   draft: {
@@ -182,10 +281,11 @@ export function useKernelAnnotationSync({
                 setState(remote);
                 setPending(change);
                 if (change.draft.kind === 'native') {
-                  const savedOk = await remember(remote, {
-                    draft: change.draft,
-                    mutationId: change.mutationId,
-                  });
+                  const savedOk = await remember(
+                    remote,
+                    { draft: change.draft, mutationId: change.mutationId },
+                    'pending',
+                  );
                   if (!ac.signal.aborted) setLocalSaved(savedOk);
                 }
                 result = await send(change);
@@ -193,14 +293,24 @@ export function useKernelAnnotationSync({
             }
             if (ac.signal.aborted) return;
             if (result.ok && result.value.status === 'saved') {
-              const saved = { ...change.draft, revision: result.value.newRevision };
+              retryAttemptRef.current = 0;
+              clearRetryTimer();
+              const rawSaved = { ...change.draft, revision: result.value.newRevision };
+              const saved =
+                rawSaved.kind === 'native'
+                  ? { ...rawSaved, strokes: compactConfirmedNativeStrokes(rawSaved.strokes) }
+                  : rawSaved;
               if (localKey && saved.kind === 'native') {
                 lastNativeRef.current = { key: localKey, draft: saved };
               }
               setState(saved);
 
-              const queued = queuedSaveRef.current;
+              const queued = queuedSaveRef.current ?? debouncedSaveRef.current;
               queuedSaveRef.current = null;
+              if (debouncedSaveRef.current) {
+                clearDebounceTimers();
+                debouncedSaveRef.current = null;
+              }
               if (queued && saved.kind === 'native' && queued.change.draft.kind === 'native') {
                 confirmed = saved;
                 change = inkChange({
@@ -210,20 +320,36 @@ export function useKernelAnnotationSync({
                 continue;
               }
 
-              if (saved.kind === 'native') await remember(saved);
+              if (saved.kind === 'native') await remember(saved, undefined, 'synced');
               if (ac.signal.aborted) return;
               setPending(null);
               setLocalSaved(undefined);
+              updateSyncStatus('synced');
               setStatus('题干圈画已保存');
               break;
             }
 
-            // Preserve any consecutive strokes drawn while the failed request was in-flight
-            const queuedOnFailure = queuedSaveRef.current;
+            const queuedOnFailure = queuedSaveRef.current ?? debouncedSaveRef.current;
             queuedSaveRef.current = null;
-            if (queuedOnFailure) {
-              setPending(queuedOnFailure.change);
+            if (debouncedSaveRef.current) {
+              clearDebounceTimers();
+              debouncedSaveRef.current = null;
             }
+            const failedChange = queuedOnFailure?.change ?? change;
+            setPending(failedChange);
+
+            const terminalDenied = !result.ok && isTerminalAnnotationDeniedError(result.error);
+            const nextSyncStatus: AnnotationSyncStatus = terminalDenied ? 'denied' : 'failed';
+            updateSyncStatus(nextSyncStatus);
+            if (localKey && confirmed && failedChange.draft.kind === 'native') {
+              const savedOk = await remember(
+                confirmed,
+                { draft: failedChange.draft, mutationId: failedChange.mutationId },
+                nextSyncStatus,
+              );
+              if (!ac.signal.aborted) setLocalSaved(savedOk);
+            }
+
             if (result.ok && result.value.status === 'revision_conflict') {
               setStatus(
                 localInk
@@ -233,14 +359,24 @@ export function useKernelAnnotationSync({
             } else {
               setStatus('题干圈画保存失败。');
             }
+
+            if (!terminalDenied && !(result.ok && result.value.status === 'revision_conflict')) {
+              scheduleBackoffRetry(confirmed);
+            }
             break;
           }
         } catch {
           if (!ac.signal.aborted) {
-            const queuedOnError = queuedSaveRef.current;
+            const queuedOnError = queuedSaveRef.current ?? debouncedSaveRef.current;
             queuedSaveRef.current = null;
-            if (queuedOnError) setPending(queuedOnError.change);
+            if (debouncedSaveRef.current) {
+              clearDebounceTimers();
+              debouncedSaveRef.current = null;
+            }
+            setPending(queuedOnError?.change ?? change);
+            updateSyncStatus('failed');
             setStatus('题干圈画保存失败。');
+            scheduleBackoffRetry(confirmed);
           }
         } finally {
           if (!ac.signal.aborted) {
@@ -256,18 +392,130 @@ export function useKernelAnnotationSync({
         if (inFlightRef.current === work) inFlightRef.current = null;
       }
     },
-    [client, localKey, nodeId, readOnly, remember, runId, setPending],
+    [
+      clearDebounceTimers,
+      clearRetryTimer,
+      client,
+      localKey,
+      nodeId,
+      readOnly,
+      remember,
+      runId,
+      setPending,
+      updateSyncStatus,
+    ],
   );
+
+  const flush = useCallback(async () => {
+    if (readOnly) return;
+    if (localKey) inkDraftVault.flushSyncOnTeardown(localKey);
+    const scheduled = debouncedSaveRef.current;
+    if (scheduled) {
+      clearDebounceTimers();
+      debouncedSaveRef.current = null;
+      await save(scheduled.change, scheduled.confirmed);
+      return;
+    }
+    if (inFlightRef.current) await inFlightRef.current;
+  }, [clearDebounceTimers, localKey, readOnly, save]);
+
+  flushRef.current = flush;
+
+  const scheduleSave = useCallback(
+    (change: AnnotationChange, confirmed?: NativeDraft) => {
+      if (readOnly) return;
+      const ac = request.current;
+      if (!ac || ac.signal.aborted) return;
+
+      clearRetryTimer();
+      retryAttemptRef.current = 0;
+
+      if (locked.current) {
+        queuedSaveRef.current = { change, confirmed };
+        setPending(change);
+        updateSyncStatus('pending');
+        if (localKey && confirmed && change.draft.kind === 'native') {
+          void remember(confirmed, { draft: change.draft, mutationId: change.mutationId }, 'pending').then(
+            (ok) => {
+              if (!ac.signal.aborted) setLocalSaved(ok);
+            },
+          );
+        }
+        return;
+      }
+
+      debouncedSaveRef.current = { change, confirmed };
+      setPending(change);
+      updateSyncStatus('pending');
+      setStatus('');
+
+      if (localKey && confirmed && change.draft.kind === 'native') {
+        void remember(confirmed, { draft: change.draft, mutationId: change.mutationId }, 'pending').then(
+          (ok) => {
+            if (!ac.signal.aborted) setLocalSaved(ok);
+          },
+        );
+      }
+
+      if (debounceTimerRef.current !== undefined) clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = undefined;
+        void flushRef.current();
+      }, ANNOTATION_SYNC_DEBOUNCE_MS);
+
+      if (maxWaitTimerRef.current === undefined) {
+        maxWaitTimerRef.current = setTimeout(() => {
+          maxWaitTimerRef.current = undefined;
+          void flushRef.current();
+        }, ANNOTATION_SYNC_MAX_WAIT_MS);
+      }
+    },
+    [clearRetryTimer, localKey, readOnly, remember, setPending, updateSyncStatus],
+  );
+
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    const becameActive = active && !wasActive;
+    const becameInactive = !active && wasActive;
+    prevActiveRef.current = active;
+
+    if (becameInactive && !readOnly) {
+      void flushRef.current();
+      return;
+    }
+    if (!active) return;
+    const change = pendingRef.current;
+    if (
+      becameActive &&
+      localKey &&
+      !locked.current &&
+      !debouncedSaveRef.current &&
+      syncStatusRef.current === 'failed' &&
+      change?.draft.kind === 'native'
+    ) {
+      clearRetryTimer();
+      setRetry((value) => value + 1);
+    }
+  }, [active, clearRetryTimer, localKey, readOnly]);
+
+  const triggerFlush = useCallback(() => flushRef.current(), []);
+  useAnnotationImmediateFlushListeners({ runId, nodeId, readOnly, onFlush: triggerFlush });
 
   usePwaUpdateGuard(
     async () => {
       if (readOnly) return;
-      if (inFlightRef.current) await inFlightRef.current;
+      await flushRef.current();
       await inkDraftVault.drainVaultWrites();
       const unconfirmed = pendingRef.current;
       if (!unconfirmed) return;
       if (localKey && state.kind === 'native' && unconfirmed.draft.kind === 'native') {
-        if (!(await remember(state, { draft: unconfirmed.draft, mutationId: unconfirmed.mutationId }))) {
+        if (
+          !(await remember(
+            state,
+            { draft: unconfirmed.draft, mutationId: unconfirmed.mutationId },
+            syncStatusRef.current === 'denied' ? 'denied' : 'failed',
+          ))
+        ) {
           throw new Error('题干圈画本机保存未完成，请保持页面打开并重试');
         }
         return;
@@ -293,12 +541,17 @@ export function useKernelAnnotationSync({
         : null;
     localCopy.current = null;
     queuedSaveRef.current = null;
+    debouncedSaveRef.current = null;
+    clearDebounceTimers();
+    clearRetryTimer();
+    retryAttemptRef.current = 0;
 
     setState({ kind: 'loading', message: '正在读取题干圈画…' });
     setPending(null);
     setLocalSaved(undefined);
     setSaving(false);
     setStatus('');
+    updateSyncStatus('synced');
     locked.current = false;
 
     void (async () => {
@@ -325,7 +578,7 @@ export function useKernelAnnotationSync({
             ? inkChange(cached.pending)
             : null;
       if (discard && cached) {
-        await remember(cached.confirmed);
+        await remember(cached.confirmed, undefined, 'synced');
         if (ac.signal.aborted) return;
         cached = { confirmed: cached.confirmed };
       }
@@ -350,6 +603,7 @@ export function useKernelAnnotationSync({
             setPending(restored);
             if (restored) {
               setLocalSaved(false);
+              updateSyncStatus('failed');
               setStatus('题干圈画保存失败。');
               maybeRetryAfterActivation();
             }
@@ -363,6 +617,7 @@ export function useKernelAnnotationSync({
         setPending(restored);
         if (restored) {
           setLocalSaved(restored.mutationId === cached.pending?.mutationId);
+          updateSyncStatus(cached.syncStatus === 'denied' ? 'denied' : 'failed');
           setStatus('题干圈画保存失败。');
           maybeRetryAfterActivation();
         }
@@ -383,7 +638,7 @@ export function useKernelAnnotationSync({
         setState(remote);
         if (remote.kind !== 'native') return;
         if (restored) void save(restored, cached?.confirmed ?? remote);
-        else void remember(remote);
+        else void remember(remote, undefined, 'synced');
       } catch {
         showLocal();
       }
@@ -392,15 +647,50 @@ export function useKernelAnnotationSync({
     const onOnline = () => {
       const change = pendingRef.current;
       if (localKey && !locked.current && change?.draft.kind === 'native') {
+        clearDebounceTimers();
+        clearRetryTimer();
+        debouncedSaveRef.current = null;
+        retryAttemptRef.current = 0;
         setRetry((value) => value + 1);
       }
     };
     window.addEventListener('online', onOnline, { signal: ac.signal });
     return () => {
+      const trailing = debouncedSaveRef.current;
+      clearDebounceTimers();
+      clearRetryTimer();
+      debouncedSaveRef.current = null;
       if (localKey) inkDraftVault.flushSyncOnTeardown(localKey);
+      if (trailing && !readOnly) {
+        void client
+          .saveNodeAnnotation(
+            {
+              runId,
+              nodeId,
+              mutationId: trailing.change.mutationId,
+              expectedRevision: trailing.change.draft.revision,
+              draft: trailing.change.payload,
+            },
+            AbortSignal.timeout(5_000),
+          )
+          .catch(() => {});
+      }
       ac.abort();
     };
-  }, [client, localKey, nodeId, remember, retry, runId, save, setPending]);
+  }, [
+    clearDebounceTimers,
+    clearRetryTimer,
+    client,
+    localKey,
+    nodeId,
+    readOnly,
+    remember,
+    retry,
+    runId,
+    save,
+    setPending,
+    updateSyncStatus,
+  ]);
 
   useEffect(() => {
     probedCorrectionKeyRef.current = null;
@@ -409,7 +699,7 @@ export function useKernelAnnotationSync({
   }, [client, nodeId, readOnly, runId]);
 
   useEffect(() => {
-    if (!readOnly || !active) return;
+    if (!readOnly) return;
     const probeKey = `${runId}:${nodeId}`;
     if (probedCorrectionKeyRef.current === probeKey) return;
     probedCorrectionKeyRef.current = probeKey;
@@ -425,11 +715,14 @@ export function useKernelAnnotationSync({
           return;
         }
         const parsed = annotationResponseSchema.safeParse(result.value);
-        if (
-          parsed.success &&
-          (parsed.data.historical !== undefined || parsed.data.historicalIssue !== undefined)
-        ) {
-          setCorrectionState(readAnnotationDraft(result.value, nodeId));
+        if (!parsed.success) return;
+        const candidate = readAnnotationDraft(result.value, nodeId);
+        const hasHistorical =
+          parsed.data.historical !== undefined || parsed.data.historicalIssue !== undefined;
+        const hasNativeStrokes =
+          candidate.kind === 'native' && candidate.strokes.some((s) => !s.deleted);
+        if (hasHistorical || hasNativeStrokes) {
+          setCorrectionState(candidate);
         }
       })
       .catch(() => {
@@ -439,7 +732,7 @@ export function useKernelAnnotationSync({
       if (!settled) probedCorrectionKeyRef.current = null;
       ac.abort();
     };
-  }, [active, client, nodeId, readOnly, runId]);
+  }, [client, nodeId, readOnly, runId]);
 
   const shown =
     readOnly && phase === 'correction' && correctionState
@@ -447,9 +740,12 @@ export function useKernelAnnotationSync({
       : (pending?.draft ?? state);
 
   const discardLocalAndReload = useCallback(() => {
+    clearDebounceTimers();
+    clearRetryTimer();
+    debouncedSaveRef.current = null;
     discardNext.current = true;
     setRetry((value) => value + 1);
-  }, []);
+  }, [clearDebounceTimers, clearRetryTimer]);
 
   return {
     state,
@@ -458,12 +754,15 @@ export function useKernelAnnotationSync({
     pending,
     localSaved,
     saving,
+    syncStatus,
     status,
     setStatus,
     phase,
     setPhase,
     correctionState,
     save,
+    scheduleSave,
+    flush,
     discardLocalAndReload,
   };
 }

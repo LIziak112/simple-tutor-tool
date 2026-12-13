@@ -210,7 +210,7 @@ it('retains unconfirmed question ink in memory across online reconnects when loc
     fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 200, clientY: 180, pressure: 0.6 });
     fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 220, clientY: 200, pressure: 0.6 });
 
-    await screen.findByRole('button', { name: '重试保存圈画' });
+    await screen.findByRole('button', { name: '重试保存圈画' }, { timeout: 2500 });
 
     // First reconnect: GET fails again — must NOT wipe in-memory pending stroke or show unavailable
     window.dispatchEvent(new Event('online'));

@@ -807,7 +807,7 @@ describe('PR-8 Architectural Verification (IR-08a / IR-08b / IR-08c & BlockHost 
       fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 140, clientY: 80, pressure: 0.6 });
       fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 150, clientY: 90, pressure: 0.6 });
 
-      await waitFor(() => expect(putPayloads).toHaveLength(1));
+      await waitFor(() => expect(putPayloads).toHaveLength(1), { timeout: 2500 });
 
       // While Stroke 1 HTTP RTT is still in-flight, draw Stroke 2 -> must NOT be dropped or locked!
       fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: 'pen', isPrimary: true, button: 0, clientX: 250, clientY: 60, pressure: 0.6 });
@@ -820,7 +820,7 @@ describe('PR-8 Architectural Verification (IR-08a / IR-08b / IR-08c & BlockHost 
       resolveFirstPut?.(
         Response.json({ ok: true, value: { status: 'saved', newRevision: 1, replayed: false } }),
       );
-      await waitFor(() => expect(putPayloads).toHaveLength(2));
+      await waitFor(() => expect(putPayloads).toHaveLength(2), { timeout: 2500 });
       expect(putPayloads[1]).toEqual({ expectedRevision: 1, strokeCount: 2 });
       await screen.findByText('题干圈画已保存');
 
