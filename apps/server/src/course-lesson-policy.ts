@@ -4,9 +4,11 @@
  * Isolates interactive lesson (`kind: lesson`) policy semantics from ordinary course
  * practice units (`host.course_unit_blind` / `host.course_unit_instant`), projects
  * unlocked `:::hint` scaffolds safely before first delivery without touching locked kernel
- * files, and delegates submitted attempt metrics to `learning-attempt-projector.ts`.
+ * files, upgrades legacy cached instant specs lacking pre-submit hints, and delegates
+ * submitted attempt metrics to `learning-attempt-projector.ts`.
  */
 import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import {
   isBlindFeedbackPolicy,
   isFeedbackReleased,
@@ -17,6 +19,7 @@ import {
   type ProjectedNodeView,
   type ProjectedView,
   type RunId,
+  type SpecId,
 } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel, SpecPreset } from '@ownclass/plugins';
 import type {
@@ -25,6 +28,7 @@ import type {
   StudentUnitAttemptSummary,
 } from '@tutor/contract';
 import { extractFrontmatterFast } from './dsl-cache.js';
+import { runIdToUuid } from './host-crypto-primitives.js';
 import { projectRunForActor } from './learning-attempt-projector.js';
 import {
   readPracticeFeedbackSettings,
@@ -42,6 +46,158 @@ export const HOST_PROGRESSIVE_HINT_ASSET_KEYS: readonly string[] = Array.from(
 
 const VALID_HOST_HINT_KEY_SET = new Set<string>(HOST_PROGRESSIVE_HINT_ASSET_KEYS);
 const STRICT_HINT_KEY_RE = /^hint_\d+$/;
+
+const storedHintCapableSpecSchema = z.object({
+  defaultPolicies: z
+    .object({
+      reveal: z
+        .object({
+          allowHintBeforeSubmit: z.boolean().optional(),
+          allowedScaffolds: z.array(z.string()).optional(),
+        })
+        .optional(),
+      feedback: z
+        .object({
+          progressiveHintAssetKeys: z.array(z.string()).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+
+const storedSpecJsonRowSchema = z
+  .object({
+    spec_json: z.string(),
+  })
+  .optional();
+
+export function compiledSpecSupportsPreSubmitHints(rawSpec: unknown): boolean {
+  const parsed = storedHintCapableSpecSchema.safeParse(rawSpec);
+  if (!parsed.success) return false;
+  const reveal = parsed.data.defaultPolicies?.reveal;
+  const feedback = parsed.data.defaultPolicies?.feedback;
+  return Boolean(
+    reveal?.allowHintBeforeSubmit === true &&
+      reveal.allowedScaffolds?.includes('hint') &&
+      Array.isArray(feedback?.progressiveHintAssetKeys) &&
+      feedback.progressiveHintAssetKeys.length > 0,
+  );
+}
+
+function readStoredCourseSpecCapability(
+  db: Database.Database,
+  handle: RestartableOwnClassKernel,
+  namespaceId: string,
+  specId: SpecId,
+  specVersion: string,
+): { readonly exists: boolean; readonly supportsPreSubmitHints: boolean } {
+  const dbRow = storedSpecJsonRowSchema.parse(
+    db
+      .prepare(
+        'SELECT spec_json FROM compiled_specs WHERE namespace_id = ? AND spec_id = ? AND version = ?',
+      )
+      .get(namespaceId, specId, specVersion),
+  );
+  if (dbRow) {
+    try {
+      const parsedJson: unknown = JSON.parse(dbRow.spec_json);
+      return {
+        exists: true,
+        supportsPreSubmitHints: compiledSpecSupportsPreSubmitHints(parsedJson),
+      };
+    } catch {
+      return { exists: true, supportsPreSubmitHints: false };
+    }
+  }
+  const snapshotSpec = handle.app.kernel.engine
+    .exportPersistenceSnapshot()
+    .compiledSpecs.find(
+      (spec) =>
+        spec.namespaceId === namespaceId &&
+        spec.specId === specId &&
+        spec.version === specVersion,
+    );
+  if (!snapshotSpec) {
+    return { exists: false, supportsPreSubmitHints: false };
+  }
+  return {
+    exists: true,
+    supportsPreSubmitHints: compiledSpecSupportsPreSubmitHints(snapshotSpec),
+  };
+}
+
+export async function ensureHintCapableCourseSpec(input: {
+  readonly db: Database.Database;
+  readonly handle: RestartableOwnClassKernel;
+  readonly namespaceId: string;
+  readonly baseSpecId: SpecId;
+  readonly upgradedSpecId: SpecId;
+  readonly specVersion: string;
+  readonly markdown: string;
+  readonly isLesson: boolean;
+  readonly perQuestion: boolean;
+  readonly resolveAuthorActor: () => ActorContext;
+}): Promise<SpecId> {
+  const {
+    db,
+    handle,
+    namespaceId,
+    baseSpecId,
+    upgradedSpecId,
+    specVersion,
+    markdown,
+    isLesson,
+    perQuestion,
+    resolveAuthorActor,
+  } = input;
+
+  handle.app.presets.register(
+    isLesson ? buildHostLessonPreset() : buildHostCourseUnitPreset(perQuestion),
+  );
+
+  const requiresHints = isLesson || perQuestion;
+  const baseState = readStoredCourseSpecCapability(
+    db,
+    handle,
+    namespaceId,
+    baseSpecId,
+    specVersion,
+  );
+  let targetSpecId = baseSpecId;
+
+  if (baseState.exists) {
+    if (!requiresHints || baseState.supportsPreSubmitHints) {
+      return baseSpecId;
+    }
+    targetSpecId = upgradedSpecId;
+    const upgradedState = readStoredCourseSpecCapability(
+      db,
+      handle,
+      namespaceId,
+      targetSpecId,
+      specVersion,
+    );
+    if (upgradedState.exists && upgradedState.supportsPreSubmitHints) {
+      return targetSpecId;
+    }
+  }
+
+  const presetId = isLesson
+    ? HOST_LESSON_PRESET_ID
+    : perQuestion
+      ? HOST_COURSE_UNIT_INSTANT_PRESET_ID
+      : HOST_COURSE_UNIT_BLIND_PRESET_ID;
+
+  const published = await handle.app.compileAndPublish(resolveAuthorActor(), {
+    documentKind: 'ownclass.md-dsl',
+    specId: targetSpecId,
+    specVersion,
+    presetId,
+    source: markdown,
+  });
+  if (!published.ok) throw new Error(published.error.message);
+  return targetSpecId;
+}
 
 export function resolveProgressiveHintAssetKeys(
   explicitKeys: readonly string[] | undefined,
@@ -310,4 +466,58 @@ export async function projectSubmittedCourseAttemptMetrics(
     pending: projected.pendingCount,
     resultCounts: projected.resultCounts,
   };
+}
+
+export interface CourseLandingAttemptRowInput {
+  readonly run_id: RunId;
+  readonly attempt_no: number;
+  readonly started_at: string;
+  readonly submitted_at: string | null;
+}
+
+export async function collectCourseLandingAttemptHistory<T extends CourseLandingAttemptRowInput>(
+  handle: RestartableOwnClassKernel,
+  actor: ActorContext,
+  attemptRows: readonly T[],
+  releaseFeedback: (row: T) => Promise<void>,
+) {
+  const attempts = [];
+  const submittedEntries: Array<{ attemptNo: number; metrics: SubmittedCourseAttemptMetrics }> = [];
+  for (const row of attemptRows) {
+    if (row.submitted_at === null) {
+      attempts.push({
+        attemptId: runIdToUuid(row.run_id),
+        attemptNo: row.attempt_no,
+        status: 'draft' as const,
+        score: null,
+        startedAt: row.started_at,
+        submittedAt: null,
+      });
+      continue;
+    }
+    await releaseFeedback(row);
+    const metrics = await projectSubmittedCourseAttemptMetrics(handle, actor, row.run_id);
+    attempts.push({
+      attemptId: runIdToUuid(row.run_id),
+      attemptNo: row.attempt_no,
+      status: metrics.status,
+      score: metrics.score,
+      ...(metrics.resultCounts ? { resultCounts: metrics.resultCounts } : {}),
+      startedAt: row.started_at,
+      submittedAt: row.submitted_at,
+    });
+    submittedEntries.push({ attemptNo: row.attempt_no, metrics });
+  }
+  const chronologicalSubmitted = [...submittedEntries]
+    .sort((a, b) => a.attemptNo - b.attemptNo)
+    .map((entry) => entry.metrics);
+  const summary =
+    attemptRows.length === 0
+      ? null
+      : buildCourseAttemptSummary(
+          attemptRows.length,
+          attemptRows.some((row) => row.submitted_at === null),
+          chronologicalSubmitted,
+        );
+  return { attempts, summary };
 }

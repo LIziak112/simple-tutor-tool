@@ -31,6 +31,7 @@ import {
   countViewDeliveryProgress,
   recordHostRunOrigin,
 } from './attempt-settlement-coordinator.js';
+import { projectPreSubmitHints } from './course-lesson-policy.js';
 import { runIdToUuid } from './host-crypto-primitives.js';
 import { projectRunForActor } from './learning-attempt-projector.js';
 import {
@@ -292,7 +293,8 @@ export class WrongPracticeService {
     await this.release(actor, row);
     const projectedBoot = await this.deps.handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, row.run_id);
     if (!projectedBoot.ok) return fail(projectedBoot.error.code, projectedBoot.error.message);
-    const view = await sanitizeProjectedViewForActor(this.deps.handle, actor, row.run_id, projectedBoot.value.view, projectedBoot.value.spec);
+    const hintedView = await projectPreSubmitHints(this.deps.handle, actor, row.run_id, projectedBoot.value.view);
+    const view = await sanitizeProjectedViewForActor(this.deps.handle, actor, row.run_id, hintedView, projectedBoot.value.spec);
     const rollup = await projectRunForActor(this.deps.handle, actor, row.run_id, {
       settled: row.submitted_at !== null,
       perspective: 'student',

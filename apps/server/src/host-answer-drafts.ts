@@ -5,6 +5,7 @@ import { computeJcsDigest, type ActorContext, type ArtifactRef, type CompiledSpe
 import { computeInkPayloadDigest, deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { dispatchIsAnswered, kernelAnswerDraftSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, questionPublicSchema, serializeKernelInkDoc, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
 import { ensureAssignmentSchema } from './assignment-schema.js';
+import { projectPreSubmitHints } from './course-lesson-policy.js';
 import { inkArtifactRefSchema } from './host-submitted-evidence.js';
 import { recordDraftLearning } from './host-question-learning.js';
 
@@ -237,10 +238,12 @@ export async function readHistoricalGraceView(handle: RestartableOwnClassKernel,
   if (!anchor || anchor.learnerId !== actor.principalId || !isHistoricalTimedRun(db, anchor)) {
     const raw = await engine.getView(actor, runId);
     if (!raw.ok) return raw;
-    return { ok: true as const, value: await sanitizeProjectedViewForActor(handle, actor, runId, raw.value) };
+    const hinted = await projectPreSubmitHints(handle, actor, runId, raw.value);
+    return { ok: true as const, value: await sanitizeProjectedViewForActor(handle, actor, runId, hinted) };
   }
   const boot = await engine.getAuthorizedRunBootstrap(actor, runId);
   if (!boot.ok) return boot;
   const graceView = projectHistoricalGraceView(db, actor.namespaceId, boot.value);
-  return { ok: true as const, value: await sanitizeProjectedViewForActor(handle, actor, runId, graceView, boot.value.spec) };
+  const hinted = await projectPreSubmitHints(handle, actor, runId, graceView);
+  return { ok: true as const, value: await sanitizeProjectedViewForActor(handle, actor, runId, hinted, boot.value.spec) };
 }

@@ -7,12 +7,14 @@ import {
 } from '@tutor/contract';
 import { X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { z } from 'zod';
 import type { QuestionPillItem, QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 import { Button } from '@/components/ui/button';
 import {
   classifySettledNodeOutcome,
   extractScalarDraftsFromView,
   resolveQuestionPillStatus,
+  type SettledReviewOverrideInput,
 } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
@@ -45,6 +47,69 @@ export type AnswerCardDraftSnapshot = Pick<
   KernelDraftJournalController,
   'scalarDrafts' | 'inkDrafts' | 'frozenInk' | 'dirtyInkKeys'
 >;
+
+const settledReviewCandidateSchema = z.object({
+  teacherMark: z.enum(['correct', 'wrong', 'incorrect', 'partial']).nullable().optional(),
+  selfReview: z
+    .union([
+      z.enum(['correct', 'wrong', 'incorrect']),
+      z.object({ verdict: z.enum(['correct', 'wrong', 'incorrect']) }),
+    ])
+    .nullable()
+    .optional(),
+});
+
+export function resolveNodeSettledReviewEntry(input: {
+  readonly nodeId: string;
+  readonly nodeView: ProjectedNodeView | undefined;
+  readonly gradingPolicy?: string | undefined;
+  readonly releasedReviews?: unknown;
+  readonly reviewFact?: unknown;
+}): SettledReviewOverrideInput | undefined {
+  let teacherMark: SettledReviewOverrideInput['teacherMark'];
+  let selfReview: SettledReviewOverrideInput['selfReview'];
+
+  const applyCandidate = (raw: unknown): void => {
+    const parsed = settledReviewCandidateSchema.safeParse(raw);
+    if (!parsed.success) return;
+    if (teacherMark == null && parsed.data.teacherMark != null) {
+      teacherMark = parsed.data.teacherMark;
+    }
+    if (selfReview == null && parsed.data.selfReview != null) {
+      selfReview = parsed.data.selfReview;
+    }
+  };
+
+  if (typeof input.releasedReviews === 'object' && input.releasedReviews !== null) {
+    applyCandidate(Reflect.get(input.releasedReviews, input.nodeId));
+  }
+  if (input.nodeView?.feedback) {
+    applyCandidate(Reflect.get(input.nodeView.feedback, 'review'));
+  }
+  if (input.reviewFact !== undefined) {
+    applyCandidate(input.reviewFact);
+  }
+
+  if (teacherMark == null && selfReview == null) {
+    const rawOutcome = input.nodeView?.feedback?.verdictFields?.outcome;
+    if (input.gradingPolicy === 'manual_only') {
+      if (rawOutcome === 'correct') teacherMark = 'correct';
+      else if (rawOutcome === 'incorrect' || rawOutcome === 'wrong' || rawOutcome === 'partial') {
+        teacherMark = 'wrong';
+      }
+    } else if (input.gradingPolicy === 'reference_self') {
+      if (rawOutcome === 'correct') selfReview = 'correct';
+      else if (rawOutcome === 'incorrect' || rawOutcome === 'wrong') selfReview = 'wrong';
+      else if (rawOutcome === 'partial') teacherMark = 'partial';
+    }
+  }
+
+  if (teacherMark == null && selfReview == null) return undefined;
+  return {
+    ...(teacherMark != null ? { teacherMark } : {}),
+    ...(selfReview != null ? { selfReview } : {}),
+  };
+}
 
 export function hasNonBlankNodeDelivery(nodeView: ProjectedNodeView | undefined): boolean {
   const deliveries = nodeView?.attempts?.at(-1)?.deliveries;
@@ -240,6 +305,8 @@ export function buildQuestionStatusItems(
   unsure: ReadonlySet<string>,
   layoutMode: 'single' | 'list',
   answersReleased?: boolean,
+  releasedReviews?: unknown,
+  reviewFactByNodeId?: ReadonlyMap<string, unknown>,
 ): { readonly pills: QuestionPillItem[]; readonly cards: AnswerCardQuestionItem[] } {
   const deliveredScalars = extractScalarDraftsFromView(view);
   const hasAnyNodeFeedback = spec.nodes.some((n) => view.nodes?.[n.nodeId]?.feedback !== undefined);
@@ -264,12 +331,21 @@ export function buildQuestionStatusItems(
     if (readOnly) {
       const isBlindNode =
         view.summary !== undefined && !effectiveAnswersReleased && nv?.feedback === undefined;
+      const gradingPolicy = readNodeGradingPolicy(nodeSpec, publicItems);
+      const reviewEntry = resolveNodeSettledReviewEntry({
+        nodeId: nodeSpec.nodeId,
+        nodeView: nv,
+        gradingPolicy,
+        releasedReviews,
+        reviewFact: reviewFactByNodeId?.get(nodeSpec.nodeId),
+      });
       const settledKind = classifySettledNodeOutcome({
         nodeView: nv,
         readOnly: true,
         answersReleased: effectiveAnswersReleased,
         isBlindNode,
-        gradingPolicy: readNodeGradingPolicy(nodeSpec, publicItems),
+        gradingPolicy,
+        reviewEntry,
       });
       switch (settledKind) {
         case 'correct':

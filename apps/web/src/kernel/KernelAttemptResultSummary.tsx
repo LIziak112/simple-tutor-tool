@@ -4,7 +4,7 @@
  * - 未公布（after_due / 手动公布）态倒计时与回执横幅 + 「立即刷新」同步；
  * - 结果筛选切换条（全部 / 错题 / 待批 / 未作答 / 不会 / 已订正；公布前仅展示全部 / 未作答安全子集）与一键「练习本卷错题（N 题）」。
  */
-import type { ProjectedView } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN, type ProjectedView } from '@learning-kernel/core';
 import { type PublicRunSpec, parseQuestionSlotMeta, type RunBootstrapData } from '@ownclass/web-sdk';
 import {
   isGradeableDelivery,
@@ -28,6 +28,7 @@ import { workflowStartOptions } from '@/features/practice-prefs/practice-prefere
 import { attemptTimeLabel } from '@/features/question-display/attempt-time-label';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { resolveWrongPracticeHref, type WrongPracticeLaunchResult } from '@/features/student/use-wrong-practice-launcher';
+import { resolveNodeSettledReviewEntry } from './KernelAttemptAnswerCard.js';
 import { classifySettledNodeOutcome, KERNEL_QUESTION_TYPE_LABELS } from './kernel-attempt-formatters.js';
 import { projectedViewPayloadSchema } from './kernel-view-schema.js';
 import { KernelPendingReleaseBanner } from './KernelPendingReleaseBanner.js';
@@ -43,26 +44,54 @@ const wrongLaunchResponseSchema = z.object({
 });
 const assignmentSessionViewSchema = z.object({
   ok: z.literal(true),
-  data: z.object({
-    attempt: z
-      .object({
-        view: projectedViewPayloadSchema.optional(),
-      })
-      .nullable()
-      .optional(),
-  }),
+  data: z.object({ attempt: z.object({ view: projectedViewPayloadSchema.optional() }).nullable().optional() }),
 });
+const kernelRuntimeViewSchema = z.object({ ok: z.literal(true), value: projectedViewPayloadSchema });
+const kernelRuntimeBootSchema = z.object({
+  ok: z.literal(true),
+  value: z.object({ initialView: projectedViewPayloadSchema }),
+});
+const attemptContextEnvelopeSchema = z.object({ ok: z.literal(true), data: studentAttemptContextSchema });
+const reviewFactsEnvelopeSchema = z.object({ ok: z.literal(true), data: studentQuestionReviewFactsSchema });
+const rubricEnvelopeSchema = z.object({ ok: z.literal(true), data: z.record(z.string(), rubricReviewSchema) });
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
 function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
-  return (
-    (typeof val === 'object' || typeof val === 'function') &&
-    val !== null &&
-    typeof Reflect.get(val, 'then') === 'function'
+  return (typeof val === 'object' || typeof val === 'function') && val !== null && typeof Reflect.get(val, 'then') === 'function';
+}
+
+async function fetchParsedStudentJson<T>(
+  url: string,
+  schema: z.ZodType<T>,
+  signal?: AbortSignal,
+): Promise<T | null> {
+  try {
+    const res = await fetch(url, { credentials: 'include', headers: STUDENT_HEADERS, ...(signal ? { signal } : {}) });
+    if (signal?.aborted || !res.ok) return null;
+    const parsed = schema.safeParse(await res.json());
+    return !signal?.aborted && parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAssignmentSessionView(baseUrl: string, assignmentId: string): Promise<ProjectedView | null> {
+  const parsed = await fetchParsedStudentJson(
+    `${baseUrl}/api/student/assignments/${encodeURIComponent(assignmentId)}/session`,
+    assignmentSessionViewSchema,
   );
+  return parsed?.data.attempt?.view ?? null;
+}
+
+async function fetchKernelRuntimeViewFallback(baseUrl: string, targetRunId: string): Promise<ProjectedView | null> {
+  const encoded = encodeURIComponent(targetRunId);
+  const viewRes = await fetchParsedStudentJson(`${baseUrl}/api/kernel/runs/${encoded}/view`, kernelRuntimeViewSchema);
+  if (viewRes) return viewRes.value;
+  const bootRes = await fetchParsedStudentJson(`${baseUrl}/api/kernel/runs/${encoded}/bootstrap`, kernelRuntimeBootSchema);
+  return bootRes?.value.initialView ?? null;
 }
 
 export interface AttemptReviewSupplementalState {
@@ -85,9 +114,10 @@ export interface AttemptReviewSupplementalState {
 }
 
 export function useAttemptReviewSupplementalData({
-  attemptId, publicItems, baseUrl = '', enabled,
+  attemptId, runId, publicItems, baseUrl = '', enabled,
 }: {
   readonly attemptId: string | undefined;
+  readonly runId?: string | undefined;
   readonly publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
   readonly baseUrl?: string | undefined;
   readonly enabled: boolean;
@@ -96,12 +126,12 @@ export function useAttemptReviewSupplementalData({
   const [dueAt, setDueAt] = useState<string | null>(null);
   const [refreshedView, setRefreshedView] = useState<ProjectedView | null>(null);
   const [refreshingRelease, setRefreshingRelease] = useState(false);
-  const [refreshSeq, setRefreshSeq] = useState(0);
   const [reviewFactByNodeId, setReviewFactByNodeId] = useState<ReadonlyMap<string, StudentQuestionReviewFact>>(() => new Map());
   const [rubricByNodeId, setRubricByNodeId] = useState<ReadonlyMap<string, RubricReview>>(() => new Map());
   const contextMetaRef = useRef<StudentAttemptContext | null>(null);
   contextMetaRef.current = contextMeta;
   const refreshInFlightRef = useRef(false);
+  const mountedScopeRef = useRef<string | null>(null);
   const questionKeysStateRef = useRef<{
     scope: string | null;
     settledMap: ReadonlyMap<string, string>;
@@ -116,6 +146,28 @@ export function useAttemptReviewSupplementalData({
     return false;
   }, [publicItems]);
 
+  const mergeContextQuestionFacts = useCallback((ctx: StudentAttemptContext) => {
+    setReviewFactByNodeId((prev) => {
+      let changed = false;
+      const next = new Map(prev);
+      (ctx.questionFacts ?? []).forEach((qf, idx) => {
+        if (!qf.questionKey) return;
+        const existing = next.get(qf.nodeId);
+        if (!existing) {
+          changed = true;
+          next.set(qf.nodeId, {
+            nodeId: qf.nodeId, questionKey: qf.questionKey, questionNo: idx + 1, stemMd: '',
+            studentFlag: qf.studentFlag, canFlag: false, canCorrect: false, correction: null,
+          });
+        } else if (!existing.questionKey) {
+          changed = true;
+          next.set(qf.nodeId, { ...existing, questionKey: qf.questionKey });
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, []);
+
   useEffect(() => {
     setContextMeta(null);
     setDueAt(null);
@@ -126,91 +178,51 @@ export function useAttemptReviewSupplementalData({
 
   useEffect(() => {
     if (!enabled || !attemptId) {
+      mountedScopeRef.current = null;
       questionKeysStateRef.current = { scope: null, settledMap: new Map(), inFlight: null };
       return;
     }
     const scope = `${baseUrl}::${attemptId}`;
+    mountedScopeRef.current = scope;
     const ac = new AbortController();
     const encodedId = encodeURIComponent(attemptId);
 
     const contextKeysPromise = (async (): Promise<ReadonlyMap<string, string>> => {
       const keys = new Map<string, string>();
-      try {
-        const res = await fetch(`${baseUrl}/api/student/attempts/${encodedId}/context`, { credentials: 'include', headers: STUDENT_HEADERS, signal: ac.signal });
-        if (!ac.signal.aborted && res.ok) {
-          const parsed = z.object({ ok: z.literal(true), data: studentAttemptContextSchema }).safeParse(await res.json());
-          if (!ac.signal.aborted && parsed.success) {
-            const ctx = parsed.data.data;
-            for (const qf of ctx.questionFacts ?? []) { if (qf.questionKey) keys.set(qf.nodeId, qf.questionKey); }
-            setContextMeta(ctx);
-            if (ctx.sourceType === 'assignment' && ctx.assignmentId && !ctx.answersReleased) {
-              try {
-                const listRes = await fetch(`${baseUrl}/api/student/assignments`, {
-                  credentials: 'include',
-                  headers: STUDENT_HEADERS,
-                  signal: ac.signal,
-                });
-                if (!ac.signal.aborted && listRes.ok) {
-                  const listParsed = z.object({ ok: z.literal(true), data: studentAssignmentListDataSchema }).safeParse(await listRes.json());
-                  if (!ac.signal.aborted && listParsed.success) {
-                    const matched = listParsed.data.data.assignments.find((a) => a.id === ctx.assignmentId);
-                    setDueAt(matched?.dueAt ?? null);
-                  }
-                }
-              } catch { /* 静默降级 */ }
-            }
-            if (keys.size > 0) {
-              setReviewFactByNodeId((prev) => {
-                let changed = false;
-                const next = new Map(prev);
-                (ctx.questionFacts ?? []).forEach((qf, idx) => {
-                  if (!qf.questionKey) return;
-                  const existing = next.get(qf.nodeId);
-                  if (!existing) {
-                    changed = true;
-                    next.set(qf.nodeId, {
-                      nodeId: qf.nodeId,
-                      questionKey: qf.questionKey,
-                      questionNo: idx + 1,
-                      stemMd: '',
-                      studentFlag: qf.studentFlag,
-                      canFlag: false,
-                      canCorrect: false,
-                      correction: null,
-                    });
-                  } else if (!existing.questionKey) {
-                    changed = true;
-                    next.set(qf.nodeId, { ...existing, questionKey: qf.questionKey });
-                  }
-                });
-                return changed ? next : prev;
-              });
-            }
+      const parsed = await fetchParsedStudentJson(`${baseUrl}/api/student/attempts/${encodedId}/context`, attemptContextEnvelopeSchema, ac.signal);
+      if (parsed) {
+        const ctx = parsed.data;
+        for (const qf of ctx.questionFacts ?? []) { if (qf.questionKey) keys.set(qf.nodeId, qf.questionKey); }
+        setContextMeta(ctx);
+        if (ctx.sourceType === 'assignment' && ctx.assignmentId && !ctx.answersReleased) {
+          const listParsed = await fetchParsedStudentJson(
+            `${baseUrl}/api/student/assignments`,
+            z.object({ ok: z.literal(true), data: studentAssignmentListDataSchema }),
+            ac.signal,
+          );
+          if (listParsed) {
+            setDueAt(listParsed.data.assignments.find((a) => a.id === ctx.assignmentId)?.dueAt ?? null);
           }
         }
-      } catch { /* 静默降级 */ }
+        if (keys.size > 0) mergeContextQuestionFacts(ctx);
+      }
       return keys;
     })();
 
     const reviewFactsKeysPromise = (async (): Promise<ReadonlyMap<string, string>> => {
       const keys = new Map<string, string>();
-      try {
-        const res = await fetch(`${baseUrl}/api/student/attempts/${encodedId}/review-facts`, { credentials: 'include', headers: STUDENT_HEADERS, signal: ac.signal });
-        if (!ac.signal.aborted && res.ok) {
-          const parsed = z.object({ ok: z.literal(true), data: studentQuestionReviewFactsSchema }).safeParse(await res.json());
-          if (!ac.signal.aborted && parsed.success) {
-            for (const q of parsed.data.data.questions) { if (q.questionKey) keys.set(q.nodeId, q.questionKey); }
-            setReviewFactByNodeId((prev) => {
-              const next = new Map<string, StudentQuestionReviewFact>();
-              for (const q of parsed.data.data.questions) {
-                const resolvedKey = q.questionKey ?? prev.get(q.nodeId)?.questionKey;
-                next.set(q.nodeId, resolvedKey ? { ...q, questionKey: resolvedKey } : q);
-              }
-              return next;
-            });
+      const parsed = await fetchParsedStudentJson(`${baseUrl}/api/student/attempts/${encodedId}/review-facts`, reviewFactsEnvelopeSchema, ac.signal);
+      if (parsed) {
+        for (const q of parsed.data.questions) { if (q.questionKey) keys.set(q.nodeId, q.questionKey); }
+        setReviewFactByNodeId((prev) => {
+          const next = new Map<string, StudentQuestionReviewFact>();
+          for (const q of parsed.data.questions) {
+            const resolvedKey = q.questionKey ?? prev.get(q.nodeId)?.questionKey;
+            next.set(q.nodeId, resolvedKey ? { ...q, questionKey: resolvedKey } : q);
           }
-        }
-      } catch { /* 静默降级 */ }
+          return next;
+        });
+      }
       return keys;
     })();
 
@@ -227,45 +239,80 @@ export function useAttemptReviewSupplementalData({
     questionKeysStateRef.current = { scope, settledMap: new Map(), inFlight: combinedPromise };
 
     if (hasAnyRubricItem) {
-      void (async () => {
-        try {
-          const res = await fetch(`${baseUrl}/api/student/attempts/${encodedId}/rubric`, { credentials: 'include', headers: STUDENT_HEADERS, signal: ac.signal });
-          if (!ac.signal.aborted && res.ok) {
-            const parsed = z.object({ ok: z.literal(true), data: z.record(z.string(), rubricReviewSchema) }).safeParse(await res.json());
-            if (!ac.signal.aborted && parsed.success) setRubricByNodeId(new Map(Object.entries(parsed.data.data)));
-          }
-        } catch { /* 静默降级 */ }
-      })();
+      void fetchParsedStudentJson(`${baseUrl}/api/student/attempts/${encodedId}/rubric`, rubricEnvelopeSchema, ac.signal).then((parsed) => {
+        if (parsed) setRubricByNodeId(new Map(Object.entries(parsed.data)));
+      });
     }
-    return () => ac.abort();
-  }, [attemptId, baseUrl, enabled, hasAnyRubricItem, refreshSeq]);
+    return () => {
+      if (mountedScopeRef.current === scope) mountedScopeRef.current = null;
+      ac.abort();
+    };
+  }, [attemptId, baseUrl, enabled, hasAnyRubricItem, mergeContextQuestionFacts]);
 
   const refreshRelease = useCallback(async (): Promise<void> => {
     if (!enabled || !attemptId || refreshInFlightRef.current) return;
+    const scope = `${baseUrl}::${attemptId}`;
     refreshInFlightRef.current = true;
     setRefreshingRelease(true);
     try {
-      const assignmentId = contextMetaRef.current?.assignmentId;
-      if (contextMetaRef.current?.sourceType === 'assignment' && assignmentId) {
-        const sessionRes = await fetch(
-          `${baseUrl}/api/student/assignments/${encodeURIComponent(assignmentId)}/session`,
-          { credentials: 'include', headers: STUDENT_HEADERS },
-        );
-        if (sessionRes.ok) {
-          const parsed = assignmentSessionViewSchema.safeParse(await sessionRes.json());
-          if (parsed.success && parsed.data.data.attempt?.view) {
-            setRefreshedView(parsed.data.data.attempt.view);
-          }
-        }
+      const encodedId = encodeURIComponent(attemptId);
+      const knownMeta = contextMetaRef.current;
+      const knownAsgnId = knownMeta?.sourceType === 'assignment' ? knownMeta.assignmentId : null;
+
+      const [initialSessionView, ctxEnv, factsEnv, rubricEnv] = await Promise.all([
+        knownAsgnId ? fetchAssignmentSessionView(baseUrl, knownAsgnId) : Promise.resolve(null),
+        fetchParsedStudentJson(`${baseUrl}/api/student/attempts/${encodedId}/context`, attemptContextEnvelopeSchema),
+        fetchParsedStudentJson(`${baseUrl}/api/student/attempts/${encodedId}/review-facts`, reviewFactsEnvelopeSchema),
+        hasAnyRubricItem
+          ? fetchParsedStudentJson(`${baseUrl}/api/student/attempts/${encodedId}/rubric`, rubricEnvelopeSchema)
+          : Promise.resolve(null),
+      ]);
+
+      const freshCtx = ctxEnv?.data ?? null;
+      const freshFacts = factsEnv?.data.questions ?? null;
+      let nextView = initialSessionView;
+      const effectiveMeta = freshCtx ?? knownMeta;
+      if (!nextView && effectiveMeta?.sourceType === 'assignment' && effectiveMeta.assignmentId && effectiveMeta.assignmentId !== knownAsgnId) {
+        nextView = await fetchAssignmentSessionView(baseUrl, effectiveMeta.assignmentId);
       }
-      setRefreshSeq((prev) => prev + 1);
+      if (!nextView) {
+        const candidateRunId =
+          runId ??
+          effectiveMeta?.runId ??
+          (attemptId.length <= 128 && KERNEL_ID_PATTERN.test(attemptId) ? attemptId : undefined);
+        if (candidateRunId) nextView = await fetchKernelRuntimeViewFallback(baseUrl, candidateRunId);
+      }
+
+      if (mountedScopeRef.current !== scope) return;
+      if (freshCtx) {
+        setContextMeta(freshCtx);
+        mergeContextQuestionFacts(freshCtx);
+      }
+      if (freshFacts) {
+        setReviewFactByNodeId((prev) => {
+          const next = new Map<string, StudentQuestionReviewFact>();
+          for (const q of freshFacts) {
+            const resolvedKey = q.questionKey ?? prev.get(q.nodeId)?.questionKey;
+            next.set(q.nodeId, resolvedKey ? { ...q, questionKey: resolvedKey } : q);
+          }
+          return next;
+        });
+      }
+      if (freshCtx || freshFacts) {
+        const mergedKeys = new Map<string, string>(questionKeysStateRef.current.settledMap);
+        for (const qf of freshCtx?.questionFacts ?? []) { if (qf.questionKey) mergedKeys.set(qf.nodeId, qf.questionKey); }
+        for (const q of freshFacts ?? []) { if (q.questionKey) mergedKeys.set(q.nodeId, q.questionKey); }
+        questionKeysStateRef.current = { scope, settledMap: mergedKeys, inFlight: null };
+      }
+      if (rubricEnv) setRubricByNodeId(new Map(Object.entries(rubricEnv.data)));
+      if (nextView) setRefreshedView(nextView);
     } catch {
       // 刷新异常时保持当前只读等待态，允许学生稍后手动重试
     } finally {
       refreshInFlightRef.current = false;
       setRefreshingRelease(false);
     }
-  }, [attemptId, baseUrl, enabled]);
+  }, [attemptId, baseUrl, enabled, hasAnyRubricItem, mergeContextQuestionFacts, runId]);
 
   const resolveQuestionKeys = useCallback(async (): Promise<ReadonlyMap<string, string>> => {
     const expectedScope = enabled && attemptId ? `${baseUrl}::${attemptId}` : null;
@@ -325,6 +372,7 @@ export interface KernelAttemptResultSummaryProps {
   readonly supplemental: AttemptReviewSupplementalState;
   readonly activeFilter: AttemptResultSummaryFilterKey;
   readonly onFilterChange: AttemptResultFilterChangeHandler;
+  readonly releasedReviews?: unknown;
   readonly headerTitle?: string | undefined;
   readonly startedAt?: string | undefined;
   readonly dueAt?: string | null | undefined;
@@ -359,7 +407,7 @@ export function KernelAttemptResultSummary(props: KernelAttemptResultSummaryProp
 }
 
 function ResultSummaryBody({
-  spec, publicItems, view: propView, supplemental, activeFilter, onFilterChange,
+  spec, publicItems, view: propView, supplemental, activeFilter, onFilterChange, releasedReviews,
   headerTitle, dueAt, submittedAt, onRefreshRelease, baseUrl = '', onRedoAttempt, redoLabel = '再做一次', pathname, onNavigate,
 }: KernelAttemptResultSummaryProps & { readonly pathname: string; readonly onNavigate: (to: string) => void }) {
   const view = supplemental.refreshedView ?? propView;
@@ -379,9 +427,7 @@ function ResultSummaryBody({
       const maybe = onRefreshRelease();
       if (isPromiseLike(maybe)) tasks.push(maybe);
     }
-    if (suppRefresh) {
-      tasks.push(suppRefresh());
-    }
+    if (suppRefresh) tasks.push(suppRefresh());
     if (tasks.length === 0) return;
 
     refreshBusyRef.current = true;
@@ -431,7 +477,8 @@ function ResultSummaryBody({
       const payload = isPlainRecord(item?.publicPayload) ? item.publicPayload : null;
       const gradingPolicy = typeof payload?.['gradingPolicy'] === 'string' ? payload['gradingPolicy'] : undefined;
       const fallbackId = typeof payload?.['id'] === 'string' && payload['id'].trim() ? payload['id'] : nodeSpec.nodeId;
-      const qid = supplemental.reviewFactByNodeId.get(nodeSpec.nodeId)?.questionKey ?? contextQuestionKeyByNodeId.get(nodeSpec.nodeId) ?? fallbackId;
+      const reviewFact = supplemental.reviewFactByNodeId.get(nodeSpec.nodeId);
+      const qid = reviewFact?.questionKey ?? contextQuestionKeyByNodeId.get(nodeSpec.nodeId) ?? fallbackId;
       const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
 
       if (!byType.has(typeLabel)) byType.set(typeLabel, { total: 0, correct: 0, wrong: 0, pending: 0 });
@@ -440,12 +487,20 @@ function ResultSummaryBody({
 
       const hasGradeableAnswer = isGradeableDelivery(selectEffectiveNodeDelivery(nv));
       const isBlindNode = summaryReleased && !breakdownReleased && nv?.feedback === undefined;
+      const reviewEntry = resolveNodeSettledReviewEntry({
+        nodeId: nodeSpec.nodeId,
+        nodeView: nv,
+        gradingPolicy,
+        releasedReviews,
+        reviewFact,
+      });
       const settledKind = classifySettledNodeOutcome({
         nodeView: nv,
         readOnly: true,
         answersReleased: breakdownReleased,
         isBlindNode,
         gradingPolicy,
+        reviewEntry,
       });
 
       if (settledKind === 'correct') {
@@ -465,7 +520,14 @@ function ResultSummaryBody({
         unansweredCount += 1;
       }
 
-      if (payload && rubricSchema.safeParse(payload['rubric']).success) {
+      if (
+        breakdownReleased &&
+        hasGradeableAnswer &&
+        settledKind !== 'correct' &&
+        settledKind !== 'wrong' &&
+        payload &&
+        rubricSchema.safeParse(payload['rubric']).success
+      ) {
         const rubricReview = supplemental.rubricByNodeId.get(nodeSpec.nodeId);
         if (!rubricReview?.self && !rubricReview?.final) pendingRubricCount += 1;
       }
@@ -489,10 +551,12 @@ function ResultSummaryBody({
       : serverScore !== null
         ? serverScore
         : Math.round((correctCount / totalCount) * 100);
-    const pendingSelfReviewCount = Math.max(
-      supplemental.contextMeta?.pendingSelfReviewCount ?? pendingSelfCount,
-      pendingRubricCount,
-    );
+    const pendingSelfReviewCount = breakdownReleased
+      ? Math.max(
+          supplemental.contextMeta?.pendingSelfReviewCount ?? pendingSelfCount,
+          pendingRubricCount,
+        )
+      : 0;
     const breakdownRows = Array.from(byType.entries()).map(([label, b]) => ({ label, ...b }));
 
     return {
@@ -509,7 +573,7 @@ function ResultSummaryBody({
       wrongNodes,
       breakdownRows,
     };
-  }, [contextQuestionKeyByNodeId, publicItems, spec.nodes, supplemental.contextMeta, supplemental.reviewFactByNodeId, supplemental.rubricByNodeId, view]);
+  }, [contextQuestionKeyByNodeId, publicItems, releasedReviews, spec.nodes, supplemental.contextMeta, supplemental.reviewFactByNodeId, supplemental.rubricByNodeId, view]);
 
   const timeDisplay = useMemo(() => {
     if (!supplemental.contextMeta) return '—';
@@ -567,8 +631,7 @@ function ResultSummaryBody({
         ];
 
   const resolvedDueAt = dueAt !== undefined ? dueAt : supplemental.dueAt;
-  const resolvedSubmittedAt =
-    submittedAt !== undefined ? submittedAt : supplemental.contextMeta?.submittedAt;
+  const resolvedSubmittedAt = submittedAt !== undefined ? submittedAt : supplemental.contextMeta?.submittedAt;
   const isRefreshingRelease = localRefreshing || Boolean(supplemental.refreshingRelease);
 
   const ringRadius = 28;

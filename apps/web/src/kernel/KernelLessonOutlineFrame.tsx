@@ -40,6 +40,8 @@ type PublicItem = RunBootstrapData['publicItems'][number];
 
 const ANCHOR_VIEWPORT_LINE_PX = 120;
 const RESTORE_SETTLE_WINDOW_MS = 360;
+const PROGRAMMATIC_NAV_GUARD_MS = 800;
+const PROGRAMMATIC_NAV_ARRIVAL_TOLERANCE_PX = 24;
 const SCROLL_CANCEL_KEYS = new Set([
   'ArrowUp',
   'ArrowDown',
@@ -124,6 +126,46 @@ function captureCurrentLessonReadingSnapshot(
     anchorId,
     questionId,
     offsetPx: Math.round(rect.top),
+    scrollTop,
+    updatedAt: Date.now(),
+  };
+}
+
+function buildOutlineTargetReadingSnapshot(
+  index: number,
+  items: readonly OutlineItem[],
+): LessonReadingPositionSnapshot {
+  const currentScroll =
+    typeof window !== 'undefined' && Number.isFinite(window.scrollY)
+      ? Math.max(0, window.scrollY)
+      : 0;
+  const outlineItem = items[index];
+  const targets =
+    typeof document !== 'undefined'
+      ? Array.from(document.querySelectorAll<HTMLElement>(LESSON_OUTLINE_TARGET_SELECTOR))
+      : [];
+  const target = targets[index];
+  const domQuestionId = normalizeReadingScopePart(target?.getAttribute('data-question-id'));
+  const outlineQuestionId =
+    outlineItem?.id.startsWith('q-') === true
+      ? normalizeReadingScopePart(outlineItem.id.slice(2))
+      : null;
+  const questionId = domQuestionId ?? outlineQuestionId;
+  const domId = normalizeReadingScopePart(target?.id);
+  const anchorId =
+    outlineItem?.id ??
+    (questionId ? `q:${questionId}` : domId ? `h:${domId}` : `idx:${index}`);
+  let scrollTop = Math.round(currentScroll);
+  if (target) {
+    const rect = target.getBoundingClientRect();
+    if (rect.top !== 0 || rect.height !== 0) {
+      scrollTop = Math.max(0, Math.round(currentScroll + rect.top));
+    }
+  }
+  return {
+    anchorId,
+    questionId,
+    offsetPx: 0,
     scrollTop,
     updatedAt: Date.now(),
   };
@@ -324,6 +366,10 @@ export function KernelLessonOutlineFrame({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const pendingHeadingRef = useRef<number | null>(null);
   const cancelAutoRestoreRef = useRef<(() => void) | null>(null);
+  const programmaticNavGuardRef = useRef<{
+    readonly targetIndex: number;
+    readonly expiresAt: number;
+  } | null>(null);
 
   const items = useMemo(
     () => extractLessonMixedOutline(spec, publicItems),
@@ -449,8 +495,37 @@ export function KernelLessonOutlineFrame({
       }, RESTORE_SETTLE_WINDOW_MS);
     }
 
+    const clearProgrammaticNavOnManualScroll = () => {
+      programmaticNavGuardRef.current = null;
+    };
+    const clearProgrammaticNavOnKeyScroll = (event: KeyboardEvent) => {
+      if (SCROLL_CANCEL_KEYS.has(event.key)) {
+        programmaticNavGuardRef.current = null;
+      }
+    };
+    window.addEventListener('wheel', clearProgrammaticNavOnManualScroll, { passive: true });
+    window.addEventListener('touchmove', clearProgrammaticNavOnManualScroll, { passive: true });
+    window.addEventListener('keydown', clearProgrammaticNavOnKeyScroll);
+
     const persistCurrentPosition = () => {
       if (restoring) return;
+      const guard = programmaticNavGuardRef.current;
+      if (guard !== null) {
+        if (Date.now() >= guard.expiresAt) {
+          programmaticNavGuardRef.current = null;
+        } else {
+          const targets =
+            typeof document !== 'undefined'
+              ? document.querySelectorAll<HTMLElement>(LESSON_OUTLINE_TARGET_SELECTOR)
+              : null;
+          const targetEl = targets?.[guard.targetIndex];
+          const arrived =
+            targetEl !== undefined &&
+            Math.abs(targetEl.getBoundingClientRect().top) <= PROGRAMMATIC_NAV_ARRIVAL_TOLERANCE_PX;
+          if (!arrived) return;
+          programmaticNavGuardRef.current = null;
+        }
+      }
       const snapshot = captureCurrentLessonReadingSnapshot(itemsRef.current);
       writeLessonReadingPosition(primaryStorageKey, snapshot);
     };
@@ -459,28 +534,47 @@ export function KernelLessonOutlineFrame({
 
     return () => {
       cancelAutoRestoreRef.current = null;
+      programmaticNavGuardRef.current = null;
       cleanupRestoreHooks();
+      window.removeEventListener('wheel', clearProgrammaticNavOnManualScroll);
+      window.removeEventListener('touchmove', clearProgrammaticNavOnManualScroll);
+      window.removeEventListener('keydown', clearProgrammaticNavOnKeyScroll);
       sub.unsubscribe();
     };
   }, [legacyRunStorageKey, primaryStorageKey]);
 
-  const navigateDesktop = useCallback(
+  const persistTargetOutlineIndex = useCallback(
     (index: number) => {
-      cancelAutoRestoreRef.current?.();
-      setCurrentIndex(index);
-      scrollToHeadingAt(LESSON_OUTLINE_TARGET_SELECTOR, index);
-      const snapshot = captureCurrentLessonReadingSnapshot(itemsRef.current);
+      programmaticNavGuardRef.current = {
+        targetIndex: index,
+        expiresAt: Date.now() + PROGRAMMATIC_NAV_GUARD_MS,
+      };
+      const snapshot = buildOutlineTargetReadingSnapshot(index, itemsRef.current);
       writeLessonReadingPosition(primaryStorageKey, snapshot);
     },
     [primaryStorageKey],
   );
 
-  const navigateMobile = useCallback((index: number) => {
-    cancelAutoRestoreRef.current?.();
-    setCurrentIndex(index);
-    pendingHeadingRef.current = index;
-    setMobileOpen(false);
-  }, []);
+  const navigateDesktop = useCallback(
+    (index: number) => {
+      cancelAutoRestoreRef.current?.();
+      setCurrentIndex(index);
+      persistTargetOutlineIndex(index);
+      scrollToHeadingAt(LESSON_OUTLINE_TARGET_SELECTOR, index);
+    },
+    [persistTargetOutlineIndex],
+  );
+
+  const navigateMobile = useCallback(
+    (index: number) => {
+      cancelAutoRestoreRef.current?.();
+      setCurrentIndex(index);
+      persistTargetOutlineIndex(index);
+      pendingHeadingRef.current = index;
+      setMobileOpen(false);
+    },
+    [persistTargetOutlineIndex],
+  );
 
   if (items.length === 0) {
     return <>{children}</>;

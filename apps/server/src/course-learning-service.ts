@@ -37,16 +37,12 @@ import {
   type UnitRow,
 } from './course-catalog-projection.js';
 import {
-  buildCourseAttemptSummary,
-  buildHostCourseUnitPreset,
   buildHostLessonPreset,
-  HOST_COURSE_UNIT_BLIND_PRESET_ID,
-  HOST_COURSE_UNIT_INSTANT_PRESET_ID,
-  HOST_LESSON_PRESET_ID,
+  collectCourseLandingAttemptHistory,
+  ensureHintCapableCourseSpec,
   isCourseRunSubmittable,
-  projectSubmittedCourseAttemptMetrics,
+  projectPreSubmitHints,
   resolveCourseUnitAttemptMode,
-  type SubmittedCourseAttemptMetrics,
 } from './course-lesson-policy.js';
 import { runIdToUuid } from './host-crypto-primitives.js';
 import { hasCachedSqliteTable, registerInitializedSqliteTables } from './host-stagec-kv.js';
@@ -216,8 +212,20 @@ export class CourseLearningService {
     };
   }
 
-  private courseSpecId(namespaceId: string, courseId: string, unit: UnitRow, isLesson = false, perQuestion = false): SpecId {
-    const prefix = isLesson ? 'course_lesson_' : perQuestion ? 'course_instant_' : 'course_';
+  private courseSpecId(
+    namespaceId: string,
+    courseId: string,
+    unit: UnitRow,
+    isLesson = false,
+    perQuestion = false,
+    upgraded = false,
+  ): SpecId {
+    const suffix = upgraded ? 'h2_' : '';
+    const prefix = isLesson
+      ? `course_lesson_${suffix}`
+      : perQuestion
+        ? `course_instant_${suffix}`
+        : 'course_';
     return specIdSchema.parse(`${prefix}${digest(`${namespaceId}:${courseId}:${unit.id}:${unit.spec_version}`)}`);
   }
 
@@ -228,26 +236,18 @@ export class CourseLearningService {
     isLesson = false,
     perQuestion = false,
   ): Promise<SpecId> {
-    this.handle.app.presets.register(isLesson ? buildHostLessonPreset() : buildHostCourseUnitPreset(perQuestion));
-    const specId = this.courseSpecId(actor.namespaceId, courseId, unit, isLesson, perQuestion);
-    const existing = this.handle.app.kernel.engine
-      .exportPersistenceSnapshot()
-      .compiledSpecs.some((spec) => spec.namespaceId === actor.namespaceId && spec.specId === specId && spec.version === unit.spec_version);
-    if (existing) return specId;
-    const presetId = isLesson
-      ? HOST_LESSON_PRESET_ID
-      : perQuestion
-        ? HOST_COURSE_UNIT_INSTANT_PRESET_ID
-        : HOST_COURSE_UNIT_BLIND_PRESET_ID;
-    const published = await this.handle.app.compileAndPublish(this.authorActor(actor.namespaceId), {
-      documentKind: 'ownclass.md-dsl',
-      specId,
+    return ensureHintCapableCourseSpec({
+      db: this.getDb(),
+      handle: this.handle,
+      namespaceId: actor.namespaceId,
+      baseSpecId: this.courseSpecId(actor.namespaceId, courseId, unit, isLesson, perQuestion, false),
+      upgradedSpecId: this.courseSpecId(actor.namespaceId, courseId, unit, isLesson, perQuestion, true),
       specVersion: unit.spec_version,
-      presetId,
-      source: unit.markdown,
+      markdown: unit.markdown,
+      isLesson,
+      perQuestion,
+      resolveAuthorActor: () => this.authorActor(actor.namespaceId),
     });
-    if (!published.ok) throw new Error(published.error.message);
-    return specId;
   }
 
   private canRedo(actor: ActorContext, attempt: AttemptRow): boolean {
@@ -271,7 +271,8 @@ export class CourseLearningService {
   private async courseAttemptData(actor: ActorContext, attempt: AttemptRow) {
     const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
     if (!projected.ok) throw new Error(projected.error.message);
-    const sanitizedView = await sanitizeProjectedViewForActor(this.handle, actor, attempt.run_id, projected.value);
+    const hintedView = await projectPreSubmitHints(this.handle, actor, attempt.run_id, projected.value);
+    const sanitizedView = await sanitizeProjectedViewForActor(this.handle, actor, attempt.run_id, hintedView);
     const isLesson = Boolean(
       this.getDb()
         .prepare('SELECT 1 FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
@@ -427,45 +428,12 @@ export class CourseLearningService {
         .all(actor.namespaceId, actor.principalId, course.course_id, lectureId),
     );
 
-    const attempts = [];
-    const submittedEntries: Array<{ attemptNo: number; metrics: SubmittedCourseAttemptMetrics }> = [];
-    for (const row of attemptRows) {
-      if (row.submitted_at === null) {
-        attempts.push({
-          attemptId: runIdToUuid(row.run_id),
-          attemptNo: row.attempt_no,
-          status: 'draft' as const,
-          score: null,
-          startedAt: row.started_at,
-          submittedAt: null,
-        });
-        continue;
-      }
-      await this.releaseCourseFeedback(actor, row);
-      const metrics = await projectSubmittedCourseAttemptMetrics(this.handle, actor, row.run_id);
-      attempts.push({
-        attemptId: runIdToUuid(row.run_id),
-        attemptNo: row.attempt_no,
-        status: metrics.status,
-        score: metrics.score,
-        ...(metrics.resultCounts ? { resultCounts: metrics.resultCounts } : {}),
-        startedAt: row.started_at,
-        submittedAt: row.submitted_at,
-      });
-      submittedEntries.push({ attemptNo: row.attempt_no, metrics });
-    }
-
-    const chronologicalSubmitted = [...submittedEntries]
-      .sort((a, b) => a.attemptNo - b.attemptNo)
-      .map((entry) => entry.metrics);
-    const summary =
-      attemptRows.length === 0
-        ? null
-        : buildCourseAttemptSummary(
-            attemptRows.length,
-            attemptRows.some((row) => row.submitted_at === null),
-            chronologicalSubmitted,
-          );
+    const { attempts, summary } = await collectCourseLandingAttemptHistory(
+      this.handle,
+      actor,
+      attemptRows,
+      (row) => this.releaseCourseFeedback(actor, row),
+    );
     const fmTopic = typeof lectureTopic === 'string' ? lectureTopic.trim() || null : null;
 
     return lessonLandingDataSchema.parse({
@@ -509,45 +477,12 @@ export class CourseLearningService {
         .all(actor.namespaceId, actor.principalId, course.course_id, unit.id),
     );
 
-    const attempts = [];
-    const submittedEntries: Array<{ attemptNo: number; metrics: SubmittedCourseAttemptMetrics }> = [];
-    for (const row of attemptRows) {
-      if (row.submitted_at === null) {
-        attempts.push({
-          attemptId: runIdToUuid(row.run_id),
-          attemptNo: row.attempt_no,
-          status: 'draft' as const,
-          score: null,
-          startedAt: row.started_at,
-          submittedAt: null,
-        });
-        continue;
-      }
-      await this.releaseCourseFeedback(actor, row);
-      const metrics = await projectSubmittedCourseAttemptMetrics(this.handle, actor, row.run_id);
-      attempts.push({
-        attemptId: runIdToUuid(row.run_id),
-        attemptNo: row.attempt_no,
-        status: metrics.status,
-        score: metrics.score,
-        ...(metrics.resultCounts ? { resultCounts: metrics.resultCounts } : {}),
-        startedAt: row.started_at,
-        submittedAt: row.submitted_at,
-      });
-      submittedEntries.push({ attemptNo: row.attempt_no, metrics });
-    }
-
-    const chronologicalSubmitted = [...submittedEntries]
-      .sort((a, b) => a.attemptNo - b.attemptNo)
-      .map((entry) => entry.metrics);
-    const summary =
-      attemptRows.length === 0
-        ? null
-        : buildCourseAttemptSummary(
-            attemptRows.length,
-            attemptRows.some((row) => row.submitted_at === null),
-            chronologicalSubmitted,
-          );
+    const { attempts, summary } = await collectCourseLandingAttemptHistory(
+      this.handle,
+      actor,
+      attemptRows,
+      (row) => this.releaseCourseFeedback(actor, row),
+    );
     const fmTopic =
       typeof parsedUnit.frontmatter?.topic === 'string' ? parsedUnit.frontmatter.topic.trim() : '';
     const topic = unit.topic.trim() || fmTopic || null;

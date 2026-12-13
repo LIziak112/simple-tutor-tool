@@ -2,7 +2,14 @@
  * Route-Level Kernel Run Page (Focus Cabin, Unified Result Summary & Teacher Grading Desk)
  * - 受保护手写祖先容器：严禁引入任何位移缩放滤镜或布局隔离类。
  */
-import { KERNEL_ID_PATTERN, type ProjectedView, type RunId } from '@learning-kernel/core';
+import {
+  KERNEL_ID_PATTERN,
+  type NodeId,
+  type ProjectedNodeView,
+  type ProjectedView,
+  type RunId,
+  type ServerProjectionVersion,
+} from '@learning-kernel/core';
 import {
   OwnClassKernelClient,
   type RunBootstrapData,
@@ -42,6 +49,8 @@ export {
   projectedViewPayloadSchema,
 };
 
+const STRICT_HINT_ASSET_KEY_RE = /^hint_\d+$/;
+
 const historicalDeadlineSchema = z.object({
   at: z.string(),
   graceSeconds: z.number().optional(),
@@ -62,7 +71,153 @@ function isValidRunId(raw: string | undefined): raw is RunId {
   return typeof raw === 'string' && raw.length > 0 && raw.length <= 128 && KERNEL_ID_PATTERN.test(raw);
 }
 
+function countNodesWithFeedback(view: ProjectedView): number {
+  if (!view.nodes) return 0;
+  let count = 0;
+  for (const nv of Object.values(view.nodes)) {
+    if (nv.feedback !== undefined) count += 1;
+  }
+  return count;
+}
 
+function deriveComparableVersion(view: ProjectedView): ServerProjectionVersion {
+  if (view.projectionVersion) return view.projectionVersion;
+  let maxRunSeq = 0;
+  for (const node of Object.values(view.nodes ?? {})) {
+    for (const att of node.attempts ?? []) {
+      for (const del of att.deliveries) {
+        if (typeof del.runSeq === 'number' && del.runSeq > maxRunSeq) maxRunSeq = del.runSeq;
+      }
+    }
+  }
+  return {
+    restoreIncarnation: 1,
+    authContextEpoch: 1,
+    runSeq: maxRunSeq,
+    policyRevision: view.policyRevision ?? 0,
+    deadlineRevision: view.deadlineRevision ?? 0,
+  };
+}
+
+function isSameProjectionVersion(a: ProjectedView, b: ProjectedView): boolean {
+  const va = deriveComparableVersion(a);
+  const vb = deriveComparableVersion(b);
+  return (
+    va.restoreIncarnation === vb.restoreIncarnation &&
+    va.authContextEpoch === vb.authContextEpoch &&
+    va.runSeq === vb.runSeq &&
+    va.policyRevision === vb.policyRevision &&
+    va.deadlineRevision === vb.deadlineRevision
+  );
+}
+
+function shouldPreferCandidateView(current: ProjectedView, candidate: ProjectedView): boolean {
+  const vc = deriveComparableVersion(current);
+  const vn = deriveComparableVersion(candidate);
+  if (vn.restoreIncarnation !== vc.restoreIncarnation) {
+    return vn.restoreIncarnation > vc.restoreIncarnation;
+  }
+  if (vn.authContextEpoch !== vc.authContextEpoch) {
+    return vn.authContextEpoch > vc.authContextEpoch;
+  }
+  if (
+    vn.runSeq < vc.runSeq ||
+    vn.policyRevision < vc.policyRevision ||
+    vn.deadlineRevision < vc.deadlineRevision
+  ) {
+    return false;
+  }
+  if (
+    vn.runSeq > vc.runSeq ||
+    vn.policyRevision > vc.policyRevision ||
+    vn.deadlineRevision > vc.deadlineRevision
+  ) {
+    return true;
+  }
+  if (candidate.summary !== undefined && current.summary === undefined) {
+    return true;
+  }
+  return countNodesWithFeedback(candidate) > countNodesWithFeedback(current);
+}
+
+function selectFreshestViewForRun(
+  runId: RunId,
+  ...candidates: readonly (ProjectedView | null | undefined)[]
+): ProjectedView | undefined {
+  let best: ProjectedView | undefined;
+  for (const candidate of candidates) {
+    if (!candidate || candidate.runId !== runId) continue;
+    if (!best || shouldPreferCandidateView(best, candidate)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+interface PreservedHintCacheEntry {
+  readonly source: ProjectedView;
+  readonly hintSignature: string;
+  readonly merged: ProjectedView;
+}
+
+function preserveSameVersionPreSubmitHints(
+  incoming: ProjectedView | undefined,
+  active: ProjectedView | null,
+  cacheRef: { current: PreservedHintCacheEntry | null },
+): ProjectedView | undefined {
+  if (
+    !incoming ||
+    !active ||
+    incoming === active ||
+    incoming.runId !== active.runId ||
+    incoming.runCompleted ||
+    incoming.summary !== undefined ||
+    !incoming.nodes ||
+    !active.nodes ||
+    !isSameProjectionVersion(incoming, active)
+  ) {
+    return incoming;
+  }
+
+  let mutated = false;
+  const preservedHintsByNode: Record<string, Record<string, unknown>> = {};
+  const nextNodes: Record<NodeId, ProjectedNodeView> = { ...incoming.nodes };
+  for (const [rawNodeId, activeNode] of Object.entries(active.nodes)) {
+    const nodeId = rawNodeId as NodeId;
+    const incomingNode = nextNodes[nodeId];
+    if (
+      !incomingNode ||
+      incomingNode.feedback !== undefined ||
+      !activeNode.feedback ||
+      activeNode.feedback.verdictFields !== undefined
+    ) {
+      continue;
+    }
+    const hintAssets: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(activeNode.feedback.assets ?? {})) {
+      if (STRICT_HINT_ASSET_KEY_RE.test(key)) {
+        hintAssets[key] = val;
+      }
+    }
+    if (Object.keys(hintAssets).length > 0) {
+      preservedHintsByNode[nodeId] = hintAssets;
+      nextNodes[nodeId] = { ...incomingNode, feedback: { assets: hintAssets } };
+      mutated = true;
+    }
+  }
+  if (!mutated) return incoming;
+  const hintSignature = JSON.stringify(preservedHintsByNode);
+  if (
+    cacheRef.current &&
+    cacheRef.current.source === incoming &&
+    cacheRef.current.hintSignature === hintSignature
+  ) {
+    return cacheRef.current.merged;
+  }
+  const merged: ProjectedView = { ...incoming, nodes: nextNodes };
+  cacheRef.current = { source: incoming, hintSignature, merged };
+  return merged;
+}
 
 export interface KernelRunPageProps {
   readonly portal: 'student' | 'teacher';
@@ -130,6 +285,8 @@ export function KernelRunPage({
   const [activeView, setActiveView] = useState<ProjectedView | null>(null);
   const [resultFilterKey, setResultFilterKey] = useState<AttemptResultFilterKey>('all');
   const prevReadOnlyRef = useRef(Boolean(readOnly));
+  const syncedReleaseBootRef = useRef<string | null>(null);
+  const preservedHintCacheRef = useRef<PreservedHintCacheEntry | null>(null);
   const onDraftBridgeChangeRef = useRef(onDraftBridgeChange);
   onDraftBridgeChangeRef.current = onDraftBridgeChange;
 
@@ -154,6 +311,8 @@ export function KernelRunPage({
 
   useEffect(() => {
     setResultFilterKey('all');
+    syncedReleaseBootRef.current = null;
+    preservedHintCacheRef.current = null;
   }, [rawRunId, reviewAttemptId]);
 
   useEffect(() => {
@@ -213,7 +372,9 @@ export function KernelRunPage({
                 kind: 'ready',
                 data: {
                   ...cur.data,
-                  initialView: res.value.initialView,
+                  initialView:
+                    selectFreshestViewForRun(cur.data.runId, cur.data.initialView, res.value.initialView) ??
+                    res.value.initialView,
                   historicalReview: res.value.historicalReview,
                   orderingReferences: res.value.orderingReferences,
                 },
@@ -247,15 +408,71 @@ export function KernelRunPage({
     !isLesson &&
     resultSummarySlot === undefined;
 
+  const supplementalRunId =
+    state.kind === 'ready' ? state.data.runId : isValidRunId(rawRunId) ? rawRunId : undefined;
+
   const reviewSupplemental = useAttemptReviewSupplementalData({
     attemptId: effectiveReviewAttemptId,
+    runId: supplementalRunId,
     publicItems: publicItemMap,
     baseUrl,
     enabled: shouldLoadReviewSupplemental && state.kind === 'ready',
   });
 
+  useEffect(() => {
+    if (portal !== 'student' || state.kind !== 'ready') return;
+    const refreshed = reviewSupplemental.refreshedView;
+    if (!refreshed || refreshed.runId !== state.data.runId) return;
+    const initialWasUnreleased =
+      state.data.initialView.summary === undefined &&
+      countNodesWithFeedback(state.data.initialView) === 0;
+    const refreshedIsReleased =
+      refreshed.summary !== undefined || countNodesWithFeedback(refreshed) > 0;
+    const syncKey = `${state.data.runId}:${refreshed.policyRevision ?? 0}`;
+    if (!initialWasUnreleased || !refreshedIsReleased || syncedReleaseBootRef.current === syncKey) {
+      return;
+    }
+    syncedReleaseBootRef.current = syncKey;
+    const ac = new AbortController();
+    const targetRunId = state.data.runId;
+    void (async () => {
+      try {
+        const res = await client.getBootstrap(targetRunId, ac.signal);
+        if (ac.signal.aborted || !res.ok) return;
+        setState((cur) =>
+          cur.kind === 'ready' && cur.data.runId === res.value.runId
+            ? {
+                kind: 'ready',
+                data: {
+                  ...cur.data,
+                  initialView:
+                    selectFreshestViewForRun(cur.data.runId, cur.data.initialView, refreshed, res.value.initialView) ??
+                    cur.data.initialView,
+                  historicalReview: res.value.historicalReview ?? cur.data.historicalReview,
+                  orderingReferences: res.value.orderingReferences ?? cur.data.orderingReferences,
+                },
+              }
+            : cur,
+        );
+      } catch {
+        // 放榜后后台补拉排序参考与历史批阅失败时保留当前已公布的 refreshedView。
+      }
+    })();
+    return () => ac.abort();
+  }, [client, portal, reviewSupplemental.refreshedView, state]);
+
   const workspaceReviewAttemptId =
     reviewAttemptId ?? reviewSupplemental.contextMeta?.attemptId ?? effectiveReviewAttemptId;
+
+  const workspaceLatestServerView = useMemo(() => {
+    if (state.kind !== 'ready' || portal !== 'student') return latestServerView;
+    const candidate = selectFreshestViewForRun(
+      state.data.runId,
+      latestServerView,
+      reviewSupplemental.refreshedView,
+    );
+    return preserveSameVersionPreSubmitHints(candidate, activeView, preservedHintCacheRef);
+  }, [activeView, latestServerView, portal, reviewSupplemental.refreshedView, state]);
 
   switch (state.kind) {
     case 'loading':
@@ -328,7 +545,13 @@ export function KernelRunPage({
           />
         );
       }
-      const effectiveView = activeView ?? latestServerView ?? state.data.initialView;
+      const effectiveView =
+        selectFreshestViewForRun(
+          state.data.runId,
+          state.data.initialView,
+          activeView,
+          workspaceLatestServerView,
+        ) ?? state.data.initialView;
       const hasReadOnlyBottomActions = Boolean(onRedoAttempt || extraBottomActions || bottomNoticesSlot);
       const showBottomClearance = isLesson
         ? false
@@ -341,6 +564,7 @@ export function KernelRunPage({
           publicItems={publicItemMap}
           view={effectiveView}
           supplemental={reviewSupplemental}
+          releasedReviews={state.data.historicalReview}
           activeFilter={resultFilterKey}
           onFilterChange={setResultFilterKey}
           headerTitle={headerTitle}
@@ -385,7 +609,7 @@ export function KernelRunPage({
             publicItems={publicItemMap}
             client={client}
             initialView={state.data.initialView}
-            latestServerView={latestServerView}
+            latestServerView={workspaceLatestServerView}
             onActiveViewChange={setActiveView}
             onDraftBridgeChange={onDraftBridgeChange}
             toolPlacement={toolPlacement}
@@ -419,7 +643,7 @@ export function KernelRunPage({
               <KernelAttemptReviewPanel
                 attemptId={reviewAttemptId}
                 ownerKey={`${state.data.namespaceId}:${state.data.principalId}`}
-                released={effectiveView.summary !== undefined}
+                released={effectiveView.summary !== undefined || Boolean(reviewSupplemental.contextMeta?.answersReleased)}
                 baseUrl={baseUrl}
               />
             </div>
