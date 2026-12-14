@@ -715,10 +715,55 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
         stuckAt: "",
         errorCause: "旧错因",
       }),
+    ).toEqual({ stuckAt: "", errorCause: "旧错因", note: "" });
+  });
+
+  it("[R2-F2/F3/F4] 3 栏省略 note 改卡点/错因零重复旧头部、非结构化 8001..12200 纯文本入库即拒、expectedRevision 安全整数上界封顶", () => {
+    // [R2-F2] 省略 note 的 3 字段调用更新 stuckAt/errorCause（含缩短多行卡点与无笔记摘要）绝不把旧【卡点】块卷入 note
+    const rev1Text = "【卡点】旧卡点\n第二行\n【错因】旧错因\n【笔记】原补充笔记";
+    expect(
+      normalizeCorrectionReflectionWrite({ text: rev1Text, stuckAt: "新卡点", errorCause: "旧错因" }),
     ).toEqual({
-      stuckAt: "",
+      text: "【卡点】新卡点\n【错因】旧错因\n【笔记】原补充笔记",
+      stuckAt: "新卡点",
       errorCause: "旧错因",
-      note: "",
+      note: "原补充笔记",
     });
+    expect(
+      normalizeCorrectionReflectionWrite({ text: rev1Text, stuckAt: "旧卡点", errorCause: "旧错因" }).note,
+    ).toBe("原补充笔记");
+    expect(
+      normalizeCorrectionReflectionWrite({ text: "【卡点】旧卡点\n【错因】旧错因", stuckAt: "新卡点", errorCause: "新错因" }),
+    ).toEqual({ text: "【卡点】新卡点\n【错因】新错因", stuckAt: "新卡点", errorCause: "新错因", note: "" });
+    const teacherRaw = "老师讲评：\n【卡点】辅助线没画\n【错因】漏看直角条件";
+    expect(
+      normalizeCorrectionReflectionWrite({ text: teacherRaw, stuckAt: "", errorCause: "" }).note,
+    ).toBe(teacherRaw);
+
+    // [R2-F3] 未传结构化字段的 9000 字纯文本在首次 PUT 即被 8000 字 note 上限拦截；8000 字纯文本及 12014 字合法结构化合成文本正常通过
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "笔".repeat(9000), expectedRevision: 0 }).success,
+    ).toBe(false);
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "笔".repeat(8000), expectedRevision: 0 }).success,
+    ).toBe(true);
+    const maxComposed = composeCorrectionReflectionText({
+      stuckAt: "卡".repeat(2000), errorCause: "错".repeat(2000), note: "笔".repeat(8000),
+    });
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: maxComposed, expectedRevision: 0 }).success,
+    ).toBe(true);
+
+    // [R2-F4] expectedRevision 严禁达到 Number.MAX_SAFE_INTEGER 导致 +1 溢出
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction", text: "测试", expectedRevision: Number.MAX_SAFE_INTEGER,
+      }).success,
+    ).toBe(false);
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction", text: "测试", expectedRevision: Number.MAX_SAFE_INTEGER - 1,
+      }).success,
+    ).toBe(true);
   });
 });

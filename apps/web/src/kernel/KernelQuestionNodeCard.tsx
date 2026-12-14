@@ -519,7 +519,9 @@ function KernelQuestionNodeCardImpl({
 
   const rawSlotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
   const isHandwritten = isHandwrittenQuestionNode(meta.questionType, rawSlotDriverIds);
-  const isScratchActive = shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
+  const nodeFlags = nodeView ? deriveNodeFlags(nodeView, shared.readOnly, meta.hintCount) : undefined;
+  const canWriteNode = !shared.readOnly && Boolean(nodeFlags?.canWrite);
+  const isScratchActive = canWriteNode && shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
   const [scratchKeepAlive, setScratchKeepAlive] = useState<boolean>(isScratchActive);
   const getHasPendingScratchUpload = useCallback(() => {
     const live = kernelEvidenceSyncLedger.getScratchpadLiveStatus(shared.runId, nodeSpec.nodeId);
@@ -559,14 +561,24 @@ function KernelQuestionNodeCardImpl({
     if (!isScratchActive && scratchFullscreen) setScratchFullscreen(false);
   }, [isScratchActive, scratchFullscreen]);
 
-  if (!nodeView || !primarySlot) return null;
+  useEffect(() => {
+    if (canWriteNode) return;
+    for (const toolId of ['ownclass.scratchpad', 'ownclass.ink', 'ownclass.annotation'] as const) {
+      if (shared.toolController.isActive(nodeSpec.nodeId, toolId)) {
+        shared.toolController.deactivate(nodeSpec.nodeId, toolId);
+      }
+    }
+    if (scratchKeepAlive) setScratchKeepAlive(false);
+  }, [canWriteNode, nodeSpec.nodeId, scratchKeepAlive, shared.toolController]);
+
+  if (!nodeView || !primarySlot || !nodeFlags) return null;
 
   const inkSlot = nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
   const slotDriverIds = isHandwritten
     ? (rawSlotDriverIds.includes('ownclass.ink') ? rawSlotDriverIds : [...rawSlotDriverIds, 'ownclass.ink'])
     : rawSlotDriverIds.filter((d) => d !== 'ownclass.ink');
 
-  const flags = deriveNodeFlags(nodeView, shared.readOnly, meta.hintCount);
+  const flags = nodeFlags;
   const answersReleased = shared.answersReleased ?? (nodeView.feedback !== undefined);
   const isBlindNode = shared.readOnly && shared.view.summary !== undefined && !answersReleased && nodeView.feedback === undefined;
   const outcomeBadge = resolveNodeOutcomeBadge({
@@ -632,7 +644,7 @@ function KernelQuestionNodeCardImpl({
   };
 
   const sideBySideScratch = isScratchActive && resolvedInlineScratchLayout === 'side';
-  const shouldRenderScratchMount = isScratchActive || scratchKeepAlive || hasPendingScratchUpload;
+  const shouldRenderScratchMount = (canWriteNode && (isScratchActive || scratchKeepAlive)) || hasPendingScratchUpload;
   const hasOpenFloatingPanel = SHARED_TOOL_REGISTRY.resolveSurfacesForMount(
     'floating-panel', toolCtx, shared.effectivePlacement,
   ).some(

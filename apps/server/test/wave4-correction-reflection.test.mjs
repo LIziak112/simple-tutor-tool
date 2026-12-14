@@ -129,7 +129,7 @@ test('B-D6 SQLite migration: upgrades pre-existing 6-column host_question_correc
     updatedAt: '2026-12-13T09:07:00.000Z',
   });
 
-  // [F1] 直接调用 saveQuestionCorrection 若超出读契约上限必须在写库前抛错，严禁污染已有 revision=5 行
+  // [F1 & R2-F3] 直接调用 saveQuestionCorrection 若结构化或非结构化单栏超出读契约上限必须在写库前抛错，严禁污染已有 revision=5 行
   assert.throws(() =>
     saveQuestionCorrection(
       db,
@@ -139,7 +139,49 @@ test('B-D6 SQLite migration: upgrades pre-existing 6-column host_question_correc
       '2026-12-13T09:08:00.000Z',
     ),
   );
+  assert.throws(() =>
+    saveQuestionCorrection(db, scope, '笔'.repeat(9000), 5, '2026-12-13T09:08:30.000Z'),
+  );
   assert.equal(readQuestionCorrection(db, scope)?.revision, 5);
+
+  // [R2-F4] 直接传入 Number.MAX_SAFE_INTEGER 时先走 CAS 版本比对返回 false，绝不触发 expectedRevision + 1 抛未捕获 ZodError
+  assert.equal(
+    saveQuestionCorrection(db, scope, { text: '测试溢出保护' }, Number.MAX_SAFE_INTEGER, '2026-12-13T09:09:00.000Z'),
+    false,
+  );
+  assert.equal(readQuestionCorrection(db, scope)?.revision, 5);
+
+  // [R2-F2] 已存卡点内含 \n【笔记】 时，通过省略 note 的 3 字段载荷把 stuckAt 改为「新卡点」，必须保留原 note 绝不混入旧【卡点】块
+  assert.equal(
+    saveQuestionCorrection(
+      db,
+      scope,
+      { text: '', stuckAt: '旧卡点\n【笔记】卡点附注', errorCause: '旧错因', note: '原补充笔记' },
+      5,
+      '2026-12-13T09:10:00.000Z',
+    ),
+    true,
+  );
+  const rev6 = readQuestionCorrection(db, scope);
+  assert.equal(rev6?.revision, 6);
+  assert.equal(
+    saveQuestionCorrection(
+      db,
+      scope,
+      { text: rev6.text, stuckAt: '新卡点', errorCause: rev6.errorCause },
+      6,
+      '2026-12-13T09:11:00.000Z',
+    ),
+    true,
+  );
+  assert.deepEqual(readQuestionCorrection(db, scope), {
+    text: '【卡点】新卡点\n【错因】旧错因\n【笔记】原补充笔记',
+    stuckAt: '新卡点',
+    errorCause: '旧错因',
+    note: '原补充笔记',
+    revision: 7,
+    updatedAt: '2026-12-13T09:11:00.000Z',
+  });
 });
 
 test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structured stuckAt/errorCause idempotently, enforce anti-leakage before release, and clear cleanly', async (t) => {
@@ -454,4 +496,85 @@ test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structur
   assert.equal(f2NoteOnly?.stuckAt, '');
   assert.equal(f2NoteOnly?.errorCause, '');
   assert.equal(f2NoteOnly?.note, noteWithHeaders);
+
+  // 8) [R2-F2] HTTP 3 字段载荷（不传 note，传 text: rev.text）修改 stuckAt/errorCause：绝不把旧【卡点】/【错因】重复拼入 note
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '原补充笔记',
+      stuckAt: '旧卡点',
+      errorCause: '旧错因',
+      expectedRevision: 10,
+    },
+    200,
+    'PUT',
+  );
+  const r2Rev11 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(r2Rev11?.revision, 11);
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: r2Rev11.text,
+      stuckAt: '新卡点',
+      errorCause: r2Rev11.errorCause,
+      expectedRevision: 11,
+    },
+    200,
+    'PUT',
+  );
+  const r2Rev12 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(r2Rev12?.revision, 12);
+  assert.equal(r2Rev12?.stuckAt, '新卡点');
+  assert.equal(r2Rev12?.errorCause, '旧错因');
+  assert.equal(r2Rev12?.note, '原补充笔记');
+  assert.equal(r2Rev12?.text, '【卡点】新卡点\n【错因】旧错因\n【笔记】原补充笔记');
+
+  // 9) [R2-F3] 非结构化 9000 字纯文本 PUT 在入口即返回 400 VALIDATION_ERROR（防后续 UI 回填重存锁死），8000 字纯文本正常 200
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '笔'.repeat(9000),
+      expectedRevision: 12,
+    },
+    400,
+    'PUT',
+  );
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '笔'.repeat(8000),
+      expectedRevision: 12,
+    },
+    200,
+    'PUT',
+  );
+
+  // 10) [R2-F4] expectedRevision: Number.MAX_SAFE_INTEGER 返回 400 VALIDATION_ERROR，绝不触发 500 Internal Server Error
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '测试安全整数边界',
+      expectedRevision: Number.MAX_SAFE_INTEGER,
+    },
+    400,
+    'PUT',
+  );
+  const afterR2Checks = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(afterR2Checks?.revision, 13);
 });

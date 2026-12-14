@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
   normalizeCorrectionReflectionWrite,
+  splitCorrectionReflectionText,
   studentCorrectionNoteSchema,
   studentFlagSchema,
   type StudentFlag,
@@ -358,25 +359,24 @@ export function saveQuestionCorrection(
     rawInput.note !== undefined ||
     rawInput.stuckAt !== undefined ||
     rawInput.errorCause !== undefined;
-  const normalized = normalizeCorrectionReflectionWrite(rawInput);
-  const noteBody = isStructured ? normalized.note : null;
-
-  studentCorrectionNoteSchema.parse({
-    text: normalized.text,
-    ...(isStructured
-      ? {
-          stuckAt: normalized.stuckAt,
-          errorCause: normalized.errorCause,
-          note: normalized.note,
-        }
-      : {}),
-    revision: expectedRevision + 1,
-    updatedAt,
-  });
 
   return db.transaction(() => {
     const current = readQuestionCorrection(db, scope);
     const currentRev = current?.revision ?? 0;
+    const effectiveInput: SaveQuestionCorrectionInput =
+      typeof input === 'object' &&
+      isStructured &&
+      rawInput.note === undefined &&
+      current !== null &&
+      rawInput.text.replace(/\r\n?/g, '\n').trim() === current.text.replace(/\r\n?/g, '\n').trim()
+        ? {
+            ...rawInput,
+            note: current.note ?? splitCorrectionReflectionText(current).note,
+          }
+        : rawInput;
+    const normalized = normalizeCorrectionReflectionWrite(effectiveInput);
+    const noteBody = isStructured ? normalized.note : null;
+
     const sameContent =
       (current?.text ?? '') === normalized.text &&
       (current?.stuckAt ?? '') === normalized.stuckAt &&
@@ -385,6 +385,19 @@ export function saveQuestionCorrection(
     if (currentRev !== expectedRevision) {
       return sameContent && currentRev > expectedRevision;
     }
+
+    const partsToValidate = isStructured
+      ? normalized
+      : splitCorrectionReflectionText({ text: normalized.text });
+    studentCorrectionNoteSchema.parse({
+      text: normalized.text,
+      stuckAt: partsToValidate.stuckAt,
+      errorCause: partsToValidate.errorCause,
+      note: partsToValidate.note,
+      revision: expectedRevision + 1,
+      updatedAt,
+    });
+
     db.prepare(`INSERT INTO host_question_corrections(namespace_id,run_id,node_id,text,stuck_at,error_cause,note_body,revision,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET
       text=excluded.text,stuck_at=excluded.stuck_at,error_cause=excluded.error_cause,note_body=excluded.note_body,revision=excluded.revision,updated_at=excluded.updated_at`)

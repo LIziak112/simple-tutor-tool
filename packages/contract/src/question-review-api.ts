@@ -148,6 +148,7 @@ const STUCK_LINE_PREFIX_RE = /^(?:【卡点】\s*)+/;
 const CAUSE_LINE_PREFIX_RE = /^(?:【错因】\s*)+/;
 const NOTE_LINE_PREFIX_RE = /^(?:【笔记】\s*)+/;
 const ANY_REFLECTION_HEADER_RE = /(?:^|\n)(?:【卡点】|【错因】|【笔记】)/;
+const COMPOSED_SUMMARY_START_RE = /^(?:【卡点】|【错因】|【笔记】)/;
 
 function cleanReflectionField(raw: string | null | undefined, leadingRe: RegExp): string {
   if (!raw) return "";
@@ -224,10 +225,15 @@ export function splitCorrectionReflectionText(record: {
   let stuckAt = explicitStuck;
   if (rest.startsWith("【卡点】")) {
     const expected = hasExplicitStuck && explicitStuck.length > 0 ? `【卡点】${explicitStuck}` : null;
+    const afterExpected =
+      expected !== null && rest.startsWith(`${expected}\n`) ? rest.slice(expected.length + 1) : null;
     if (expected !== null && rest === expected) {
       rest = "";
-    } else if (expected !== null && rest.startsWith(`${expected}\n`)) {
-      rest = rest.slice(expected.length + 1);
+    } else if (
+      afterExpected !== null &&
+      (afterExpected.startsWith("【错因】") || afterExpected.startsWith("【笔记】"))
+    ) {
+      rest = afterExpected;
     } else {
       const causeIdx = rest.indexOf("\n【错因】");
       const noteIdx = rest.indexOf("\n【笔记】");
@@ -244,10 +250,12 @@ export function splitCorrectionReflectionText(record: {
   let errorCause = explicitCause;
   if (rest.startsWith("【错因】")) {
     const expected = hasExplicitCause && explicitCause.length > 0 ? `【错因】${explicitCause}` : null;
+    const afterExpected =
+      expected !== null && rest.startsWith(`${expected}\n`) ? rest.slice(expected.length + 1) : null;
     if (expected !== null && rest === expected) {
       rest = "";
-    } else if (expected !== null && rest.startsWith(`${expected}\n`)) {
-      rest = rest.slice(expected.length + 1);
+    } else if (afterExpected !== null && afterExpected.startsWith("【笔记】")) {
+      rest = afterExpected;
     } else {
       const noteIdx = rest.indexOf("\n【笔记】");
       const consumed = noteIdx >= 0 ? rest.slice(0, noteIdx) : rest;
@@ -268,7 +276,8 @@ export function splitCorrectionReflectionText(record: {
 /**
  * 归一化服务端写入载荷：
  * - Case A（显式携带 `note`）：直接基于三栏结构化字段合成 `text`，零正则反解；
- * - Case B（携带 `stuckAt` / `errorCause` 但未传 `note`）：仅剥离已知头部前缀恢复 `note`，绝不扫描 `stuckAt`/`errorCause` 内部行；
+ * - Case B（携带 `stuckAt` / `errorCause` 但未传 `note`）：若 `text` 为既有合成摘要（以 `【卡点】`/`【错因】`/`【笔记】` 起始），
+ *   即使 `stuckAt`/`errorCause` 已修改，也仅提取尾部 `【笔记】` 段（无笔记段则为空串），绝不把旧 `【卡点】`/`【错因】` 复制进 `note`；
  * - Case C（旧版纯文本写入，三项结构化键均缺省）：原样保留 `text`。
  */
 export function normalizeCorrectionReflectionWrite(input: {
@@ -305,8 +314,10 @@ export function normalizeCorrectionReflectionWrite(input: {
     let note: string;
     if (!rawTrimmed || rawTrimmed === headerPrefix) {
       note = "";
-    } else if (headerPrefix.length > 0 && rawTrimmed.startsWith(`${headerPrefix}\n`)) {
+    } else if (headerPrefix.length > 0 && rawTrimmed.startsWith(`${headerPrefix}\n【笔记】`)) {
       note = cleanReflectionField(rawTrimmed.slice(headerPrefix.length + 1), NOTE_LINE_PREFIX_RE);
+    } else if (COMPOSED_SUMMARY_START_RE.test(rawTrimmed)) {
+      note = splitCorrectionReflectionText({ text: rawTrimmed, stuckAt, errorCause }).note;
     } else {
       note = cleanReflectionField(rawTrimmed, NOTE_LINE_PREFIX_RE);
     }
@@ -351,20 +362,25 @@ export const studentQuestionReviewFactWriteSchema = z.discriminatedUnion("kind",
       stuckAt: correctionReflectionFieldSchema.optional(),
       errorCause: correctionReflectionFieldSchema.optional(),
       note: correctionReflectionNoteSchema.optional(),
-      expectedRevision: z.number().int().nonnegative(),
+      expectedRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1),
     })
     .refine(
       (val) => {
         const normalized = normalizeCorrectionReflectionWrite(val);
         const isStructured =
           val.note !== undefined || val.stuckAt !== undefined || val.errorCause !== undefined;
+        const parts = isStructured
+          ? normalized
+          : splitCorrectionReflectionText({ text: normalized.text });
         return (
           normalized.text.length <= CORRECTION_TEXT_MAX_LENGTH &&
-          (!isStructured || normalized.note.length <= CORRECTION_REFLECTION_NOTE_MAX_LENGTH)
+          parts.stuckAt.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH &&
+          parts.errorCause.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH &&
+          parts.note.length <= CORRECTION_REFLECTION_NOTE_MAX_LENGTH
         );
       },
       {
-        message: `订正笔记合成长度不能超过 ${CORRECTION_TEXT_MAX_LENGTH} 字符`,
+        message: `订正笔记单栏或合成长度超出上限（卡点/错因 <= ${CORRECTION_REFLECTION_FIELD_MAX_LENGTH}，笔记 <= ${CORRECTION_REFLECTION_NOTE_MAX_LENGTH}，总长 <= ${CORRECTION_TEXT_MAX_LENGTH}）`,
         path: ["text"],
       },
     ),

@@ -1,24 +1,10 @@
 // @vitest-environment jsdom
 import type {
-  ActorOpaqueId,
-  ArtifactRef,
-  AttemptId,
-  DeliveryFact,
-  DeliveryId,
-  NamespaceId,
-  NodeId,
-  OperationId,
-  PrincipalId,
-  ProjectedNodeView,
-  ProjectedView,
-  RunId,
-  SlotId,
+  ActorOpaqueId, ArtifactRef, AttemptId, DeliveryFact, DeliveryId, NamespaceId,
+  NodeId, OperationId, PrincipalId, ProjectedNodeView, ProjectedView, RunId, SlotId,
 } from '@learning-kernel/core';
 import {
-  OwnClassKernelClient,
-  type PublicRunSpec,
-  parseQuestionSlotMeta,
-  type RunBootstrapData,
+  OwnClassKernelClient, type PublicRunSpec, parseQuestionSlotMeta, type RunBootstrapData,
 } from '@ownclass/web-sdk';
 import type { NoteDoc, StudentCorrectionNote } from '@tutor/contract';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -201,16 +187,13 @@ describe('Wave 4 — B-D2 手写题独立演草纸协同 & B-D6 结构化卡点/
     vi.stubGlobal('fetch', fetchSpy);
     const client = new OwnClassKernelClient({ baseUrl: '', fetchImpl: fetchSpy });
 
-    render(
+    const publicItems = new Map([[`${qSolve}@1.0.0`, solveItem], [`${qApply}@1.0.0`, applyItem]]);
+    const initialView = makeView([qSolve, qApply]);
+    const { rerender } = render(
       <MemoryRouter>
         <KernelAttemptWorkspace
-          runId={RUN_ID}
-          namespaceId={NS_ID}
-          principalId={STU_ID}
-          spec={spec}
-          publicItems={new Map([[`${qSolve}@1.0.0`, solveItem], [`${qApply}@1.0.0`, applyItem]])}
-          client={client}
-          initialView={makeView([qSolve, qApply])}
+          runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID}
+          spec={spec} publicItems={publicItems} client={client} initialView={initialView}
         />
       </MemoryRouter>,
     );
@@ -281,6 +264,40 @@ describe('Wave 4 — B-D2 手写题独立演草纸协同 & B-D6 结构化卡点/
     expect(solveStemHost).not.toHaveAttribute('inert');
     expect(formalSection).toHaveAttribute('data-expanded', 'true');
     expect(formalCanvas.getAttribute('data-stroke-count')).toBe('2');
+
+    // 4) [R2-F1] 先展开 qApply 正式手写，再切回 qSolve 同时激活「手写」+「草稿（右侧并排）」，随后单题结算 qSolve：
+    //    qSolve 必须立即退回 stack 且无未隐藏空 keepalive 列，同时清理僵尸激活态使 qApply 单击「手写」即可收起
+    fireEvent.click(within(applyCard).getByRole('button', { name: '手写' }));
+    const applyFormalSection = within(applyCard).getByRole('region', { name: '正式手写答题区' });
+    expect(applyFormalSection).toHaveAttribute('data-expanded', 'true');
+    fireEvent.click(solveInkBtn);
+    fireEvent.click(solveScratchBtn);
+    fireEvent.click(within(solveCard).getByRole('button', { name: '右侧并排' }));
+    expect(solveCard.querySelector('[data-three-canvas-layout]')).toHaveAttribute('data-three-canvas-layout', 'side');
+
+    const settledView: ProjectedView = {
+      ...initialView,
+      projectionVersion: { restoreIncarnation: 1, authContextEpoch: 1, runSeq: 2, policyRevision: 1, deadlineRevision: 1 },
+      nodes: {
+        [qSolve]: { ...makeOpenNode(qSolve), completed: true, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [] },
+        [qApply]: makeOpenNode(qApply),
+      },
+    };
+    rerender(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} spec={spec}
+          publicItems={publicItems} client={client} initialView={initialView} latestServerView={settledView}
+        />
+      </MemoryRouter>,
+    );
+    await waitFor(() =>
+      expect(solveCard.querySelector('[data-three-canvas-layout]')).toHaveAttribute('data-three-canvas-layout', 'stack'),
+    );
+    const settledKeepAlive = solveCard.querySelector('[data-scratchpad-keepalive="true"]');
+    expect(settledKeepAlive === null || settledKeepAlive.hasAttribute('hidden')).toBe(true);
+    fireEvent.click(within(applyCard).getByRole('button', { name: '手写' }));
+    expect(applyFormalSection).toHaveAttribute('data-expanded', 'false');
   });
 
   it('[B-D2] 跨模块闭环：手写题未同步草稿受交卷同步门禁保护、AI 求助支持同时采集正式手写+演算草稿、复盘与导出卡同时展示双笔迹', async () => {
