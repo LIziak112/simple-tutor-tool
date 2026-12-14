@@ -9,7 +9,7 @@ Runs bounded exhaustive BFS directly against live unlocked TypeScript modules in
 
 ## Sync Anchor
 
-- **sync_commit**: `dcea1b3bea7515d3b2222822c2c977d5144cb826`
+- **sync_commit**: `e0a7041c859f9e16d11394c85a491530b16de6b6`
 
 ## When to Use
 
