@@ -4,6 +4,7 @@
 import { cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import { resetAttachmentUploadStoreForTest } from "@/features/attachments/attachment-upload-store";
+import { resetSharedDryCanvasForTest } from "@/features/ink/engine/canvas-stroke";
 import { bindInkProfileAccount } from "@/features/ink/ink-profile-store";
 import { resetSessionInputPreference } from "@/features/ink/input-preference";
 import { learningContextStore } from "@/features/learning-context/learning-context-store";
@@ -52,6 +53,7 @@ afterEach(() => {
   bindLearnerSession(null);
   bindPracticePreferenceAccount(null);
   bindInkProfileAccount(null);
+  resetSharedDryCanvasForTest();
   resetSessionInputPreference();
   resetAttachmentUploadStoreForTest();
   resetInkDraftVaultForTest();

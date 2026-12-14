@@ -140,6 +140,20 @@ function releaseSharedDryCanvas(owner: symbol): void {
   }
 }
 
+export function resetSharedDryCanvasForTest(): void {
+  if (sharedDryCanvas) {
+    sharedDryCanvas.width = 0;
+    sharedDryCanvas.height = 0;
+  }
+  sharedDryCanvas = null;
+  sharedOwner = null;
+  sharedStrokes = null;
+  sharedCacheKey = '';
+  sharedWidth = 0;
+  sharedHeight = 0;
+  sharedLogicalHeight = 0;
+}
+
 export function createDryCanvasCache(): DryCanvasCache {
   const owner = Symbol('DryCanvasCacheOwner');
 

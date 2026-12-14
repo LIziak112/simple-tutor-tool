@@ -596,14 +596,17 @@ function projectTeacherQuestionAuthoritativeScore(input: {
   if (!input.submitted) {
     return { earned: null, max, verdictLabel: '未交卷' };
   }
-  const settledRatings =
-    input.rubricReview?.final?.ratings && input.rubricReview.final.ratings.length > 0
-      ? input.rubricReview.final.ratings
-      : input.gradingPolicy === 'reference_self' &&
-          input.rubricReview?.self?.ratings &&
-          input.rubricReview.self.ratings.length > 0
-        ? input.rubricReview.self.ratings
-        : null;
+  const hasTeacherRubric = Boolean(
+    input.rubricReview?.final?.ratings && input.rubricReview.final.ratings.length > 0,
+  );
+  const settledRatings = hasTeacherRubric
+    ? input.rubricReview!.final!.ratings
+    : input.teacherMark === null &&
+        input.gradingPolicy === 'reference_self' &&
+        input.rubricReview?.self?.ratings &&
+        input.rubricReview.self.ratings.length > 0
+      ? input.rubricReview.self.ratings
+      : null;
   const rubricEarned =
     effectiveRubric !== undefined && settledRatings !== null
       ? rubricTotalOf(settledRatings)
@@ -617,21 +620,21 @@ function projectTeacherQuestionAuthoritativeScore(input: {
   ) {
     return { earned: 0, max, verdictLabel: '未作答' };
   }
+  if (effectiveRubric !== undefined && rubricEarned !== null) {
+    const verdictLabel =
+      rubricEarned >= max ? '已判对' : rubricEarned <= 0 ? '已判错' : '部分得分';
+    return { earned: rubricEarned, max, verdictLabel };
+  }
   const verdict = effectiveVerdictOf(
     input.finalCorrect ?? input.autoCorrect,
     input.teacherMark,
     input.selfReview,
   );
   if (verdict?.value === true) {
-    return { earned: rubricEarned ?? max, max, verdictLabel: '已判对' };
+    return { earned: max, max, verdictLabel: '已判对' };
   }
   if (verdict?.value === false) {
-    return { earned: rubricEarned ?? 0, max, verdictLabel: '已判错' };
-  }
-  if (effectiveRubric !== undefined && rubricEarned !== null) {
-    const verdictLabel =
-      rubricEarned >= max ? '已判对' : rubricEarned <= 0 ? '已判错' : '部分得分';
-    return { earned: rubricEarned, max, verdictLabel };
+    return { earned: 0, max, verdictLabel: '已判错' };
   }
   return {
     earned: null,
