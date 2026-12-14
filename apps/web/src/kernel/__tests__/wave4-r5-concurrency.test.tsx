@@ -18,6 +18,7 @@ import { KernelCorrectionWorkspace, KernelReviewWorkspaceContext } from '../Kern
 import { KernelNodeFeedbackSection } from '../KernelNodeFeedbackSection.js';
 import { kernelEvidenceSyncLedger } from '../kernel-evidence-sync-ledger.js';
 import { parseStoredScratchpadVersion, scratchDraftKey } from '../scratchpad-doc-repair.js';
+import { resetScratchpadInflightForTest } from '../scratchpad-inflight-coordinator.js';
 
 const RUN_ID = '01950000-0000-7000-8000-000000000505' as RunId;
 const NS_ID = 'ns_wave4_r5' as NamespaceId;
@@ -91,16 +92,18 @@ function makeTwoNodeSpec(q1: NodeId, q2: NodeId): PublicRunSpec {
   };
 }
 
-describe('Wave 4 R5 Concurrency & Epoch Regressions — R5-F1 / R5-F2 / R5-F3', () => {
+describe('Wave 4 R5/R6 Concurrency & Epoch Regressions — R5-F1 / R5-F2 / R5-F3 / R6-F1', () => {
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
+    resetScratchpadInflightForTest();
     kernelEvidenceSyncLedger.resetForTest();
     resetInkDraftVaultForTest();
   });
 
   afterEach(() => {
     cleanup();
+    resetScratchpadInflightForTest();
     kernelEvidenceSyncLedger.resetForTest();
     resetInkDraftVaultForTest();
     localStorage.clear();
@@ -322,6 +325,138 @@ describe('Wave 4 R5 Concurrency & Epoch Regressions — R5-F1 / R5-F2 / R5-F3', 
     const stored = parseStoredScratchpadVersion(inkDraftVault.readSync(scratchDraftKey(localScope, q1)) ?? '');
     expect(stored?.version.revision).toBe(2);
     expect(stored?.version.mutationId).toBeUndefined();
+  });
+
+  it('[R6-F1] Q1 (PUT #1 committed on server, response in flight + stroke 2 pending) -> Q2 -> Q1 -> Submit must wait for single-flight PUT without false conflict', async () => {
+    const q1 = 'q_r6_f1_1' as NodeId;
+    const q2 = 'q_r6_f1_2' as NodeId;
+    const localScope = resolveValidatedLocalScope({ namespaceId: NS_ID, principalId: STU_ID, runId: RUN_ID })!;
+    const spec = makeTwoNodeSpec(q1, q2);
+    const publicItems = new Map([
+      [`${q1}@1.0.0`, makeQuestionItem(q1, 'solve', '第 1 题：解方程 $x - 2 = 0$')],
+      [`${q2}@1.0.0`, makeQuestionItem(q2, 'choice', '第 2 题：选择 $x=1$')],
+    ]);
+
+    let cloudRev = 0;
+    let cloudDoc: NoteDoc | null = null;
+    let conflict409Count = 0;
+    const putHistory: Array<{ expectedRevision: number; strokeCount: number; status: number }> = [];
+    let releasePut1Response: (() => void) | undefined;
+    let notifyPut1Started!: () => void;
+    const put1Started = new Promise<void>((resolve) => { notifyPut1Started = resolve; });
+    let runSeq = 1;
+    let viewState = makeView([q1, q2], runSeq);
+    const onHostSubmit = vi.fn(async () => undefined);
+
+    const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input), 'http://kernel.test');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === `/api/v3/scratch-drafts/${RUN_ID}/${q1}`) {
+        if (method === 'GET') return Response.json({ ok: true, value: { revision: cloudRev, document: cloudDoc } });
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { expectedRevision: number; document: NoteDoc };
+          const idx = putHistory.length;
+          putHistory.push({ expectedRevision: body.expectedRevision, strokeCount: body.document.ink.strokes.length, status: 0 });
+          if (idx === 0) {
+            cloudRev = 1;
+            cloudDoc = body.document;
+            putHistory[0]!.status = 200;
+            notifyPut1Started();
+            await new Promise<void>((resolve) => { releasePut1Response = resolve; });
+            return Response.json({ ok: true, value: { status: 'saved', newRevision: 1 } });
+          }
+          if (body.expectedRevision !== cloudRev) {
+            conflict409Count += 1;
+            putHistory[idx]!.status = 409;
+            return Response.json({ ok: false, error: 'REVISION_CONFLICT' }, { status: 409 });
+          }
+          cloudRev += 1;
+          cloudDoc = body.document;
+          putHistory[idx]!.status = 200;
+          return Response.json({ ok: true, value: { status: 'saved', newRevision: cloudRev } });
+        }
+      }
+      if (url.pathname.endsWith('/commands') && method === 'POST') {
+        const cmd = JSON.parse(String(init?.body ?? '{}')) as {
+          nodeId: NodeId; operationId?: string; entries?: Array<{ payload?: { value?: string } }>;
+        };
+        runSeq += 1;
+        const val = cmd.entries?.[0]?.payload?.value ?? 'ok';
+        viewState = {
+          ...viewState,
+          projectionVersion: { restoreIncarnation: 1, runSeq, policyRevision: 1, deadlineRevision: 1, authContextEpoch: 1 },
+          nodes: { ...viewState.nodes, [cmd.nodeId]: makeDeliveredNode(cmd.nodeId, val, runSeq, cmd.operationId) },
+        };
+        return Response.json({ ok: true, value: { fact: null, view: viewState } });
+      }
+      if (url.pathname.includes('/answer-drafts/')) {
+        const body = method === 'PUT' ? (JSON.parse(String(init?.body ?? '{}')) as { expectedRevision?: number; value?: unknown }) : {};
+        return Response.json({
+          ok: true,
+          data: { revision: method === 'PUT' ? (body.expectedRevision ?? 0) + 1 : 0, value: body.value ?? null },
+        });
+      }
+      if (url.pathname.includes('/scratch-drafts/')) return Response.json({ ok: true, value: { revision: 0, document: null } });
+      if (url.pathname.includes('/annotations/')) return Response.json({ ok: true, value: { revision: 0, draft: null } });
+      return Response.json({ ok: true, value: { acceptedCount: 0 } });
+    });
+    vi.stubGlobal('fetch', fetchStub);
+
+    const client = new OwnClassKernelClient({ baseUrl: '', fetchImpl: fetchStub });
+    render(
+      <MemoryRouter initialEntries={['/?layout=single']}>
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} spec={spec} publicItems={publicItems} client={client} initialView={viewState} onSubmitAttempt={onHostSubmit} />
+      </MemoryRouter>,
+    );
+
+    const q1CardA = await waitFor(() => document.getElementById(`node-${q1}`)!);
+    fireEvent.change(within(q1CardA).getByRole('textbox'), { target: { value: 'x=2' } });
+    fireEvent.click(within(q1CardA).getByRole('button', { name: '草稿' }));
+    const regionA = await within(q1CardA).findByRole('region', { name: '本题独立演算纸' });
+    const canvasA = within(regionA).getByRole('img', { name: '独立演算纸画布' });
+    mockBox(canvasA, 800, 500);
+
+    drawPenStroke(canvasA, 81, 20, 30, 140, 95);
+    await act(async () => { await put1Started; });
+
+    drawPenStroke(canvasA, 82, 150, 105, 260, 180);
+    await waitFor(() => expect(canvasA.getAttribute('data-stroke-count')).toBe('2'));
+
+    fireEvent.click(screen.getByRole('button', { name: '下一题' }));
+    fireEvent.click(await screen.findByRole('radio', { name: /x = 1/ }));
+    fireEvent.click(screen.getByRole('button', { name: '上一题' }));
+
+    const q1CardB = await waitFor(() => document.getElementById(`node-${q1}`)!);
+    const regionB = await within(q1CardB).findByRole('region', { name: '本题独立演算纸' });
+    const canvasB = await within(regionB).findByRole('img', { name: '独立演算纸画布' });
+    expect(canvasB.getAttribute('data-stroke-count')).toBe('2');
+
+    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+    expect(screen.queryByRole('button', { name: '采用云端演算纸' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '用本机演算纸覆盖云端' })).toBeNull();
+    expect(conflict409Count).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText(/演草纸存在云端版本冲突/)).toBeNull();
+    expect(onHostSubmit).not.toHaveBeenCalled();
+
+    await act(async () => { releasePut1Response?.(); });
+
+    await waitFor(() => expect(onHostSubmit).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('button', { name: '采用云端演算纸' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '用本机演算纸覆盖云端' })).toBeNull();
+    expect(conflict409Count).toBe(0);
+    expect(putHistory).toEqual([
+      { expectedRevision: 0, strokeCount: 1, status: 200 },
+      { expectedRevision: 1, strokeCount: 2, status: 200 },
+    ]);
+    const stored = parseStoredScratchpadVersion(inkDraftVault.readSync(scratchDraftKey(localScope, q1)) ?? '');
+    expect(stored?.version.revision).toBe(2);
+    expect(stored?.version.mutationId).toBeUndefined();
+    expect(stored?.version.document.ink.strokes).toHaveLength(2);
   });
 
   it('[R5-F2] 订正工作台保存 q1 (revision: 4) 在途时切到 q2 (correction: null)：q2 立即解除 busy，且 q1 返回后仅更新父级 q1 台账而不污染 q2 输入或 expectedRevision', async () => {

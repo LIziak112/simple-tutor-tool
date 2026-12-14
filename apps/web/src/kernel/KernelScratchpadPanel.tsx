@@ -23,9 +23,10 @@ import {
   type StoredScratchVersion, trimOversizedNoteDoc,
 } from './scratchpad-doc-repair.js';
 import {
-  readScratchpadCloud, resolveScratchpadSyncKey, runScratchpadSingleFlight,
-  type SameTabScratchpadVaultListener, scratchDraftUrl, subscribeSameTabScratchpadVault,
-  waitForScratchpadInflight, writeScratchpadCloud, writeScratchpadVaultAndNotify,
+  hasScratchpadInflight, readScratchpadCloud, resolveScratchpadSyncKey,
+  runScratchpadSingleFlight, type SameTabScratchpadVaultListener, scratchDraftUrl,
+  subscribeSameTabScratchpadVault, waitForScratchpadInflight, writeScratchpadCloud,
+  writeScratchpadVaultAndNotify,
 } from './scratchpad-inflight-coordinator.js';
 
 export { scratchDraftKey };
@@ -225,8 +226,20 @@ export function KernelScratchpadPanel({
     const sameTabListener: SameTabScratchpadVaultListener = (event) => {
       if (!isMountedRef.current || loadAc.signal.aborted) return;
       localSnapshot.current = event.rawEnvelope;
+      if (conflict.current && conflict.current.revision <= event.version.revision) {
+        conflict.current = undefined;
+        setSyncStatus((prev) => (prev === 'conflict' ? 'idle' : prev));
+      }
       const curLive = live.current;
-      if (!curLive) return;
+      if (!curLive) {
+        if (event.version.deniedReason && event.version.mutationId) {
+          deniedLatchRef.current = { kind: event.version.deniedReason, mutationId: event.version.mutationId };
+        }
+        update(event.version);
+        setLocalSaved(true);
+        setSyncStatus(event.version.deniedReason ?? 'idle');
+        return;
+      }
       if (event.version.deniedReason && curLive.mutationId === event.version.mutationId) {
         clearTimeout(timer.current);
         timer.current = undefined;
@@ -247,7 +260,7 @@ export function KernelScratchpadPanel({
         return;
       }
       if (event.version.revision > curLive.revision) {
-        update({ ...curLive, revision: event.version.revision });
+        update(curLive.mutationId ? { ...curLive, revision: event.version.revision } : event.version);
         setLocalSaved(true);
       }
     };
@@ -281,74 +294,92 @@ export function KernelScratchpadPanel({
       return { local: parsed.version, repaired: parsed.repaired };
     }
 
-    draftRead.current = (async () => {
-      let local: LocalVersion | undefined;
-      let repairedDuringLoad = false;
-      try {
-        await inkDraftVault.ensureHydrated();
-        if (loadAc.signal.aborted) return;
+    let repairedDuringLoad = false;
+    let hydratedSync = false;
+    try {
+      hydratedSync = inkDraftVault.tryHydrateSynchronously();
+      if (hydratedSync || (key && inkDraftVault.hasSync(key))) {
         const snap = refreshLocalFromVault();
-        local = snap.local;
         repairedDuringLoad = snap.repaired;
-      } catch {
-        localReadError.current = true;
-        if (isMountedRef.current && !loadAc.signal.aborted) setLocalSaved(false);
+        if (snap.local) {
+          update(snap.local);
+          setLocalSaved(true);
+          if (snap.local.deniedReason) setSyncStatus(snap.local.deniedReason);
+        }
       }
+    } catch {
+      localReadError.current = true;
+      setLocalSaved(false);
+    }
+
+    draftRead.current = (async () => {
+      if (!hydratedSync && !localReadError.current) {
+        try {
+          await inkDraftVault.ensureHydrated();
+          if (loadAc.signal.aborted) return;
+          if (!live.current) {
+            const snap = refreshLocalFromVault();
+            repairedDuringLoad = repairedDuringLoad || snap.repaired;
+            if (snap.local) {
+              update(snap.local);
+              if (isMountedRef.current) {
+                setLocalSaved(true);
+                if (snap.local.deniedReason) setSyncStatus(snap.local.deniedReason);
+              }
+            }
+          }
+        } catch {
+          localReadError.current = true;
+          if (isMountedRef.current && !loadAc.signal.aborted) setLocalSaved(false);
+        }
+      }
+      await waitForScratchpadInflight(syncKey);
       if (loadAc.signal.aborted) return;
       try {
         const value = await readScratchpadCloud(url, AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]));
         if (loadAc.signal.aborted) return;
-        if (key && (inkDraftVault.readSync(key) ?? null) !== localSnapshot.current) {
-          const snap = refreshLocalFromVault();
-          local = snap.local;
-          repairedDuringLoad = snap.repaired;
-        } else if (key && localSnapshot.current !== null) {
-          const parsedLatest = parseStoredScratchpadVersion(localSnapshot.current);
-          if (parsedLatest) {
-            local = parsedLatest.version;
-            repairedDuringLoad = parsedLatest.repaired;
-          }
-        }
-        const sameDoc =
-          value.document && local && JSON.stringify(value.document) === JSON.stringify(local.document);
+        const local = live.current;
+        const sameDoc = Boolean(
+          value.document &&
+            local &&
+            value.revision >= local.revision &&
+            JSON.stringify(value.document) === JSON.stringify(local.document),
+        );
         if (local?.mutationId && !sameDoc) {
+          update(local);
           if (repairedDuringLoad && !localReadError.current) {
             const ok = await persistLocal(local);
-            if (!loadAc.signal.aborted && isMountedRef.current) setLocalSaved(ok);
+            if (!loadAc.signal.aborted && isMountedRef.current && live.current === local) setLocalSaved(ok);
           } else if (isMountedRef.current) {
             setLocalSaved(localIsCurrent());
           }
-          update(local);
           if (local.deniedReason) {
             if (isMountedRef.current) setSyncStatus(local.deniedReason);
-          } else if (value.revision !== local.revision) {
+          } else if (value.revision > local.revision) {
             conflict.current = value;
             if (isMountedRef.current) setSyncStatus('conflict');
-          } else {
+          } else if (!timer.current && !inFlight.current) {
             timer.current = setTimeout(() => { void flush(); }, 300);
           }
           return;
         }
         deniedLatchRef.current = null;
         const confirmed = local && !local.mutationId && local.revision > value.revision ? local : value;
+        update(confirmed);
         if (!localReadError.current && (confirmed.document || local)) {
           const ok = await persistLocal(confirmed);
-          if (!loadAc.signal.aborted && isMountedRef.current) setLocalSaved(ok);
+          if (!loadAc.signal.aborted && isMountedRef.current && live.current === confirmed) setLocalSaved(ok);
         }
-        if (!loadAc.signal.aborted) update(confirmed);
       } catch {
         if (loadAc.signal.aborted) return;
-        if (key && localSnapshot.current !== null) {
-          const parsedLatest = parseStoredScratchpadVersion(localSnapshot.current);
-          if (parsedLatest) local = parsedLatest.version;
-        }
+        const local = live.current;
+        update(local ?? { revision: 0, document: BLANK_SCRATCHPAD_DOC });
         if (local && repairedDuringLoad && !localReadError.current) {
           const ok = await persistLocal(local);
-          if (!loadAc.signal.aborted && isMountedRef.current) setLocalSaved(ok);
+          if (!loadAc.signal.aborted && isMountedRef.current && live.current === local) setLocalSaved(ok);
         } else if (local && isMountedRef.current) {
           setLocalSaved(localIsCurrent());
         }
-        update(local ?? { revision: 0, document: BLANK_SCRATCHPAD_DOC });
         if (isMountedRef.current) {
           setSyncStatus(local?.deniedReason ? local.deniedReason : navigator.onLine ? 'failed' : 'offline');
         }
@@ -370,9 +401,11 @@ export function KernelScratchpadPanel({
     window.addEventListener('focus', retry, { signal: loadAc.signal });
     document.addEventListener('visibilitychange', onVisibility, { signal: loadAc.signal });
     return () => {
-      const hadPendingTimer = timer.current !== undefined;
-      const hadInFlight = inFlight.current !== undefined;
       const pendingVersion = live.current;
+      const hadPendingTimer =
+        timer.current !== undefined ||
+        (!draftReadDoneRef.current && Boolean(pendingVersion?.mutationId) && !hasScratchpadInflight(syncKey));
+      const hadInFlight = inFlight.current !== undefined;
       const blocked = Boolean(conflict.current || isDeniedLatched() || pendingVersion?.deniedReason);
       clearTimeout(timer.current);
       timer.current = undefined;
@@ -401,14 +434,14 @@ export function KernelScratchpadPanel({
     const epochAc = loadAbortRef.current;
     const flushKey = key;
     const flushUrl = url;
-    if (!epochAc || epochAc.signal.aborted) return false;
-    if (!draftReadDoneRef.current) await draftRead.current;
-    if (epochAc.signal.aborted || conflict.current) return false;
+    if (!epochAc) return false;
     if (inFlight.current) return inFlight.current;
-    if (!live.current?.mutationId) {
-      await waitForScratchpadInflight(syncKey);
-      return !conflict.current && !live.current?.mutationId;
-    }
+    if (hasScratchpadInflight(syncKey)) await waitForScratchpadInflight(syncKey);
+    if (epochAc.signal.aborted) return false;
+    if (!draftReadDoneRef.current) await draftRead.current;
+    if (hasScratchpadInflight(syncKey)) await waitForScratchpadInflight(syncKey);
+    if (epochAc.signal.aborted || conflict.current) return false;
+    if (!live.current?.mutationId) return true;
     if (
       !options?.forceManualRetry &&
       deniedLatchRef.current &&

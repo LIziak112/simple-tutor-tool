@@ -1,6 +1,6 @@
 /**
  * Shared per-`storageKey` single-flight cloud `PUT` serializer + same-tab `inkDraftVault`
- * notification coordinator (`R5-F1` / `B-D2`).
+ * notification coordinator (`R5-F1` / `R6-F1` / `B-D2`).
  *
  * Ensures at most one cloud `PUT` is in flight per scratchpad draft across mounted/unmounted
  * `KernelScratchpadPanel` instances and background pre-submit `flushStoredScratchpadWithCircuitBreaker`
@@ -78,10 +78,13 @@ export function runScratchpadSingleFlight<T>(
   return run;
 }
 
+export function hasScratchpadInflight(syncKey: string): boolean {
+  return inFlightBySyncKey.has(syncKey);
+}
+
 export async function waitForScratchpadInflight(syncKey: string): Promise<void> {
-  const active = inFlightBySyncKey.get(syncKey);
-  if (active) {
-    await active.catch(() => undefined);
+  while (inFlightBySyncKey.has(syncKey)) {
+    await inFlightBySyncKey.get(syncKey)?.catch(() => undefined);
   }
 }
 
