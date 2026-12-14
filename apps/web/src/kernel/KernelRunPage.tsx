@@ -2,8 +2,12 @@
  * Route-Level Kernel Run Page (Focus Cabin, Unified Result Summary & Teacher Grading Desk)
  * - 受保护手写祖先容器：严禁引入任何位移缩放滤镜或布局隔离类。
  */
-import type { NodeId, ProjectedView, RunId } from '@learning-kernel/core';
-import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
+import {
+  KERNEL_ID_PATTERN,
+  type NodeId,
+  type ProjectedView,
+  type RunId,
+} from '@learning-kernel/core';
 import {
   OwnClassKernelClient,
   type RunBootstrapData,
@@ -53,9 +57,12 @@ const historicalDeadlineSchema = z.object({
   graceSeconds: z.number().optional(),
 });
 
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
 function extractHistoricalDeadline(data: RunBootstrapData): HistoricalDeadlineInfo | undefined {
-  const raw: unknown = Reflect.get(data, 'historicalDeadline');
-  const parsed = historicalDeadlineSchema.safeParse(raw);
+  const parsed = historicalDeadlineSchema.safeParse(data.historicalDeadline);
   return parsed.success ? parsed.data : undefined;
 }
 
@@ -397,8 +404,8 @@ export function KernelRunPage({
         const ref = node.slots[0]?.itemRef;
         const item = ref ? publicItemMap.get(`${ref.itemId}@${ref.version}`) : undefined;
         const payload = item?.publicPayload;
-        if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
-          const qid = Reflect.get(payload, 'id');
+        if (isPlainRecord(payload)) {
+          const qid = payload['id'];
           if (typeof qid === 'string' && qid.trim() === trimmed) return node.nodeId;
         }
       }
@@ -482,6 +489,8 @@ export function KernelRunPage({
         return (
           <KernelTeacherGradingWorkspace
             runId={state.data.runId}
+            namespaceId={state.data.namespaceId}
+            principalId={state.data.principalId}
             spec={state.data.spec}
             publicItems={publicItemMap}
             client={client}

@@ -169,7 +169,7 @@ function extractExplicitTeacherMark(
     if (manualUnit.outcome && WRONG_OUTCOME_SET.has(manualUnit.outcome)) return 'wrong';
   }
   const vf = input.nodeView?.feedback?.verdictFields;
-  if (vf && Reflect.get(vf, 'winningLane') === 'manual') {
+  if (vf && 'winningLane' in vf && vf.winningLane === 'manual') {
     const out = vf.outcome;
     if (out === 'correct') return 'correct';
     if (typeof out === 'string' && WRONG_OUTCOME_SET.has(out)) return 'wrong';
@@ -200,7 +200,7 @@ function extractExplicitSelfVerdict(
     if (selfUnit.outcome && WRONG_OUTCOME_SET.has(selfUnit.outcome)) return 'wrong';
   }
   const vf = input.nodeView?.feedback?.verdictFields;
-  if (vf && (Reflect.get(vf, 'winningLane') === 'self' || Reflect.get(vf, 'winningIsSelfAuthored') === true)) {
+  if (vf && (('winningLane' in vf && vf.winningLane === 'self') || ('winningIsSelfAuthored' in vf && vf.winningIsSelfAuthored === true))) {
     const out = vf.outcome;
     if (out === 'correct') return 'correct';
     if (typeof out === 'string' && WRONG_OUTCOME_SET.has(out)) return 'wrong';

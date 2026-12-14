@@ -1,10 +1,14 @@
 /**
  * 阅读材料左右分栏比例、排布方式、独立滚动位置持久化存储与分栏拖拽会话守卫：
- * - 按 `accountId` + `runId` 双维隔离，防止跨账号与跨作答轮次串读；
+ * - 按 `origin` + `accountId` + `runId` 隔离，防止跨账号与跨作答轮次串读；
  * - 支持 `window` `storage` 事件跨标签页同步分栏比例与排布方式；
- * - 拖拽会话期间锁定 `document.body.style.userSelect = 'none'` 与 `col-resize` 光标，在抬起、取消、失焦或卸载时可靠恢复；
- * - 统一收口 `localStorage` / `sessionStorage` 读写于 `features/student/`（保持 `kernel/` 零 `localStorage.setItem`）。
+ * - 拖拽会话期间锁定 `document.body.style.userSelect = 'none'` 与 `col-resize` 光标，在抬起、取消、失焦或卸载时可靠恢复。
  */
+import {
+  createScopedWebStorageKV,
+  formatScopedStorageKey,
+  resolveWebStorageOrigin,
+} from '@/lib/scoped-web-storage';
 
 export type MaterialLayoutArrangement = 'split' | 'stack';
 
@@ -23,8 +27,6 @@ export interface MaterialSplitStorageScope {
   readonly runId?: string | null | undefined;
 }
 
-const fallbackScrollMemory = new Map<string, number>();
-
 function normalizeSegment(value: string | null | undefined): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -33,51 +35,67 @@ function hasExplicitScope(scope?: MaterialSplitStorageScope): boolean {
   return Boolean(normalizeSegment(scope?.accountId) || normalizeSegment(scope?.runId));
 }
 
-export function materialSplitRatioStorageKey(scope?: MaterialSplitStorageScope): string {
-  if (!hasExplicitScope(scope)) return LEGACY_SPLIT_RATIO_STORAGE_KEY;
-  return `${SCOPED_SPLIT_RATIO_PREFIX}${JSON.stringify([
-    normalizeSegment(scope?.accountId),
-    normalizeSegment(scope?.runId),
-  ])}`;
-}
-
-export function materialSplitLayoutStorageKey(scope?: MaterialSplitStorageScope): string {
-  if (!hasExplicitScope(scope)) return LEGACY_SPLIT_LAYOUT_STORAGE_KEY;
-  return `${SCOPED_SPLIT_LAYOUT_PREFIX}${JSON.stringify([
-    normalizeSegment(scope?.accountId),
-    normalizeSegment(scope?.runId),
-  ])}`;
-}
-
-export function materialScrollCompositeKey(
-  materialGroupKey: string,
-  scope?: MaterialSplitStorageScope,
-): string {
-  if (!hasExplicitScope(scope)) return materialGroupKey;
-  return JSON.stringify([
-    normalizeSegment(scope?.accountId),
-    normalizeSegment(scope?.runId),
-    materialGroupKey,
-  ]);
-}
-
 export function clampMaterialSplitRatio(pct: number): number {
   if (!Number.isFinite(pct)) return MATERIAL_SPLIT_DEFAULT_PCT;
   const clamped = Math.min(MATERIAL_SPLIT_MAX_PCT, Math.max(MATERIAL_SPLIT_MIN_PCT, pct));
   return Math.round(clamped * 10) / 10;
 }
 
+const ratioKV = createScopedWebStorageKV<number>({
+  area: 'local',
+  serialize: (val) => String(val),
+  deserialize: (raw) => (raw.trim() === '' ? null : clampMaterialSplitRatio(Number(raw))),
+  validate: (val) => (typeof val === 'number' && Number.isFinite(val) ? val : null),
+});
+
+const layoutKV = createScopedWebStorageKV<MaterialLayoutArrangement>({
+  area: 'local',
+  serialize: (val) => val,
+  deserialize: (raw) => (raw === 'stack' || raw === 'split' ? raw : null),
+  validate: (val) => (val === 'stack' || val === 'split' ? val : null),
+});
+
+const scrollKV = createScopedWebStorageKV<number>({
+  area: 'session',
+  serialize: (val) => String(val),
+  deserialize: (raw) => {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  },
+  validate: (val) => (typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : null),
+});
+
+export function materialSplitRatioStorageKey(scope?: MaterialSplitStorageScope): string {
+  if (!hasExplicitScope(scope)) return LEGACY_SPLIT_RATIO_STORAGE_KEY;
+  return formatScopedStorageKey(SCOPED_SPLIT_RATIO_PREFIX, [
+    normalizeSegment(scope?.accountId),
+    normalizeSegment(scope?.runId),
+  ]);
+}
+
+export function materialSplitLayoutStorageKey(scope?: MaterialSplitStorageScope): string {
+  if (!hasExplicitScope(scope)) return LEGACY_SPLIT_LAYOUT_STORAGE_KEY;
+  return formatScopedStorageKey(SCOPED_SPLIT_LAYOUT_PREFIX, [
+    normalizeSegment(scope?.accountId),
+    normalizeSegment(scope?.runId),
+  ]);
+}
+
+export function materialScrollCompositeKey(
+  materialGroupKey: string,
+  scope?: MaterialSplitStorageScope,
+): string {
+  if (!hasExplicitScope(scope)) return JSON.stringify([resolveWebStorageOrigin(), materialGroupKey]);
+  return JSON.stringify([
+    resolveWebStorageOrigin(),
+    normalizeSegment(scope?.accountId),
+    normalizeSegment(scope?.runId),
+    materialGroupKey,
+  ]);
+}
+
 export function readStoredMaterialSplitRatio(scope?: MaterialSplitStorageScope): number {
-  if (typeof window === 'undefined') return MATERIAL_SPLIT_DEFAULT_PCT;
-  try {
-    const raw = window.localStorage.getItem(materialSplitRatioStorageKey(scope));
-    if (raw !== null && raw.trim() !== '') {
-      return clampMaterialSplitRatio(Number(raw));
-    }
-  } catch {
-    // Ignore restricted localStorage
-  }
-  return MATERIAL_SPLIT_DEFAULT_PCT;
+  return ratioKV.get(materialSplitRatioStorageKey(scope)) ?? MATERIAL_SPLIT_DEFAULT_PCT;
 }
 
 export function writeStoredMaterialSplitRatio(
@@ -85,39 +103,21 @@ export function writeStoredMaterialSplitRatio(
   scope?: MaterialSplitStorageScope,
 ): number {
   const clamped = clampMaterialSplitRatio(ratioPct);
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(materialSplitRatioStorageKey(scope), String(clamped));
-    } catch {
-      // Ignore storage quota or private mode write restrictions
-    }
-  }
+  ratioKV.set(materialSplitRatioStorageKey(scope), clamped);
   return clamped;
 }
 
 export function readStoredMaterialLayoutArrangement(
   scope?: MaterialSplitStorageScope,
 ): MaterialLayoutArrangement {
-  if (typeof window === 'undefined') return 'split';
-  try {
-    const raw = window.localStorage.getItem(materialSplitLayoutStorageKey(scope));
-    if (raw === 'stack' || raw === 'split') return raw;
-  } catch {
-    // Ignore restricted localStorage
-  }
-  return 'split';
+  return layoutKV.get(materialSplitLayoutStorageKey(scope)) ?? 'split';
 }
 
 export function writeStoredMaterialLayoutArrangement(
   arrangement: MaterialLayoutArrangement,
   scope?: MaterialSplitStorageScope,
 ): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(materialSplitLayoutStorageKey(scope), arrangement);
-  } catch {
-    // Ignore storage quota or private mode write restrictions
-  }
+  layoutKV.set(materialSplitLayoutStorageKey(scope), arrangement);
 }
 
 export function rememberMaterialScrollPosition(
@@ -128,13 +128,7 @@ export function rememberMaterialScrollPosition(
   if (!materialGroupKey || !Number.isFinite(scrollTop) || scrollTop < 0) return;
   const rounded = Math.round(scrollTop);
   const compositeKey = materialScrollCompositeKey(materialGroupKey, scope);
-  fallbackScrollMemory.set(compositeKey, rounded);
-  if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.setItem(`${MATERIAL_SCROLL_STORAGE_PREFIX}${compositeKey}`, String(rounded));
-  } catch {
-    // Fallback memory map retains value in restricted sessionStorage mode
-  }
+  scrollKV.set(`${MATERIAL_SCROLL_STORAGE_PREFIX}${compositeKey}`, rounded);
 }
 
 export function readMaterialScrollPosition(
@@ -143,19 +137,7 @@ export function readMaterialScrollPosition(
 ): number {
   if (!materialGroupKey) return 0;
   const compositeKey = materialScrollCompositeKey(materialGroupKey, scope);
-  if (typeof window !== 'undefined') {
-    try {
-      const raw = window.sessionStorage.getItem(`${MATERIAL_SCROLL_STORAGE_PREFIX}${compositeKey}`);
-      if (raw !== null) {
-        const parsed = Number(raw);
-        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-      }
-      return 0;
-    } catch {
-      // Fall back to in-memory map when sessionStorage throws SecurityError
-    }
-  }
-  return fallbackScrollMemory.get(compositeKey) ?? 0;
+  return scrollKV.get(`${MATERIAL_SCROLL_STORAGE_PREFIX}${compositeKey}`) ?? 0;
 }
 
 export function startSplitResizeDragSession(params: {

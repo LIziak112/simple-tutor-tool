@@ -1,12 +1,18 @@
 /**
  * 已交卷结果页复盘筛选与定位状态持久化存储（`B-M6`）：
- * - 按 `origin + namespaceId + accountId + runId/attemptId` 作用域隔离 `sessionStorage`（受限环境降级内存缓存）；
+ * - 按 `origin + namespaceId + accountId + runId/attemptId` 作用域隔离 `sessionStorage`（受限环境降级有界内存缓存）；
  * - 与 URL 查询参数 `?reviewScope=...&reviewQuestion=...` 双向同步（固定 `replace: true`，不污染浏览器历史栈）；
  * - 未公布防泄露过滤：`!breakdownReleased` 时严禁选择或恢复 `wrong` / `pending` / `corrected`；
  * - 从「题目笔记本」`returnTo` 返回结果页后平滑定位目标题卡（筛选不含目标题时自动放宽至 `all`，用户手动滚动立即取消）。
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { UNSAFE_LocationContext, UNSAFE_NavigationContext } from "react-router";
+import { bindUserScrollInterruptListeners } from "@/lib/interruptible-scroll-restore";
+import {
+  createScopedWebStorageKV,
+  formatScopedStorageKey,
+  normalizeStorageScopePart,
+} from "@/lib/scoped-web-storage";
 
 export type ResultReviewScope = "all" | "wrong" | "unanswered" | "pending" | "unsure" | "corrected";
 export const RESULT_REVIEW_LOCATION_PREFIX = "ownclass:result-review-loc:v1:";
@@ -15,7 +21,6 @@ const VALID_REVIEW_SCOPES: ReadonlySet<string> = new Set<ResultReviewScope>([
   "all", "wrong", "unanswered", "pending", "unsure", "corrected",
 ]);
 const PRE_RELEASE_FORBIDDEN_SCOPES: ReadonlySet<ResultReviewScope> = new Set(["wrong", "pending", "corrected"]);
-const MANUAL_SCROLL_CANCEL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " ", "Spacebar"]);
 
 export interface ResultReviewLocationSnapshot {
   readonly reviewScope: ResultReviewScope;
@@ -31,17 +36,8 @@ export interface ResultReviewStorageScope {
   readonly sessionAborted?: boolean | undefined;
 }
 
-const memoryFallback = new Map<string, ResultReviewLocationSnapshot>();
-const MAX_MEMORY_ENTRIES = 64;
-
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
-}
-
-function normalizeScopePart(raw: string | null | undefined): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  return trimmed.length === 0 || trimmed === "undefined" || trimmed === "null" ? null : trimmed;
 }
 
 export function isResultReviewScope(raw: string | null | undefined): raw is ResultReviewScope {
@@ -56,58 +52,46 @@ export function sanitizeResultReviewScope(raw: string | null | undefined, breakd
 
 export function buildResultReviewStorageKey(scope: ResultReviewStorageScope): string | null {
   if (scope.sessionAborted) return null;
-  const runPart = normalizeScopePart(scope.runId) ?? normalizeScopePart(scope.attemptId);
+  const runPart = normalizeStorageScopePart(scope.runId) ?? normalizeStorageScopePart(scope.attemptId);
   if (!runPart) return null;
-  const accountPart = normalizeScopePart(scope.accountId) ?? "guest";
-  const namespacePart = normalizeScopePart(scope.namespaceId) ?? "default";
-  const originPart = typeof window !== "undefined" && typeof window.location?.origin === "string" ? window.location.origin : "";
-  return `${RESULT_REVIEW_LOCATION_PREFIX}${JSON.stringify([originPart, namespacePart, accountPart, runPart])}`;
+  const accountPart = normalizeStorageScopePart(scope.accountId) ?? "guest";
+  const namespacePart = normalizeStorageScopePart(scope.namespaceId) ?? "default";
+  return formatScopedStorageKey(RESULT_REVIEW_LOCATION_PREFIX, [namespacePart, accountPart, runPart]);
 }
 
 function parseSnapshot(raw: unknown): ResultReviewLocationSnapshot | null {
   if (!isPlainRecord(raw)) return null;
   const rawScope = typeof raw["reviewScope"] === "string" ? raw["reviewScope"] : null;
   const reviewScope: ResultReviewScope = isResultReviewScope(rawScope) ? rawScope : "all";
-  const reviewQuestion = normalizeScopePart(typeof raw["reviewQuestion"] === "string" ? raw["reviewQuestion"] : null);
+  const reviewQuestion = normalizeStorageScopePart(typeof raw["reviewQuestion"] === "string" ? raw["reviewQuestion"] : null);
   const rawUpdatedAt = raw["updatedAt"];
   const updatedAt = typeof rawUpdatedAt === "number" && Number.isFinite(rawUpdatedAt) ? Math.round(rawUpdatedAt) : 0;
   return { reviewScope, reviewQuestion, updatedAt };
 }
+
+const resultReviewKV = createScopedWebStorageKV<ResultReviewLocationSnapshot>({
+  area: "session",
+  validate: parseSnapshot,
+});
 
 export function writeResultReviewLocation(
   storageKey: string | null,
   snapshot: { readonly reviewScope: ResultReviewScope; readonly reviewQuestion: string | null; readonly updatedAt?: number | undefined },
 ): void {
   if (!storageKey) return;
-  const normalized: ResultReviewLocationSnapshot = {
+  resultReviewKV.set(storageKey, {
     reviewScope: snapshot.reviewScope,
-    reviewQuestion: normalizeScopePart(snapshot.reviewQuestion),
+    reviewQuestion: normalizeStorageScopePart(snapshot.reviewQuestion),
     updatedAt: typeof snapshot.updatedAt === "number" && Number.isFinite(snapshot.updatedAt) ? Math.round(snapshot.updatedAt) : Date.now(),
-  };
-  if (!memoryFallback.has(storageKey) && memoryFallback.size >= MAX_MEMORY_ENTRIES) {
-    const oldest = memoryFallback.keys().next().value;
-    if (oldest !== undefined) memoryFallback.delete(oldest);
-  }
-  memoryFallback.set(storageKey, normalized);
-  if (typeof window === "undefined") return;
-  try {
-    window.sessionStorage.setItem(storageKey, JSON.stringify(normalized));
-  } catch { /* 受限沙箱环境降级至内存快照 */ }
+  });
 }
 
 export function loadResultReviewLocation(storageKey: string | null): ResultReviewLocationSnapshot | null {
-  if (!storageKey) return null;
-  if (typeof window === "undefined") return memoryFallback.get(storageKey) ?? null;
-  try {
-    const raw = window.sessionStorage.getItem(storageKey);
-    return raw === null ? (memoryFallback.get(storageKey) ?? null) : parseSnapshot(JSON.parse(raw));
-  } catch {
-    return memoryFallback.get(storageKey) ?? null;
-  }
+  return resultReviewKV.get(storageKey);
 }
 
 export function clearResultReviewLocationMemory(): void {
-  memoryFallback.clear();
+  resultReviewKV.clearMemory();
 }
 
 export function buildNotebookReturnToPath(
@@ -122,7 +106,7 @@ export function buildNotebookReturnToPath(
   const pathname = (queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash) || "/";
   const searchParams = new URLSearchParams(queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : "");
   searchParams.set("reviewScope", params.reviewScope);
-  const trimmedQuestion = normalizeScopePart(params.reviewQuestion);
+  const trimmedQuestion = normalizeStorageScopePart(params.reviewQuestion);
   if (trimmedQuestion) searchParams.set("reviewQuestion", trimmedQuestion);
   const qs = searchParams.toString();
   return qs ? `${pathname}?${qs}${hash}` : `${pathname}${hash}`;
@@ -222,18 +206,9 @@ export function useResultReviewLocation(options: UseResultReviewLocationOptions)
   useEffect(() => {
     if (!options.enabled || options.ready || typeof window === "undefined") return;
     preReadyManualCancelRef.current = false;
-    const onManual = () => { preReadyManualCancelRef.current = true; };
-    const onKey = (ev: KeyboardEvent) => { if (MANUAL_SCROLL_CANCEL_KEYS.has(ev.key)) preReadyManualCancelRef.current = true; };
-    window.addEventListener("wheel", onManual, { passive: true });
-    window.addEventListener("touchstart", onManual, { passive: true });
-    window.addEventListener("pointerdown", onManual, { passive: true });
-    window.addEventListener("keydown", onKey, { capture: true });
-    return () => {
-      window.removeEventListener("wheel", onManual);
-      window.removeEventListener("touchstart", onManual);
-      window.removeEventListener("pointerdown", onManual);
-      window.removeEventListener("keydown", onKey, { capture: true });
-    };
+    return bindUserScrollInterruptListeners(() => {
+      preReadyManualCancelRef.current = true;
+    });
   }, [currentSearch, options.enabled, options.ready]);
 
   const replaceUrlSearch = useCallback(
@@ -247,7 +222,7 @@ export function useResultReviewLocation(options: UseResultReviewLocationOptions)
       if (!forceWrite && !urlHasReviewParams && nextScope === "all" && nextQuestion === null) return;
 
       params.set("reviewScope", nextScope);
-      const cleanQuestion = normalizeScopePart(nextQuestion);
+      const cleanQuestion = normalizeStorageScopePart(nextQuestion);
       if (cleanQuestion) params.set("reviewQuestion", cleanQuestion);
       else params.delete("reviewQuestion");
 
@@ -288,7 +263,7 @@ export function useResultReviewLocation(options: UseResultReviewLocationOptions)
     const hasUrlScope = params.has("reviewScope");
     const hasUrlQuestion = params.has("reviewQuestion");
     const urlScopeRaw = params.get("reviewScope");
-    const urlQuestion = normalizeScopePart(params.get("reviewQuestion"));
+    const urlQuestion = normalizeStorageScopePart(params.get("reviewQuestion"));
     const saved = isNewStorageScope ? loadResultReviewLocation(storageKey) : null;
 
     const candidateScopeRaw = hasUrlScope ? urlScopeRaw : (isNewStorageScope ? (saved?.reviewScope ?? "all") : rawScope);
@@ -345,7 +320,7 @@ export function useResultReviewLocation(options: UseResultReviewLocationOptions)
 
   const setReviewQuestion = useCallback(
     (nextQuestionId: string | null) => {
-      const cleaned = normalizeScopePart(nextQuestionId);
+      const cleaned = normalizeStorageScopePart(nextQuestionId);
       setReviewQuestionState(cleaned);
       if (storageKey) writeResultReviewLocation(storageKey, { reviewScope, reviewQuestion: cleaned });
       replaceUrlSearch(reviewScope, cleaned, true);
@@ -371,27 +346,16 @@ export function useResultReviewLocation(options: UseResultReviewLocationOptions)
     let timerId: ReturnType<typeof setTimeout> | null = null;
     let attempts = 0;
 
-    const cleanupListeners = () => {
-      window.removeEventListener("wheel", handleManualCancel);
-      window.removeEventListener("touchstart", handleManualCancel);
-      window.removeEventListener("pointerdown", handleManualCancel);
-      window.removeEventListener("keydown", handleKeyCancel, { capture: true });
-    };
-    function handleManualCancel() {
+    const detachListeners = bindUserScrollInterruptListeners(() => {
       cancelled = true;
       userCancelledLocateKeyRef.current = locateKey;
-      if (timerId !== null) { clearTimeout(timerId); timerId = null; }
-      cleanupListeners();
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      detachListeners();
       setPendingLocateQuestion(null);
-    }
-    function handleKeyCancel(ev: KeyboardEvent) {
-      if (MANUAL_SCROLL_CANCEL_KEYS.has(ev.key)) handleManualCancel();
-    }
-
-    window.addEventListener("wheel", handleManualCancel, { passive: true });
-    window.addEventListener("touchstart", handleManualCancel, { passive: true });
-    window.addEventListener("pointerdown", handleManualCancel, { passive: true });
-    window.addEventListener("keydown", handleKeyCancel, { capture: true });
+    });
 
     const tryLocate = () => {
       if (cancelled || userCancelledLocateKeyRef.current === locateKey) return;
@@ -399,7 +363,7 @@ export function useResultReviewLocation(options: UseResultReviewLocationOptions)
       const { card, hasLazyPlaceholder } = findMatchingReviewQuestionCard(pendingLocateQuestion, resolvedTargetNodeId);
       if (card) {
         completedLocateKeyRef.current = locateKey;
-        cleanupListeners();
+        detachListeners();
         expandCollapsedAncestors(card);
         card.scrollIntoView?.({ behavior: "smooth", block: "center" });
         setPendingLocateQuestion(null);
@@ -407,20 +371,20 @@ export function useResultReviewLocation(options: UseResultReviewLocationOptions)
       }
       const workspaceMounted = document.querySelector('[data-slot="kernel-attempt-workspace"]') !== null;
       if (workspaceMounted && !hasLazyPlaceholder && resolvedTargetNodeId && reviewScope !== "all") {
-        cleanupListeners();
+        detachListeners();
         setReviewScope("all");
         return;
       }
       if (hasLazyPlaceholder && resolvedTargetNodeId) onAutoFocusNodeRef.current?.(resolvedTargetNodeId);
       if (attempts < 12) timerId = setTimeout(tryLocate, 40);
-      else cleanupListeners();
+      else detachListeners();
     };
 
     timerId = setTimeout(tryLocate, 16);
     return () => {
       cancelled = true;
       if (timerId !== null) clearTimeout(timerId);
-      cleanupListeners();
+      detachListeners();
     };
   }, [options.enabled, options.ready, pendingLocateQuestion, resolvedTargetNodeId, reviewScope, setReviewScope, storageKey]);
 

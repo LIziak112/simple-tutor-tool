@@ -177,11 +177,15 @@ function strokeSignature(stroke: NoteDoc['ink']['strokes'][number]): string {
   return `geom:${stroke.tool}|${stroke.color}|${stroke.weight}|${stroke.points.length}|${first?.x ?? 0},${first?.y ?? 0}|${last?.x ?? 0},${last?.y ?? 0}`;
 }
 
+function isSoftDeletedStroke(stroke: object): boolean {
+  return 'deleted' in stroke && stroke.deleted === true;
+}
+
 function hasUnconfirmedLegacyMutations(localDoc: NoteDoc, cloudDoc: NoteDoc): boolean {
   const cloudStrokeSigs = new Set(cloudDoc.ink.strokes.map(strokeSignature));
   const cloudDeletedIds = new Set((cloudDoc.ink.deleted ?? []).map((d) => d.id));
   for (const s of localDoc.ink.strokes) {
-    if (Reflect.get(s, 'deleted') === true || (s.id && cloudDeletedIds.has(s.id))) continue;
+    if (isSoftDeletedStroke(s) || (s.id && cloudDeletedIds.has(s.id))) continue;
     if (!cloudStrokeSigs.has(strokeSignature(s))) return true;
   }
   return (localDoc.ink.deleted ?? []).some((del) => cloudDoc.ink.strokes.some((s) => s.id === del.id));
@@ -223,7 +227,7 @@ export function mergeCorrectionPadNoteDocs(localDoc: NoteDoc, remoteDoc: NoteDoc
     if (!existing || del.deletedAt >= existing.deletedAt) deletedById.set(del.id, del);
   }
   for (const candidate of [...remoteDoc.ink.strokes, ...localDoc.ink.strokes]) {
-    if (Reflect.get(candidate, 'deleted') === true && candidate.id) {
+    if (isSoftDeletedStroke(candidate) && candidate.id) {
       tombstoneIds.add(candidate.id);
       if (!deletedById.has(candidate.id)) {
         deletedById.set(candidate.id, { ...candidate, id: candidate.id, deletedAt: Date.now(), deletedBy: 'eraser' });
@@ -234,7 +238,7 @@ export function mergeCorrectionPadNoteDocs(localDoc: NoteDoc, remoteDoc: NoteDoc
   const seenSignatures = new Set<string>();
   const mergedStrokes: NoteDoc['ink']['strokes'] = [];
   for (const stroke of [...remoteDoc.ink.strokes, ...localDoc.ink.strokes]) {
-    if (Reflect.get(stroke, 'deleted') === true || (stroke.id && tombstoneIds.has(stroke.id))) continue;
+    if (isSoftDeletedStroke(stroke) || (stroke.id && tombstoneIds.has(stroke.id))) continue;
     const sig = strokeSignature(stroke);
     if (seenSignatures.has(sig)) continue;
     seenSignatures.add(sig);

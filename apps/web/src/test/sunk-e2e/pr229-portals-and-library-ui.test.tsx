@@ -167,8 +167,8 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
             runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
             summary: { numerator: 1, denominator: 2 },
             nodes: {
-              n_flag: { nodeId: 'n_flag', active: false, unlocked: true, completed: true, hasPendingEval: false, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [], attempts: [], feedback: { verdictFields: { outcome: 'correct' } } },
-              n_wrong: { nodeId: 'n_wrong', active: false, unlocked: true, completed: true, hasPendingEval: false, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [], attempts: [], feedback: { verdictFields: { outcome: 'incorrect' } } },
+              n_flag: { nodeId: 'n_flag', active: false, unlocked: true, completed: true, hasPendingEval: false, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [], attempts: [{ attemptId: 'att_flag', sequence: 1, deliveries: [{ factId: 'del_flag', runSeq: 1, entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '0' } }] }] }], feedback: { verdictFields: { outcome: 'correct' } } },
+              n_wrong: { nodeId: 'n_wrong', active: false, unlocked: true, completed: true, hasPendingEval: false, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [], attempts: [{ attemptId: 'att_wrong', sequence: 1, deliveries: [{ factId: 'del_wrong', runSeq: 2, entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '1' } }] }] }], feedback: { verdictFields: { outcome: 'incorrect' } } },
             },
           },
         },
@@ -210,7 +210,7 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
 
     fireEvent.click(within(wrongCard).getByRole('button', { name: /原题重做订正/ }));
-    const noteInput = await within(wrongCard).findByPlaceholderText(/记录这道题卡住的原因/);
+    const noteInput = await within(wrongCard).findByLabelText('补充订正笔记');
     fireEvent.change(noteInput, { target: { value: '重新核对后选择甲。' } });
     fireEvent.click(within(wrongCard).getByRole('button', { name: '保存订正笔记' }));
     expect(await within(wrongCard).findByText('错因订正笔记已保存')).toBeVisible();
@@ -220,7 +220,7 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
     expect(await screen.findByText('答错后订正')).toBeVisible();
     const reloadedWrongCard = document.getElementById('node-n_wrong')!;
     fireEvent.click(within(reloadedWrongCard).getByRole('button', { name: /查看已订正记录|原题重做订正/ }));
-    expect(await within(reloadedWrongCard).findByPlaceholderText(/记录这道题卡住的原因/)).toHaveValue('重新核对后选择甲。');
+    expect(await within(reloadedWrongCard).findByLabelText('补充订正笔记')).toHaveValue('重新核对后选择甲。');
     studentReload.unmount();
 
     const teacherStudentView = renderWithPortal('teacher', 'management', `/t/students/${studentId}?days=all`, <Routes><Route path="/t/students/:id" element={<StudentHomePage />} /></Routes>);

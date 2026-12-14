@@ -24,11 +24,6 @@ var (
 		"apps/server/src/offline-backup.ts":    true,
 		"ops/hot-backup.mjs":                   true,
 	}
-	exemptKernelLocalStorageFilesGo = map[string]bool{
-		"apps/web/src/kernel/KernelAiCompanionDock.tsx":      true,
-		"apps/web/src/kernel/KernelMaterialSplitSection.tsx": true,
-		"apps/web/src/kernel/use-attempt-question-flags.ts":  true,
-	}
 	routeRegMethodsGo = map[string]bool{
 		"get": true, "post": true, "put": true, "patch": true,
 		"delete": true, "all": true, "on": true, "use": true,
@@ -629,7 +624,7 @@ func scanReadPathSyncMutationGo(relFile string, rawText string, tokens []tsToken
 func scanKernelLocalStorageWriteGo(relFile string, rawText string, tokens []tsToken, lineStarts []int, violations *[]string) {
 	for i := 0; i+2 < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.kind != "ident" || tok.val != "localStorage" {
+		if tok.kind != "ident" || (tok.val != "localStorage" && tok.val != "sessionStorage") {
 			continue
 		}
 		matched := false
@@ -647,8 +642,8 @@ func scanKernelLocalStorageWriteGo(relFile string, rawText string, tokens []tsTo
 		if matched {
 			line, col := offsetToLineColGo(rawText, lineStarts, tok.offset)
 			*violations = append(*violations, fmt.Sprintf(
-				"%s:%d:%d [KERNEL_LOCALSTORAGE_WRITE] Forbidden localStorage.setItem() in kernel workspace module %s. Fix: Persist handwriting, draft, submission, and grading state via InkDraftVault / server APIs instead of localStorage.",
-				relFile, line, col, relFile,
+				"%s:%d:%d [KERNEL_LOCALSTORAGE_WRITE] Forbidden %s.setItem() in kernel workspace module %s. Fix: Persist handwriting, draft, submission, and grading state via InkDraftVault / server APIs instead of %s.",
+				relFile, line, col, tok.val, relFile, tok.val,
 			))
 		}
 	}
@@ -793,8 +788,7 @@ func runStructuralRedlines(snap *RepoSnapshot) []string {
 		}
 
 		if strings.HasPrefix(relFile, "apps/web/src/kernel/") &&
-			(strings.HasSuffix(relFile, ".ts") || strings.HasSuffix(relFile, ".tsx")) &&
-			!exemptKernelLocalStorageFilesGo[relFile] {
+			(strings.HasSuffix(relFile, ".ts") || strings.HasSuffix(relFile, ".tsx")) {
 			scanKernelLocalStorageWriteGo(relFile, rawText, tokens, lineStarts, &violations)
 		}
 

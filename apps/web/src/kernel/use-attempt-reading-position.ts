@@ -13,9 +13,11 @@ import {
 import {
   type AttemptReadingPositionSnapshot,
   buildAttemptReadingStorageKey,
+  flushAttemptReadingPosition,
   loadAttemptReadingPosition,
   writeAttemptReadingPosition,
 } from '@/features/practice-prefs/attempt-reading-position-store';
+import { startInterruptibleScrollRestore } from '@/lib/interruptible-scroll-restore';
 import { blockHostViewportScheduler } from './block-host-scheduler.js';
 import { subscribeAnnotationSyncRegistry } from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
@@ -23,25 +25,15 @@ import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 
 /**
  * 练习与作业进行中阅读/聚焦位置恢复与活动工具保活辅助 Hook：
- * - 按账号 + 命名空间 + `runId` 隔离恢复上次聚焦题号与相对滚动偏移（`D-M5`）；
+ * - 按来源 + 命名空间 + 账号 + `runId` 隔离恢复上次聚焦题号与相对滚动偏移（`D-M5`）；
  * - 显式跳转意图（`?aiQuestion=`、`?question=`、`?nodeId=`、`#node-...`）优先于历史保存位置；
- * - 恢复窗口期内一旦检测到用户主动滚轮、触控、点击或方向/翻页键输入，立即取消程序化滚动，绝不抢夺滚动控制权；
- * - 通过 `blockHostViewportScheduler` 统一单帧采样滚动位置，零直接 `window.addEventListener('scroll')`；
+ * - 恢复窗口期内经 `startInterruptibleScrollRestore` 检测用户主动滚轮、触控、点击或方向/翻页键输入，立即取消程序化滚动；
+ * - 通过 `blockHostViewportScheduler` 统一单帧采样滚动位置并经 `250ms` 节流落盘（`0ms` 内存即时可读，卸载/`pagehide` 同步冲刷）；
  * - 订阅 `ToolActivationController` 提取当前打开手写/演草/圈画/伴学面板的节点集合供懒挂载防卸载守卫消费（`D-D4`）。
  */
 
 const READING_ANCHOR_LINE_PX = 120;
 const RESTORE_SETTLE_WINDOW_MS = 320;
-const SCROLL_CANCEL_KEYS = new Set([
-  'ArrowUp',
-  'ArrowDown',
-  'PageUp',
-  'PageDown',
-  'Home',
-  'End',
-  ' ',
-  'Spacebar',
-]);
 
 const PROTECTED_EDITOR_TOOL_IDS = [
   'ownclass.ink',
@@ -248,6 +240,7 @@ export function useAttemptReadingPosition(
   const userCancelledRestoreRef = useRef(false);
   const restoringScrollRef = useRef(false);
   const didRestoreScrollRef = useRef(false);
+  const activeRestoreCancelRef = useRef<(() => void) | null>(null);
   const latestRef = useRef({
     storageKey,
     enabled: params.enabled,
@@ -268,10 +261,10 @@ export function useAttemptReadingPosition(
   useEffect(() => {
     if (!explicitJumpNodeId) return;
     userCancelledRestoreRef.current = true;
+    activeRestoreCancelRef.current?.();
     params.setActiveNodeId(explicitJumpNodeId);
   }, [explicitJumpNodeId, params.setActiveNodeId]);
 
-  // 挂载就绪后恢复列表滚动偏移，若期间用户主动滚动/点击/按键则立即中断恢复
   useEffect(() => {
     if (
       !params.enabled ||
@@ -288,59 +281,29 @@ export function useAttemptReadingPosition(
     if (params.layoutMode !== 'list' && saved.scrollTop <= 0) return;
 
     restoringScrollRef.current = true;
-    let settleTimer: ReturnType<typeof setTimeout> | null = null;
-    let rafId = 0;
-
-    const cancelRestore = () => {
-      userCancelledRestoreRef.current = true;
-      restoringScrollRef.current = false;
-      if (settleTimer !== null) {
-        clearTimeout(settleTimer);
-        settleTimer = null;
-      }
-      if (rafId && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    };
-
-    const onKeyCancel = (e: KeyboardEvent) => {
-      if (SCROLL_CANCEL_KEYS.has(e.key)) cancelRestore();
-    };
-
-    window.addEventListener('wheel', cancelRestore, { passive: true });
-    window.addEventListener('touchstart', cancelRestore, { passive: true });
-    window.addEventListener('pointerdown', cancelRestore, { passive: true });
-    window.addEventListener('keydown', onKeyCancel, { capture: true });
-
-    const applyScroll = () => {
-      if (userCancelledRestoreRef.current) return;
-      const top = computeTargetScrollTop(saved);
-      window.scrollTo({ top, behavior: 'auto' });
-    };
-
-    applyScroll();
-    if (typeof requestAnimationFrame === 'function') {
-      rafId = requestAnimationFrame(() => {
-        applyScroll();
-      });
-    }
-    settleTimer = setTimeout(() => {
-      restoringScrollRef.current = false;
-      window.removeEventListener('wheel', cancelRestore);
-      window.removeEventListener('touchstart', cancelRestore);
-      window.removeEventListener('pointerdown', cancelRestore);
-      window.removeEventListener('keydown', onKeyCancel, { capture: true });
-    }, RESTORE_SETTLE_WINDOW_MS);
+    const handle = startInterruptibleScrollRestore({
+      immediate: true,
+      rafPasses: 1,
+      settleWindowMs: RESTORE_SETTLE_WINDOW_MS,
+      applyRestore: () => {
+        if (userCancelledRestoreRef.current) return;
+        const top = computeTargetScrollTop(saved);
+        window.scrollTo({ top, behavior: 'auto' });
+      },
+      onCancel: () => {
+        userCancelledRestoreRef.current = true;
+        restoringScrollRef.current = false;
+      },
+      onSettle: () => {
+        restoringScrollRef.current = false;
+      },
+    });
+    activeRestoreCancelRef.current = handle.cancel;
 
     return () => {
+      activeRestoreCancelRef.current = null;
       restoringScrollRef.current = false;
-      if (settleTimer !== null) clearTimeout(settleTimer);
-      if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
-      window.removeEventListener('wheel', cancelRestore);
-      window.removeEventListener('touchstart', cancelRestore);
-      window.removeEventListener('pointerdown', cancelRestore);
-      window.removeEventListener('keydown', onKeyCancel, { capture: true });
+      handle.dispose();
     };
   }, [explicitJumpNodeId, params.enabled, params.initialRestoredSnapshot, params.layoutMode, params.ready]);
 
@@ -371,12 +334,12 @@ export function useAttemptReadingPosition(
     (targetNodeId: NodeId) => {
       userCancelledRestoreRef.current = true;
       restoringScrollRef.current = false;
+      activeRestoreCancelRef.current?.();
       persistForNode(targetNodeId);
     },
     [persistForNode],
   );
 
-  // 当聚焦题目变化（如点击题卡、单选自动下一题、方向键切题）时同步持久化
   const mountedSyncRef = useRef(false);
   useEffect(() => {
     if (!params.enabled || !params.ready || !params.activeNodeId) return;
@@ -388,7 +351,13 @@ export function useAttemptReadingPosition(
     persistForNode(params.activeNodeId);
   }, [params.activeNodeId, params.enabled, params.ready, persistForNode]);
 
-  // 整卷列表模式通过共享单 rAF 调度器采样滚动阅读位置
+  useEffect(() => {
+    if (!storageKey) return;
+    return () => {
+      flushAttemptReadingPosition(storageKey);
+    };
+  }, [storageKey]);
+
   useEffect(() => {
     if (!params.enabled || !params.ready || params.layoutMode !== 'list' || !storageKey) {
       return;
@@ -401,7 +370,10 @@ export function useAttemptReadingPosition(
         writeAttemptReadingPosition(cur.storageKey, snap);
       }
     });
-    return () => sub.unsubscribe();
+    return () => {
+      sub.unsubscribe();
+      flushAttemptReadingPosition(storageKey);
+    };
   }, [params.enabled, params.layoutMode, params.ready, storageKey]);
 
   return { notifyUserNavigation };

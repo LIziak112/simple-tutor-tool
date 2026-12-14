@@ -103,6 +103,9 @@ export interface ChoiceReviewComparisonMeta {
 }
 
 export interface OwnClassSlotInputContext extends SlotInputRenderContext {
+  readonly runId?: RunId | undefined;
+  readonly localScope?: string | undefined;
+  readonly accountId?: string | null | undefined;
   readonly meta: SlotInputRenderContext['meta'] & {
     readonly matching?: MatchingInput | undefined;
     readonly inlineBlankCount?: number | undefined;
@@ -272,7 +275,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     id: 'ownclass.input.ordering',
     priority: 110,
     matches: (ctx) => ctx.meta.questionType === 'ordering',
-    render: (ctx) => <OrderingSlotInput {...ctx} />,
+    render: (ctx: OwnClassSlotInputContext) => <OrderingSlotInput {...ctx} />,
   });
 
   registry.register({

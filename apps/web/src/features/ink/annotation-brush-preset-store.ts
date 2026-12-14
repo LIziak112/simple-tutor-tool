@@ -246,7 +246,7 @@ function touchListHasStylus(list: TouchList | null | undefined): boolean {
   if (!list) return false;
   for (let i = 0; i < list.length; i += 1) {
     const item = list[i];
-    if (item && Reflect.get(item, 'touchType') === 'stylus') {
+    if (item && 'touchType' in item && item.touchType === 'stylus') {
       return true;
     }
   }

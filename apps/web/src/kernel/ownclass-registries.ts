@@ -35,9 +35,13 @@ export interface RenderedBlockNode {
 
 const FORBIDDEN_PUBLIC_KEYS = new Set(['restrictedAssets', 'answers', 'solutionMd', 'sourceMd']);
 
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
 /** Runtime defense-in-depth sanitizer ensuring publicPayload is a plain object without reserved keys (M-4). */
 export function toSafePublicProps(payload: unknown): Readonly<Record<string, unknown>> {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+  if (!isPlainRecord(payload)) {
     return {};
   }
   const clean: Record<string, unknown> = {};
@@ -53,9 +57,9 @@ export function extractNestedBlockItems(value: unknown): readonly BlockRenderIte
   if (!Array.isArray(value)) return [];
   const children: BlockRenderItem[] = [];
   for (const child of value) {
-    if (typeof child !== 'object' || child === null || Array.isArray(child)) continue;
-    const itemId: unknown = Reflect.get(child, 'itemId');
-    const kind: unknown = Reflect.get(child, 'kind');
+    if (!isPlainRecord(child)) continue;
+    const itemId: unknown = child['itemId'];
+    const kind: unknown = child['kind'];
     if (
       typeof itemId === 'string' &&
       KERNEL_ID_PATTERN.test(itemId) &&
@@ -65,7 +69,7 @@ export function extractNestedBlockItems(value: unknown): readonly BlockRenderIte
       children.push({
         itemId: itemId as ItemId,
         kind,
-        publicPayload: toSafePublicProps(Reflect.get(child, 'publicPayload')),
+        publicPayload: toSafePublicProps(child['publicPayload']),
       });
     }
   }

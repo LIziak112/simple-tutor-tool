@@ -21,11 +21,6 @@ const EXEMPT_DB_COPY_FILES = new Set([
   'apps/server/src/offline-backup.ts',
   'ops/hot-backup.mjs',
 ]);
-const EXEMPT_KERNEL_LOCALSTORAGE_FILES = new Set([
-  'apps/web/src/kernel/KernelAiCompanionDock.tsx',
-  'apps/web/src/kernel/KernelMaterialSplitSection.tsx',
-  'apps/web/src/kernel/use-attempt-question-flags.ts',
-]);
 const ROUTE_REG_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'all', 'on', 'use']);
 const GLOBAL_SCROLL_RECEIVERS = new Set(['window', 'globalThis', 'self', 'visualViewport']);
 const HOLLOW_ATTEMPT_TARGETS = new Set([
@@ -550,7 +545,7 @@ function scanReadPathSyncMutation(relFile, rawText, tokens, lineStarts, violatio
 function scanKernelLocalStorageWrite(relFile, rawText, tokens, lineStarts, violations) {
   for (let i = 0; i + 2 < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.kind !== 'ident' || tok.val !== 'localStorage') continue;
+    if (tok.kind !== 'ident' || (tok.val !== 'localStorage' && tok.val !== 'sessionStorage')) continue;
     let matched = false;
     if (
       tokens[i + 1].kind === 'punct' &&
@@ -575,7 +570,7 @@ function scanKernelLocalStorageWrite(relFile, rawText, tokens, lineStarts, viola
     if (matched) {
       const { line, col } = offsetToLineCol(rawText, lineStarts, tok.offset);
       violations.push(
-        `${relFile}:${line}:${col} [KERNEL_LOCALSTORAGE_WRITE] Forbidden localStorage.setItem() in kernel workspace module ${relFile}. Fix: Persist handwriting, draft, submission, and grading state via InkDraftVault / server APIs instead of localStorage.`,
+        `${relFile}:${line}:${col} [KERNEL_LOCALSTORAGE_WRITE] Forbidden ${tok.val}.setItem() in kernel workspace module ${relFile}. Fix: Persist handwriting, draft, submission, and grading state via InkDraftVault / server APIs instead of ${tok.val}.`,
       );
     }
   }
@@ -744,8 +739,7 @@ export function checkStructuralRedlines(root) {
 
     if (
       relFile.startsWith('apps/web/src/kernel/') &&
-      (relFile.endsWith('.ts') || relFile.endsWith('.tsx')) &&
-      !EXEMPT_KERNEL_LOCALSTORAGE_FILES.has(relFile)
+      (relFile.endsWith('.ts') || relFile.endsWith('.tsx'))
     ) {
       scanKernelLocalStorageWrite(relFile, rawText, tokens, lineStarts, violations);
     }

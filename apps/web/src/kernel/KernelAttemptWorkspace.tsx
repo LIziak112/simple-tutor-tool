@@ -2,10 +2,15 @@
  * OwnClass v3 Student Attempt Workspace (Full-Width Focus Cabin + V2 Minimal Header + On-Demand Modal Answer Card + Unified Bottom Bar)
  * - Zero transform / filter / backdrop-filter / contain on any ancestor of handwriting canvases.
  */
-import type {
-  ActorOpaqueId, NamespaceId, NodeId, PrincipalId, ProjectedView, RunId,
+import {
+  KERNEL_ID_PATTERN,
+  type ActorOpaqueId,
+  type NamespaceId,
+  type NodeId,
+  type PrincipalId,
+  type ProjectedView,
+  type RunId,
 } from '@learning-kernel/core';
-import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import {
   type OwnClassKernelClient, type PublicRunSpec, parseQuestionSlotMeta,
   type RunBootstrapData, ToolActivationController, type ToolPlacementConfig,

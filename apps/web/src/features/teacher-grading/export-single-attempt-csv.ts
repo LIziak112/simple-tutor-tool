@@ -118,11 +118,8 @@ function resolveStudentAnswerSummary(q: QuestionRow): string {
     q.answer !== null
       ? (dispatchBehavior(q.answer, "teacher-queue", structure) ?? "").trim()
       : "";
-  if (!scalarSummary && q.answer?.kind === "response") {
-    const legacyText: unknown = Reflect.get(q.answer, "text");
-    if (typeof legacyText === "string") {
-      scalarSummary = legacyText.trim();
-    }
+  if (!scalarSummary && q.answer !== null && "text" in q.answer && typeof q.answer.text === "string") {
+    scalarSummary = q.answer.text.trim();
   }
   const hasInk = q.ink !== null;
   if (scalarSummary && hasInk) return `${scalarSummary}（含手写笔迹）`;

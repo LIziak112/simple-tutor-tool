@@ -231,32 +231,7 @@ function scopeMatchesRun(
   return true;
 }
 
-function readVaultOrLegacyEntries(
-  prefix: string,
-): Array<{ readonly suffix: string; readonly rawValue: string }> {
-  const bySuffix = new Map<string, string>();
-  for (const entry of inkDraftVault.listEntriesByPrefix(prefix)) {
-    bySuffix.set(entry.suffix, entry.rawValue);
-  }
-  if (typeof window !== 'undefined') {
-    try {
-      const storage = window.localStorage;
-      for (let i = 0; i < storage.length; i += 1) {
-        const k = storage.key(i);
-        if (!k || !k.startsWith(prefix)) continue;
-        const suffix = k.slice(prefix.length);
-        if (bySuffix.has(suffix)) continue;
-        const val = storage.getItem(k);
-        if (val !== null) {
-          bySuffix.set(suffix, val);
-        }
-      }
-    } catch {
-      // Ignore restricted localStorage
-    }
-  }
-  return [...bySuffix.entries()].map(([suffix, rawValue]) => ({ suffix, rawValue }));
-}
+
 
 async function fetchJsonSafely(
   fetchFn: typeof fetch,
@@ -284,7 +259,7 @@ async function collectAnnotationLayer(
   client: OwnClassKernelClient,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
-  for (const entry of readVaultOrLegacyEntries('ownclass:question-ink:v1:')) {
+  for (const entry of inkDraftVault.listEntriesByPrefix('ownclass:question-ink:v1:')) {
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
       if (!Array.isArray(keyTuple) || keyTuple[1] !== runId || keyTuple[2] !== questionId) continue;
@@ -355,7 +330,7 @@ async function collectDraftScratchLayer(
   client: OwnClassKernelClient,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
-  const candidates = readVaultOrLegacyEntries('ownclass:scratchpad:v1:');
+  const candidates = inkDraftVault.listEntriesByPrefix('ownclass:scratchpad:v1:');
   for (const entry of candidates) {
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
@@ -444,7 +419,7 @@ async function collectFormalInkLayer(
 ): Promise<LayerVectorSnapshot | null> {
   let frozenArtifactUrl: string | null = null;
 
-  for (const entry of readVaultOrLegacyEntries('ownclass:formal-answer:v1:')) {
+  for (const entry of inkDraftVault.listEntriesByPrefix('ownclass:formal-answer:v1:')) {
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
       if (!Array.isArray(keyTuple) || keyTuple[1] !== 'ink' || typeof keyTuple[2] !== 'string') {

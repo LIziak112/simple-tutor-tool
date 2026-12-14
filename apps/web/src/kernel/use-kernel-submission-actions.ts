@@ -9,6 +9,7 @@ import type {
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import {
+  dispatchIsAnswered,
   parseFrozenKernelInkDraft,
   parseKernelInkDraftString,
   studentAnswerSchema,
@@ -97,16 +98,7 @@ function hasEffectiveScalarAnswerText(rawValue: string): boolean {
     try {
       const parsed = studentAnswerSchema.safeParse(JSON.parse(trimmed));
       if (parsed.success) {
-        switch (parsed.data.kind) {
-          case 'fill': return parsed.data.values.some((v) => v.trim().length > 0);
-          case 'matching': return Object.keys(parsed.data.pairs).length > 0;
-          case 'ordering': return parsed.data.sequence.length > 0;
-          case 'multi': return parsed.data.indexes.length > 0;
-          case 'final': return parsed.data.finalAnswer.trim().length > 0;
-          case 'response': return parsed.data.body.trim().length > 0;
-          case 'choice':
-          case 'judge': return true;
-        }
+        return dispatchIsAnswered(parsed.data);
       }
     } catch {
       // Non-JSON scalar answers fall back to non-empty trimmed check

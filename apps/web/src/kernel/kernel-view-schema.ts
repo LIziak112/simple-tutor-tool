@@ -8,15 +8,16 @@ import type { ReactNode } from "react";
 import { z } from "zod";
 
 export function isProjectedViewPayload(raw: unknown): raw is ProjectedView {
-  if (typeof raw !== "object" || raw === null) return false;
-  const runId = Reflect.get(raw, "runId");
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+  const rec = raw as Record<string, unknown>;
+  const runId = rec["runId"];
   return (
     typeof runId === "string" &&
     KERNEL_ID_PATTERN.test(runId) &&
-    typeof Reflect.get(raw, "runCompleted") === "boolean" &&
-    typeof Reflect.get(raw, "deadlinePassed") === "boolean" &&
-    typeof Reflect.get(raw, "policyRevision") === "number" &&
-    typeof Reflect.get(raw, "deadlineRevision") === "number"
+    typeof rec["runCompleted"] === "boolean" &&
+    typeof rec["deadlinePassed"] === "boolean" &&
+    typeof rec["policyRevision"] === "number" &&
+    typeof rec["deadlineRevision"] === "number"
   );
 }
 

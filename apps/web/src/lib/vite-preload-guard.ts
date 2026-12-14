@@ -18,16 +18,14 @@ function parseReloadRecord(raw: string | null): StoredPreloadReloadRecord | null
   if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      typeof Reflect.get(parsed, "path") === "string" &&
-      typeof Reflect.get(parsed, "at") === "number"
-    ) {
-      return {
-        path: String(Reflect.get(parsed, "path")),
-        at: Number(Reflect.get(parsed, "at")),
-      };
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec["path"] === "string" && typeof rec["at"] === "number") {
+        return {
+          path: rec["path"],
+          at: rec["at"],
+        };
+      }
     }
   } catch {
     // Ignore corrupted sessionStorage value

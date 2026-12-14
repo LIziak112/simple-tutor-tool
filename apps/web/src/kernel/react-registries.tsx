@@ -175,7 +175,8 @@ function materialSlotIds(value: unknown): readonly { readonly id: string }[] {
   const slots: { id: string }[] = [];
   for (const slot of value) {
     if (typeof slot !== 'object' || slot === null || Array.isArray(slot)) continue;
-    const id: unknown = Reflect.get(slot, 'id');
+    const rec = slot as Record<string, unknown>;
+    const id: unknown = rec['id'];
     if (typeof id === 'string' && id.trim().length > 0) slots.push({ id: id.trim() });
   }
   return slots;

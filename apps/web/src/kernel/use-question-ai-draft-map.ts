@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useExtendedPracticePreference } from '@/features/practice-prefs/practice-preference-store';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import {
+  createScopedWebStorageKV,
+  formatScopedStorageKey,
+} from '@/lib/scoped-web-storage';
 import type { AiMaterialSelection } from './capture-ai-question-materials.js';
 
 export const DEFAULT_AI_MATERIAL_SELECTION: AiMaterialSelection = {
@@ -27,7 +31,11 @@ export function buildQuestionAiDraftKey(
   questionId: string,
 ): string {
   const normalizedAccount = accountId?.trim() || 'anonymous';
-  return `${DRAFT_STORAGE_PREFIX}${JSON.stringify([normalizedAccount, runOrAttemptId, questionId])}`;
+  return formatScopedStorageKey(DRAFT_STORAGE_PREFIX, [
+    normalizedAccount,
+    runOrAttemptId,
+    questionId,
+  ]);
 }
 
 function isDefaultEntry(entry: QuestionAiDraftEntry): boolean {
@@ -39,12 +47,9 @@ function isDefaultEntry(entry: QuestionAiDraftEntry): boolean {
   );
 }
 
-function readSessionDraft(key: string): QuestionAiDraftEntry | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.sessionStorage.getItem(key);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
+const aiDraftKV = createScopedWebStorageKV<QuestionAiDraftEntry>({
+  area: 'session',
+  validate: (parsed) => {
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
     const rec = parsed as Record<string, unknown>;
     const questionInput = typeof rec['questionInput'] === 'string' ? rec['questionInput'] : '';
@@ -52,27 +57,22 @@ function readSessionDraft(key: string): QuestionAiDraftEntry | null {
       typeof rec['materialSelection'] === 'object' && rec['materialSelection'] !== null
         ? (rec['materialSelection'] as Record<string, unknown>)
         : null;
-    const materialSelection: AiMaterialSelection = {
-      annotation: Boolean(rawSel?.['annotation']),
-      draft: Boolean(rawSel?.['draft']),
-      formalInk: Boolean(rawSel?.['formalInk']),
+    return {
+      questionInput,
+      materialSelection: {
+        annotation: Boolean(rawSel?.['annotation']),
+        draft: Boolean(rawSel?.['draft']),
+        formalInk: Boolean(rawSel?.['formalInk']),
+      },
     };
-    return { questionInput, materialSelection };
-  } catch {
-    return null;
-  }
-}
+  },
+});
 
 function writeSessionDraft(key: string, entry: QuestionAiDraftEntry): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (isDefaultEntry(entry)) {
-      window.sessionStorage.removeItem(key);
-    } else {
-      window.sessionStorage.setItem(key, JSON.stringify(entry));
-    }
-  } catch {
-    // Ignore restricted sessionStorage
+  if (isDefaultEntry(entry)) {
+    aiDraftKV.remove(key);
+  } else {
+    aiDraftKV.set(key, entry);
   }
 }
 
@@ -95,7 +95,7 @@ export interface UseQuestionAiDraftMapResult {
 }
 
 /**
- * 按 `[accountId, attemptId, questionId]` 独立存取每道题的求助草稿文本与材料勾选框状态：
+ * 按 `[origin, accountId, attemptId, questionId]` 独立存取每道题的求助草稿文本与材料勾选框状态：
  * - 切换到无草稿的新题目时同步复位为空字符串与全未勾选，绝不串题污染；
  * - 切回有未发送草稿的题目时完整恢复当时的输入与勾选；
  * - 仅在该题自身的求助请求真正发送成功后调用 `clearDraftForKey(capturedDraftKey)` 清空该题草稿。
@@ -124,7 +124,7 @@ export function useQuestionAiDraftMap({
   const readEntry = useCallback((key: string): QuestionAiDraftEntry => {
     const inMemory = mapRef.current.get(key);
     if (inMemory) return inMemory;
-    const fromSession = readSessionDraft(key);
+    const fromSession = aiDraftKV.get(key);
     if (fromSession) {
       mapRef.current.set(key, fromSession);
       return fromSession;

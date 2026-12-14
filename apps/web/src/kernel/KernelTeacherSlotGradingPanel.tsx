@@ -12,6 +12,11 @@ import { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { SolutionFold } from '@/features/question-display/SolutionFold';
+import {
+  createScopedWebStorageKV,
+  formatScopedStorageKey,
+  normalizeStorageScopePart,
+} from '@/lib/scoped-web-storage';
 
 const verdictOutcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']);
 
@@ -52,6 +57,11 @@ export interface SlotReceiptMeta {
   readonly latestRunSeq?: number;
 }
 
+export interface TeacherGradingOpStorageScope {
+  readonly accountId?: string | null | undefined;
+  readonly namespaceId?: string | null | undefined;
+}
+
 function isPlainObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
@@ -61,45 +71,59 @@ function parseVerdictOutcome(raw: unknown): VerdictOutcome | null {
   return parsed.success ? parsed.data : null;
 }
 
-export function teacherGradingOpStorageKey(runId: RunId): string {
-  return `ownclass:teacher-grading-ops:v1:${runId}`;
-}
+const TEACHER_GRADING_OPS_PREFIX = 'ownclass:teacher-grading-ops:v1:';
 
-export function readPersistedTeacherOpIds(runId: RunId): Map<string, OperationId> {
-  const out = new Map<string, OperationId>();
-  if (typeof window === 'undefined') return out;
-  try {
-    const raw = window.sessionStorage.getItem(teacherGradingOpStorageKey(runId));
-    if (!raw) return out;
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainObj(parsed)) return out;
-    for (const [k, v] of Object.entries(parsed)) {
+const teacherGradingOpsKV = createScopedWebStorageKV<Record<string, string>>({
+  area: 'session',
+  validate: (raw) => {
+    if (!isPlainObj(raw)) return null;
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
       if (typeof v === 'string' && v.length > 0 && v.length <= 128 && KERNEL_ID_PATTERN.test(v)) {
-        out.set(k, v as OperationId);
+        clean[k] = v;
       }
     }
-  } catch {
-    // Ignore restricted/corrupted storage
+    return clean;
+  },
+});
+
+export function teacherGradingOpStorageKey(
+  runId: RunId,
+  scope?: TeacherGradingOpStorageScope,
+): string {
+  const namespacePart = normalizeStorageScopePart(scope?.namespaceId) ?? 'default';
+  const accountPart = normalizeStorageScopePart(scope?.accountId) ?? 'anonymous';
+  return formatScopedStorageKey(TEACHER_GRADING_OPS_PREFIX, [namespacePart, accountPart, runId]);
+}
+
+export function readPersistedTeacherOpIds(
+  runId: RunId,
+  scope?: TeacherGradingOpStorageScope,
+): Map<string, OperationId> {
+  const out = new Map<string, OperationId>();
+  const stored = teacherGradingOpsKV.get(teacherGradingOpStorageKey(runId, scope));
+  if (!stored) return out;
+  for (const [k, v] of Object.entries(stored)) {
+    out.set(k, v as OperationId);
   }
   return out;
 }
 
-export function writePersistedTeacherOpIds(runId: RunId, map: ReadonlyMap<string, OperationId>): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const storageKey = teacherGradingOpStorageKey(runId);
-    if (map.size === 0) {
-      window.sessionStorage.removeItem(storageKey);
-      return;
-    }
-    const serialized: Record<string, string> = {};
-    for (const [k, v] of map.entries()) {
-      serialized[k] = v;
-    }
-    window.sessionStorage.setItem(storageKey, JSON.stringify(serialized));
-  } catch {
-    // Ignore QuotaExceededError / private mode
+export function writePersistedTeacherOpIds(
+  runId: RunId,
+  map: ReadonlyMap<string, OperationId>,
+  scope?: TeacherGradingOpStorageScope,
+): void {
+  const storageKey = teacherGradingOpStorageKey(runId, scope);
+  if (map.size === 0) {
+    teacherGradingOpsKV.remove(storageKey);
+    return;
   }
+  const serialized: Record<string, string> = {};
+  for (const [k, v] of map.entries()) {
+    serialized[k] = v;
+  }
+  teacherGradingOpsKV.set(storageKey, serialized);
 }
 
 export function makeTeacherOpId(prefix: string): OperationId {

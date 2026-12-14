@@ -847,7 +847,7 @@ test('PR-10 dual-stack 10 structural redlines positive & negative parity: Go 1.1
     ].join('\n'),
     'apps/server/src/offline-backup.ts': "import fs from 'node:fs';\nexport const snap = (dbPath: string, dst: string) => fs.copyFileSync(dbPath, dst);\n",
     'apps/server/src/blob-stage.ts': "import fs from 'node:fs';\nexport const stageAsset = (sourcePath: string, stagedPath: string) => fs.copyFileSync(sourcePath, stagedPath);\n",
-    'apps/web/src/kernel/KernelAiCompanionDock.tsx': "export const saveDock = () => window.localStorage.setItem('dock', '1');\n",
+    'apps/web/src/lib/scoped-web-storage.ts': "export const saveScoped = () => window.localStorage.setItem('dock', '1');\n",
     'apps/web/src/kernel/block-host-scheduler.ts': "export const bind = (fn: () => void) => window.addEventListener('scroll', fn, { passive: true });\n",
     'apps/web/src/kernel/LocalScrollBox.tsx': "export const bindEl = (el: HTMLElement, fn: () => void) => el.addEventListener('scroll', fn);\n",
     'apps/web/src/kernel/SafeCanvas.tsx': "export function probeCanvas() { const c = document.createElement('canvas'); try { return c.getContext('2d'); } finally { c.width = 0; c.height = 0; } }\n",
@@ -887,7 +887,14 @@ test('PR-10 dual-stack 10 structural redlines positive & negative parity: Go 1.1
     'apps/web/src/kernel/RogueDraft.ts': [
       'export function saveRogue(fn: () => void) {',
       "  window.localStorage.setItem('draft', 'x');",
+      "  window.sessionStorage.setItem('k', 'v');",
       "  window.addEventListener('scroll', fn);",
+      '}',
+    ].join('\n'),
+    'apps/web/src/kernel/KernelAiCompanionDock.tsx': [
+      'export function retiredExemptionCheck() {',
+      "  localStorage['setItem']('dock', '1');",
+      "  sessionStorage['setItem']('k', 'v');",
       '}',
     ].join('\n'),
     'apps/web/src/kernel/LeakyCanvas.tsx': "export const Leaky = () => <canvas data-slot='leak' />;\n",
@@ -912,8 +919,11 @@ test('PR-10 dual-stack 10 structural redlines positive & negative parity: Go 1.1
       /apps\/web\/src\/kernel\/HollowAttempt\.test\.tsx:2:1 \[HOLLOW_ATTEMPT_MOCK\].*KernelAttemptHost/,
       /apps\/web\/src\/kernel\/HollowAttempt\.test\.tsx:3:1 \[HOLLOW_ATTEMPT_MOCK\].*KernelAttemptWorkspace/,
       /apps\/web\/src\/kernel\/LeakyCanvas\.tsx:1:28 \[CANVAS_GPU_LEAK\]/,
-      /apps\/web\/src\/kernel\/RogueDraft\.ts:2:10 \[KERNEL_LOCALSTORAGE_WRITE\]/,
-      /apps\/web\/src\/kernel\/RogueDraft\.ts:3:3 \[DIRECT_WINDOW_SCROLL_LISTENER\]/,
+      /apps\/web\/src\/kernel\/KernelAiCompanionDock\.tsx:2:3 \[KERNEL_LOCALSTORAGE_WRITE\] Forbidden localStorage\.setItem\(\) in kernel workspace module apps\/web\/src\/kernel\/KernelAiCompanionDock\.tsx\./,
+      /apps\/web\/src\/kernel\/KernelAiCompanionDock\.tsx:3:3 \[KERNEL_LOCALSTORAGE_WRITE\] Forbidden sessionStorage\.setItem\(\) in kernel workspace module apps\/web\/src\/kernel\/KernelAiCompanionDock\.tsx\./,
+      /apps\/web\/src\/kernel\/RogueDraft\.ts:2:10 \[KERNEL_LOCALSTORAGE_WRITE\] Forbidden localStorage\.setItem\(\) in kernel workspace module apps\/web\/src\/kernel\/RogueDraft\.ts\./,
+      /apps\/web\/src\/kernel\/RogueDraft\.ts:3:10 \[KERNEL_LOCALSTORAGE_WRITE\] Forbidden sessionStorage\.setItem\(\) in kernel workspace module apps\/web\/src\/kernel\/RogueDraft\.ts\./,
+      /apps\/web\/src\/kernel\/RogueDraft\.ts:4:3 \[DIRECT_WINDOW_SCROLL_LISTENER\]/,
     ]);
 
     const normLines = (stderr) => stderr.split('\n').map((l) => l.trim()).filter(Boolean);

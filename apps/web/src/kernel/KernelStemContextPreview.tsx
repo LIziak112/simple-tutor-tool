@@ -40,8 +40,9 @@ function formatWordRangeHint(
 }
 
 function readSlotPromptText(slot: unknown): string | null {
-  if (typeof slot !== 'object' || slot === null) return null;
-  const prompt: unknown = Reflect.get(slot, 'prompt') ?? Reflect.get(slot, 'label');
+  if (typeof slot !== 'object' || slot === null || Array.isArray(slot)) return null;
+  const rec = slot as Record<string, unknown>;
+  const prompt: unknown = rec['prompt'] ?? rec['label'];
   return typeof prompt === 'string' && prompt.trim().length > 0 ? prompt.trim() : null;
 }
 

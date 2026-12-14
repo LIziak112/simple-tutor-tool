@@ -60,7 +60,7 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
 }
 
 function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
-  return (typeof val === 'object' || typeof val === 'function') && val !== null && typeof Reflect.get(val, 'then') === 'function';
+  return (typeof val === 'object' || typeof val === 'function') && val !== null && 'then' in val && typeof val.then === 'function';
 }
 
 export function mergeReviewFactsMonotonically(

@@ -88,12 +88,13 @@ function noteDocToPreview(doc: NoteDoc): ReadableInkPreview | null {
 }
 
 export function extractNotebookInkPreview(raw: unknown): ReadableInkPreview | null {
-  if (typeof raw !== "object" || raw === null) return null;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const recObj = raw as Record<string, unknown>;
 
   const directNote = noteDocSchema.safeParse(raw);
   if (directNote.success) return noteDocToPreview(directNote.data);
 
-  const nestedDoc: unknown = Reflect.get(raw, "document");
+  const nestedDoc: unknown = recObj["document"];
   if (nestedDoc !== undefined && nestedDoc !== null) {
     const parsedDoc = noteDocSchema.safeParse(nestedDoc);
     if (parsedDoc.success) return noteDocToPreview(parsedDoc.data);
@@ -102,14 +103,14 @@ export function extractNotebookInkPreview(raw: unknown): ReadableInkPreview | nu
   }
 
   for (const wrapperKey of ["data", "value", "ink"] as const) {
-    const child: unknown = Reflect.get(raw, wrapperKey);
+    const child: unknown = recObj[wrapperKey];
     if (typeof child === "object" && child !== null && !Array.isArray(child)) {
       const rec = extractNotebookInkPreview(child);
       if (rec) return rec;
     }
   }
 
-  const rawStrokes: unknown = Reflect.get(raw, "strokes");
+  const rawStrokes: unknown = recObj["strokes"];
   if (Array.isArray(rawStrokes)) {
     const parsedStrokes = z.array(looseStrokeSchema).safeParse(rawStrokes);
     if (parsedStrokes.success) {
@@ -131,12 +132,12 @@ export function extractNotebookInkPreview(raw: unknown): ReadableInkPreview | nu
       }
       if (strokes.length === 0) return null;
       const maxY = unionOfBoxes(paddedStrokeBoxesOf(strokes))?.maxY ?? 0;
-      const rawHeight: unknown = Reflect.get(raw, "paperHeightLogical") ?? Reflect.get(raw, "height");
+      const rawHeight: unknown = recObj["paperHeightLogical"] ?? recObj["height"];
       const height =
         typeof rawHeight === "number" && Number.isFinite(rawHeight) && rawHeight >= 200
           ? Math.min(INK_PAPER_HEIGHT_MAX, Math.round(rawHeight))
           : Math.min(INK_PAPER_HEIGHT_MAX, Math.max(400, Math.ceil(maxY + 64)));
-      const rawBg: unknown = Reflect.get(raw, "background");
+      const rawBg: unknown = recObj["background"];
       const background: NoteBackground =
         rawBg === "white" || rawBg === "line" || rawBg === "grid" ? rawBg : "grid";
       return { width: 1000, height, background, strokes };

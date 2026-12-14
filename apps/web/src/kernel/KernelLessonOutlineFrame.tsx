@@ -2,7 +2,7 @@
  * 讲练一体（kind: lesson）混合章节与嵌题大纲导航框：
  * - 提取 ownclass.lecture 节点标题、Markdown 二三级标题与随堂嵌题条目；
  * - 桌面端左侧吸顶常驻/可收起大纲侧栏（>=44x44px 触控安全区）+ 窄屏顶部「展开目录」弹层；
- * - 按账号与学习单元在 localStorage 持久化章节/题目锚点 ID + 视口相对偏移，支持跨刷新恢复与用户交互即时中断；
+ * - 按来源、账号与学习单元在 localStorage 持久化章节/题目锚点 ID + 视口相对偏移（250ms 尾沿节流写盘 + 0ms 内存快照），支持跨刷新恢复与用户交互即时中断；
  * - 受保护手写祖先容器：严禁引入任何位移缩放滤镜或布局隔离类。
  */
 import type { RunId } from '@learning-kernel/core';
@@ -17,6 +17,7 @@ import {
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import {
   buildLessonReadingStorageKey,
+  flushLessonReadingPosition,
   type LessonReadingPositionScope,
   type LessonReadingPositionSnapshot,
   loadLessonReadingPosition,
@@ -28,6 +29,10 @@ import {
   ReadingOutlineMobileDialog,
   ReadingOutlineTrigger,
 } from '@/features/student/StudentReadingOutlineFrame';
+import {
+  bindUserScrollInterruptListeners,
+  startInterruptibleScrollRestore,
+} from '@/lib/interruptible-scroll-restore';
 import { blockHostViewportScheduler } from './block-host-scheduler.js';
 import {
   groupNodeSegments,
@@ -42,16 +47,6 @@ const ANCHOR_VIEWPORT_LINE_PX = 120;
 const RESTORE_SETTLE_WINDOW_MS = 360;
 const PROGRAMMATIC_NAV_GUARD_MS = 800;
 const PROGRAMMATIC_NAV_ARRIVAL_TOLERANCE_PX = 24;
-const SCROLL_CANCEL_KEYS = new Set([
-  'ArrowUp',
-  'ArrowDown',
-  'PageUp',
-  'PageDown',
-  'Home',
-  'End',
-  ' ',
-  'Spacebar',
-]);
 
 /** 与 extractLessonMixedOutline 文档顺序严格 1:1 对应的 DOM 目标选择器 */
 export const LESSON_OUTLINE_TARGET_SELECTOR =
@@ -409,106 +404,33 @@ export function KernelLessonOutlineFrame({
         ? loadLessonReadingPosition(legacyRunStorageKey)
         : null);
 
-    let restoring = Boolean(saved && (saved.anchorId !== null || saved.scrollTop > 0));
-    let cancelled = false;
-    let raf1: number | null = null;
-    let raf2: number | null = null;
-    let settleTimer: number | null = null;
-    let resizeObserver: ResizeObserver | null = null;
+    const hasSavedTarget = Boolean(saved && (saved.anchorId !== null || saved.scrollTop > 0));
+    const restoreHandle =
+      hasSavedTarget && saved
+        ? startInterruptibleScrollRestore({
+            immediate: false,
+            rafPasses: 2,
+            applyOnSettle: true,
+            settleWindowMs: RESTORE_SETTLE_WINDOW_MS,
+            observeResizeElement: frameRef.current,
+            applyRestore: () => {
+              const targetTop = resolveSnapshotTargetScrollTop(saved, itemsRef.current);
+              window.scrollTo({ top: targetTop, behavior: 'instant' });
+            },
+          })
+        : null;
 
-    const cleanupRestoreHooks = () => {
-      if (raf1 !== null) {
-        cancelAnimationFrame(raf1);
-        raf1 = null;
-      }
-      if (raf2 !== null) {
-        cancelAnimationFrame(raf2);
-        raf2 = null;
-      }
-      if (settleTimer !== null) {
-        window.clearTimeout(settleTimer);
-        settleTimer = null;
-      }
-      if (resizeObserver) {
-        resizeObserver.disconnect();
-        resizeObserver = null;
-      }
-      window.removeEventListener('wheel', cancelOnUserActivity);
-      window.removeEventListener('touchstart', cancelOnUserActivity);
-      window.removeEventListener('pointerdown', cancelOnUserActivity);
-      window.removeEventListener('keydown', cancelOnKeyDown);
-    };
+    cancelAutoRestoreRef.current = restoreHandle ? restoreHandle.cancel : null;
 
-    const cancelAutoRestore = () => {
-      if (cancelled) return;
-      cancelled = true;
-      restoring = false;
-      cleanupRestoreHooks();
-    };
-    cancelAutoRestoreRef.current = cancelAutoRestore;
-
-    function cancelOnUserActivity() {
-      cancelAutoRestore();
-    }
-
-    function cancelOnKeyDown(event: KeyboardEvent) {
-      if (SCROLL_CANCEL_KEYS.has(event.key)) {
-        cancelAutoRestore();
-      }
-    }
-
-    const applySavedPosition = () => {
-      if (!saved || cancelled || !restoring) return;
-      const targetTop = resolveSnapshotTargetScrollTop(saved, itemsRef.current);
-      window.scrollTo({ top: targetTop, behavior: 'instant' });
-    };
-
-    if (restoring && saved) {
-      window.addEventListener('wheel', cancelOnUserActivity, { passive: true });
-      window.addEventListener('touchstart', cancelOnUserActivity, { passive: true });
-      window.addEventListener('pointerdown', cancelOnUserActivity, { passive: true });
-      window.addEventListener('keydown', cancelOnKeyDown);
-
-      raf1 = requestAnimationFrame(() => {
-        raf1 = null;
-        applySavedPosition();
-        if (!cancelled && restoring) {
-          raf2 = requestAnimationFrame(() => {
-            raf2 = null;
-            applySavedPosition();
-          });
-        }
-      });
-
-      if (typeof ResizeObserver === 'function' && frameRef.current) {
-        resizeObserver = new ResizeObserver(() => {
-          applySavedPosition();
-        });
-        resizeObserver.observe(frameRef.current);
-      }
-
-      settleTimer = window.setTimeout(() => {
-        settleTimer = null;
-        applySavedPosition();
-        restoring = false;
-        cleanupRestoreHooks();
-      }, RESTORE_SETTLE_WINDOW_MS);
-    }
-
-    const clearProgrammaticNavOnManualScroll = () => {
-      programmaticNavGuardRef.current = null;
-    };
-    const clearProgrammaticNavOnKeyScroll = (event: KeyboardEvent) => {
-      if (SCROLL_CANCEL_KEYS.has(event.key)) {
+    const detachNavGuardCancel = bindUserScrollInterruptListeners(
+      () => {
         programmaticNavGuardRef.current = null;
-      }
-    };
-    window.addEventListener('wheel', clearProgrammaticNavOnManualScroll, { passive: true });
-    window.addEventListener('touchmove', clearProgrammaticNavOnManualScroll, { passive: true });
-    window.addEventListener('keydown', clearProgrammaticNavOnKeyScroll);
+      },
+      { includeTouchStart: false, includeTouchMove: true, includePointerDown: false },
+    );
 
     const persistCurrentPosition = () => {
-      if (restoring) return;
+      if (restoreHandle?.isRestoring()) return;
       const guard = programmaticNavGuardRef.current;
       if (guard !== null) {
         if (Date.now() >= guard.expiresAt) {
@@ -535,11 +457,10 @@ export function KernelLessonOutlineFrame({
     return () => {
       cancelAutoRestoreRef.current = null;
       programmaticNavGuardRef.current = null;
-      cleanupRestoreHooks();
-      window.removeEventListener('wheel', clearProgrammaticNavOnManualScroll);
-      window.removeEventListener('touchmove', clearProgrammaticNavOnManualScroll);
-      window.removeEventListener('keydown', clearProgrammaticNavOnKeyScroll);
+      restoreHandle?.dispose();
+      detachNavGuardCancel();
       sub.unsubscribe();
+      flushLessonReadingPosition(primaryStorageKey);
     };
   }, [legacyRunStorageKey, primaryStorageKey]);
 

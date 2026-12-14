@@ -1,12 +1,12 @@
-import type {
-  ActorOpaqueId,
-  NamespaceId,
-  ProjectedNodeView,
-  ProjectedView,
-  PrincipalId,
-  RunId,
+import {
+  KERNEL_ID_PATTERN,
+  type ActorOpaqueId,
+  type NamespaceId,
+  type PrincipalId,
+  type ProjectedNodeView,
+  type ProjectedView,
+  type RunId,
 } from '@learning-kernel/core';
-import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { UI_COPY } from '@/lib/copy';

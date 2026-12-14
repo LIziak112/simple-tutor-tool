@@ -330,6 +330,49 @@ const HOST_STANDALONE_INPUT_NARROW: readonly BaselineEntry[] = [];
 const DIALOG_STATE_NARROW: readonly BaselineEntry[] = [];
 
 /** 基线全集（§6.3 A 的 contract/grading 中央触点在 packages/，扫描范围外） */
+/**
+ * F. v3 内核答案卡完成度收窄与参考答案格式化中央边界（§6.3 A/C 内核投影等价物）：
+ * `use-kernel-submission-actions.ts` 与 `export-single-attempt-csv.ts` 已收归 `@tutor/contract`
+ * 的 `dispatchIsAnswered` / `dispatchBehavior`；此处仅保留内核投影参考格式化与多空完成度统计单点边界。
+ */
+const KERNEL_CENTRAL_BOUNDARY_NARROW: readonly BaselineEntry[] = [
+  {
+    file: "apps/web/src/kernel/KernelNodeFeedbackSection.tsx",
+    snippet: "parsedAnswers?.kind === 'response'",
+    count: 1,
+  },
+  {
+    file: "apps/web/src/kernel/KernelNodeFeedbackSection.tsx",
+    snippet: "parsedAnswers?.kind === 'fill'",
+    count: 1,
+  },
+  {
+    file: "apps/web/src/kernel/kernel-answer-card-status.ts",
+    snippet: "explicitType === 'final'",
+    count: 1,
+  },
+  {
+    file: "apps/web/src/kernel/kernel-answer-card-status.ts",
+    snippet: "qType === 'fill'",
+    count: 1,
+  },
+  {
+    file: "apps/web/src/kernel/kernel-answer-card-status.ts",
+    snippet: "qType === 'matching'",
+    count: 1,
+  },
+  {
+    file: "apps/web/src/kernel/kernel-answer-card-status.ts",
+    snippet: "qType === 'ordering'",
+    count: 1,
+  },
+  {
+    file: "apps/web/src/kernel/kernel-answer-math-formatters.ts",
+    snippet: "parsedRef?.kind === 'fill'",
+    count: 1,
+  },
+];
+
 const I16_BASELINE: readonly BaselineEntry[] = [
   // The host policy binds frozen ordering reviews once for all read projections.
   {
@@ -340,6 +383,7 @@ const I16_BASELINE: readonly BaselineEntry[] = [
   ...CHOICE_VIEW_NARROW,
   ...HOST_STANDALONE_INPUT_NARROW,
   ...DIALOG_STATE_NARROW,
+  ...KERNEL_CENTRAL_BOUNDARY_NARROW,
 ];
 
 /** 多重集合比较键：file ␟ snippet */

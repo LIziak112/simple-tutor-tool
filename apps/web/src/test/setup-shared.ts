@@ -15,6 +15,7 @@ import { DEFAULT_THEME_ID } from "@/features/theme/theme-registry";
 import { resetInkDraftVaultForTest } from "@/kernel/ink-vault/ink-draft-vault";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
 import { bindLearnerSession } from "@/lib/learner-session-epoch";
+import { resetAllScopedWebStorageForTest } from "@/lib/scoped-web-storage";
 
 afterEach(() => {
   cleanup();
@@ -25,6 +26,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 
+  resetAllScopedWebStorageForTest();
   setGlobalTheme(DEFAULT_THEME_ID);
   try {
     localStorage.clear();

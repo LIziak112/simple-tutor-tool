@@ -3,7 +3,7 @@
  * Protected handwriting ancestor container: zero transform / filter / backdrop-filter / contain.
  */
 import type {
-  DeliveryId, NodeId, OperationId, ProjectedView, RunId, SlotId, VerdictTarget,
+  DeliveryId, NamespaceId, NodeId, OperationId, PrincipalId, ProjectedView, RunId, SlotId, VerdictTarget,
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { formatCnTime } from '@/lib/time';
 import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
 import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
@@ -24,6 +25,8 @@ import {
 
 export interface KernelTeacherGradingWorkspaceProps {
   readonly runId: RunId;
+  readonly namespaceId?: NamespaceId | string | undefined;
+  readonly principalId?: PrincipalId | string | undefined;
   readonly spec: PublicRunSpec;
   readonly publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
   readonly client: OwnClassKernelClient;
@@ -57,9 +60,17 @@ function buildCsvExportHref(meta: TeacherAttemptDetailData): string {
 }
 
 export function KernelTeacherGradingWorkspace({
-  runId, spec, publicItems, client, initialView, teacherReview,
+  runId, namespaceId, principalId, spec, publicItems, client, initialView, teacherReview,
   onCommandComplete, attemptMeta, backHref, backLabel, pendingQueueHref,
 }: KernelTeacherGradingWorkspaceProps) {
+  const runtime = useOptionalPortalRuntime();
+  const runtimeAccountId = runtime?.subject
+    ? `${runtime.subject.type}:${runtime.subject.id}`
+    : undefined;
+  const opStorageScope = useMemo(
+    () => ({ namespaceId, accountId: principalId ?? runtimeAccountId }),
+    [namespaceId, principalId, runtimeAccountId],
+  );
   const parsedTeacherReview = useMemo(() => parseTeacherReviewMap(teacherReview), [teacherReview]);
   const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
   const [view, setView] = useState<ProjectedView | null>(() => {
@@ -73,7 +84,7 @@ export function KernelTeacherGradingWorkspace({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
-  const pendingOpIds = useRef<Map<string, OperationId>>(readPersistedTeacherOpIds(runId));
+  const pendingOpIds = useRef<Map<string, OperationId>>(readPersistedTeacherOpIds(runId, opStorageScope));
   const activeRunIdRef = useRef<RunId>(runId);
   const gateBoundRunIdRef = useRef<RunId>(runId);
 
@@ -98,7 +109,7 @@ export function KernelTeacherGradingWorkspace({
       setReceiptMetaBySlot({});
       setPendingKeys(new Set());
       inFlightLocksRef.current.clear();
-      pendingOpIds.current = readPersistedTeacherOpIds(runId);
+      pendingOpIds.current = readPersistedTeacherOpIds(runId, opStorageScope);
     }
     if (initialView?.runId === runId) {
       acceptServerProjection(initialView);
@@ -120,7 +131,7 @@ export function KernelTeacherGradingWorkspace({
       }
     })();
     return () => ac.abort();
-  }, [client, initialView, runId]);
+  }, [client, initialView, opStorageScope, runId]);
 
   const releaseLock = (lockKey: string, capturedRunId: RunId) => {
     inFlightLocksRef.current.delete(lockKey);
@@ -148,7 +159,7 @@ export function KernelTeacherGradingWorkspace({
       if (!opId) {
         opId = makeTeacherOpId('mark');
         pendingOpIds.current.set(opMapKey, opId);
-        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current);
+        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope);
       }
       const res = await client.executeCommand(capturedRunId, {
         kind: 'record_verdict', action: 'assert', operationId: opId, runId: capturedRunId,
@@ -158,7 +169,7 @@ export function KernelTeacherGradingWorkspace({
       if (activeRunIdRef.current !== capturedRunId) return;
       if (res.ok) {
         pendingOpIds.current.delete(opMapKey);
-        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current);
+        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope);
         const receipt = extractVerdictReceipt(res.value.fact);
         const projectionAccepted = acceptServerProjection(res.value.view);
         setReceiptMetaBySlot((prev) => ({
@@ -171,7 +182,7 @@ export function KernelTeacherGradingWorkspace({
       } else {
         if (!res.error.retryable && res.error.code !== 'CAPABILITY_UNAVAILABLE') {
           pendingOpIds.current.delete(opMapKey);
-          writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current);
+          writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope);
         }
         setErrorMsg(res.error.message);
       }
@@ -203,7 +214,7 @@ export function KernelTeacherGradingWorkspace({
           return accepted;
         },
         pendingOpIds: pendingOpIds.current,
-        onPersistPendingOpIds: () => writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current),
+        onPersistPendingOpIds: () => writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope),
       });
       if ('aborted' in out) return;
       if (out.ok) {

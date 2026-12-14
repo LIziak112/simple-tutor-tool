@@ -27,7 +27,8 @@ function isSsrMathLiveFallbackModule(mod: unknown): boolean {
   return (
     typeof mod === 'object' &&
     mod !== null &&
-    typeof Reflect.get(mod, 'validateLatex') === 'function'
+    'validateLatex' in mod &&
+    typeof mod.validateLatex === 'function'
   );
 }
 
@@ -119,7 +120,9 @@ export function KernelFinalAnswerInput({
       .then((mod: unknown) => {
         if (cancelled || !mathHostRef.current) return;
         const maybeCtor =
-          typeof mod === 'object' && mod !== null ? Reflect.get(mod, 'MathfieldElement') : undefined;
+          typeof mod === 'object' && mod !== null && 'MathfieldElement' in mod
+            ? mod.MathfieldElement
+            : undefined;
 
         if (!isMathfieldConstructor(maybeCtor)) {
           // Node/Vitest SSR mathlive export lacks MathfieldElement DOM class; only flag alert on genuine broken/missing module.

@@ -123,28 +123,28 @@ export function guardScopeResponse(
       }
       if (key === "clone")
         return () => guardScopeResponse(target.clone(), owner, caller, finish);
-      const value: unknown = Reflect.get(target, key, target);
-      if (
-        ["json", "text", "blob", "arrayBuffer", "formData", "bytes"].includes(
-          String(key),
-        ) &&
-        typeof value === "function"
-      )
-        return async () => {
-          const current = combineScopeSignal(owner, caller);
-          try {
-            return await readWhileCurrent(
-              () => value.call(target),
-              current.signal,
-            );
-          } finally {
-            current.finish();
-            finish();
-          }
-        };
+      const wrapReader = <T>(reader: () => Promise<T>) => async () => {
+        const current = combineScopeSignal(owner, caller);
+        try {
+          return await readWhileCurrent(reader, current.signal);
+        } finally {
+          current.finish();
+          finish();
+        }
+      };
+      if (key === "json") return wrapReader(() => target.json());
+      if (key === "text") return wrapReader(() => target.text());
+      if (key === "blob") return wrapReader(() => target.blob());
+      if (key === "arrayBuffer") return wrapReader(() => target.arrayBuffer());
+      if (key === "formData") return wrapReader(() => target.formData());
+      if (key === "bytes" && "bytes" in target && typeof target.bytes === "function") {
+        const bytesFn = target.bytes;
+        return wrapReader(() => bytesFn.call(target));
+      }
       owner.throwIfAborted();
       caller?.throwIfAborted();
-      return typeof value === "function" ? value.bind(target) : value;
+      const prop = target[key as keyof Response];
+      return typeof prop === "function" ? prop.bind(target) : prop;
     },
   });
 }

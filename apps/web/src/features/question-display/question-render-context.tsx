@@ -13,8 +13,8 @@ function extractExplicitDslVersion(payload: unknown): 2 | 3 | 4 | null {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     return null;
   }
-  const raw =
-    Reflect.get(payload, "renderVersion") ?? Reflect.get(payload, "dslVersion");
+  const rec = payload as Record<string, unknown>;
+  const raw = rec["renderVersion"] ?? rec["dslVersion"];
   return raw === 2 || raw === 3 || raw === 4 ? raw : null;
 }
 

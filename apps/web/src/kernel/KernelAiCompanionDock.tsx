@@ -1,17 +1,26 @@
-import { type ReactNode, useCallback, useEffect, useSyncExternalStore } from 'react';
+import { type ReactNode, useCallback, useSyncExternalStore } from 'react';
 import {
   getExtendedPracticePreference,
   useExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import {
+  createScopedWebStorageStore,
+  formatScopedStorageKey,
+} from '@/lib/scoped-web-storage';
 
 export type AiCompanionDisplayMode = 'floating' | 'docked';
 
 const DISPLAY_MODE_KEY_PREFIX = 'ownclass:ai-companion-display-mode:v1:';
 const ANONYMOUS_ACCOUNT_BUCKET = 'anonymous';
 
-const modeListeners = new Set<() => void>();
-let storageListenerBound = false;
+const displayModeStore = createScopedWebStorageStore<AiCompanionDisplayMode>({
+  area: 'local',
+  defaultValue: 'floating',
+  serialize: (val) => val,
+  deserialize: (raw) => (raw === 'docked' || raw === 'floating' ? raw : null),
+  validate: (val) => (val === 'docked' || val === 'floating' ? val : null),
+});
 
 function normalizeAccountScope(
   explicitAccountId?: string | null | undefined,
@@ -32,53 +41,20 @@ export function getAiCompanionDisplayModeStorageKey(
 ): string {
   const fallbackPracticeId = getExtendedPracticePreference().accountId;
   const scope = normalizeAccountScope(accountId, null, fallbackPracticeId);
-  return `${DISPLAY_MODE_KEY_PREFIX}${scope}`;
+  return formatScopedStorageKey(DISPLAY_MODE_KEY_PREFIX, [scope]);
 }
 
 export function readAiCompanionDisplayMode(
   accountId?: string | null | undefined,
 ): AiCompanionDisplayMode {
-  if (typeof window === 'undefined') return 'floating';
-  try {
-    const key = getAiCompanionDisplayModeStorageKey(accountId);
-    const raw = window.localStorage.getItem(key);
-    return raw === 'docked' ? 'docked' : 'floating';
-  } catch {
-    return 'floating';
-  }
+  return displayModeStore.get(getAiCompanionDisplayModeStorageKey(accountId));
 }
 
 export function setAiCompanionDisplayMode(
   next: AiCompanionDisplayMode,
   accountId?: string | null | undefined,
 ): void {
-  if (typeof window !== 'undefined') {
-    try {
-      const key = getAiCompanionDisplayModeStorageKey(accountId);
-      window.localStorage.setItem(key, next);
-    } catch {
-      // Ignore storage quota or private-browsing errors
-    }
-  }
-  for (const listener of modeListeners) listener();
-}
-
-function ensureWindowStorageListener(): void {
-  if (storageListenerBound || typeof window === 'undefined') return;
-  storageListenerBound = true;
-  window.addEventListener('storage', (event) => {
-    if (event.key === null || event.key.startsWith(DISPLAY_MODE_KEY_PREFIX)) {
-      for (const listener of modeListeners) listener();
-    }
-  });
-}
-
-function subscribeDisplayMode(onStoreChange: () => void): () => void {
-  ensureWindowStorageListener();
-  modeListeners.add(onStoreChange);
-  return () => {
-    modeListeners.delete(onStoreChange);
-  };
+  displayModeStore.set(getAiCompanionDisplayModeStorageKey(accountId), next);
 }
 
 export function useAiCompanionDisplayMode(
@@ -94,27 +70,18 @@ export function useAiCompanionDisplayMode(
     runtimeAccountId,
     practicePref.accountId,
   );
+  const storageKey = getAiCompanionDisplayModeStorageKey(resolvedAccountId);
+  const store = displayModeStore.getStore(storageKey);
 
-  const getSnapshot = useCallback(
-    () => readAiCompanionDisplayMode(resolvedAccountId),
-    [resolvedAccountId],
-  );
-
-  const mode = useSyncExternalStore(
-    subscribeDisplayMode,
-    getSnapshot,
-    () => 'floating' as const,
-  );
-
-  useEffect(() => {
-    for (const listener of modeListeners) listener();
-  }, [resolvedAccountId]);
+  const subscribe = useCallback((cb: () => void) => store.subscribe(cb), [store]);
+  const getSnapshot = useCallback(() => store.get(), [store]);
+  const mode = useSyncExternalStore(subscribe, getSnapshot, () => 'floating' as const);
 
   const update = useCallback(
     (next: AiCompanionDisplayMode) => {
-      setAiCompanionDisplayMode(next, resolvedAccountId);
+      displayModeStore.set(storageKey, next);
     },
-    [resolvedAccountId],
+    [storageKey],
   );
 
   return [mode, update] as const;
@@ -133,7 +100,7 @@ export interface KernelAiCompanionDockProps {
  * 桌面宽屏（`>= 1280px`）可切换的右侧粘性并排 / 真浮层抽屉伴学容器：
  * - `floating` 模式下保持主内容自然居中，以 `fixed` 浮层抽屉挂载伴学面板；
  * - `docked` 模式下切换为 `xl:grid-cols-[minmax(0,1fr)_380px]` 同级流式并排与 `sticky top-16`；
- * - 按 `accountId` 隔离本地偏好，杜绝同设备切换账号串味；
+ * - 按 `origin + accountId` 隔离本地偏好（`localStorage` 不可用时自动降级有界内存态），杜绝同设备切换账号串味或切回丢失；
  * - 保持恒定 React Fiber 子树结构（切换模式时不卸载主画布与伴学输入框）且全程零 `transform / filter / backdrop-filter / contain`。
  */
 export function KernelAiCompanionDock({

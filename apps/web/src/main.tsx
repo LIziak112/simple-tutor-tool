@@ -40,9 +40,10 @@ async function fetchPublicPwaConfig(): Promise<LitePublicConfigData | null> {
     const res = await fetch("/api/public/config");
     if (!res.ok) return null;
     const body: unknown = await res.json();
-    if (typeof body !== "object" || body === null) return null;
-    if (Reflect.get(body, "ok") !== true) return null;
-    return parsePublicConfigData(Reflect.get(body, "data"));
+    if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
+    const rec = body as Record<string, unknown>;
+    if (rec["ok"] !== true) return null;
+    return parsePublicConfigData(rec["data"]);
   } catch {
     return null;
   }

@@ -142,9 +142,9 @@ export function resolveNodeSettledReviewEntry(input: {
   let selfReviewAllowed: SettledReviewOverrideInput['selfReviewAllowed'];
 
   if (input.nodeView?.feedback) {
-    const parsed = settledReviewCandidateSchema.safeParse(
-      Reflect.get(input.nodeView.feedback, 'review'),
-    );
+    const rawReview =
+      'review' in input.nodeView.feedback ? input.nodeView.feedback.review : undefined;
+    const parsed = settledReviewCandidateSchema.safeParse(rawReview);
     if (parsed.success) {
       teacherMark = parsed.data.teacherMark;
       selfReview = parsed.data.selfReview;
@@ -183,7 +183,7 @@ export function hasNonBlankNodeDelivery(nodeView: ProjectedNodeView | undefined)
   for (let i = deliveries.length - 1; i >= 0; i--) {
     const delivery = deliveries[i];
     if (!delivery) continue;
-    if (isPlainRecord(Reflect.get(delivery, 'companionInk'))) {
+    if ('companionInk' in delivery && isPlainRecord(delivery.companionInk)) {
       return true;
     }
     for (const entry of delivery.entries) {
@@ -218,7 +218,7 @@ function slotHasSealedInk(
   }
   const effective = selectEffectiveNodeDelivery(nodeView);
   if (effective) {
-    if (isPlainRecord(Reflect.get(effective, 'companionInk'))) return true;
+    if ('companionInk' in effective && isPlainRecord(effective.companionInk)) return true;
     const entry = effective.entries.find((e) => e.slotId === slot.slotId);
     if (entry) {
       const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
@@ -229,7 +229,7 @@ function slotHasSealedInk(
   for (let i = deliveries.length - 1; i >= 0; i--) {
     const delivery = deliveries[i];
     if (!delivery) continue;
-    if (isPlainRecord(Reflect.get(delivery, 'companionInk'))) return true;
+    if ('companionInk' in delivery && isPlainRecord(delivery.companionInk)) return true;
     for (const entry of delivery.entries) {
       if (entry.slotId !== slot.slotId) continue;
       const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;

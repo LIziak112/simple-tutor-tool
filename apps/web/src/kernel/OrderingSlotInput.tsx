@@ -2,58 +2,34 @@ import type { PublicItemDto, SlotInputRenderContext } from '@ownclass/web-sdk';
 import { questionPublicSchema, studentAnswerFromScalar } from '@tutor/contract';
 import { useState } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { useExtendedPracticePreference } from '@/features/practice-prefs/practice-preference-store';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import {
+  createScopedWebStorageKV,
+  formatScopedStorageKey,
+  normalizeStorageScopePart,
+} from '@/lib/scoped-web-storage';
 import { questionInkAnchor } from './question-ink-anchors.js';
 
 const orderingSchema = questionPublicSchema.pick({ orderingItems: true, sortableCount: true });
-const ORDERING_LAYOUT_STORAGE_PREFIX = 'ownclass:ordering-slot-layout:v1:';
-const MAX_FALLBACK_LAYOUT_ENTRIES = 64;
+export const ORDERING_LAYOUT_STORAGE_PREFIX = 'ownclass:ordering-slot-layout:v1:';
 
-interface PersistedOrderingLayout {
+export interface PersistedOrderingLayout {
   readonly seq: string;
   readonly entries: readonly (readonly [number, string])[];
   readonly targetSlotPos: number | null;
 }
 
-const orderingLayoutMemoryFallback = new Map<string, PersistedOrderingLayout>();
-
-function buildOrderingLayoutKey(
-  nodeId: string,
-  slotId: string,
-  itemId: string | undefined,
-): string {
-  return `${ORDERING_LAYOUT_STORAGE_PREFIX}${JSON.stringify([nodeId, slotId, itemId ?? ''])}`;
+export interface OrderingLayoutStorageScope {
+  readonly localScope?: string | null | undefined;
+  readonly accountId?: string | null | undefined;
+  readonly runId?: string | null | undefined;
 }
 
-function writePersistedOrderingLayout(
-  key: string,
-  layout: PersistedOrderingLayout | null,
-): void {
-  if (layout === null) {
-    orderingLayoutMemoryFallback.delete(key);
-    if (typeof window !== 'undefined') {
-      try {
-        window.sessionStorage.removeItem(key);
-      } catch {
-        // Ignore restricted sessionStorage
-      }
-    }
-    return;
-  }
-  if (
-    !orderingLayoutMemoryFallback.has(key) &&
-    orderingLayoutMemoryFallback.size >= MAX_FALLBACK_LAYOUT_ENTRIES
-  ) {
-    const oldest = orderingLayoutMemoryFallback.keys().next().value;
-    if (oldest !== undefined) orderingLayoutMemoryFallback.delete(oldest);
-  }
-  orderingLayoutMemoryFallback.set(key, layout);
-  if (typeof window !== 'undefined') {
-    try {
-      window.sessionStorage.setItem(key, JSON.stringify(layout));
-    } catch {
-      // Ignore quota or privacy-mode storage errors
-    }
-  }
+export interface OrderingSlotInputProps extends SlotInputRenderContext {
+  readonly runId?: string | undefined;
+  readonly localScope?: string | undefined;
+  readonly accountId?: string | null | undefined;
 }
 
 function parsePersistedLayoutCandidate(raw: unknown): PersistedOrderingLayout | null {
@@ -80,21 +56,60 @@ function parsePersistedLayoutCandidate(raw: unknown): PersistedOrderingLayout | 
   return { seq: rec['seq'], entries, targetSlotPos };
 }
 
-function readRawPersistedLayout(key: string): PersistedOrderingLayout | null {
-  if (typeof window !== 'undefined') {
+const orderingLayoutKV = createScopedWebStorageKV<PersistedOrderingLayout>({
+  area: 'session',
+  validate: parsePersistedLayoutCandidate,
+});
+
+export function buildOrderingLayoutKey(
+  nodeId: string,
+  slotId: string,
+  itemId: string | undefined,
+  scope?: OrderingLayoutStorageScope,
+): string {
+  let accountToken = normalizeStorageScopePart(scope?.accountId);
+  let runToken = normalizeStorageScopePart(scope?.runId);
+  const rawLocalScope = normalizeStorageScopePart(scope?.localScope);
+  if (rawLocalScope && rawLocalScope.startsWith('[')) {
     try {
-      const raw = window.sessionStorage.getItem(key);
-      if (raw !== null) {
-        const parsed = parsePersistedLayoutCandidate(JSON.parse(raw));
-        if (parsed) return parsed;
-      } else {
-        return null;
+      const parsed: unknown = JSON.parse(rawLocalScope);
+      if (Array.isArray(parsed)) {
+        const ns = typeof parsed[0] === 'string' ? parsed[0].trim() : '';
+        const principal = typeof parsed[1] === 'string' ? parsed[1].trim() : '';
+        const scopedRun = typeof parsed[3] === 'string' ? parsed[3].trim() : '';
+        if (!accountToken && ns && principal) {
+          accountToken = `${ns}:${principal}`;
+        } else if (!accountToken && principal) {
+          accountToken = principal;
+        }
+        if (!runToken && scopedRun) {
+          runToken = scopedRun;
+        }
       }
     } catch {
-      // Fall back to in-memory map when sessionStorage is inaccessible
+      // Fall back to rawLocalScope as opaque scope token
     }
   }
-  return orderingLayoutMemoryFallback.get(key) ?? null;
+  const effectiveAccountScope = accountToken ?? rawLocalScope ?? 'anonymous';
+  const effectiveRunScope = runToken ?? 'standalone';
+  return formatScopedStorageKey(ORDERING_LAYOUT_STORAGE_PREFIX, [
+    effectiveAccountScope,
+    effectiveRunScope,
+    nodeId,
+    slotId,
+    itemId ?? '',
+  ]);
+}
+
+function writePersistedOrderingLayout(
+  key: string,
+  layout: PersistedOrderingLayout | null,
+): void {
+  if (layout === null) {
+    orderingLayoutKV.remove(key);
+    return;
+  }
+  orderingLayoutKV.set(key, layout);
 }
 
 function serializeOrderingAssignment(
@@ -128,7 +143,7 @@ function readValidatedPersistedOrderingLayout(
   limit: number,
 ): { readonly slots: Map<number, string>; readonly targetSlotPos: number | null } | null {
   if (!rawValue) return null;
-  const saved = readRawPersistedLayout(key);
+  const saved = orderingLayoutKV.get(key);
   if (!saved || saved.seq !== rawValue) return null;
   const movablePosSet = new Set(movablePositions);
   const restored = new Map<number, string>();
@@ -246,13 +261,35 @@ export function parseOrderingSlotAssignment(
 const buttonClass =
   'min-h-11 rounded-lg border border-[var(--border-control)] px-3 text-sm focus-visible:outline-2 disabled:opacity-50';
 
-export function OrderingSlotInput({ nodeId, slot, item, value, onChange, disabled }: SlotInputRenderContext) {
-  const layoutKey = buildOrderingLayoutKey(nodeId, slot.slotId, item?.itemId);
+export function OrderingSlotInput({
+  nodeId,
+  slot,
+  item,
+  value,
+  onChange,
+  disabled,
+  runId,
+  localScope,
+  accountId,
+}: OrderingSlotInputProps) {
+  const runtime = useOptionalPortalRuntime();
+  const practicePref = useExtendedPracticePreference();
+  const runtimeAccount = runtime?.subject ? `${runtime.subject.type}:${runtime.subject.id}` : null;
+  const layoutKey = buildOrderingLayoutKey(nodeId, slot.slotId, item?.itemId, {
+    localScope,
+    accountId: accountId ?? runtimeAccount ?? practicePref.accountId,
+    runId,
+  });
+
   const [localOverride, setLocalOverride] = useState<{
+    readonly layoutKey: string;
     readonly seq: string;
     readonly slots: ReadonlyMap<number, string>;
   } | null>(null);
-  const [targetSlotPos, setTargetSlotPos] = useState<number | null>(null);
+  const [targetState, setTargetState] = useState<{
+    readonly layoutKey: string;
+    readonly pos: number | null;
+  } | null>(null);
 
   const data = readOrderingInput(item);
   const candidates = data?.orderingItems;
@@ -291,9 +328,11 @@ export function OrderingSlotInput({ nodeId, slot, item, value, onChange, disable
     movableIdSet,
     limit,
   );
+  const scopedOverride = localOverride?.layoutKey === layoutKey ? localOverride : null;
+  const targetSlotPos = targetState?.layoutKey === layoutKey ? targetState.pos : null;
   const selectedByPosition: ReadonlyMap<number, string> =
-    localOverride && localOverride.seq === value
-      ? localOverride.slots
+    scopedOverride && scopedOverride.seq === value
+      ? scopedOverride.slots
       : (persistedLayout?.slots ?? parsedAssignment);
 
   const selectedIds = new Set(selectedByPosition.values());
@@ -305,6 +344,10 @@ export function OrderingSlotInput({ nodeId, slot, item, value, onChange, disable
       : (emptyMovablePositions[0] ?? null);
 
   const anchor = (id: string) => (item ? questionInkAnchor(item, 'option', id) : undefined);
+
+  function setScopedTargetPos(pos: number | null) {
+    setTargetState(pos === null ? null : { layoutKey, pos });
+  }
 
   function commitAssignment(
     nextMap: ReadonlyMap<number, string>,
@@ -322,7 +365,7 @@ export function OrderingSlotInput({ nodeId, slot, item, value, onChange, disable
       entries: [...nextMap.entries()],
       targetSlotPos: nextTargetSlotPos,
     });
-    setLocalOverride({ seq: serialized, slots: new Map(nextMap) });
+    setLocalOverride({ layoutKey, seq: serialized, slots: new Map(nextMap) });
     onChange(serialized);
   }
 
@@ -348,19 +391,19 @@ export function OrderingSlotInput({ nodeId, slot, item, value, onChange, disable
     if (selectedIds.has(candidateId) || selectedIds.size >= limit || activeTargetPos === null) return;
     const next = new Map(selectedByPosition);
     next.set(activeTargetPos, candidateId);
-    setTargetSlotPos(null);
+    setScopedTargetPos(null);
     commitAssignment(next, null);
   }
 
   function removeAtPosition(position: number) {
     const next = new Map(selectedByPosition);
     next.delete(position);
-    setTargetSlotPos(position);
+    setScopedTargetPos(position);
     commitAssignment(next, position);
   }
 
   function clearMovableSelection() {
-    setTargetSlotPos(null);
+    setScopedTargetPos(null);
     commitAssignment(new Map(), null);
   }
 
@@ -413,7 +456,7 @@ export function OrderingSlotInput({ nodeId, slot, item, value, onChange, disable
                       type="button"
                       aria-pressed={isTarget}
                       aria-label={`选择第 ${position} 位作为填入位置`}
-                      onClick={() => setTargetSlotPos(position)}
+                      onClick={() => setScopedTargetPos(position)}
                       className={`min-h-11 rounded-lg border border-dashed px-3 text-left text-xs transition-colors ${
                         isTarget
                           ? 'border-primary bg-primary/5 font-medium text-primary'

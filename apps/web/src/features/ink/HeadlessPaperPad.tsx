@@ -73,10 +73,15 @@ export function computeAutoGrownLogicalHeight(
 }
 
 export function supportsCanvas2d(): boolean {
-  if (typeof document === "undefined") return false;
+  if (
+    typeof document === "undefined" ||
+    typeof CanvasRenderingContext2D === "undefined"
+  ) {
+    return false;
+  }
   const probe = document.createElement("canvas");
   try {
-    return probe.getContext("2d") !== null;
+    return probe.getContext("2d") instanceof CanvasRenderingContext2D;
   } catch {
     return false;
   } finally {

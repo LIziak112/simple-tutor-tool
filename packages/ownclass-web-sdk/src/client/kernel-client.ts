@@ -109,6 +109,7 @@ export interface RunBootstrapData {
   readonly historicalReview?: unknown;
   readonly orderingReferences?: unknown;
   readonly teacherReview?: unknown;
+  readonly historicalDeadline?: unknown;
 }
 
 export type AnswerDraftResult =

@@ -175,9 +175,14 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
     });
 
     const q2Card = await findById(`node-${nodeQ2}`);
+    const choicesQ2 = within(q2Card).getByRole('region', { name: '候选段落' });
+    pressEnterOnButton(choicesQ2.querySelector('[data-candidate-id="it-1"]') as HTMLElement);
     fireEvent.click(within(q2Card).getByRole('button', { name: '提交本题' }));
     await waitFor(() => expect(submittedCommands).toHaveLength(2));
-    expect(submittedCommands[1]).toMatchObject({ nodeId: nodeQ2, entries: [{ slotId, payload: { kind: 'scalar', value: '' } }] });
+    expect(submittedCommands[1]).toMatchObject({
+      nodeId: nodeQ2,
+      entries: [{ slotId, payload: { kind: 'scalar', value: JSON.stringify({ kind: 'ordering', sequence: ['it-3', 'it-1'] }) } }],
+    });
     secondMount.unmount();
 
     mountWorkspace(true);

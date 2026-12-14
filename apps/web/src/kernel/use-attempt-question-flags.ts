@@ -1,11 +1,15 @@
 import { studentQuestionReviewFactsSchema } from '@tutor/contract';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
+import {
+  createScopedWebStorageKV,
+  formatScopedStorageKey,
+} from '@/lib/scoped-web-storage';
 import { runIdToUuid } from '@/lib/uuid';
 
 /**
  * 单卷双标记状态管理：
- * 1. 本机「待检查」（flagged）：按 [location.origin, accountId, runId] 持久化于 localStorage；
+ * 1. 本机「待检查」（flagged）：按 [origin, accountId, runId] 经 `scoped-web-storage` 持久化于 localStorage（受限环境自动降级有界内存）；
  * 2. 服务端同步「不会」（unsure）：读取 GET /api/student/attempts/:attemptId/review-facts，
  *    切换时乐观更新并调用 PUT /api/student/attempts/:attemptId/review-facts/:nodeId。
  */
@@ -16,31 +20,27 @@ const reviewFactsEnvelopeSchema = z.object({
   data: studentQuestionReviewFactsSchema,
 });
 
+const flaggedKV = createScopedWebStorageKV<readonly string[]>({
+  area: 'local',
+  validate: (raw) => {
+    const parsed = flaggedListSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  },
+});
+
 function buildFlaggedStorageKey(accountId: string, runId: string): string {
-  const origin = typeof location !== 'undefined' ? location.origin : '';
-  return `ownclass:attempt-flagged:${JSON.stringify([origin, accountId, runId])}`;
+  return formatScopedStorageKey('ownclass:attempt-flagged:', [accountId, runId]);
 }
 
 function readStoredFlaggedSet(storageKey: string): Set<string> {
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return new Set();
-    const parsed = flaggedListSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? new Set(parsed.data) : new Set();
-  } catch {
-    return new Set();
-  }
+  return new Set(flaggedKV.get(storageKey) ?? []);
 }
 
 function writeStoredFlaggedSet(storageKey: string, next: ReadonlySet<string>): void {
-  try {
-    if (next.size === 0) {
-      window.localStorage.removeItem(storageKey);
-    } else {
-      window.localStorage.setItem(storageKey, JSON.stringify([...next]));
-    }
-  } catch {
-    /* 隐私模式或空间已满时保留当前会话内存态，不阻断作答 */
+  if (next.size === 0) {
+    flaggedKV.remove(storageKey);
+  } else {
+    flaggedKV.set(storageKey, [...next]);
   }
 }
 
@@ -98,14 +98,9 @@ export function useAttemptQuestionFlags({
   }, [flaggedKey]);
 
   useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.storageArea !== window.localStorage) return;
-      if (event.key === flaggedKey || event.key === null) {
-        setFlagged(readStoredFlaggedSet(flaggedKey));
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
+    return flaggedKV.subscribeKey(flaggedKey, () => {
+      setFlagged(readStoredFlaggedSet(flaggedKey));
+    });
   }, [flaggedKey]);
 
   useEffect(() => {

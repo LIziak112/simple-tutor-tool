@@ -251,6 +251,7 @@ function QuestionStemAndSlots(p: {
           const rawValue = (p.readOnly ? undefined : fixedOrderingScalar(slotItem)) ?? p.drafts.scalarDrafts[draftKey] ?? '';
           const slotCtx: OwnClassSlotInputContext = {
             nodeId: p.nodeSpec.nodeId, slot, item: slotItem,
+            runId: p.runId, localScope: p.localScope,
             meta: {
               ...parsedMeta,
               matching: readMatchingInput(slotItem, p.nodeSpec.materialRefs, p.publicItems),
