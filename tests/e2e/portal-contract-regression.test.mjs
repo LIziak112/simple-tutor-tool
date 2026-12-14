@@ -174,7 +174,7 @@ test('teacher and student record counts satisfy the shared contracts for a new r
   assert.equal(teacherAttemptListDataSchema.safeParse(tr).success, true, JSON.stringify(tr));
   assert.deepEqual(sr.records[0].answerProgress, { answeredCount: 0, totalCount: 1 });
   assert.equal(sr.records[0].resultCounts, null, 'unfinished record must not expose result counts');
-  assert.deepEqual(tr.attempts[0].resultCounts, { correctCount: 0, totalCount: 1, pendingCount: 0, pendingSelfReviewCount: 0 });
+  assert.deepEqual(tr.attempts[0].resultCounts, { correctCount: 0, totalCount: 1, pendingCount: 0, pendingSelfReviewCount: 0, wrongCount: 0, unansweredCount: 0 });
 });
 
 test("course delete guard blocks courses with work, cascades empty course kv prefs, and unifies summary counts", async (t) => {

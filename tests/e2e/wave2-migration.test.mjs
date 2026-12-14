@@ -243,7 +243,7 @@ test('#225 and #205 manual-only written replies remain pending with no historica
   assert.deepEqual(detail.questions.map((q) => [q.answer.finalAnswer, q.autoCorrect, q.finalCorrect, q.teacherMark]), [
     ['4', null, null, null], ['5', null, null, null],
   ]);
-  assert.deepEqual(row.resultCounts, { correctCount: 0, totalCount: 2, pendingCount: 2, pendingSelfReviewCount: 0 });
+  assert.deepEqual(row.resultCounts, { correctCount: 0, totalCount: 2, pendingCount: 2, pendingSelfReviewCount: 0, wrongCount: 0, unansweredCount: 0 });
   const boot = await f.boot(row.runId);
   const first = boot.initialView.nodes[nodesByQuestion(boot).m1.node.nodeId];
   await f.verdict('student', row.runId, first, 'correct', { status: 409 });
@@ -273,7 +273,7 @@ test('#205 preserves self, teacher and pending self-review independently', async
     ['reference_self', null, null, null],
     ['manual_only', null, true, 'correct'],
   ]);
-  assert.deepEqual(row.resultCounts, { correctCount: 2, totalCount: 3, pendingCount: 0, pendingSelfReviewCount: 1 });
+  assert.deepEqual(row.resultCounts, { correctCount: 2, totalCount: 3, pendingCount: 0, pendingSelfReviewCount: 1, wrongCount: 0, unansweredCount: 0 });
   assert.equal(row.score, null);
   const blind = await f.record(12);
   assert.equal(blind.answersReleased, false);

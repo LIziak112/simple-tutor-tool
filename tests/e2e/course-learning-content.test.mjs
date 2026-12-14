@@ -424,12 +424,16 @@ test('lesson course run delivers lecture slices, pre-submit progressive hints, p
       totalCount: 1,
       pendingCount: 0,
       pendingSelfReviewCount: 0,
+      wrongCount: 0,
+      unansweredCount: 0,
     });
     assert.deepEqual(landing.summary?.latestResultCounts, {
       correctCount: 1,
       totalCount: 1,
       pendingCount: 0,
       pendingSelfReviewCount: 0,
+      wrongCount: 0,
+      unansweredCount: 0,
     });
 
     const persisted = lesson.db.prepare(
@@ -639,6 +643,8 @@ test('visible ordinary course unit stays strictly blind against hint observation
       totalCount: 1,
       pendingCount: 0,
       pendingSelfReviewCount: 0,
+      wrongCount: 0,
+      unansweredCount: 0,
     });
 
     const reopened = await open(fixture.studentCookie);

@@ -1,13 +1,15 @@
 import path from 'node:path';
 
 /**
- * External non-module test inputs (Markdown corpus, SQL schemas, migration scripts, shared harness,
- * and static web shell assets) loaded via `fs` or child processes rather than JS module imports.
+ * External non-module test inputs (Markdown corpus, DSL spec docs, SQL schemas, migration scripts,
+ * shared harness, and static web shell assets) loaded via `fs` or child processes rather than JS module imports.
  *
  * Kept strictly aligned across root Vitest suites (`packages`, `server-e2e`), `apps/web`, and `run-verify-pipeline.mjs`.
  */
 export const ROOT_EXTERNAL_RERUN_GLOBS = [
   'samples/**',
+  'dsl-kit/**',
+  'docs/dsl/**',
   'packages/*/src/**/*.sql',
   'scripts/migrate-*.mjs',
   'tests/harness/**',

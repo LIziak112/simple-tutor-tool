@@ -1,18 +1,23 @@
 #!/usr/bin/env node
 /**
- * Dual-Channel Zero-Dependency Unit & TCK Runner (`scripts/run-unit-nobuild.mjs`)
+ * Multi-Channel Zero-Dependency Unit, TCK & Server Contract Runner (`scripts/run-unit-nobuild.mjs`)
  *
- * - Adopts all 35 pure unit/TCK/benchmark/release `.test.mjs` & `.tck.mjs` files (including 2 former orphans).
- * - Channel A runs `negative-types.test.mjs` (batched `tsc` fixture) concurrently alongside
- *   Channel B running the remaining 34 fast files in a single shared process (`--test-isolation=none`).
+ * - Adopts all 46 pure unit/TCK/benchmark/release/server-contract `.test.mjs` & `.tck.mjs` files
+ *   (including all 10 `apps/server/test/*.test.mjs` suites).
+ * - Channel A runs `negative-types.test.mjs` (batched `tsc` fixture), Channel B runs the 35 fast
+ *   unit/TCK files in a single shared process (`--test-isolation=none`), and Channel C runs
+ *   `apps/server/test/*.test.mjs` with per-file process isolation so `https.request` mocks and
+ *   SQLite test servers never bleed across suites.
  * - Enables `NODE_COMPILE_CACHE` and verifies exact passed-file and assertion counts (`PASSED: N/N files`).
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ISOLATED_TSC_TEST = 'packages/workspace-shell/tests/negative-types.test.mjs';
+const SERVER_TEST_PREFIX = 'apps/server/test/';
 const SUMMARY_PREFIX = '__UNIT_CHANNEL_SUMMARY__:';
 
 const REPORTER_SRC = `
@@ -44,12 +49,20 @@ export default async function* unitCounter(source) {
 `;
 const REPORTER_URL = `data:text/javascript,${encodeURIComponent(REPORTER_SRC)}`;
 
+function defaultUnitConcurrency() {
+  const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+  if (cpus <= 2 || totalMemMb < 12_000) return 1;
+  return Math.min(4, Math.max(2, Math.floor(cpus / 2)));
+}
+
 export function parseUnitArgs(argv) {
-  const opts = { cwd: process.cwd(), includeAll: false, order: 'forward' };
+  const opts = { cwd: process.cwd(), includeAll: false, order: 'forward', concurrency: defaultUnitConcurrency() };
   for (const arg of argv) {
     if (arg.startsWith('--cwd=')) opts.cwd = path.resolve(arg.slice(6));
     else if (arg === '--include-all') opts.includeAll = true;
     else if (arg.startsWith('--order=')) opts.order = arg.slice(8);
+    else if (arg.startsWith('--concurrency=')) opts.concurrency = Math.max(1, Number(arg.slice(14)) || 1);
     else throw new Error(`[test:unit:nobuild] Unknown argument "${arg}"`);
   }
   if (opts.order !== 'forward' && opts.order !== 'reverse') {
@@ -60,6 +73,7 @@ export function parseUnitArgs(argv) {
 
 export function discoverUnitFiles(cwd, includeAll = false) {
   const patterns = [
+    'apps/server/test/*.test.mjs',
     'packages/**/tests/*.test.mjs',
     'specs/tests/*.test.mjs',
     'tests/auth/*.test.mjs',
@@ -91,7 +105,14 @@ export function discoverUnitFiles(cwd, includeAll = false) {
     .sort();
 }
 
-function runChannel(label, files, cwd, env, isolateNone) {
+function defaultServerChannelConcurrency() {
+  const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+  if (cpus <= 2 || totalMemMb < 12_000) return 1;
+  return Math.min(4, Math.max(1, Math.floor(cpus / 2)));
+}
+
+function runChannel(label, files, cwd, env, isolateNone, concurrency = 0) {
   if (files.length === 0) {
     return Promise.resolve({ label, code: 0, ms: 0, passedFiles: [], failedFiles: [], tests: 0, pass: 0, fail: 0, output: '' });
   }
@@ -100,6 +121,7 @@ function runChannel(label, files, cwd, env, isolateNone) {
     const args = [
       '--test',
       ...(isolateNone ? ['--test-isolation=none'] : []),
+      ...(!isolateNone && concurrency > 0 ? [`--test-concurrency=${concurrency}`] : []),
       '--test-reporter=spec',
       '--test-reporter-destination=stdout',
       `--test-reporter=${REPORTER_URL}`,
@@ -146,41 +168,54 @@ export async function runUnitNobuild(customOpts = {}) {
 
   const ordered = opts.order === 'reverse' ? [...allFiles].reverse() : allFiles;
   const channelA = ordered.filter((f) => f === ISOLATED_TSC_TEST);
-  const channelB = ordered.filter((f) => f !== ISOLATED_TSC_TEST);
+  const channelC = ordered.filter((f) => f !== ISOLATED_TSC_TEST && f.startsWith(SERVER_TEST_PREFIX));
+  const channelB = ordered.filter((f) => f !== ISOLATED_TSC_TEST && !f.startsWith(SERVER_TEST_PREFIX));
+  const activeChannelCount = [channelA, channelB, channelC].filter((c) => c.length > 0).length;
 
   const compileCacheDir =
     process.env.NODE_COMPILE_CACHE || path.join(opts.cwd, 'node_modules', '.cache', 'ownclass-test', 'v8-compile-cache');
   fs.mkdirSync(compileCacheDir, { recursive: true });
   const childEnv = { ...process.env, NODE_COMPILE_CACHE: compileCacheDir };
+  delete childEnv.OWNCLASS_SECRET_KEY;
 
   const t0 = performance.now();
-  process.stdout.write(`[test:unit:nobuild] Running ${allFiles.length} test files (order=${opts.order}, channels=${channelA.length > 0 ? 2 : 1})...\n`);
+  process.stdout.write(`[test:unit:nobuild] Running ${allFiles.length} test files (order=${opts.order}, channels=${activeChannelCount})...\n`);
 
-  const [resA, resB] = await Promise.all([
-    runChannel('tsc-negative', channelA, opts.cwd, childEnv, false),
-    runChannel('shared-unit', channelB, opts.cwd, childEnv, true),
-  ]);
+  const serverConcurrency = Math.min(opts.concurrency, defaultServerChannelConcurrency());
+  let resA, resB, resC;
+  if (opts.concurrency <= 1) {
+    resB = await runChannel('shared-unit', channelB, opts.cwd, childEnv, true);
+    resC = await runChannel('server-contract', channelC, opts.cwd, childEnv, false, 1);
+    resA = await runChannel('tsc-negative', channelA, opts.cwd, childEnv, false);
+  } else {
+    [resA, resB, resC] = await Promise.all([
+      runChannel('tsc-negative', channelA, opts.cwd, childEnv, false),
+      runChannel('shared-unit', channelB, opts.cwd, childEnv, true),
+      runChannel('server-contract', channelC, opts.cwd, childEnv, false, serverConcurrency),
+    ]);
+  }
 
-  for (const r of [resB, resA]) {
+  for (const r of [resB, resC, resA]) {
     if (r.output) process.stdout.write(`${r.output}\n`);
   }
 
   const wallMs = Math.round(performance.now() - t0);
-  const passedFileSet = new Set([...resA.passedFiles, ...resB.passedFiles]);
-  const failedFileSet = new Set([...resA.failedFiles, ...resB.failedFiles]);
-  const totalPass = resA.pass + resB.pass;
-  const totalFail = resA.fail + resB.fail;
-  const totalTests = resA.tests + resB.tests;
+  const passedFileSet = new Set([...resA.passedFiles, ...resB.passedFiles, ...resC.passedFiles]);
+  const failedFileSet = new Set([...resA.failedFiles, ...resB.failedFiles, ...resC.failedFiles]);
+  const totalPass = resA.pass + resB.pass + resC.pass;
+  const totalFail = resA.fail + resB.fail + resC.fail;
+  const totalTests = resA.tests + resB.tests + resC.tests;
   const ok =
     resA.code === 0 &&
     resB.code === 0 &&
+    resC.code === 0 &&
     totalFail === 0 &&
     failedFileSet.size === 0 &&
     passedFileSet.size === allFiles.length;
 
   const statusWord = ok ? 'PASSED' : 'FAILED';
   process.stdout.write(
-    `[test:unit:nobuild] ${statusWord}: ${passedFileSet.size}/${allFiles.length} files, ${totalPass}/${totalTests} tests in ${wallMs}ms (shared=${resB.ms}ms, tsc=${resA.ms}ms)\n`,
+    `[test:unit:nobuild] ${statusWord}: ${passedFileSet.size}/${allFiles.length} files, ${totalPass}/${totalTests} tests in ${wallMs}ms (shared=${resB.ms}ms, server=${resC.ms}ms, tsc=${resA.ms}ms)\n`,
   );
 
   return { ok, wallMs, totalFiles: allFiles.length, passedFiles: passedFileSet.size, totalTests, totalPass, totalFail };

@@ -10,10 +10,13 @@ import { BUILD_TARGETS } from './fast-build.mjs';
 export const DEFAULT_BROWSER_OWNED_E2E_FILES = [
   'tests/e2e/production-web-serving.test.mjs',
   'tests/e2e/browser-ink-canvas.test.mjs',
+  'tests/e2e/browser-responsive-visual-regression.test.mjs',
 ];
 
 const FALLBACK_ROOT_EXTERNAL_GLOBS = [
   'samples/**',
+  'dsl-kit/**',
+  'docs/dsl/**',
   'packages/*/src/**/*.sql',
   'scripts/migrate-*.mjs',
   'tests/harness/**',
@@ -33,12 +36,14 @@ export const BROWSER_IMPACT_GLOBS = [
   'packages/kits/ink-kit/**',
   'apps/server/src/{start,production-web}.ts',
   'tests/e2e/browser-ink-canvas.test.mjs',
+  'tests/e2e/browser-responsive-visual-regression.test.mjs',
   'tests/e2e/production-web-serving.test.mjs',
   'scripts/ink-browser-daemon.py',
   'scripts/run-browser-suite.mjs',
 ];
 
 const UNIT_IMPACT_GLOBS = [
+  'apps/server/test/*.test.mjs',
   'packages/**/tests/*.test.mjs',
   'specs/tests/*.test.mjs',
   'tests/{auth,dst,recovery,redteam,shadow,tck,release}/**',
@@ -46,6 +51,16 @@ const UNIT_IMPACT_GLOBS = [
   'examples/**/*.test.mjs',
   'scripts/run-unit-nobuild.mjs',
   'skills/verify-ownclass-statecharts/**',
+];
+
+const MANAGED_MJS_TEST_GLOBS = [
+  'apps/server/test/*.test.mjs',
+  'packages/**/tests/*.test.mjs',
+  'specs/tests/*.test.mjs',
+  'tests/{auth,dst,recovery,redteam,shadow,tck,release,gates,e2e}/*.test.mjs',
+  'tests/tck/*.tck.mjs',
+  'tests/benchmark-baseline.test.mjs',
+  'examples/**/*.test.mjs',
 ];
 
 export const STATECHART_IMPACT_GLOBS = [
@@ -267,12 +282,14 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const browserSet = new Set((opts.browserOwnedE2eFiles ?? DEFAULT_BROWSER_OWNED_E2E_FILES).map(toPosix));
   const rootExtGlobs = opts.rootExternalGlobs ?? FALLBACK_ROOT_EXTERNAL_GLOBS;
   const webExtGlobs = opts.webExternalGlobs ?? FALLBACK_WEB_EXTERNAL_GLOBS;
+  const sliceMode = Boolean(opts.slice);
   const isE2eTestPath = (f) => /^tests\/e2e\/[^/]+\.test\.(?:mjs|ts)$/i.test(f);
-  const isMjsTestPath = (f) => /\.(?:test|tck)\.mjs$/i.test(f);
+  const isMjsTestPath = (f) => /\.(?:test|spec|tck)\.(?:mjs|cjs|js)$/i.test(f);
   const isAnyTestFile = (f) => /\.(?:test|spec|tck)\.[cm]?[jt]sx?$/i.test(f);
   const isManagedTsVitestFile = (f) =>
     /^apps\/web\/src\/.*\.(?:test|spec)\.(?:ts|tsx)$/.test(f) ||
     /^packages\/(?:contract|grading|md-dsl)\/src\/.*\.(?:test|spec)\.ts$/.test(f);
+  const isManagedMjsTestFile = (f) => matchesAnyGlob(f, MANAGED_MJS_TEST_GLOBS);
   const isPkgOrSpecTestFile = (f) => isAnyTestFile(f) || /^packages\/(?:kits\/[^/]+|[^/]+)\/tests\//.test(f);
   const isVitestCandidate = (f) =>
     !PURE_DOC_FILES.has(f) && !isE2eTestPath(f) && !isMjsTestPath(f) && /\.(?:[cm]?[jt]sx?|sql|md|json|css|html)$/i.test(f);
@@ -324,7 +341,8 @@ export function planChangedVerification(changedFiles, opts = {}) {
     rawTargetedE2e.push('tests/e2e/teacher-backup.test.mjs', 'tests/e2e/ops-hot-backup.test.mjs');
   }
   const targetedE2eFiles = [...new Set(rawTargetedE2e)];
-  const e2eMode = broadE2eHit ? 'all' : targetedE2eFiles.length > 0 ? 'targeted' : 'none';
+  const e2eMode = !sliceMode && broadE2eHit ? 'all' : targetedE2eFiles.length > 0 ? 'targeted' : 'none';
+  const broadE2eDeferred = Boolean(sliceMode && broadE2eHit && e2eMode !== 'all');
 
   const kernelOrSpecsHit = files.some(
     (f) => (!isPkgOrSpecTestFile(f) && (f.startsWith('packages/kernel-core/') || f.startsWith('packages/kernel-runtime/'))) || f.startsWith('specs/'),
@@ -333,9 +351,8 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const unitPkgSourceHit = files.some(
     (f) =>
       !isPkgOrSpecTestFile(f) &&
-      (/^packages\/(?:better-sqlite3|kernel-core|kernel-runtime|ownclass-plugins|ownclass-web-sdk|workspace-shell|authority-store|annotation-store|cognitive-core|kits\/[^/]+)\//.test(
-        f,
-      ) ||
+      (SERVER_RUNTIME_PREFIXES.some((p) => f.startsWith(`${p}/`)) ||
+        /^packages\/(?:ownclass-web-sdk|workspace-shell|kits\/[^/]+)\//.test(f) ||
         f.startsWith('examples/')),
   );
   const unitTestHit = kernelOrSpecsHit || unitPkgSourceHit || files.some((f) => matchesAnyGlob(f, UNIT_IMPACT_GLOBS));
@@ -348,8 +365,13 @@ export function planChangedVerification(changedFiles, opts = {}) {
     (f) => isWipTestPath(f) && !deletedSet.has(f) && (opts.cwd ? fs.existsSync(path.join(opts.cwd, f)) : true),
   );
   const unmanagedTsTestHit = files.some((f) => /\.(?:test|spec)\.[cm]?tsx?$/i.test(f) && !isManagedTsVitestFile(f));
+  const unmanagedMjsTestHit = files.some((f) => isMjsTestPath(f) && !isManagedMjsTestFile(f));
   const gatesHit =
-    testDeleted || wipTestPresent || unmanagedTsTestHit || files.some((f) => matchesAnyGlob(f, GATE_IMPACT_GLOBS));
+    testDeleted ||
+    wipTestPresent ||
+    unmanagedTsTestHit ||
+    unmanagedMjsTestHit ||
+    files.some((f) => matchesAnyGlob(f, GATE_IMPACT_GLOBS));
 
   const browserMatchedFiles = files.filter((f) => matchesAnyGlob(f, BROWSER_IMPACT_GLOBS));
   const browserAffected = browserMatchedFiles.length > 0;
@@ -357,6 +379,8 @@ export function planChangedVerification(changedFiles, opts = {}) {
 
   return {
     files,
+    slice: sliceMode,
+    broadE2eDeferred,
     runFastGuard: true,
     runFastBuild: true,
     runTypecheck,

@@ -21,14 +21,22 @@ function stubExecCommand(impl: () => boolean | never): () => void {
   };
 }
 
+function setNavigatorClipboard(value: unknown): void {
+  Object.defineProperty(navigator, "clipboard", {
+    value,
+    configurable: true,
+    writable: true,
+  });
+}
+
 afterEach(() => {
-  Object.assign(navigator, { clipboard: undefined });
+  setNavigatorClipboard(undefined);
 });
 
 describe("copyText", () => {
   it("安全上下文优先走 navigator.clipboard", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.assign(navigator, { clipboard: { writeText } });
+    setNavigatorClipboard({ writeText });
     const restore = stubExecCommand(() => true);
 
     expect(await copyText("专属链接")).toBe(true);
@@ -39,7 +47,7 @@ describe("copyText", () => {
   });
 
   it("clipboard 不可用时降级 execCommand 并清理临时节点", async () => {
-    Object.assign(navigator, { clipboard: undefined });
+    setNavigatorClipboard(undefined);
     const restore = stubExecCommand(() => true);
 
     expect(await copyText("http://x/s/token")).toBe(true);
@@ -50,7 +58,7 @@ describe("copyText", () => {
   });
 
   it("两条路径都失败返回 false（页面据此提示手动复制）", async () => {
-    Object.assign(navigator, { clipboard: undefined });
+    setNavigatorClipboard(undefined);
     const restore = stubExecCommand(() => {
       throw new Error("不支持");
     });

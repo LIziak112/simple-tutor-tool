@@ -482,7 +482,8 @@ test('4. inapp 材料等待锁防抢跑、空数组秒级唤醒、15s 超时唤�
     if (url.endsWith('/models')) {
       return { status: 200, json: { data: [{ id: 'vision-or-text-model' }] } };
     }
-    const content = body?.messages?.[0]?.content;
+    const userMessage = body?.messages?.findLast?.((m) => m.role === 'user') ?? body?.messages?.at(-1);
+    const content = userMessage?.content;
     if (Array.isArray(content) && rejectImagesStatus !== null) {
       return {
         status: rejectImagesStatus,
@@ -556,11 +557,13 @@ test('4. inapp 材料等待锁防抢跑、空数组秒级唤醒、15s 超时唤�
   const visionDone = await waitForTaskStatus(fx.jsonReq, fx.studentACookie, taskVision.id, ['replied']);
   assert.equal(visionDone.messages.at(-1)?.contentMd, '已读取你的手写图片，第二步移项符号写反了。');
   const visionReq = providerCalls.at(-1);
-  assert.ok(Array.isArray(visionReq?.body?.messages?.[0]?.content));
-  assert.equal(visionReq.body.messages[0].content[0].type, 'text');
-  assert.equal(visionReq.body.messages[0].content[1].type, 'image_url');
+  assert.equal(visionReq?.body?.messages?.[0]?.role, 'system');
+  assert.equal(visionReq?.body?.messages?.[1]?.role, 'user');
+  assert.ok(Array.isArray(visionReq?.body?.messages?.[1]?.content));
+  assert.equal(visionReq.body.messages[1].content[0].type, 'text');
+  assert.equal(visionReq.body.messages[1].content[1].type, 'image_url');
   assert.equal(
-    visionReq.body.messages[0].content[1].image_url.url,
+    visionReq.body.messages[1].content[1].image_url.url,
     `data:image/png;base64,${samplePng.toString('base64')}`,
   );
 
@@ -599,8 +602,8 @@ test('4. inapp 材料等待锁防抢跑、空数组秒级唤醒、15s 超时唤�
   );
   const fallbackDone = await waitForTaskStatus(fx.jsonReq, fx.studentACookie, taskFallback.id, ['replied']);
   assert.equal(providerCalls.length - callsBeforeFallback, 2, 'Expected 1 multimodal attempt + 1 plain-text fallback retry');
-  assert.equal(Array.isArray(providerCalls.at(-2)?.body?.messages?.[0]?.content), true);
-  assert.equal(typeof providerCalls.at(-1)?.body?.messages?.[0]?.content, 'string');
+  assert.equal(Array.isArray(providerCalls.at(-2)?.body?.messages?.[1]?.content), true);
+  assert.equal(typeof providerCalls.at(-1)?.body?.messages?.[1]?.content, 'string');
   const fallbackText = fallbackDone.messages.at(-1)?.contentMd ?? '';
   assert.ok(
     fallbackText.startsWith('[提示：当前所连 AI 模型不支持读取手写图片，以下仅依据题干与文字作答分析]'),

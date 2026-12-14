@@ -15,16 +15,28 @@ import {
   seedWarmBuildArtifacts,
   withWorktreeOpLock,
 } from '../../scripts/prepare-worktree.mjs';
-import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
 import {
+  TYPECHECK_TARGETS,
+  UNBUILT_TYPECHECK_TARGET_IDS,
+  runFastTypecheck,
+  selectActiveTypecheckTargets,
+  tryResolveTsgoBinary,
+} from '../../scripts/fast-typecheck.mjs';
+import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
+import { discoverUnitFiles } from '../../scripts/run-unit-nobuild.mjs';
+import {
+  BROWSER_IMPACT_GLOBS,
+  DEFAULT_BROWSER_OWNED_E2E_FILES,
   SERVER_RUNTIME_PREFIXES,
   STATECHART_IMPACT_GLOBS,
   buildChangedDagNodes,
   buildFullDagNodes,
   collectChangedFiles,
+  computeCpuBudget,
   deriveServerRuntimePrefixes,
   executeDag,
   loadExternalTestInputGlobs,
+  parsePipelineArgs,
   planChangedVerification,
 } from '../../scripts/run-verify-pipeline.mjs';
 import { isWipTestPath } from '../../scripts/verify-routing-plan.mjs';
@@ -233,6 +245,30 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   for (const gf of diskGateFiles) {
     assert.ok(gateScript.includes(gf), `package.json scripts["test:gates"] must include ${gf}`);
   }
+
+  // 拦截全仓非纳管路径下的孤儿 *.{test,spec,tck}.{mjs,cjs,js}（含收编 apps/server/test/*.test.mjs 共 10 个套件）
+  const unitMjsFiles = discoverUnitFiles(REPO_ROOT, false).map(toPosix);
+  const serverContractMjs = unitMjsFiles.filter((rel) => rel.startsWith('apps/server/test/'));
+  assert.ok(serverContractMjs.length >= 10, `Expected >= 10 apps/server/test/*.test.mjs suites, got ${serverContractMjs.length}`);
+  const managedMjsTests = new Set([
+    ...unitMjsFiles,
+    ...diskGateFiles,
+    ...BROWSER_OWNED_E2E_FILES.map(toPosix),
+    ...discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix),
+  ]);
+  const allRepoMjsTests = fs
+    .globSync('**/*.{test,spec,tck}.{mjs,cjs,js}', {
+      cwd: REPO_ROOT,
+      exclude: (name) => name === '.git' || name === 'node_modules' || name === 'dist' || name === '.vitest',
+    })
+    .map(toPosix)
+    .sort();
+  const orphanMjsTests = allRepoMjsTests.filter((rel) => !managedMjsTests.has(rel));
+  assert.deepEqual(
+    orphanMjsTests,
+    [],
+    `Found unmanaged orphan *.{test,spec,tck}.{mjs,cjs,js} file(s): ${orphanMjsTests.join(', ')}. Fix: Register in scripts/run-unit-nobuild.mjs, tests/gates, or tests/e2e.`,
+  );
 
   const tmpWeb = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-web-3pool-'));
   t.after(() => fs.rmSync(tmpWeb, { recursive: true, force: true }));
@@ -587,7 +623,71 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   assert.equal(scChangedNode.slots, 1);
   assert.deepEqual(scChangedNode.deps, []);
 
+  // 验证收编后的 apps/server/** -> unitTestHit、非纳管 .test.mjs -> gatesHit、第三条响应式浏览器 E2E、DSL 外部触发器与 --slice 模式
+  assert.deepEqual(DEFAULT_BROWSER_OWNED_E2E_FILES, BROWSER_OWNED_E2E_FILES);
+  assert.ok(BROWSER_IMPACT_GLOBS.includes('tests/e2e/browser-responsive-visual-regression.test.mjs'));
+  assert.equal(planChangedVerification(['tests/e2e/browser-responsive-visual-regression.test.mjs']).browserAffected, true);
+  assert.ok(extGlobs.rootGlobs.includes('dsl-kit/**') && extGlobs.rootGlobs.includes('docs/dsl/**'));
+  const pDslLoaded = planChangedVerification(['dsl-kit/规范.md'], {
+    rootExternalGlobs: extGlobs.rootGlobs,
+    webExternalGlobs: extGlobs.webGlobs,
+  });
+  assert.equal(pDslLoaded.runVitest && pDslLoaded.vitestScope === 'packages' && pDslLoaded.externalHit, true);
+  assert.equal(planChangedVerification(['apps/server/src/v3-app.ts']).runUnit, true);
+  assert.equal(planChangedVerification(['apps/server/test/dsl-cache.test.mjs']).runUnit, true);
+  assert.equal(planChangedVerification(['apps/server/test/dsl-cache.test.mjs']).e2eMode, 'none');
+  assert.equal(planChangedVerification(['scripts/rogue-orphan.test.mjs']).runTestGates, true);
+  assert.equal(parsePipelineArgs(['--mode=changed', '--slice']).slice, true);
+  const pSliceServer = planChangedVerification(['apps/server/src/v3-app.ts'], { slice: true });
+  assert.equal(pSliceServer.e2eMode, 'none');
+  assert.equal(pSliceServer.broadE2eDeferred, true);
+  assert.equal(pSliceServer.runUnit, true);
+  const pSliceTargeted = planChangedVerification(['apps/server/src/v3-app.ts', 'ops/hot-backup.mjs'], { slice: true });
+  assert.equal(pSliceTargeted.e2eMode, 'targeted');
+  assert.deepEqual(pSliceTargeted.e2eFiles, ['tests/e2e/teacher-backup.test.mjs', 'tests/e2e/ops-hot-backup.test.mjs']);
+
+  // 验证 <12GB 内存重型节点独占槽位防 OOM 与 fast-typecheck --skip-built / tsgo 平滑回退
+  const lowMemBudget = computeCpuBudget(0, 7947);
+  assert.equal(lowMemBudget.lowMemory, true);
+  assert.equal(lowMemBudget.heavySlots, lowMemBudget.slotBudget);
+  assert.equal(lowMemBudget.heavyChildWorkers, 1);
+  const highMemBudget = computeCpuBudget(4, 16_384);
+  assert.equal(highMemBudget.lowMemory, false);
+  assert.equal(highMemBudget.heavySlots, highMemBudget.halfSlots);
+  assert.deepEqual(
+    selectActiveTypecheckTargets(REPO_ROOT, TYPECHECK_TARGETS, true).map((x) => x.id),
+    [...TYPECHECK_TARGETS].filter((x) => UNBUILT_TYPECHECK_TARGET_IDS.has(x.id)).map((x) => x.id),
+  );
+  const fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-tsgo-path-'));
+  t.after(() => fs.rmSync(fakeBinDir, { recursive: true, force: true }));
+  const fakeTsgo = path.join(fakeBinDir, process.platform === 'win32' ? 'tsgo.exe' : 'tsgo');
+  fs.writeFileSync(fakeTsgo, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  assert.equal(tryResolveTsgoBinary(fakeBinDir, '', fakeBinDir, ''), fakeTsgo);
+  assert.equal(tryResolveTsgoBinary(fakeBinDir, '', '', ''), null);
+  const tsgoFallbackRes = await runFastTypecheck({
+    cwd: REPO_ROOT,
+    compiler: 'tsgo',
+    pathEnv: '',
+    envTsgoBin: '',
+    targets: [],
+    quiet: true,
+  });
+  assert.equal(tsgoFallbackRes.ok && tsgoFallbackRes.fallbackFromTsgo && tsgoFallbackRes.compiler === 'tsc', true);
+
   const repoHasWebDist = fs.existsSync(path.join(REPO_ROOT, 'apps', 'web', 'dist', 'index.html'));
+  const { nodes: lowMemFullNodes, budget: lowMemDagBudget } = await buildFullDagNodes({
+    cwd: REPO_ROOT,
+    withBrowser: true,
+    bail: true,
+    cleanBuild: false,
+    concurrency: 2,
+    totalMemMb: 7947,
+  });
+  assert.equal(lowMemFullNodes.find((n) => n.id === 'fast-typecheck')?.slots, lowMemDagBudget.slotBudget);
+  assert.ok(lowMemFullNodes.find((n) => n.id === 'fast-typecheck')?.args.includes('--skip-built'));
+  assert.equal(lowMemFullNodes.find((n) => n.id === 'test:vitest')?.slots, lowMemDagBudget.slotBudget);
+  assert.equal(lowMemFullNodes.find((n) => n.id === 'web-build')?.slots, lowMemDagBudget.slotBudget);
+
   const { nodes: fullNodes } = await buildFullDagNodes({ cwd: REPO_ROOT, withBrowser: false, bail: true, cleanBuild: false, concurrency: 2 });
   assert.deepEqual(fullNodes.find((n) => n.id === 'fast-typecheck')?.deps, ['fast-build']);
   assert.deepEqual(fullNodes.find((n) => n.id === 'test:gates')?.deps, ['fast-build']);

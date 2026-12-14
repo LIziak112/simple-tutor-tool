@@ -462,7 +462,7 @@ test('② 课程单元 GET .../landing 契约投影与 timeLimitMinutes 限时�
     afterLanding.attempts.map((a) => [a.attemptNo, a.status]),
     [
       [2, 'draft'],
-      [1, 'submitted'],
+      [1, 'graded'],
     ],
   );
   assert.equal(afterLanding.summary?.count, 2);

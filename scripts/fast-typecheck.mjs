@@ -23,6 +23,9 @@ const WEB_APP_DEPS = [
 ];
 const WEB_KERNEL_DEPS = ['kernel-core', 'ink-kit', 'ownclass-web-sdk', 'workspace-shell', 'contract'];
 
+// `fast-build` 未覆盖或仅做类型检查的目标（其余 12 个目标与 `fast-build` 共用完全相同的 tsconfig 并产出 dist/）
+export const UNBUILT_TYPECHECK_TARGET_IDS = new Set(['web:app', 'web:feature-tests', 'web:kernel', 'kernel-core']);
+
 export const TYPECHECK_TARGETS = [
   // 按重目标优先排序，减少多核末尾长尾等待
   { id: 'web:app', tsconfig: 'apps/web/tsconfig.app.json', outDir: null, maxOldSpaceMb: 4096, scope: 'web-app', deps: WEB_APP_DEPS },
@@ -45,26 +48,68 @@ export const TYPECHECK_TARGETS = [
 
 const DEFAULT_BY_ID = new Map(TYPECHECK_TARGETS.map((t) => [t.id, t]));
 
-export function resolveTsgoBinary(cwd, explicitBin = '') {
-  if (explicitBin) return explicitBin;
-  if (process.env.TSGO_BIN) return process.env.TSGO_BIN;
+const isExistingFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+
+function searchCommandOnPath(cmdName, pathEnv = process.env.PATH) {
+  if (!pathEnv) return null;
+  const candidates =
+    process.platform === 'win32' && !/\.[A-Za-z0-9]+$/.test(cmdName)
+      ? [`${cmdName}.exe`, `${cmdName}.cmd`, `${cmdName}.bat`, cmdName]
+      : [cmdName];
+  for (const rawDir of pathEnv.split(path.delimiter)) {
+    const dir = rawDir.trim();
+    if (!dir) continue;
+    for (const name of candidates) {
+      const full = path.join(dir, name);
+      if (isExistingFile(full)) return full;
+    }
+  }
+  return null;
+}
+
+export function tryResolveTsgoBinary(cwd, explicitBin = '', pathEnv = process.env.PATH, envBin = process.env.TSGO_BIN || '') {
+  const configured = (explicitBin || envBin || '').trim();
+  if (configured) {
+    if (configured.includes('/') || configured.includes('\\') || path.isAbsolute(configured)) {
+      const resolved = path.resolve(cwd, configured);
+      return isExistingFile(resolved) ? resolved : null;
+    }
+    return searchCommandOnPath(configured, pathEnv);
+  }
 
   const exeName = process.platform === 'win32' ? 'tsgo.exe' : 'tsgo';
   const exactPkgBin = path.join(cwd, 'node_modules', '@typescript', `native-preview-${process.platform}-${process.arch}`, 'lib', exeName);
-  if (fs.existsSync(exactPkgBin)) return exactPkgBin;
+  if (isExistingFile(exactPkgBin)) return exactPkgBin;
 
   const tsScopeDir = path.join(cwd, 'node_modules', '@typescript');
   if (fs.existsSync(tsScopeDir)) {
     for (const entry of fs.readdirSync(tsScopeDir)) {
       if (!entry.startsWith('native-preview-')) continue;
       const candidate = path.join(tsScopeDir, entry, 'lib', exeName);
-      if (fs.existsSync(candidate)) return candidate;
+      if (isExistingFile(candidate)) return candidate;
     }
   }
 
   const dotBin = path.join(cwd, 'node_modules', '.bin', process.platform === 'win32' ? 'tsgo.cmd' : 'tsgo');
-  if (fs.existsSync(dotBin)) return dotBin;
-  return 'tsgo';
+  if (isExistingFile(dotBin)) return dotBin;
+
+  return searchCommandOnPath('tsgo', pathEnv);
+}
+
+export function resolveTsgoBinary(cwd, explicitBin = '', pathEnv = process.env.PATH) {
+  return tryResolveTsgoBinary(cwd, explicitBin, pathEnv);
+}
+
+export function hasBuiltDeclarations(cwd, target) {
+  if (!target.outDir) return false;
+  const absOutDir = path.join(cwd, target.outDir);
+  if (!fs.existsSync(absOutDir)) return false;
+  return listFilesSorted(absOutDir, (_r, name) => name.endsWith('.d.ts') || name.endsWith('.js')).length > 0;
+}
+
+export function selectActiveTypecheckTargets(cwd, targets = TYPECHECK_TARGETS, skipBuilt = false) {
+  if (!skipBuilt) return [...targets];
+  return targets.filter((t) => UNBUILT_TYPECHECK_TARGET_IDS.has(t.id) || !hasBuiltDeclarations(cwd, t));
 }
 
 export function parseArgs(argv) {
@@ -78,6 +123,7 @@ export function parseArgs(argv) {
     concurrency: cpus,
     heavyCap: cpus <= 2 || totalMemMb < 12_000 ? 1 : Math.max(1, Math.floor(cpus / 2)),
     clean: false,
+    skipBuilt: false,
     incremental: true,
     timeoutMs: 240_000,
     quiet: false,
@@ -91,6 +137,7 @@ export function parseArgs(argv) {
     else if (arg.startsWith('--heavy-cap=')) opts.heavyCap = Math.max(1, Number(arg.slice(12)) || 1);
     else if (arg.startsWith('--timeout-ms=')) opts.timeoutMs = Math.max(5000, Number(arg.slice(13)) || 240_000);
     else if (arg === '--clean') opts.clean = true;
+    else if (arg === '--skip-built') opts.skipBuilt = true;
     else if (arg === '--no-incremental') opts.incremental = false;
     else if (arg === '--quiet') opts.quiet = true;
   }
@@ -337,19 +384,37 @@ export async function runFastTypecheck(customOpts = {}) {
   if (!customOpts.cacheDir && customOpts.cwd) {
     opts.cacheDir = path.join(opts.cwd, 'dist', '.tsbuildinfo', 'typecheck');
   }
+  const pathEnv = customOpts.pathEnv ?? process.env.PATH ?? '';
+  const envTsgoBin = customOpts.envTsgoBin ?? (process.env.TSGO_BIN || '');
+  const explicitTsgoRequested = Boolean((customOpts.tsgoBin || envTsgoBin || '').trim());
 
   let compilerCmd;
+  let fallbackFromTsgo = false;
   if (opts.compiler === 'tsgo') {
-    compilerCmd = resolveTsgoBinary(opts.cwd, opts.tsgoBin);
-  } else {
+    const resolvedTsgo = tryResolveTsgoBinary(opts.cwd, customOpts.tsgoBin || '', pathEnv, envTsgoBin);
+    if (resolvedTsgo) {
+      compilerCmd = resolvedTsgo;
+    } else if (explicitTsgoRequested) {
+      throw new Error(`[fast-typecheck] Configured tsgo binary not found: "${customOpts.tsgoBin || envTsgoBin}"`);
+    } else {
+      fallbackFromTsgo = true;
+      opts.compiler = 'tsc';
+      if (!opts.quiet) {
+        console.warn('[fast-typecheck] tsgo not found in node_modules or PATH; falling back to tsc --incremental');
+      }
+    }
+  }
+  if (opts.compiler !== 'tsgo') {
     compilerCmd = path.join(opts.cwd, 'node_modules/typescript/bin/tsc');
     if (!fs.existsSync(compilerCmd)) {
       throw new Error(`Cannot find TypeScript compiler at ${compilerCmd}`);
     }
   }
 
-  const targets = opts.targets ?? TYPECHECK_TARGETS;
-  const customById = new Map(targets.map((t) => [t.id, t]));
+  const allTargets = opts.targets ?? TYPECHECK_TARGETS;
+  const targets = selectActiveTypecheckTargets(opts.cwd, allTargets, Boolean(opts.skipBuilt));
+  const skippedBuiltCount = allTargets.length - targets.length;
+  const customById = new Map(allTargets.map((t) => [t.id, t]));
   const wallStart = performance.now();
 
   if (opts.clean && opts.cacheDir) {
@@ -374,15 +439,9 @@ export async function runFastTypecheck(customOpts = {}) {
   let heavyInFlight = 0;
 
   await new Promise((resolveAll) => {
-    if (targets.length === 0) {
-      resolveAll();
-      return;
-    }
+    if (targets.length === 0) { resolveAll(); return; }
     function pump() {
-      if (results.length === targets.length) {
-        resolveAll();
-        return;
-      }
+      if (results.length === targets.length) { resolveAll(); return; }
       while (inFlight < workerCount && pending.length > 0) {
         const idx = pending.findIndex((t) => !t.maxOldSpaceMb || heavyInFlight < heavyCap);
         if (idx === -1) break;
@@ -412,15 +471,16 @@ export async function runFastTypecheck(customOpts = {}) {
       console.error(`\n✖ [${f.id}] (${f.tsconfig}) failed in ${f.ms}ms (exit ${f.code}):\n${f.output}`);
     }
     if (failures.length === 0) {
+      const builtNote = skippedBuiltCount > 0 ? `, ${skippedBuiltCount} pre-built skipped` : '';
       console.log(
-        `✔ Typechecked ${results.length} tsconfigs via ${opts.compiler} (${checkedCount} checked, ${skippedCount} cached, concurrency=${workerCount}) in ${wallMs}ms`,
+        `✔ Typechecked ${results.length} tsconfigs via ${opts.compiler} (${checkedCount} checked, ${skippedCount} cached${builtNote}, concurrency=${workerCount}) in ${wallMs}ms`,
       );
     } else {
       console.error(`\n✖ Typecheck failed: ${failures.length}/${results.length} target(s) had errors (${wallMs}ms)`);
     }
   }
 
-  return { ok: failures.length === 0, wallMs, workerCount, checkedCount, skippedCount, results, failures };
+  return { ok: failures.length === 0, compiler: opts.compiler, fallbackFromTsgo, wallMs, workerCount, checkedCount, skippedCount, skippedBuiltCount, results, failures };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

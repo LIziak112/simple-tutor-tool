@@ -247,7 +247,11 @@ test('assignment ordering freezes self-review policy, CAS drafts, after-due rele
         assert.equal(row.autoCorrect, null);
         assert.equal(row.finalCorrect, null);
         assert.equal(row.gradingPolicy, enabled ? 'reference_self' : 'manual_only');
-        assert.deepEqual([attemptPaper.pendingCount, attemptPaper.selfReviewPendingCount], enabled ? [0, 2] : [2, 0]);
+        const expectedAnsweredPending = index === 2 ? 1 : 2;
+        assert.deepEqual(
+          [attemptPaper.pendingCount, attemptPaper.selfReviewPendingCount],
+          enabled ? [0, expectedAnsweredPending] : [expectedAnsweredPending, 0],
+        );
 
         if (delayed) {
           const sealed = await student.data(run + '/bootstrap');
@@ -260,8 +264,12 @@ test('assignment ordering freezes self-review policy, CAS drafts, after-due rele
         const studentRow = await record(student, runId);
         assert.equal(studentRow?.score, null);
         assert.deepEqual(
-          [studentRow?.resultCounts?.pendingCount, studentRow?.resultCounts?.pendingSelfReviewCount],
-          enabled ? [0, 2] : [2, 0],
+          [
+            studentRow?.resultCounts?.pendingCount,
+            studentRow?.resultCounts?.pendingSelfReviewCount,
+            studentRow?.resultCounts?.unansweredCount,
+          ],
+          enabled ? [0, expectedAnsweredPending, index === 2 ? 1 : 0] : [expectedAnsweredPending, 0, index === 2 ? 1 : 0],
         );
         assert.equal(released.historicalReview?.[nodeId]?.selfReviewAllowed ?? false, enabled);
         const reference = released.orderingReferences?.[nodeId];
@@ -284,7 +292,7 @@ test('assignment ordering freezes self-review policy, CAS drafts, after-due rele
             [self.selfReview?.verdict, self.selfReview?.revision, self.finalCorrect],
             [c.outcome === 'correct' ? 'correct' : 'wrong', 1, null],
           );
-          assert.equal((await app.admin.data('/api/teacher/attempts/' + attemptPaper.attemptId)).selfReviewPendingCount, 1);
+          assert.equal((await app.admin.data('/api/teacher/attempts/' + attemptPaper.attemptId)).selfReviewPendingCount, expectedAnsweredPending - 1);
           continue;
         }
 

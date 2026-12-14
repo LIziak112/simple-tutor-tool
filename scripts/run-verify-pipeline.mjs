@@ -38,19 +38,26 @@ export {
   resolveE2eContract,
 };
 
+const LOW_MEMORY_THRESHOLD_MB = 12_000;
 const makeNode = (id, tier, priority, slots, deps, cmd, args) => ({ id, tier, priority, slots, deps, cmd, args });
 const zeroRec = (n, status) => ({ id: n.id, tier: n.tier ?? 0, status, code: null, ms: 0, startMs: 0, endMs: 0, output: '' });
 
-export function computeCpuBudget(explicitConcurrency = 0) {
+export function computeCpuBudget(explicitConcurrency = 0, totalMemMb = Math.round(os.totalmem() / (1024 * 1024))) {
   const detected = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   const totalCpus = Math.max(1, explicitConcurrency > 0 ? explicitConcurrency : detected);
   const slotBudget = explicitConcurrency === 1 ? 1 : Math.max(2, totalCpus);
   const halfSlots = Math.max(1, Math.ceil(slotBudget * 0.5));
+  const lowMemory = totalMemMb > 0 && totalMemMb < LOW_MEMORY_THRESHOLD_MB;
+  // < 12GB 内存（如 2 vCPU / 8GB / 0 Swap 容器）禁止多个 3~4GB V8 重型任务（fast-typecheck / web vitest / web-build）并发引发 OOM
+  const heavySlots = lowMemory ? slotBudget : halfSlots;
   return {
     totalCpus,
+    totalMemMb,
+    lowMemory,
     slotBudget,
     halfSlots,
-    heavyChildWorkers: totalCpus <= 2 ? 1 : Math.max(1, Math.min(totalCpus, halfSlots)),
+    heavySlots,
+    heavyChildWorkers: lowMemory || totalCpus <= 2 ? 1 : Math.max(1, Math.min(totalCpus, halfSlots)),
     buildChildWorkers: Math.max(1, Math.min(totalCpus, Math.max(2, halfSlots))),
   };
 }
@@ -61,6 +68,7 @@ export function parsePipelineArgs(argv) {
     mode: 'full',
     base: '',
     onlyWorktree: false,
+    slice: false,
     files: null,
     withBrowser: false,
     bail: true,
@@ -75,6 +83,7 @@ export function parsePipelineArgs(argv) {
     else if (arg.startsWith('--base=')) opts.base = arg.slice(7).trim();
     else if (arg === '--base' && argv[i + 1]) opts.base = argv[++i];
     else if (arg === '--only-worktree') opts.onlyWorktree = true;
+    else if (arg === '--slice') opts.slice = true;
     else if (arg.startsWith('--files=')) opts.files = arg.slice(8).split(',').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--with-browser') opts.withBrowser = true;
     else if (arg === '--bail') opts.bail = true;
@@ -107,7 +116,8 @@ function buildVitestNode(cwd, budget, opts, spec) {
     args.push(changedArg);
   }
   if (opts.bail) args.push('--bail=1');
-  return makeNode('test:vitest', 1, 10, budget.halfSlots, ['fast-build'], process.execPath, args);
+  const vitestSlots = vitestScope === 'packages' ? budget.halfSlots : budget.heavySlots;
+  return makeNode('test:vitest', 1, 10, vitestSlots, ['fast-build'], process.execPath, args);
 }
 
 function buildE2eNode(cwd, budget, opts, e2eContract, targetedFiles = null) {
@@ -131,7 +141,7 @@ function buildE2eNode(cwd, budget, opts, e2eContract, targetedFiles = null) {
 }
 
 async function assembleDagNodes(spec, opts) {
-  const budget = computeCpuBudget(opts.concurrency);
+  const budget = computeCpuBudget(opts.concurrency, opts.totalMemMb);
   const e2eContract = await resolveE2eContract(opts.cwd);
   const buildArgs = [
     path.join(opts.cwd, 'scripts', 'fast-build.mjs'),
@@ -160,9 +170,10 @@ async function assembleDagNodes(spec, opts) {
   }
   if (spec.runTypecheck) {
     nodes.push(
-      makeNode('fast-typecheck', 1, 5, budget.halfSlots, ['fast-build'], process.execPath, [
+      makeNode('fast-typecheck', 1, 5, budget.heavySlots, ['fast-build'], process.execPath, [
         path.join(opts.cwd, 'scripts', 'fast-typecheck.mjs'),
         `--cwd=${opts.cwd}`,
+        '--skip-built',
         `--concurrency=${budget.buildChildWorkers}`,
       ]),
     );
@@ -185,12 +196,13 @@ async function assembleDagNodes(spec, opts) {
       makeNode('test:unit:nobuild', 1, 12, budget.halfSlots, ['fast-build'], process.execPath, [
         path.join(opts.cwd, 'scripts', 'run-unit-nobuild.mjs'),
         `--cwd=${opts.cwd}`,
+        `--concurrency=${budget.heavyChildWorkers}`,
       ]),
     );
   }
   if (spec.runBrowser || e2eNeedsWebDist) {
     const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    nodes.push(makeNode('web-build', 3, 20, budget.halfSlots, ['fast-build'], npmCmd, ['run', 'build', '--workspace', 'web']));
+    nodes.push(makeNode('web-build', 3, 20, budget.heavySlots, ['fast-build'], npmCmd, ['run', 'build', '--workspace', 'web']));
     if (spec.runBrowser) {
       nodes.push(
         makeNode('test:browser', 3, 21, budget.halfSlots, ['fast-build', 'web-build'], process.execPath, [
@@ -281,7 +293,7 @@ function formatNodeMetricSuffix(rec) {
 
 export async function executeDag(nodes, opts = {}) {
   const { dependents } = validateDag(nodes);
-  const budget = computeCpuBudget(opts.concurrency);
+  const budget = computeCpuBudget(opts.concurrency, opts.totalMemMb);
   const cwd = opts.cwd || process.cwd();
   const bail = opts.bail !== false;
   const defaultCache = path.join(cwd, 'node_modules', '.cache', 'ownclass-test', 'v8-compile-cache');
@@ -434,6 +446,7 @@ export async function runVerifyPipeline(customOpts = {}) {
     source: changeInfo.source,
     deletedFiles: changeInfo.deletedFiles,
     baseRef: changeInfo.baseRef,
+    slice: opts.slice,
     withBrowser: opts.withBrowser,
     rootExternalGlobs: extGlobs.rootGlobs,
     webExternalGlobs: extGlobs.webGlobs,
@@ -441,7 +454,11 @@ export async function runVerifyPipeline(customOpts = {}) {
   });
   if (!opts.quiet) {
     const label = changeInfo.source === 'worktree-clean' ? '0 changed files in worktree' : `${changeInfo.files.length} file(s)`;
-    process.stdout.write(`[verify-pipeline] mode=changed (${changeInfo.source}): ${label}\n`);
+    const sliceSuffix = opts.slice ? ', slice=true' : '';
+    process.stdout.write(`[verify-pipeline] mode=changed (${changeInfo.source}${sliceSuffix}): ${label}\n`);
+    if (plan.broadE2eDeferred) {
+      process.stdout.write('[verify-pipeline] --slice active: deferred broad 64-file E2E sweep to final branch convergence (npm run verify)\n');
+    }
   }
   const { nodes } = await buildChangedDagNodes(plan, opts);
   const res = await executeDag(nodes, opts);

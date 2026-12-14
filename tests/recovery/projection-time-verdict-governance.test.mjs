@@ -195,10 +195,16 @@ test('PR-A [A1/A2/A4]: post-submit flushed telemetry, draft/0-question/legacy_fo
     version: amendSpecVersion,
     defaultPolicies: {
       ...origSpec.defaultPolicies,
+      reveal: {
+        ...origSpec.defaultPolicies.reveal,
+        allowHintBeforeSubmit: true,
+        allowedScaffolds: ['hint'],
+      },
       feedback: {
         ...origSpec.defaultPolicies.feedback,
         mode: 'progressive',
         allowPerNodeBreakdown: true,
+        progressiveHintAssetKeys: [],
         onWrongOrIncomplete: { verdictFields: ['outcome'], assetKeys: [] },
       },
       retry: {

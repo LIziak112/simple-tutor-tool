@@ -40,6 +40,7 @@ afterEach(() => {
     // 存储被打桩异常时忽略
   }
   Object.defineProperty(window, "devicePixelRatio", { value: 1, configurable: true, writable: true });
+  Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true, writable: true });
   window.history.replaceState(null, "", "/");
   document.body.removeAttribute("style");
   document.body.removeAttribute("data-scroll-locked");
