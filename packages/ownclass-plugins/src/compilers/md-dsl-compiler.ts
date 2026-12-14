@@ -39,7 +39,8 @@ import {
 } from '@tutor/contract';
 import {
   expandSelectionIds,
-  lintDocument,
+  lintDocument as defaultLintDocument,
+  parseDocument as defaultParseDocument,
   processor,
   stemMdLeaksAnswers,
   studentStemMd,
@@ -166,9 +167,21 @@ function toPlainRecord(value: object): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value) as Array<[string, unknown]>);
 }
 
+export interface OwnClassMdDslCompilerOptions {
+  readonly lintDocument?: typeof defaultLintDocument;
+  readonly parseDocument?: typeof defaultParseDocument;
+}
+
 export class OwnClassMdDslCompiler implements ContentCompiler {
   public readonly documentKind = 'ownclass.md-dsl';
   public readonly version = '2.0.0';
+  private readonly lintDoc: typeof defaultLintDocument;
+  public readonly parseDoc: typeof defaultParseDocument;
+
+  constructor(options?: OwnClassMdDslCompilerOptions) {
+    this.lintDoc = options?.lintDocument ?? defaultLintDocument;
+    this.parseDoc = options?.parseDocument ?? defaultParseDocument;
+  }
 
   compile(input: CompileDocumentInput): Result<CompiledDocumentBundle> {
     if (typeof input.source !== 'string') {
@@ -179,7 +192,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
     }
 
     try {
-      const linted = lintDocument(input.source);
+      const linted = this.lintDoc(input.source);
       const errors = linted.issues.filter((iss) => iss.level === 'error');
       if (errors.length > 0) {
         return {
@@ -465,10 +478,22 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
       }
 
       const hintKeys = Array.from({ length: maxHints }, (_, idx) => `hint_${idx + 1}`);
+      const probePolicies = input.preset.buildPolicies(input.presetOptions);
+      const supportsHints =
+        probePolicies.reveal.allowHintBeforeSubmit ||
+        probePolicies.reveal.allowedScaffolds.includes('hint');
+      const effectiveHintKeys =
+        input.presetOptions?.progressiveHintAssetKeys !== undefined
+          ? [...input.presetOptions.progressiveHintAssetKeys]
+          : hintKeys;
       const policies = input.preset.buildPolicies({
         ...input.presetOptions,
-        ...(hintKeys.length > 0 && input.preset.presetId !== 'timed_exam' ? { progressiveHintAssetKeys: hintKeys } : {}),
+        ...(supportsHints ? { progressiveHintAssetKeys: effectiveHintKeys } : {}),
       });
+      const baseMaxAssets = input.preset.maxDisclosableAssetKeys.filter((k) => !/^hint_\d+$/.test(k));
+      const maxDisclosableAssetKeys = supportsHints
+        ? [...new Set([...baseMaxAssets, ...effectiveHintKeys])]
+        : baseMaxAssets;
 
       const spec: SpecDocument = {
         schemaVersion: 1,
@@ -480,7 +505,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         defaultPolicies: policies,
         lockedPolicyKeys: input.preset.lockedPolicyKeys,
         startRunOverridableKeys: input.preset.startRunOverridableKeys,
-        maxDisclosableAssetKeys: input.preset.maxDisclosableAssetKeys,
+        maxDisclosableAssetKeys,
       };
 
       return { ok: true, value: { items, spec } };

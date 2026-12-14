@@ -19,6 +19,138 @@ export interface SpecPreset {
   buildPolicies(options?: SpecPresetOptions): PolicyBundle;
 }
 
+export const HOST_LESSON_PRESET_ID = 'host.lesson';
+export const HOST_COURSE_UNIT_BLIND_PRESET_ID = 'host.course_unit_blind';
+export const HOST_COURSE_UNIT_DEFERRED_PRESET_ID = HOST_COURSE_UNIT_BLIND_PRESET_ID;
+export const HOST_COURSE_UNIT_INSTANT_PRESET_ID = 'host.course_unit_instant';
+export const HOST_ASSIGNMENT_PRESET_ID = 'host.assignment';
+
+const VALID_HINT_ASSET_KEY_RE = /^hint_[1-9]\d*$/;
+
+export function sanitizeProgressiveHintAssetKeys(
+  explicitKeys: readonly string[] | undefined,
+): string[] {
+  if (!explicitKeys) return [];
+  return [...new Set(explicitKeys.filter((k) => VALID_HINT_ASSET_KEY_RE.test(k)))];
+}
+
+export function buildHostLessonPreset(): SpecPreset {
+  return {
+    presetId: HOST_LESSON_PRESET_ID,
+    description: 'Host-owned interactive lesson: pre-submit hints, single-submit per-question lock & immediate feedback',
+    lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
+    startRunOverridableKeys: ['timing'],
+    maxDisclosableAssetKeys: ['answer', 'solution'],
+    buildPolicies: (opts) => ({
+      retry: {
+        maxAttempts: 1,
+        lockOn: ['any_submit'],
+        allowAmendOnIncomplete: false,
+        maxAmendmentsPerAttempt: 0,
+        allowPostRevealPractice: false,
+      },
+      reveal: {
+        allowWhen: 'after_any_submit',
+        allowHintBeforeSubmit: true,
+        allowedScaffolds: ['hint'],
+      },
+      feedback: {
+        mode: 'progressive',
+        allowPerNodeBreakdown: true,
+        onWrongOrIncomplete: {
+          verdictFields: ['outcome', 'score', 'diagnostic_tags'],
+          assetKeys: ['answer', 'solution'],
+        },
+        onCorrectOrRevealed: {
+          verdictFields: ['outcome', 'score'],
+          assetKeys: ['answer', 'solution'],
+        },
+        progressiveHintAssetKeys: sanitizeProgressiveHintAssetKeys(opts?.progressiveHintAssetKeys),
+      },
+      rollup: {
+        lanePrecedence: ['manual', 'ta', 'auto', 'self'],
+        objectiveLanes: ['manual', 'ta', 'auto'],
+        excludeSelfAuthoredFromObjective: true,
+        fallbackToSelfAuthoredOnRevoke: false,
+        unitAggregation: 'all_correct',
+        attemptAggregation: 'first_attempt',
+        summaryBasis: 'objective_only',
+        denominatorPolicy: opts?.denominatorPolicy ?? 'all_required_nodes',
+      },
+      timing: { mode: 'none' },
+    }),
+  };
+}
+
+function buildHostUnitPracticePolicies(perQuestion: boolean, opts?: SpecPresetOptions): PolicyBundle {
+  return {
+    retry: {
+      maxAttempts: 1,
+      lockOn: ['any_submit'],
+      allowAmendOnIncomplete: false,
+      maxAmendmentsPerAttempt: 0,
+      allowPostRevealPractice: false,
+    },
+    reveal: {
+      allowWhen: 'never',
+      allowHintBeforeSubmit: perQuestion,
+      allowedScaffolds: perQuestion ? ['hint'] : [],
+    },
+    feedback: {
+      mode: perQuestion ? 'immediate_full' : 'manual_release',
+      allowPerNodeBreakdown: perQuestion,
+      onWrongOrIncomplete: {
+        verdictFields: ['outcome', 'score'],
+        assetKeys: ['answer', 'solution'],
+      },
+      onCorrectOrRevealed: {
+        verdictFields: ['outcome', 'score'],
+        assetKeys: ['answer', 'solution'],
+      },
+      ...(perQuestion
+        ? {
+            progressiveHintAssetKeys: sanitizeProgressiveHintAssetKeys(
+              opts?.progressiveHintAssetKeys,
+            ),
+          }
+        : {}),
+    },
+    rollup: {
+      lanePrecedence: ['manual', 'ta', 'auto', 'self'],
+      objectiveLanes: ['manual', 'ta', 'auto'],
+      excludeSelfAuthoredFromObjective: true,
+      fallbackToSelfAuthoredOnRevoke: false,
+      unitAggregation: 'all_correct',
+      attemptAggregation: 'first_attempt',
+      summaryBasis: 'objective_only',
+      denominatorPolicy: opts?.denominatorPolicy ?? 'all_required_nodes',
+    },
+    timing: { mode: 'none' },
+  };
+}
+
+export function buildHostCourseUnitPreset(perQuestion: boolean): SpecPreset {
+  return {
+    presetId: perQuestion ? HOST_COURSE_UNIT_INSTANT_PRESET_ID : HOST_COURSE_UNIT_BLIND_PRESET_ID,
+    description: 'Host-owned course practice unit with post-release answer/solution and ordering self-review support',
+    lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
+    startRunOverridableKeys: ['timing'],
+    maxDisclosableAssetKeys: ['answer', 'solution'],
+    buildPolicies: (opts) => buildHostUnitPracticePolicies(perQuestion, opts),
+  };
+}
+
+export function buildHostAssignmentPreset(perQuestion: boolean): SpecPreset {
+  return {
+    presetId: HOST_ASSIGNMENT_PRESET_ID,
+    description: 'Host-owned assignment submission and feedback',
+    lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
+    startRunOverridableKeys: ['timing'],
+    maxDisclosableAssetKeys: ['answer', 'solution'],
+    buildPolicies: (opts) => buildHostUnitPracticePolicies(perQuestion, opts),
+  };
+}
+
 export const BUILTIN_PRESETS: readonly SpecPreset[] = [
   {
     presetId: 'instant_practice',
@@ -34,7 +166,9 @@ export const BUILTIN_PRESETS: readonly SpecPreset[] = [
           mode: 'progressive',
           onWrongOrIncomplete: { verdictFields: ['outcome', 'diagnostic_tags'], assetKeys: [] },
           onCorrectOrRevealed: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] },
-          ...(opts?.progressiveHintAssetKeys ? { progressiveHintAssetKeys: opts.progressiveHintAssetKeys } : {}),
+          ...(opts?.progressiveHintAssetKeys !== undefined
+            ? { progressiveHintAssetKeys: opts.progressiveHintAssetKeys }
+            : {}),
           allowPerNodeBreakdown: true,
         },
         rollup: {
@@ -149,6 +283,9 @@ export const BUILTIN_PRESETS: readonly SpecPreset[] = [
       };
     },
   },
+  buildHostLessonPreset(),
+  buildHostCourseUnitPreset(true),
+  buildHostCourseUnitPreset(false),
 ];
 
 export class SpecPresetRegistry {

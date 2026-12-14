@@ -149,23 +149,35 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
     })));
   }
 
-  for (const item of items) {
-    const put = await kernelApp.kernel.putContentItem(actor, item);
-    if (!put.ok) throw new Error(put.error.message);
-  }
-  const policies = preset.buildPolicies();
+  const hintKeys = [
+    ...new Set(items.flatMap(it => (it.restrictedAssetKeys ?? []).filter(k => /^hint_\d+$/.test(k)))),
+  ].sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+  const probePolicies = preset.buildPolicies();
+  const supportsHints = Boolean(
+    probePolicies.reveal.allowHintBeforeSubmit || probePolicies.reveal.allowedScaffolds.includes('hint'),
+  );
+  const policies = preset.buildPolicies(supportsHints ? { progressiveHintAssetKeys: hintKeys } : undefined);
+  const baseMaxAssets = preset.maxDisclosableAssetKeys.filter(k => !/^hint_\d+$/.test(k));
+  const maxDisclosableAssetKeys = supportsHints
+    ? [...new Set([...baseMaxAssets, ...hintKeys])]
+    : baseMaxAssets;
   const releaseFeedback = rule => ({ ...rule, verdictFields: [...new Set([...rule.verdictFields, 'grade'])] });
-  const spec = await kernelApp.kernel.registerSpec(actor, {
-    schemaVersion: 1, namespaceId: actor.namespaceId, specId, version: specVersion, ephemeral: false, nodes,
-    defaultPolicies: {
-      ...policies,
-      feedback: { ...policies.feedback, onWrongOrIncomplete: releaseFeedback(policies.feedback.onWrongOrIncomplete),
-        onCorrectOrRevealed: releaseFeedback(policies.feedback.onCorrectOrRevealed) },
-      rollup: { ...policies.rollup, lanePrecedence: ['manual', 'ta', 'self', 'auto'] },
-    },
-    lockedPolicyKeys: preset.lockedPolicyKeys,
-    startRunOverridableKeys: preset.startRunOverridableKeys, maxDisclosableAssetKeys: preset.maxDisclosableAssetKeys,
+  const published = await kernelApp.publishCompiledBatch(actor, {
+    items,
+    specs: [
+      {
+        schemaVersion: 1, namespaceId: actor.namespaceId, specId, version: specVersion, ephemeral: false, nodes,
+        defaultPolicies: {
+          ...policies,
+          feedback: { ...policies.feedback, onWrongOrIncomplete: releaseFeedback(policies.feedback.onWrongOrIncomplete),
+            onCorrectOrRevealed: releaseFeedback(policies.feedback.onCorrectOrRevealed) },
+          rollup: { ...policies.rollup, lanePrecedence: ['manual', 'ta', 'self', 'auto'] },
+        },
+        lockedPolicyKeys: preset.lockedPolicyKeys,
+        startRunOverridableKeys: preset.startRunOverridableKeys, maxDisclosableAssetKeys,
+      },
+    ],
   });
-  if (!spec.ok) throw new Error(spec.error.message);
+  if (!published.ok) throw new Error(published.error.message);
   return { specId, specVersion, bindings, nodes };
 }

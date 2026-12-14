@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type {
-  ActorContext,
-  ActorOpaqueId,
-  Clock,
+import {
+  hasDisclosedAnswerOrVerdict,
+  type ActorContext,
+  type ActorOpaqueId,
+  type Clock,
 } from '@learning-kernel/core';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
 import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
@@ -352,7 +353,7 @@ async function readAiQuestion(
     throw new FormalAiTaskError('NOT_FOUND', '题目不存在或无权访问。', 404);
   }
   const beforeSubmit = run.record.submittedAt === null;
-  const completed = !beforeSubmit && node.projected.feedback !== undefined;
+  const completed = !beforeSubmit && hasDisclosedAnswerOrVerdict(node.projected.feedback);
   return { node, question: node.question, revision: node.revision, beforeSubmit, completed, originErasureSeq };
 }
 

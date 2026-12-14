@@ -24,11 +24,7 @@ import {
 } from '@/features/student/result-review-location-store';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
 import type { AttemptSubmitTrigger } from './attempt-session-adapter.js';
-import {
-  deriveComparableVersion,
-  type PreservedHintCacheEntry,
-  preserveSameVersionPreSubmitHints,
-} from './host-projection-gate.js';
+import { deriveComparableVersion } from './host-projection-gate.js';
 import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
 import {
   KernelAttemptResultSummary,
@@ -190,7 +186,6 @@ export function KernelRunPage({
   const [activeView, setActiveView] = useState<ProjectedView | null>(null);
   const prevReadOnlyRef = useRef(Boolean(readOnly));
   const syncedReleaseBootRef = useRef<string | null>(null);
-  const preservedHintCacheRef = useRef<PreservedHintCacheEntry | null>(null);
   const onDraftBridgeChangeRef = useRef(onDraftBridgeChange);
   onDraftBridgeChangeRef.current = onDraftBridgeChange;
 
@@ -215,7 +210,6 @@ export function KernelRunPage({
 
   useEffect(() => {
     syncedReleaseBootRef.current = null;
-    preservedHintCacheRef.current = null;
   }, [rawRunId, reviewAttemptId]);
 
   useEffect(() => {
@@ -369,13 +363,12 @@ export function KernelRunPage({
 
   const workspaceLatestServerView = useMemo(() => {
     if (state.kind !== 'ready' || portal !== 'student') return latestServerView;
-    const candidate = selectFreshestViewForRun(
+    return selectFreshestViewForRun(
       state.data.runId,
       latestServerView,
       reviewSupplemental.refreshedView,
     );
-    return preserveSameVersionPreSubmitHints(candidate, activeView, preservedHintCacheRef);
-  }, [activeView, latestServerView, portal, reviewSupplemental.refreshedView, state]);
+  }, [latestServerView, portal, reviewSupplemental.refreshedView, state]);
 
   const breakdownReleased = useMemo(() => {
     if (portal !== 'student' || state.kind !== 'ready') return false;

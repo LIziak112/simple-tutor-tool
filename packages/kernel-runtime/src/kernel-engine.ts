@@ -23,6 +23,8 @@ import type {
   Fact,
   Guard,
   HostAnchor,
+  ItemId,
+  ItemVersion,
   KernelCommand,
   KernelEngine,
   KernelGrant,
@@ -44,6 +46,7 @@ import type {
   RunId,
   SpecDocument,
   SpecId,
+  SpecVersion,
   StartRunSpecInput,
   TelemetryEventInput,
   VerdictFact,
@@ -313,6 +316,100 @@ export class TransactionalKernelEngine implements KernelEngine {
       }
       this.tables.compiledSpecs.set(key, compiledRes.value);
       return kernelOk(compiledRes.value);
+    });
+  }
+
+  async publishCompiledBatch(
+    actor: ActorContext,
+    input: {
+      readonly items: readonly ContentItem[];
+      readonly specs: readonly SpecDocument[];
+    },
+  ): Promise<Result<{ readonly specs: readonly CompiledSpec[]; readonly insertedItemCount: number }>> {
+    const dedupedItems = new Map<string, ContentItem>();
+    for (const item of input.items) {
+      const key = `${item.namespaceId}|${item.itemId}@${item.version}`;
+      if (dedupedItems.has(key)) continue;
+      const auth = await this.guard.authorize({
+        actor,
+        required: ['content:write'],
+        resource: { namespaceId: item.namespaceId, item },
+      });
+      if (!auth.ok) return auth;
+      dedupedItems.set(key, item);
+    }
+
+    for (const document of input.specs) {
+      const referencedItemIds = document.nodes.flatMap((n) => [
+        ...n.materialRefs.map((m) => m.itemId),
+        ...n.slots.filter((s) => s.itemRef !== undefined).map((s) => s.itemRef!.itemId),
+      ]);
+      const auth = await this.guard.authorize({
+        actor,
+        required: ['spec:publish'],
+        requireAssetDisclosure: (document.maxDisclosableAssetKeys?.length ?? 0) > 0,
+        resource: { namespaceId: document.namespaceId, referencedItemIds },
+      });
+      if (!auth.ok) return auth;
+    }
+
+    return this.writeQueue.withRunWriteLock('__publish_batch__', () => {
+      const stagedItems: [string, ContentItem][] = [];
+      for (const [key, item] of dedupedItems) {
+        if (this.tables.contentItems.has(key)) continue;
+        stagedItems.push([key, item]);
+      }
+
+      const candidateItemsByNs = new Map<NamespaceId, Map<string, ContentItem>>();
+      const getNsItems = (ns: NamespaceId): Map<string, ContentItem> => {
+        let map = candidateItemsByNs.get(ns);
+        if (!map) {
+          map = new Map<string, ContentItem>();
+          for (const [k, v] of this.tables.contentItems.entries()) {
+            if (v.namespaceId === ns) map.set(k.split('|')[1]!, v);
+          }
+          for (const [k, v] of stagedItems) {
+            if (v.namespaceId === ns) map.set(k.split('|')[1]!, v);
+          }
+          candidateItemsByNs.set(ns, map);
+        }
+        return map;
+      };
+
+      const stagedSpecs = new Map<string, CompiledSpec>();
+      const compiledList: CompiledSpec[] = [];
+      const compiler = new DefaultSpecCompiler(this.clock.nowIso());
+
+      for (const document of input.specs) {
+        const specKey = `${document.namespaceId}|${document.specId}@${document.version}`;
+        if (this.tables.compiledSpecs.has(specKey) || stagedSpecs.has(specKey)) {
+          return kernelErr('CONCURRENCY_CONFLICT', `Immutable Spec "${specKey}" already registered.`);
+        }
+        const parentKey = document.parentSpecRef
+          ? `${document.namespaceId}|${document.parentSpecRef.specId}@${document.parentSpecRef.version}`
+          : undefined;
+        const parentSpec = parentKey
+          ? (stagedSpecs.get(parentKey) ?? this.tables.compiledSpecs.get(parentKey))
+          : undefined;
+        const compiledRes = compiler.compileAndValidate(document, {
+          ...(parentSpec ? { parentSpec } : {}),
+          items: getNsItems(document.namespaceId),
+          artifactDrivers: this.artifactDrivers,
+          evaluatorDrivers: this.evaluatorDrivers,
+          policyPlugins: this.policyPlugins,
+        });
+        if (!compiledRes.ok) return compiledRes;
+        stagedSpecs.set(specKey, compiledRes.value);
+        compiledList.push(compiledRes.value);
+      }
+
+      for (const [key, item] of stagedItems) {
+        this.tables.contentItems.set(key, item);
+      }
+      for (const [specKey, compiled] of stagedSpecs) {
+        this.tables.compiledSpecs.set(specKey, compiled);
+      }
+      return kernelOk({ specs: compiledList, insertedItemCount: stagedItems.length });
     });
   }
 
@@ -745,6 +842,14 @@ export class TransactionalKernelEngine implements KernelEngine {
 
   getRunAnchor(runId: RunId): RunAnchor | undefined {
     return this.tables.runs.get(runId)?.anchor;
+  }
+
+  getContentItem(namespaceId: NamespaceId, itemId: ItemId, version: ItemVersion): ContentItem | undefined {
+    return this.tables.contentItems.get(`${namespaceId}|${itemId}@${version}`);
+  }
+
+  getCompiledSpec(namespaceId: NamespaceId, specId: SpecId, specVersion: SpecVersion): CompiledSpec | undefined {
+    return this.tables.compiledSpecs.get(`${namespaceId}|${specId}@${specVersion}`);
   }
 
   readRunAnchors(namespaceId: NamespaceId, learnerId?: string): IterableIterator<RunAnchor> {

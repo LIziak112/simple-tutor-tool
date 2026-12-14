@@ -518,17 +518,18 @@ test('[F1 / D-D2 All 10 Types + Anti-Leakage + Spec Upgrade] discloses answer & 
   assert.match(String(viewCheck.json.value.nodes.q_fill.feedback.assets.hint_1), /HINT_FILL_1/);
   assert.equal(viewCheck.json.value.nodes.q_fill.feedback.assets.hint_2, undefined);
 
-  // Legacy cached course_lesson_* spec lacking onWrongOrIncomplete.assetKeys auto-upgrades to course_lesson_h2_*
+  // Legacy cached course_lesson_* spec lacking onWrongOrIncomplete.assetKeys auto-upgrades under canonical specId + bumped specVersion
   const db = server.handle.app.kernel.store.db;
   const lessonSpecRow = db
-    .prepare("SELECT spec_id, spec_json FROM compiled_specs WHERE spec_id LIKE 'course_lesson_%'")
+    .prepare("SELECT spec_id, version, spec_json FROM compiled_specs WHERE spec_id LIKE 'course_lesson_%'")
     .get();
   assert.ok(lessonSpecRow, 'expected persisted course_lesson_* spec');
   const degradedSpec = JSON.parse(lessonSpecRow.spec_json);
   degradedSpec.defaultPolicies.feedback.onWrongOrIncomplete.assetKeys = [];
-  db.prepare('UPDATE compiled_specs SET spec_json = ? WHERE spec_id = ?').run(
+  db.prepare('UPDATE compiled_specs SET spec_json = ? WHERE spec_id = ? AND version = ?').run(
     JSON.stringify(degradedSpec),
     lessonSpecRow.spec_id,
+    lessonSpecRow.version,
   );
 
   const openedS2 = await fetchJson(
@@ -542,7 +543,11 @@ test('[F1 / D-D2 All 10 Types + Anti-Leakage + Spec Upgrade] discloses answer & 
     portal: 'student',
   });
   assert.equal(bootS2.status, 200);
-  assert.match(bootS2.json.value.spec.specId, /^course_lesson_h2_/);
+  assert.equal(bootS2.json.value.spec.specId, lessonSpecRow.spec_id);
+  assert.doesNotMatch(bootS2.json.value.spec.specId, /_h2_/);
+  const [lm1, lm2, lm3] = lessonSpecRow.version.split('.');
+  assert.equal(bootS2.json.value.spec.version, `${lm1}.${lm2}.${BigInt(lm3) + 1n}`);
+  assert.equal(server.handle.app.kernel.engine.getRunAnchor(runId)?.specVersion, lessonSpecRow.version);
 
   // Anti-leakage check: after_due assignment created from the same 10-question unit never leaks answer/solution on explicit_blank before due date
   const blindAsgn = await fetchJson(server.app, '/api/teacher/assignments', {

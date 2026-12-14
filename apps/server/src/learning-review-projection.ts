@@ -137,7 +137,9 @@ export async function sanitizeProjectedViewForActor(
   if (!Object.values(view.nodes).some((n) => n.feedback !== undefined)) return view;
   const anchor = handle.app.kernel.engine.getRunAnchor(runId);
   if (!anchor) return view;
-  let spec = knownSpec;
+  let spec =
+    knownSpec ??
+    handle.app.kernel.engine.getCompiledSpec(anchor.namespaceId, anchor.specId, anchor.specVersion);
   if (!spec) {
     const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
     if (!boot.ok) return view;

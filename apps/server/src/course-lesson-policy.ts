@@ -1,28 +1,30 @@
 /**
- * Host Lesson & Course Unit Presets, 5-Gate Pre-Submit Hint / Lesson Post-Submit Asset Projection & Course Attempt Metrics
+ * Host Lesson & Course Unit Spec Capability Upgrade & Course Attempt Metrics
  *
- * Isolates interactive lesson (`kind: lesson`) policy semantics from ordinary course
- * practice units (`host.course_unit_blind` / `host.course_unit_instant`), projects
- * unlocked `:::hint` scaffolds safely before first delivery and post-submit reference
- * `answer` / `solution` assets on locked unscored interactive lesson nodes (`D-D2`)
- * without touching locked kernel files, upgrades legacy cached specs, and delegates
- * submitted attempt metrics to `learning-attempt-projector.ts`.
+ * Delegates preset definitions to `@ownclass/plugins` (`SpecPresetRegistry`),
+ * upgrades legacy cached `compiled_specs` rows in-place under the canonical `specId`
+ * by incrementing patch `specVersion` (never minting `_h2_` shadow `specId`s or mutating
+ * `host_library_units.spec_version`), and delegates submitted attempt metrics to
+ * `learning-attempt-projector.ts`.
  */
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import {
-  isBlindFeedbackPolicy,
-  isFeedbackReleased,
-  mergePolicyBundle,
-  type ActorContext,
-  type NodeId,
-  type PrincipalId,
-  type ProjectedNodeView,
-  type ProjectedView,
-  type RunId,
-  type SpecId,
+import type {
+  ActorContext,
+  ProjectedView,
+  RunId,
+  SpecId,
+  SpecVersion,
 } from '@learning-kernel/core';
-import type { RestartableOwnClassKernel, SpecPreset } from '@ownclass/plugins';
+import {
+  buildHostCourseUnitPreset,
+  buildHostLessonPreset,
+  HOST_COURSE_UNIT_BLIND_PRESET_ID,
+  HOST_COURSE_UNIT_DEFERRED_PRESET_ID,
+  HOST_COURSE_UNIT_INSTANT_PRESET_ID,
+  HOST_LESSON_PRESET_ID,
+  type RestartableOwnClassKernel,
+} from '@ownclass/plugins';
 import type {
   AttemptResultCounts,
   PracticeFeedbackMode,
@@ -36,17 +38,54 @@ import {
   resolvePracticeFeedbackMode,
 } from './ordering-review-policy.js';
 
-export const HOST_LESSON_PRESET_ID = 'host.lesson';
-export const HOST_COURSE_UNIT_BLIND_PRESET_ID = 'host.course_unit_blind';
-export const HOST_COURSE_UNIT_INSTANT_PRESET_ID = 'host.course_unit_instant';
+export {
+  buildHostCourseUnitPreset,
+  buildHostLessonPreset,
+  HOST_COURSE_UNIT_BLIND_PRESET_ID,
+  HOST_COURSE_UNIT_DEFERRED_PRESET_ID,
+  HOST_COURSE_UNIT_INSTANT_PRESET_ID,
+  HOST_LESSON_PRESET_ID,
+};
 
-export const HOST_PROGRESSIVE_HINT_ASSET_KEYS: readonly string[] = Array.from(
-  { length: 20 },
-  (_, idx) => `hint_${idx + 1}`,
-);
+const SEMVER_TRIPLET_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 
-const VALID_HOST_HINT_KEY_SET = new Set<string>(HOST_PROGRESSIVE_HINT_ASSET_KEYS);
-const STRICT_HINT_KEY_RE = /^hint_\d+$/;
+export function compareSemVerDesc(a: string, b: string): number {
+  const ma = SEMVER_TRIPLET_RE.exec(a);
+  const mb = SEMVER_TRIPLET_RE.exec(b);
+  if (ma && mb) {
+    for (let i = 1; i <= 3; i += 1) {
+      const av = BigInt(ma[i]!);
+      const bv = BigInt(mb[i]!);
+      if (bv !== av) return bv > av ? 1 : -1;
+    }
+    return 0;
+  }
+  if (ma) return -1;
+  if (mb) return 1;
+  return b.localeCompare(a);
+}
+
+export function nextAvailablePatchSemVer(
+  existingVersions: readonly string[],
+  baseVersion: string,
+): SpecVersion {
+  const used = new Set(existingVersions);
+  const baseMatch = SEMVER_TRIPLET_RE.exec(baseVersion);
+  const major = baseMatch ? BigInt(baseMatch[1]!) : 1n;
+  const minor = baseMatch ? BigInt(baseMatch[2]!) : 0n;
+  let patch = baseMatch ? BigInt(baseMatch[3]!) + 1n : 1n;
+  for (const v of existingVersions) {
+    const m = SEMVER_TRIPLET_RE.exec(v);
+    if (m && BigInt(m[1]!) === major && BigInt(m[2]!) === minor) {
+      const candidate = BigInt(m[3]!) + 1n;
+      if (candidate > patch) patch = candidate;
+    }
+  }
+  while (used.has(`${major}.${minor}.${patch}`)) {
+    patch += 1n;
+  }
+  return `${major}.${minor}.${patch}` as SpecVersion;
+}
 
 const storedHintCapableSpecSchema = z.object({
   resolvedMaxDisclosableAssetKeys: z.array(z.string()).optional(),
@@ -54,6 +93,7 @@ const storedHintCapableSpecSchema = z.object({
     .object({
       reveal: z
         .object({
+          allowWhen: z.string().optional(),
           allowHintBeforeSubmit: z.boolean().optional(),
           allowedScaffolds: z.array(z.string()).optional(),
         })
@@ -65,6 +105,11 @@ const storedHintCapableSpecSchema = z.object({
               assetKeys: z.array(z.string()).optional(),
             })
             .optional(),
+          onCorrectOrRevealed: z
+            .object({
+              assetKeys: z.array(z.string()).optional(),
+            })
+            .optional(),
           progressiveHintAssetKeys: z.array(z.string()).optional(),
         })
         .optional(),
@@ -72,11 +117,12 @@ const storedHintCapableSpecSchema = z.object({
     .optional(),
 });
 
-const storedSpecJsonRowSchema = z
-  .object({
+const storedSpecVersionRowSchema = z.array(
+  z.object({
+    version: z.string(),
     spec_json: z.string(),
-  })
-  .optional();
+  }),
+);
 
 export function compiledSpecSupportsPreSubmitHints(rawSpec: unknown): boolean {
   const parsed = storedHintCapableSpecSchema.safeParse(rawSpec);
@@ -86,8 +132,7 @@ export function compiledSpecSupportsPreSubmitHints(rawSpec: unknown): boolean {
   return Boolean(
     reveal?.allowHintBeforeSubmit === true &&
       reveal.allowedScaffolds?.includes('hint') &&
-      Array.isArray(feedback?.progressiveHintAssetKeys) &&
-      feedback.progressiveHintAssetKeys.length > 0,
+      Array.isArray(feedback?.progressiveHintAssetKeys),
   );
 }
 
@@ -95,80 +140,70 @@ export function compiledSpecSupportsLessonCapabilities(rawSpec: unknown): boolea
   if (!compiledSpecSupportsPreSubmitHints(rawSpec)) return false;
   const parsed = storedHintCapableSpecSchema.safeParse(rawSpec);
   if (!parsed.success) return false;
+  const reveal = parsed.data.defaultPolicies?.reveal;
   const maxKeys = parsed.data.resolvedMaxDisclosableAssetKeys ?? [];
   const wrongKeys = parsed.data.defaultPolicies?.feedback?.onWrongOrIncomplete?.assetKeys ?? [];
+  const correctKeys = parsed.data.defaultPolicies?.feedback?.onCorrectOrRevealed?.assetKeys ?? [];
   return (
+    reveal?.allowWhen === 'after_any_submit' &&
     maxKeys.includes('answer') &&
     maxKeys.includes('solution') &&
     wrongKeys.includes('answer') &&
-    wrongKeys.includes('solution')
+    wrongKeys.includes('solution') &&
+    correctKeys.includes('answer') &&
+    correctKeys.includes('solution')
   );
 }
 
-function readStoredCourseSpecCapability(
+function readStoredCourseSpecVersions(
   db: Database.Database,
   handle: RestartableOwnClassKernel,
-  namespaceId: string,
+  namespaceId: ActorContext['namespaceId'],
   specId: SpecId,
-  specVersion: string,
-  isLesson: boolean,
-): { readonly exists: boolean; readonly supportsRequiredCapabilities: boolean } {
-  const check = isLesson
-    ? compiledSpecSupportsLessonCapabilities
-    : compiledSpecSupportsPreSubmitHints;
-  const dbRow = storedSpecJsonRowSchema.parse(
+  baseVersion: string,
+): readonly { readonly version: string; readonly rawSpec: unknown }[] {
+  const rows = storedSpecVersionRowSchema.parse(
     db
       .prepare(
-        'SELECT spec_json FROM compiled_specs WHERE namespace_id = ? AND spec_id = ? AND version = ?',
+        'SELECT version, spec_json FROM compiled_specs WHERE namespace_id = ? AND spec_id = ?',
       )
-      .get(namespaceId, specId, specVersion),
+      .all(namespaceId, specId),
   );
-  if (dbRow) {
-    try {
-      const parsedJson: unknown = JSON.parse(dbRow.spec_json);
-      return {
-        exists: true,
-        supportsRequiredCapabilities: check(parsedJson),
-      };
-    } catch {
-      return { exists: true, supportsRequiredCapabilities: false };
-    }
+  if (rows.length > 0) {
+    return [...rows]
+      .sort((a, b) => compareSemVerDesc(a.version, b.version))
+      .map((row) => {
+        try {
+          return { version: row.version, rawSpec: JSON.parse(row.spec_json) as unknown };
+        } catch {
+          return { version: row.version, rawSpec: null };
+        }
+      });
   }
-  const snapshotSpec = handle.app.kernel.engine
-    .exportPersistenceSnapshot()
-    .compiledSpecs.find(
-      (spec) =>
-        spec.namespaceId === namespaceId &&
-        spec.specId === specId &&
-        spec.version === specVersion,
-    );
-  if (!snapshotSpec) {
-    return { exists: false, supportsRequiredCapabilities: false };
-  }
-  return {
-    exists: true,
-    supportsRequiredCapabilities: check(snapshotSpec),
-  };
+  const inMemory = handle.app.kernel.engine.getCompiledSpec(
+    namespaceId,
+    specId,
+    baseVersion as SpecVersion,
+  );
+  return inMemory ? [{ version: baseVersion, rawSpec: inMemory }] : [];
 }
 
 export async function ensureHintCapableCourseSpec(input: {
   readonly db: Database.Database;
   readonly handle: RestartableOwnClassKernel;
-  readonly namespaceId: string;
-  readonly baseSpecId: SpecId;
-  readonly upgradedSpecId: SpecId;
+  readonly namespaceId: ActorContext['namespaceId'];
+  readonly specId: SpecId;
   readonly specVersion: string;
   readonly markdown: string;
   readonly isLesson: boolean;
   readonly perQuestion: boolean;
   readonly resolveAuthorActor: () => ActorContext;
-}): Promise<SpecId> {
+}): Promise<{ readonly specId: SpecId; readonly specVersion: SpecVersion }> {
   const {
     db,
     handle,
     namespaceId,
-    baseSpecId,
-    upgradedSpecId,
+    specId,
     specVersion,
     markdown,
     isLesson,
@@ -176,37 +211,26 @@ export async function ensureHintCapableCourseSpec(input: {
     resolveAuthorActor,
   } = input;
 
-  handle.app.presets.register(
-    isLesson ? buildHostLessonPreset() : buildHostCourseUnitPreset(perQuestion),
-  );
-
   const requiresCapabilities = isLesson || perQuestion;
-  const baseState = readStoredCourseSpecCapability(
-    db,
-    handle,
-    namespaceId,
-    baseSpecId,
-    specVersion,
-    isLesson,
-  );
-  let targetSpecId = baseSpecId;
+  const check = isLesson
+    ? compiledSpecSupportsLessonCapabilities
+    : compiledSpecSupportsPreSubmitHints;
+  const stored = readStoredCourseSpecVersions(db, handle, namespaceId, specId, specVersion);
 
-  if (baseState.exists) {
-    if (!requiresCapabilities || baseState.supportsRequiredCapabilities) {
-      return baseSpecId;
+  let targetVersion = specVersion as SpecVersion;
+  if (stored.length > 0) {
+    if (!requiresCapabilities) {
+      const exact = stored.find((entry) => entry.version === specVersion) ?? stored[0]!;
+      return { specId, specVersion: exact.version as SpecVersion };
     }
-    targetSpecId = upgradedSpecId;
-    const upgradedState = readStoredCourseSpecCapability(
-      db,
-      handle,
-      namespaceId,
-      targetSpecId,
+    const capable = stored.find((entry) => check(entry.rawSpec));
+    if (capable) {
+      return { specId, specVersion: capable.version as SpecVersion };
+    }
+    targetVersion = nextAvailablePatchSemVer(
+      stored.map((entry) => entry.version),
       specVersion,
-      isLesson,
     );
-    if (upgradedState.exists && upgradedState.supportsRequiredCapabilities) {
-      return targetSpecId;
-    }
   }
 
   const presetId = isLesson
@@ -217,131 +241,13 @@ export async function ensureHintCapableCourseSpec(input: {
 
   const published = await handle.app.compileAndPublish(resolveAuthorActor(), {
     documentKind: 'ownclass.md-dsl',
-    specId: targetSpecId,
-    specVersion,
+    specId,
+    specVersion: targetVersion,
     presetId,
     source: markdown,
   });
   if (!published.ok) throw new Error(published.error.message);
-  return targetSpecId;
-}
-
-export function resolveProgressiveHintAssetKeys(
-  explicitKeys: readonly string[] | undefined,
-  fallbackAllWhenUnset: boolean,
-): string[] {
-  if (explicitKeys !== undefined) {
-    return explicitKeys.filter((k) => VALID_HOST_HINT_KEY_SET.has(k));
-  }
-  return fallbackAllWhenUnset ? [...HOST_PROGRESSIVE_HINT_ASSET_KEYS] : [];
-}
-
-export function buildHostLessonPreset(): SpecPreset {
-  return {
-    presetId: HOST_LESSON_PRESET_ID,
-    description: 'Host-owned interactive lesson: pre-submit hints, single-submit per-question lock & immediate feedback',
-    lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
-    startRunOverridableKeys: ['timing'],
-    maxDisclosableAssetKeys: [...HOST_PROGRESSIVE_HINT_ASSET_KEYS, 'answer', 'solution'],
-    buildPolicies: (opts) => ({
-      retry: {
-        maxAttempts: 1,
-        lockOn: ['any_submit'],
-        allowAmendOnIncomplete: false,
-        maxAmendmentsPerAttempt: 0,
-        allowPostRevealPractice: false,
-      },
-      reveal: {
-        allowWhen: 'after_any_submit',
-        allowHintBeforeSubmit: true,
-        allowedScaffolds: ['hint'],
-      },
-      feedback: {
-        mode: 'progressive',
-        allowPerNodeBreakdown: true,
-        onWrongOrIncomplete: {
-          verdictFields: ['outcome', 'score', 'diagnostic_tags'],
-          assetKeys: ['answer', 'solution'],
-        },
-        onCorrectOrRevealed: {
-          verdictFields: ['outcome', 'score'],
-          assetKeys: ['answer', 'solution'],
-        },
-        progressiveHintAssetKeys: resolveProgressiveHintAssetKeys(
-          opts?.progressiveHintAssetKeys,
-          true,
-        ),
-      },
-      rollup: {
-        lanePrecedence: ['manual', 'ta', 'auto', 'self'],
-        objectiveLanes: ['manual', 'ta', 'auto'],
-        excludeSelfAuthoredFromObjective: true,
-        fallbackToSelfAuthoredOnRevoke: false,
-        unitAggregation: 'all_correct',
-        attemptAggregation: 'first_attempt',
-        summaryBasis: 'objective_only',
-        denominatorPolicy: 'all_required_nodes',
-      },
-      timing: { mode: 'none' },
-    }),
-  };
-}
-
-export function buildHostCourseUnitPreset(perQuestion: boolean): SpecPreset {
-  return {
-    presetId: perQuestion ? HOST_COURSE_UNIT_INSTANT_PRESET_ID : HOST_COURSE_UNIT_BLIND_PRESET_ID,
-    description: 'Host-owned course practice unit with post-release answer/solution and ordering self-review support',
-    lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
-    startRunOverridableKeys: ['timing'],
-    maxDisclosableAssetKeys: perQuestion
-      ? [...HOST_PROGRESSIVE_HINT_ASSET_KEYS, 'answer', 'solution']
-      : ['answer', 'solution'],
-    buildPolicies: (opts) => ({
-      retry: {
-        maxAttempts: 1,
-        lockOn: ['any_submit'],
-        allowAmendOnIncomplete: false,
-        maxAmendmentsPerAttempt: 0,
-        allowPostRevealPractice: false,
-      },
-      reveal: {
-        allowWhen: 'never',
-        allowHintBeforeSubmit: perQuestion,
-        allowedScaffolds: perQuestion ? ['hint'] : [],
-      },
-      feedback: {
-        mode: perQuestion ? 'immediate_full' : 'manual_release',
-        allowPerNodeBreakdown: perQuestion,
-        onWrongOrIncomplete: {
-          verdictFields: ['outcome', 'score'],
-          assetKeys: ['answer', 'solution'],
-        },
-        onCorrectOrRevealed: {
-          verdictFields: ['outcome', 'score'],
-          assetKeys: ['answer', 'solution'],
-        },
-        ...(perQuestion
-          ? {
-              progressiveHintAssetKeys: resolveProgressiveHintAssetKeys(
-                opts?.progressiveHintAssetKeys,
-                true,
-              ),
-            }
-          : {}),
-      },
-      rollup: {
-        lanePrecedence: ['manual', 'ta', 'auto', 'self'],
-        objectiveLanes: ['manual', 'ta', 'auto'],
-        excludeSelfAuthoredFromObjective: true,
-        fallbackToSelfAuthoredOnRevoke: false,
-        unitAggregation: 'all_correct',
-        attemptAggregation: 'first_attempt',
-        summaryBasis: 'objective_only',
-        denominatorPolicy: 'all_required_nodes',
-      },
-      timing: { mode: 'none' },
-    }),
-  };
+  return { specId, specVersion: targetVersion };
 }
 
 export function resolveCourseUnitAttemptMode(
@@ -365,146 +271,6 @@ export function isCourseRunSubmittable(view: ProjectedView): boolean {
       view.progress.totalRequiredNodes > 0 &&
       view.progress.unansweredNodes === 0)
   );
-}
-
-function isInteractiveLessonRun(
-  handle: RestartableOwnClassKernel,
-  namespaceId: string,
-  runId: RunId,
-  specId: SpecId,
-): boolean {
-  if (specId.startsWith('course_lesson_')) return true;
-  try {
-    const db = handle.app.kernel.store.db;
-    const hasTable = db
-      .prepare(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'host_course_attempt_sources' LIMIT 1",
-      )
-      .get();
-    if (!hasTable) return false;
-    return Boolean(
-      db
-        .prepare(
-          'SELECT 1 AS ok FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ? LIMIT 1',
-        )
-        .get(namespaceId, runId),
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 5-gate blind-safe pre-submit hint & interactive-lesson post-submit asset projector.
- *
- * - Never leaks any assets under `timed_exam` / `after_due` / `manual_release` blind policies
- *   (even if a learner records a `hint` observation or completes all questions prior to host release).
- * - Before submit, exposes strictly unlocked `hint_1..hint_k` scaffolds on `allowHintBeforeSubmit` nodes.
- * - On interactive lesson (`kind: lesson`) nodes that have already recorded a delivery and locked
- *   without an objective auto-verdict (e.g. `explicit_blank`「显示答案」or rubric/manual types
- *   `fill`, `solve`, `apply`, `find-error`, `response`, `matching`, `ordering`), projects the
- *   policy-permitted `answer` and `solution` assets alongside any unlocked `hint_1..hint_k`.
- */
-export async function projectPreSubmitHints(
-  handle: RestartableOwnClassKernel,
-  actor: ActorContext,
-  runId: RunId,
-  view: ProjectedView,
-): Promise<ProjectedView> {
-  const role = actor.hostMeta?.['role'];
-  if (role !== 'student' && role !== 'personal') return view;
-  if (!view.nodes) return view;
-  const anchor = handle.app.kernel.engine.getRunAnchor(runId);
-  if (
-    !anchor ||
-    anchor.namespaceId !== actor.namespaceId ||
-    anchor.learnerId !== actor.principalId
-  ) {
-    return view;
-  }
-  const hasNodeWithoutFeedback = Object.values(view.nodes).some(
-    (nv) => nv.feedback === undefined,
-  );
-  if (!hasNodeWithoutFeedback) return view;
-
-  if (isBlindFeedbackPolicy(anchor.frozenPolicies)) return view;
-
-  const isLessonRun = isInteractiveLessonRun(
-    handle,
-    anchor.namespaceId,
-    runId,
-    anchor.specId,
-  );
-
-  const sysReviewer: ActorContext = {
-    namespaceId: anchor.namespaceId,
-    principalId: 'host.lesson-hints' as PrincipalId,
-    principalKind: 'system',
-    auditPurpose: 'pre-submit-hints',
-    hostMeta: { role: 'teacher' },
-  };
-  const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(sysReviewer, runId);
-  if (!boot.ok) return view;
-
-  const maxAllowed = new Set(boot.value.spec.resolvedMaxDisclosableAssetKeys);
-  let mutated = false;
-  const nextNodes: Record<NodeId, ProjectedNodeView> = { ...view.nodes };
-
-  for (const node of boot.value.spec.nodes) {
-    const nv = view.nodes[node.nodeId];
-    if (!nv || nv.feedback !== undefined) continue;
-
-    const nodePolicy = mergePolicyBundle(anchor.frozenPolicies, node.policyOverrides);
-    if (
-      isBlindFeedbackPolicy(nodePolicy) ||
-      !isFeedbackReleased(nodePolicy, view.runCompleted, anchor.runtimeOverrides.reviewReleased)
-    ) {
-      continue;
-    }
-
-    const sysAssets = boot.value.view.nodes?.[node.nodeId]?.feedback?.assets;
-    if (!sysAssets) continue;
-
-    const hasSubmittedDelivery =
-      nv.attemptCount > 0 ||
-      Boolean(nv.attempts?.some((att) => att.deliveries.length > 0));
-    const canProjectLessonPostSubmitAssets =
-      isLessonRun &&
-      hasSubmittedDelivery &&
-      !nv.hasPendingEval &&
-      !nv.allowedCommands.includes('submit_delivery') &&
-      !nv.allowedCommands.includes('amend_delivery');
-    const canProjectHints =
-      nodePolicy.reveal.allowHintBeforeSubmit &&
-      nodePolicy.reveal.allowedScaffolds.includes('hint');
-
-    if (!canProjectHints && !canProjectLessonPostSubmitAssets) continue;
-
-    const progressiveSet = new Set(nodePolicy.feedback.progressiveHintAssetKeys ?? []);
-    const postSubmitRuleKeys = canProjectLessonPostSubmitAssets
-      ? new Set<string>(
-          nodePolicy.feedback.onWrongOrIncomplete.assetKeys.filter(
-            (k) => k === 'answer' || k === 'solution',
-          ),
-        )
-      : undefined;
-
-    const projectedAssets: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(sysAssets)) {
-      if (!maxAllowed.has(key)) continue;
-      if (canProjectHints && STRICT_HINT_KEY_RE.test(key) && progressiveSet.has(key)) {
-        projectedAssets[key] = val;
-      } else if (postSubmitRuleKeys?.has(key)) {
-        projectedAssets[key] = val;
-      }
-    }
-    if (Object.keys(projectedAssets).length > 0) {
-      nextNodes[node.nodeId] = { ...nv, feedback: { assets: projectedAssets } };
-      mutated = true;
-    }
-  }
-
-  return mutated ? { ...view, nodes: nextNodes } : view;
 }
 
 export interface SubmittedCourseAttemptMetrics {

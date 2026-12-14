@@ -6,6 +6,7 @@ import {
   writeKernelAnswerDraftSchema, writeKernelScratchDraftSchema,
 } from '@tutor/contract';
 import {
+  hasDisclosedAnswerOrVerdict,
   KERNEL_ID_PATTERN,
   type ActorContext,
   type ArtifactRef,
@@ -25,7 +26,6 @@ import {
 } from '@ownclass/plugins';
 import type { AssignmentService } from './assignment-service.js';
 import type { CourseLearningService } from './course-learning-service.js';
-import { projectPreSubmitHints } from './course-lesson-policy.js';
 import {
   allowsHistoricalGraceDelivery, boundFrozenDraftInk, isHistoricalTimedRun,
   projectHistoricalGraceView, readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
@@ -415,8 +415,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
           anchor.learnerId === auth.actor.principalId
             ? projectHistoricalGraceView(db, auth.actor.namespaceId, { ...boot.value, view: result.value.view })
             : result.value.view;
-        const hinted = await projectPreSubmitHints(handle, auth.actor, urlRunId, baseView);
-        const view = await sanitizeProjectedViewForActor(handle, auth.actor, urlRunId, hinted, boot.value.spec);
+        const view = await sanitizeProjectedViewForActor(handle, auth.actor, urlRunId, baseView, boot.value.spec);
         return c.json({ ok: true, value: { ...result.value, view } });
       }
       const out =
@@ -424,8 +423,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
           ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion)
           : await handle.app.kernel.executeCommand(auth.actor, cmd);
       if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
-      const hinted = await projectPreSubmitHints(handle, auth.actor, urlRunId, out.value.view);
-      const view = await sanitizeProjectedViewForActor(handle, auth.actor, urlRunId, hinted);
+      const view = await sanitizeProjectedViewForActor(handle, auth.actor, urlRunId, out.value.view);
       return c.json({ ok: true, value: { ...out.value, view } });
     });
   });
@@ -546,7 +544,11 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
           .get(actor.namespaceId, runId),
       );
       if (phase === 'correction') {
-        if (!isSubmitted && node.feedback === undefined && view.value.summary === undefined) {
+        if (
+          !isSubmitted &&
+          !hasDisclosedAnswerOrVerdict(node.feedback) &&
+          !(view.value.runCompleted && view.value.summary !== undefined)
+        ) {
           return c.json({ ok: false, error: 'DRAFT_LOCKED' }, 409);
         }
       } else if (
@@ -583,9 +585,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     await authorizeLearningRun(auth.actor, rawRunId);
     const out = await readHistoricalGraceView(handle, handle.app.kernel.store.db, auth.actor, rawRunId);
     if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
-    const hinted = await projectPreSubmitHints(handle, auth.actor, rawRunId, out.value);
-    const value = await sanitizeProjectedViewForActor(handle, auth.actor, rawRunId, hinted);
-    return c.json({ ok: true, value });
+    return c.json({ ok: true, value: out.value });
   });
 
   app.get('/api/kernel/runs/:runId/bootstrap', async (c) => {
@@ -609,8 +609,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
       anchor && anchor.learnerId === auth.actor.principalId && isHistoricalTimedRun(db, anchor)
         ? projectHistoricalGraceView(db, auth.actor.namespaceId, bootRes.value)
         : bootRes.value.view;
-    const hintedView = await projectPreSubmitHints(handle, auth.actor, rawRunId, baseView);
-    const view = await sanitizeProjectedViewForActor(handle, auth.actor, rawRunId, hintedView, spec);
+    const view = await sanitizeProjectedViewForActor(handle, auth.actor, rawRunId, baseView, spec);
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
     const teacherReview = await readTeacherManualVerdictState(handle, db, auth.actor, rawRunId, bootRes.value);
     const originErasureSeq = anchor ? multiKernel.resolveRunOriginErasureSeq(rawRunId, anchor.namespaceId) : 0;

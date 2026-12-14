@@ -1,8 +1,6 @@
 import type {
   NamespaceId,
-  NodeId,
   PrincipalId,
-  ProjectedNodeView,
   ProjectedView,
   RunId,
   ServerProjectionVersion,
@@ -12,8 +10,6 @@ import {
   formatProjectionContextKey,
   type ProjectionContextKey,
 } from '@ownclass/workspace-shell/core';
-
-const STRICT_HINT_ASSET_KEY_RE = /^hint_\d+$/;
 
 /**
  * 前端接收服务端 ProjectedView 更新的统一单调投影门卫（覆盖学生做题台与教师批改台）。
@@ -130,78 +126,4 @@ export function isSameProjectionVersion(a: ProjectedView, b: ProjectedView): boo
     va.policyRevision === vb.policyRevision &&
     va.deadlineRevision === vb.deadlineRevision
   );
-}
-
-export interface PreservedHintCacheEntry {
-  readonly source: ProjectedView;
-  readonly hintSignature: string;
-  readonly merged: ProjectedView;
-}
-
-/**
- * 同一投影版本 (restoreIncarnation, authContextEpoch, runSeq, policyRevision, deadlineRevision) 下，
- * 若宿主刷新视图尚未附带已解锁的交卷前 `hint_*` 脚手架且该题仍处于交卷前状态，保留当前已投影的提示内容不被抹除。
- */
-export function preserveSameVersionPreSubmitHints(
-  incoming: ProjectedView | undefined,
-  active: ProjectedView | null,
-  cacheRef: { current: PreservedHintCacheEntry | null },
-): ProjectedView | undefined {
-  if (
-    !incoming ||
-    !active ||
-    incoming === active ||
-    incoming.runId !== active.runId ||
-    incoming.runCompleted ||
-    incoming.summary !== undefined ||
-    !incoming.nodes ||
-    !active.nodes ||
-    !isSameProjectionVersion(incoming, active)
-  ) {
-    return incoming;
-  }
-
-  let mutated = false;
-  const preservedHintsByNode: Record<string, Record<string, unknown>> = {};
-  const nextNodes: Record<NodeId, ProjectedNodeView> = { ...incoming.nodes };
-  for (const [rawNodeId, activeNode] of Object.entries(active.nodes)) {
-    const nodeId = rawNodeId as NodeId;
-    const incomingNode = nextNodes[nodeId];
-    const hasIncomingDelivery = Boolean(
-      incomingNode?.attempts?.some((att) => att.deliveries.length > 0),
-    );
-    if (
-      !incomingNode ||
-      incomingNode.completed ||
-      hasIncomingDelivery ||
-      incomingNode.feedback !== undefined ||
-      !activeNode.feedback ||
-      activeNode.feedback.verdictFields !== undefined
-    ) {
-      continue;
-    }
-    const hintAssets: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(activeNode.feedback.assets ?? {})) {
-      if (STRICT_HINT_ASSET_KEY_RE.test(key)) {
-        hintAssets[key] = val;
-      }
-    }
-    if (Object.keys(hintAssets).length > 0) {
-      preservedHintsByNode[nodeId] = hintAssets;
-      nextNodes[nodeId] = { ...incomingNode, feedback: { assets: hintAssets } };
-      mutated = true;
-    }
-  }
-  if (!mutated) return incoming;
-  const hintSignature = JSON.stringify(preservedHintsByNode);
-  if (
-    cacheRef.current &&
-    cacheRef.current.source === incoming &&
-    cacheRef.current.hintSignature === hintSignature
-  ) {
-    return cacheRef.current.merged;
-  }
-  const merged: ProjectedView = { ...incoming, nodes: nextNodes };
-  cacheRef.current = { source: incoming, hintSignature, merged };
-  return merged;
 }

@@ -12,7 +12,7 @@ const wrongSourceSchema = z.object({ spec_id: z.string(), node_id: z.string(), q
   unit_id: z.string().nullable(), unit_title: z.string().nullable(), source_revision: z.string(), public_digest: z.string(),
 });
 const assignmentUnitSchema = z.object({ assignment_id: z.string(), unit_id: z.string(), title: z.string(),
-  sort_order: z.number().int(), markdown: z.string(),
+  sort_order: z.number().int(), markdown: z.string(), assignment_spec_version: z.string().nullable().optional(),
 });
 const specKey = (specId: string, version: string) => JSON.stringify([specId, version]);
 function groupBy<Key, Row>(rows: readonly Row[], keyOf: (row: Row) => Key) {
@@ -46,8 +46,12 @@ export function readLearningQuestionSources(db: Database.Database, namespaceId: 
     }
   }
   const assignmentUnits = assignmentUnitSchema.array().parse(db.prepare(`
-    SELECT assignment_id,unit_id,title,sort_order,markdown FROM host_assignment_units WHERE namespace_id=?
-    AND assignment_id IN (SELECT value FROM json_each(?)) ORDER BY assignment_id,sort_order`)
+    SELECT u.assignment_id, u.unit_id, u.title, u.sort_order, u.markdown, a.spec_version AS assignment_spec_version
+    FROM host_assignment_units u
+    LEFT JOIN host_assignments a ON a.namespace_id = u.namespace_id AND a.id = u.assignment_id
+    WHERE u.namespace_id = ?
+      AND u.assignment_id IN (SELECT value FROM json_each(?))
+    ORDER BY u.assignment_id, u.sort_order`)
     .all(namespaceId, JSON.stringify([...assignmentIds])));
   return { assignmentsBySpec, wrongBySpec: groupBy(wrongOrigins, row => row.spec_id),
     unitsByAssignment: groupBy(assignmentUnits, row => row.assignment_id) };
@@ -74,20 +78,32 @@ export function questionOriginsForRun(
     // Legacy rows have frozen Markdown but no composition map. Reproduce only the original deterministic
     // node remap and require exact public-payload equality below. Never infer origin from q.id or live library rows.
     const units = data.unitsByAssignment.get(origin.assignment_id) ?? [];
+    const revSlugMatch = /_(?:blind|instant|instant_h2)_(\d+_\d+_\d+)$/.exec(spec.specId);
+    const revFromSpecId = revSlugMatch?.[1]?.replaceAll('_', '.');
     const compiler = handle.app.compilers.get('ownclass.md-dsl'); const preset = handle.app.presets.get('instant_practice');
     if (compiler.ok && preset.ok) for (const unit of units) {
+      const assignmentRevision = unit.assignment_spec_version ?? revFromSpecId ?? spec.version;
+      const revSlug = assignmentRevision.replaceAll('.', '_');
       const compiled = compiler.value.compile({ namespaceId: actor.namespaceId, ownerPrincipalId: actor.principalId,
-        specId: `${spec.specId}_${unit.sort_order}`, specVersion: spec.version, source: unit.markdown, preset: preset.value, nowIso: '1970-01-01T00:00:00.000Z' });
+        specId: `assignment_${origin.assignment_id}_${revSlug}_${unit.sort_order}`, specVersion: spec.version, source: unit.markdown, preset: preset.value, nowIso: '1970-01-01T00:00:00.000Z' });
       if (!compiled.ok) continue;
       for (const node of compiled.value.spec.nodes) {
-        const mapped = `an_${digest(`${spec.specId}:${unit.sort_order}:${node.nodeId}`)}`;
-        if (sources.has(mapped)) continue;
         const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
         const item = ref && compiled.value.items.find(item => item.itemId === ref.itemId && item.version === ref.version);
         if (!item?.kind.startsWith('ownclass.question.')) continue;
         const parsed = questionPublicSchema.safeParse(item.publicPayload); if (!parsed.success) continue;
-        sources.set(mapped, { node_id: mapped, unit_id: unit.unit_id, unit_title: unit.title, question_id: parsed.data.id,
-          source_spec_id: null, source_spec_version: null, source_revision: digest(unit.markdown), public_digest: computeJcsDigest(item.publicPayload) });
+        const candidateNodeIds = new Set<string>([
+          `an_${digest(`${origin.assignment_id}:${assignmentRevision}:${unit.sort_order}:${node.nodeId}`)}`,
+          `an_${digest(`${origin.assignment_id}:${spec.version}:${unit.sort_order}:${node.nodeId}`)}`,
+          `an_${digest(`${spec.specId}:${unit.sort_order}:${node.nodeId}`)}`,
+        ]);
+        const publicDigest = computeJcsDigest(item.publicPayload);
+        const sourceRevision = digest(unit.markdown);
+        for (const mapped of candidateNodeIds) {
+          if (sources.has(mapped)) continue;
+          sources.set(mapped, { node_id: mapped, unit_id: unit.unit_id, unit_title: unit.title, question_id: parsed.data.id,
+            source_spec_id: null, source_spec_version: null, source_revision: sourceRevision, public_digest: publicDigest });
+        }
       }
     }
   }

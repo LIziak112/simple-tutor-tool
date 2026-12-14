@@ -2,7 +2,7 @@ import { sanitizeProjectedViewForActor } from './learning-review-projection.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { cachedParseDocument, extractFrontmatterFast } from './dsl-cache.js';
-import type { ActorContext, ActorOpaqueId, Clock, RunId, SpecId } from '@learning-kernel/core';
+import type { ActorContext, ActorOpaqueId, Clock, RunId, SpecId, SpecVersion } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   ATTEMPT_TIME_UP_GRACE_SEC,
@@ -37,11 +37,9 @@ import {
   type UnitRow,
 } from './course-catalog-projection.js';
 import {
-  buildHostLessonPreset,
   collectCourseLandingAttemptHistory,
   ensureHintCapableCourseSpec,
   isCourseRunSubmittable,
-  projectPreSubmitHints,
   resolveCourseUnitAttemptMode,
 } from './course-lesson-policy.js';
 import { runIdToUuid } from './host-crypto-primitives.js';
@@ -74,7 +72,6 @@ export class CourseLearningService {
     this.catalog = new CourseCatalogProjection(this.getDb, this.handle, this.clock);
     this.settlement = settlement ?? new AttemptSettlementCoordinator(this.getDb, this.handle, this.clock);
     this.ensureSchema();
-    this.handle?.app?.presets?.register(buildHostLessonPreset());
   }
 
   ensureSchema(): void {
@@ -218,13 +215,11 @@ export class CourseLearningService {
     unit: UnitRow,
     isLesson = false,
     perQuestion = false,
-    upgraded = false,
   ): SpecId {
-    const suffix = upgraded ? 'h2_' : '';
     const prefix = isLesson
-      ? `course_lesson_${suffix}`
+      ? 'course_lesson_'
       : perQuestion
-        ? `course_instant_${suffix}`
+        ? 'course_instant_'
         : 'course_';
     return specIdSchema.parse(`${prefix}${digest(`${namespaceId}:${courseId}:${unit.id}:${unit.spec_version}`)}`);
   }
@@ -235,13 +230,12 @@ export class CourseLearningService {
     unit: UnitRow,
     isLesson = false,
     perQuestion = false,
-  ): Promise<SpecId> {
+  ): Promise<{ readonly specId: SpecId; readonly specVersion: SpecVersion }> {
     return ensureHintCapableCourseSpec({
       db: this.getDb(),
       handle: this.handle,
       namespaceId: actor.namespaceId,
-      baseSpecId: this.courseSpecId(actor.namespaceId, courseId, unit, isLesson, perQuestion, false),
-      upgradedSpecId: this.courseSpecId(actor.namespaceId, courseId, unit, isLesson, perQuestion, true),
+      specId: this.courseSpecId(actor.namespaceId, courseId, unit, isLesson, perQuestion),
       specVersion: unit.spec_version,
       markdown: unit.markdown,
       isLesson,
@@ -271,8 +265,7 @@ export class CourseLearningService {
   private async courseAttemptData(actor: ActorContext, attempt: AttemptRow) {
     const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
     if (!projected.ok) throw new Error(projected.error.message);
-    const hintedView = await projectPreSubmitHints(this.handle, actor, attempt.run_id, projected.value);
-    const sanitizedView = await sanitizeProjectedViewForActor(this.handle, actor, attempt.run_id, hintedView);
+    const sanitizedView = await sanitizeProjectedViewForActor(this.handle, actor, attempt.run_id, projected.value);
     const isLesson = Boolean(
       this.getDb()
         .prepare('SELECT 1 FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
@@ -335,7 +328,7 @@ export class CourseLearningService {
             )
             .get(actor.namespaceId, actor.principalId, context.course.course_id, context.unit.id),
     );
-    const specId = await this.ensureCourseSpec(
+    const resolvedSpec = await this.ensureCourseSpec(
       actor,
       context.course.course_id,
       context.unit,
@@ -352,7 +345,7 @@ export class CourseLearningService {
       {
         actor,
         operationId,
-        spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
+        spec: { kind: 'registered', specId: resolvedSpec.specId, specVersion: resolvedSpec.specVersion },
         ...(isLesson || timeLimitMinutes === undefined
           ? {}
           : {

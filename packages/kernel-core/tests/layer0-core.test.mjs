@@ -4,6 +4,7 @@ import { DefaultSpecCompiler } from '../dist/spec-compiler.js';
 import { DefaultRollupPolicy } from '../dist/rollup-policy.js';
 import { DefaultTransitionPolicy } from '../dist/transition-policy.js';
 import { DefaultProjectionPolicy } from '../dist/projection-policy.js';
+import { hasDisclosedAnswerOrVerdict } from '../dist/blind-sanitize.js';
 import { canonicalizeJcs } from '../dist/jcs.js';
 import { assertInv1NonInterference, abstractInv2State } from '../../../specs/refinement-mapping.mjs';
 import { naiveEvaluateRun } from './naive-reference.mjs';
@@ -727,4 +728,188 @@ test('SPI-1 progressive hints & P0-4 sticky_on_delivery + carry_correct_slots re
   });
   const tAfter = transitionPolicy.evaluate({ spec, publicItems: new Map(), snapshot: snap, actor });
   assert.equal(tAfter.nodes['n2_remedy'].active, true);
+});
+
+test('PR-1: Native pre-verdict hints (progressive & immediate_full), blind INV-1 gate, unscored locked-lesson auto-reveal, and hasDisclosedAnswerOrVerdict', () => {
+  const compiler = new DefaultSpecCompiler('2026-11-24T00:00:00Z');
+  const transitionPolicy = new DefaultTransitionPolicy();
+  const rollupPolicy = new DefaultRollupPolicy();
+  const projectionPolicy = new DefaultProjectionPolicy();
+
+  const items = new Map([
+    [
+      'item-1@1.0.0',
+      {
+        schemaVersion: 1,
+        namespaceId: 'ns-1',
+        itemId: 'item-1',
+        version: '1.0.0',
+        kind: 'q.fill',
+        visibility: 'public',
+        ownerPrincipalId: 't-1',
+        publicPayload: {},
+        restrictedAssetKeys: ['hint_1', 'hint_2', 'answer', 'solution'],
+        restrictedAssets: { hint_1: 'H1', hint_2: 'H2', answer: 'ANS_42', solution: 'SOL_42' },
+        createdAt: '2026-11-24T00:00:00Z',
+      },
+    ],
+  ]);
+  const restricted = new Map([['item-1@1.0.0', { hint_1: 'H1', hint_2: 'H2', answer: 'ANS_42', solution: 'SOL_42' }]]);
+  const actor = { namespaceId: 'ns-1', principalId: 'u-1', principalKind: 'human', learnerId: 'u-1', auditPurpose: 'test' };
+  const grant = {
+    namespaceId: 'ns-1',
+    principalId: 'u-1',
+    actorOpaqueId: 'opq-u-1',
+    capabilities: new Set(['read:run_status', 'read:deliveries', 'read:observations', 'read:verdicts_gated']),
+  };
+
+  // 1. immediate_full mode with 1 pre-submit hint at 0 deliveries
+  const instantPolicies = makeBasePolicies({
+    retry: { maxAttempts: 1, lockOn: ['any_submit'], allowAmendOnIncomplete: false, maxAmendmentsPerAttempt: 0, allowPostRevealPractice: false },
+    reveal: { allowWhen: 'never', allowHintBeforeSubmit: true, allowedScaffolds: ['hint'] },
+    feedback: {
+      mode: 'immediate_full',
+      allowPerNodeBreakdown: true,
+      onWrongOrIncomplete: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] },
+      onCorrectOrRevealed: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] },
+      progressiveHintAssetKeys: ['hint_1', 'hint_2'],
+    },
+  });
+  const instantSpec = compiler.compileAndValidate(
+    {
+      schemaVersion: 1,
+      namespaceId: 'ns-1',
+      specId: 'sp-instant',
+      version: '1.0.0',
+      ephemeral: false,
+      nodes: [
+        {
+          nodeId: 'n1',
+          materialRefs: [],
+          slots: [{ slotId: 's1', itemRef: { itemId: 'item-1', version: '1.0.0' }, acceptKinds: ['scalar'], evidenceTier: 'primary', objectiveIds: ['obj.1'] }],
+          submissionMode: 'atomic_all_slots',
+          dependsOn: [],
+          completionRole: 'required',
+        },
+      ],
+      defaultPolicies: instantPolicies,
+      lockedPolicyKeys: [],
+      startRunOverridableKeys: [],
+      maxDisclosableAssetKeys: ['hint_1', 'hint_2', 'answer', 'solution'],
+    },
+    { items, artifactDrivers: new Map(), evaluatorDrivers: new Map(), policyPlugins: new Map() }
+  ).value;
+
+  const hintObs = [
+    {
+      envelopeVersion: 1,
+      payloadVersion: 1,
+      factId: 'obs-h1',
+      runSeq: 1,
+      runId: 'run-1',
+      operationId: 'op-h1',
+      payloadHash: 'sha256:jcs-v1:00',
+      actorOpaqueId: 'opq-u-1',
+      actorKind: 'human',
+      recordedAt: '2026-11-24T00:00:10Z',
+      kind: 'observation',
+      nodeId: 'n1',
+      observationType: 'hint',
+      meta: {},
+    },
+  ];
+
+  const preSubmitSnap = {
+    run: {
+      schemaVersion: 1,
+      namespaceId: 'ns-1',
+      runId: 'run-1',
+      specId: 'sp-instant',
+      specVersion: '1.0.0',
+      specIntegrityDigest: instantSpec.integrityDigest,
+      learnerId: 'u-1',
+      learnerOpaqueId: 'opq-u-1',
+      frozenPolicies: instantPolicies,
+      rollupRuleVersion: 1,
+      policyRevision: 1,
+      deadlineRevision: 1,
+      runtimeOverrides: { reviewReleased: false },
+      createdAt: '2026-11-24T00:00:00Z',
+    },
+    attemptsByNode: {},
+    deliveriesByNode: {},
+    stateObservationsByNode: { n1: hintObs },
+    runStateObservations: [],
+    verdictsByDelivery: {},
+    jointVerdictsByAttempt: {},
+    pendingEvalDeliveryIds: new Set(),
+    now: '2026-11-24T00:01:00Z',
+  };
+  const preInput = { spec: instantSpec, publicItems: new Map(), snapshot: preSubmitSnap, actor };
+  const preView = projectionPolicy.project(preInput, transitionPolicy.evaluate(preInput), rollupPolicy.evaluateRun(preInput), grant, restricted);
+  assert.deepEqual(preView.nodes['n1'].feedback, { assets: { hint_1: 'H1' } });
+  assert.equal(hasDisclosedAnswerOrVerdict(preView.nodes['n1'].feedback), false);
+
+  // 2. Blind mode (manual_release before reviewReleased) suppresses hints completely (INV-1)
+  const blindPolicies = makeBasePolicies({
+    retry: { maxAttempts: 1, lockOn: ['any_submit'], allowAmendOnIncomplete: false, maxAmendmentsPerAttempt: 0, allowPostRevealPractice: false },
+    reveal: { allowWhen: 'never', allowHintBeforeSubmit: false, allowedScaffolds: [] },
+    feedback: {
+      mode: 'manual_release',
+      allowPerNodeBreakdown: false,
+      onWrongOrIncomplete: { verdictFields: ['outcome'], assetKeys: [] },
+      onCorrectOrRevealed: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] },
+      progressiveHintAssetKeys: undefined,
+    },
+  });
+  const blindSnap = { ...preSubmitSnap, run: { ...preSubmitSnap.run, frozenPolicies: blindPolicies } };
+  const blindInput = { spec: instantSpec, publicItems: new Map(), snapshot: blindSnap, actor };
+  const blindView = projectionPolicy.project(blindInput, transitionPolicy.evaluate(blindInput), rollupPolicy.evaluateRun(blindInput), grant, restricted);
+  assert.equal(blindView.nodes['n1'].feedback, undefined);
+  assert.equal(hasDisclosedAnswerOrVerdict(undefined), false);
+
+  // 3. Unscored locked lesson node auto-reveals answer/solution AND keeps unlocked pre-submit hint_1
+  const lessonPolicies = makeBasePolicies({
+    retry: { maxAttempts: 1, lockOn: ['any_submit'], allowAmendOnIncomplete: false, maxAmendmentsPerAttempt: 0, allowPostRevealPractice: false },
+    reveal: { allowWhen: 'after_any_submit', allowHintBeforeSubmit: true, allowedScaffolds: ['hint'] },
+    feedback: {
+      mode: 'progressive',
+      allowPerNodeBreakdown: true,
+      onWrongOrIncomplete: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] },
+      onCorrectOrRevealed: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] },
+      progressiveHintAssetKeys: ['hint_1', 'hint_2'],
+    },
+  });
+  const lessonPostSubmitSnap = {
+    ...preSubmitSnap,
+    run: { ...preSubmitSnap.run, frozenPolicies: lessonPolicies },
+    attemptsByNode: { n1: [{ attemptId: 'a1', runId: 'run-1', nodeId: 'n1', sequence: 1, createdAt: '2026-11-24T00:00:20Z' }] },
+    deliveriesByNode: {
+      n1: [
+        {
+          envelopeVersion: 1,
+          payloadVersion: 1,
+          factId: 'd1',
+          runSeq: 2,
+          runId: 'run-1',
+          operationId: 'op-d1',
+          payloadHash: 'sha256:jcs-v1:00',
+          actorOpaqueId: 'opq-u-1',
+          actorKind: 'human',
+          recordedAt: '2026-11-24T00:00:20Z',
+          kind: 'delivery',
+          nodeId: 'n1',
+          attemptId: 'a1',
+          entries: [{ slotId: 's1', payload: { kind: 'scalar', value: 'draft' } }],
+          isPostReveal: false,
+        },
+      ],
+    },
+  };
+  const lessonInput = { spec: instantSpec, publicItems: new Map(), snapshot: lessonPostSubmitSnap, actor };
+  const lessonView = projectionPolicy.project(lessonInput, transitionPolicy.evaluate(lessonInput), rollupPolicy.evaluateRun(lessonInput), grant, restricted);
+  assert.deepEqual(lessonView.nodes['n1'].feedback, {
+    assets: { hint_1: 'H1', answer: 'ANS_42', solution: 'SOL_42' },
+  });
+  assert.equal(hasDisclosedAnswerOrVerdict(lessonView.nodes['n1'].feedback), true);
 });

@@ -34,7 +34,7 @@ import {
 } from '@tutor/contract';
 import {
   assignmentPreset,
-  publishAssignmentSpec,
+  publishAssignmentSpecs,
   resolveAssignmentModeSpec,
 } from './assignment-spec-publisher.js';
 import {
@@ -327,18 +327,19 @@ export class AssignmentService {
     return { ...result, roster: result.roster.map((r, i) => ({ ...r, runId: card.roster[i]?.runId ?? null })) };
   }
 
-  private publish(actor: ActorContext, assignmentId: string, units: UnitRow[], perQuestion: boolean, revision = '1.0.0') {
-    return publishAssignmentSpec({
+  private async publishBothModes(actor: ActorContext, assignmentId: string, units: UnitRow[], revision = '1.0.0'): Promise<SpecId> {
+    const published = await publishAssignmentSpecs({
       db: this.getDb(),
       handle: this.handle,
       clock: this.clock,
       actor,
       assignmentId,
       units,
-      perQuestion,
+      modes: [false, true],
       revision,
       onFail: fail,
     });
+    return published.find((entry) => !entry.perQuestion)!.specId;
   }
 
   private saveUnits(ns: string, id: string, units: UnitRow[]) {
@@ -384,8 +385,7 @@ export class AssignmentService {
             ? `${input.title} · ${group[0]?.title}`
             : input.title
           : defaultAssignmentTitle(group.map((u) => u.title));
-        const spec = await this.publish(actor, id, group, false);
-        await this.publish(actor, id, group, true);
+        const spec = await this.publishBothModes(actor, id, group);
         prepared.push({ id, title, spec, units: group });
       }
       const now = this.clock.nowIso();
@@ -468,8 +468,7 @@ export class AssignmentService {
         }
         units = this.selectedUnits(actor.namespaceId, input.unitIds);
         revision = specVersion.parse(`1.0.${Number(a.spec_version.split('.')[2]) + 1}`);
-        spec = await this.publish(actor, id, units, false, revision);
-        await this.publish(actor, id, units, true, revision);
+        spec = await this.publishBothModes(actor, id, units, revision);
       }
       db.transaction(() => {
         db.prepare('UPDATE host_assignments SET title=?,due_at=?,spec_id=?,spec_version=?,unit_id=? WHERE namespace_id=? AND id=?').run(
@@ -605,7 +604,7 @@ export class AssignmentService {
       }
       const db = this.getDb();
       const number = (latest?.attempt_no ?? 0) + 1;
-      const specId = await resolveAssignmentModeSpec({
+      const resolvedSpec = await resolveAssignmentModeSpec({
         db,
         handle: this.handle,
         clock: this.clock,
@@ -621,7 +620,7 @@ export class AssignmentService {
         {
           actor,
           operationId: opId(`asgn_${hash(`${actor.namespaceId}:${actor.principalId}:${id}:${number}`)}`),
-          spec: { kind: 'registered', specId, specVersion: a.spec_version },
+          spec: { kind: 'registered', specId: resolvedSpec.specId, specVersion: resolvedSpec.specVersion },
           ...(input.timeLimitMinutes === undefined
             ? {}
             : {

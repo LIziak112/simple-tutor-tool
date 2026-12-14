@@ -1,3 +1,4 @@
+import { cachedLintDocument, cachedParseDocument } from './dsl-cache.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { Hono } from 'hono';
@@ -144,7 +145,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     findByToken: (token: string) => sessionStore.findByToken(token, clock.nowIso()),
   };
 
-  handle = new RestartableOwnClassKernel({ databasePath: databaseConnection, blobDir: options.blobDir, clock, sessionStore: sessionStoreProxy });
+  handle = new RestartableOwnClassKernel({ databasePath: databaseConnection, blobDir: options.blobDir, clock, sessionStore: sessionStoreProxy, mdDslCompilerOptions: { lintDocument: cachedLintDocument, parseDocument: cachedParseDocument } });
   sessionStore = new SqliteSessionStore(() => handle.app.kernel.store.db);
 
   let maintenanceMode: MaintenanceMode = 'none';

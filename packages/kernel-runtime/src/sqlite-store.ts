@@ -441,6 +441,21 @@ export class PersistentSqliteKernel {
     return this.withCommitVisiblePersistence(() => this.engine.registerSpec(actor, doc));
   }
 
+  async publishCompiledBatch(
+    actor: ActorContext,
+    input: { readonly items: readonly ContentItem[]; readonly specs: readonly SpecDocument[] },
+    writeCompanion?: (value: { readonly specs: readonly CompiledSpec[]; readonly insertedItemCount: number }) => void,
+  ) {
+    return this.withCommitVisiblePersistence(
+      () => this.engine.publishCompiledBatch(actor, input),
+      writeCompanion
+        ? (res) => {
+            if (res.ok) writeCompanion(res.value);
+          }
+        : undefined,
+    );
+  }
+
   withCommitVisiblePersistence<T extends { readonly ok: boolean }>(fn: () => T | Promise<T>, writeCompanion?: (result: T) => void): Promise<T> {
     return this.engine._withWriteLock('__persist__', async () => {
       if (this.committing) throw new Error('A persistent write cannot open a nested transaction.');

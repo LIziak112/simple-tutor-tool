@@ -31,7 +31,6 @@ import {
   countViewDeliveryProgress,
   recordHostRunOrigin,
 } from './attempt-settlement-coordinator.js';
-import { projectPreSubmitHints } from './course-lesson-policy.js';
 import { runIdToUuid } from './host-crypto-primitives.js';
 import { projectRunForActor } from './learning-attempt-projector.js';
 import {
@@ -182,6 +181,7 @@ export class WrongPracticeService {
       const spec = specId.parse(`wrong_${hash(`${actor.namespaceId}:${actor.principalId}:${key}`)}`);
       const nodes: SpecDocument['nodes'][number][] = [];
       const origins: { nodeId: NodeId; questionKey: string; unitId: string | null; unitTitle: string | null; revision: string; digest: string }[] = [];
+      let maxHintCount = 0;
       const ordered = [...learning]
         .filter(run => run.released)
         .sort((a, b) => (b.record.submittedAt ?? '').localeCompare(a.record.submittedAt ?? '') || b.record.runId.localeCompare(a.record.runId));
@@ -200,6 +200,13 @@ export class WrongPracticeService {
         const ref = frozen.slots.find(slot => slot.itemRef)?.itemRef;
         const item = ref && bootstrap.value.publicItems.find(candidate => candidate.itemId === ref.itemId && candidate.version === ref.version);
         if (!item) return fail('SOURCE_UNAVAILABLE', '冻结题目内容不可用。', 409);
+        const rawHintCount =
+          typeof item.publicPayload === 'object' && item.publicPayload !== null
+            ? Reflect.get(item.publicPayload, 'hintCount')
+            : undefined;
+        if (typeof rawHintCount === 'number' && Number.isFinite(rawHintCount) && rawHintCount > 0) {
+          maxHintCount = Math.max(maxHintCount, Math.floor(rawHintCount));
+        }
         const publicKindByRef = new Map(
           bootstrap.value.publicItems.map(pub => [`${pub.itemId}@${pub.version}`, pub.kind] as const),
         );
@@ -223,7 +230,9 @@ export class WrongPracticeService {
         studentFeedbackMode: input.feedbackMode,
         fallbackMode: 'after_attempt',
       });
-      const preset = assignmentPreset(mode === 'per_question');
+      const perQuestion = mode === 'per_question';
+      const hintKeys = Array.from({ length: maxHintCount }, (_, idx) => `hint_${idx + 1}`);
+      const preset = assignmentPreset(perQuestion);
       const published = await this.deps.handle.app.kernel.registerSpec(this.author(actor), {
         schemaVersion: 1,
         namespaceId: actor.namespaceId,
@@ -231,10 +240,12 @@ export class WrongPracticeService {
         version,
         ephemeral: false,
         nodes,
-        defaultPolicies: preset.buildPolicies(),
+        defaultPolicies: preset.buildPolicies(perQuestion ? { progressiveHintAssetKeys: hintKeys } : undefined),
         lockedPolicyKeys: preset.lockedPolicyKeys,
         startRunOverridableKeys: preset.startRunOverridableKeys,
-        maxDisclosableAssetKeys: preset.maxDisclosableAssetKeys,
+        maxDisclosableAssetKeys: perQuestion
+          ? [...new Set([...preset.maxDisclosableAssetKeys, ...hintKeys])]
+          : preset.maxDisclosableAssetKeys,
       });
       assertCurrent();
       if (!published.ok) return fail(published.error.code, published.error.message);
@@ -293,8 +304,7 @@ export class WrongPracticeService {
     await this.release(actor, row);
     const projectedBoot = await this.deps.handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, row.run_id);
     if (!projectedBoot.ok) return fail(projectedBoot.error.code, projectedBoot.error.message);
-    const hintedView = await projectPreSubmitHints(this.deps.handle, actor, row.run_id, projectedBoot.value.view);
-    const view = await sanitizeProjectedViewForActor(this.deps.handle, actor, row.run_id, hintedView, projectedBoot.value.spec);
+    const view = await sanitizeProjectedViewForActor(this.deps.handle, actor, row.run_id, projectedBoot.value.view, projectedBoot.value.spec);
     const rollup = await projectRunForActor(this.deps.handle, actor, row.run_id, {
       settled: row.submitted_at !== null,
       perspective: 'student',

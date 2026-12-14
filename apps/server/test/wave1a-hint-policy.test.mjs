@@ -354,7 +354,22 @@ test('X-01: 作业逐题模式(per_question)交卷前支持渐进解锁 hint_1/h
     { cookie: f.student2.cookie, portal: 'student' },
   );
   assert.equal(upgradedBoot.status, 200);
-  assert.match(upgradedBoot.json.value.spec.specId, /_instant_h2_/);
+  assert.equal(upgradedBoot.json.value.spec.specId, oldInstantSpecId);
+  assert.equal(upgradedBoot.json.value.spec.version, '1.0.1');
+  assert.equal(
+    db.prepare('SELECT spec_version FROM host_assignments WHERE id = ?').pluck().get(assignmentId),
+    '1.0.0',
+  );
+  assert.equal(f.server.handle.app.kernel.engine.getRunAnchor(runId)?.specVersion, '1.0.0');
+  const blindSpecRow = db
+    .prepare('SELECT spec_json FROM compiled_specs WHERE spec_id = ? AND version = ?')
+    .get(`assignment_${assignmentId}_blind_1_0_0`, '1.0.0');
+  const blindSpecParsed = JSON.parse(blindSpecRow.spec_json);
+  assert.deepEqual(
+    upgradedBoot.json.value.spec.nodes.map((n) => n.nodeId),
+    blindSpecParsed.nodes.map((n) => n.nodeId),
+    'blind and instant assignment specs must share identical mode-neutral an_* node IDs',
+  );
   const upgradedNodeId = upgradedBoot.json.value.spec.nodes[0].nodeId;
   const upgradedHint = await fetchJson(
     f.server.app,
@@ -383,6 +398,32 @@ test('X-01: 作业逐题模式(per_question)交卷前支持渐进解锁 hint_1/h
     upgradedHint.text,
     'upgraded legacy instant assignment hint_1',
   );
+
+  // F1.1 Blocker Regression: pre-submit hint_1 at 0 deliveries must NOT flip answersReleased or unlock correction draft
+  const upgradedAttemptId = openedLegacyUpgrade.json.data.attemptId;
+  const ctxDuringHint = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${upgradedAttemptId}/context`,
+    { cookie: f.student2.cookie, portal: 'student' },
+  );
+  assert.equal(ctxDuringHint.status, 200, ctxDuringHint.text);
+  assert.equal(ctxDuringHint.json.data.answersReleased, false, 'pre-submit hint must not flip answersReleased');
+
+  const correctionWriteDuringHint = await fetchJson(
+    f.server.app,
+    `/api/v3/scratch-drafts/${upgradedRunId}/${upgradedNodeId}?phase=correction`,
+    {
+      method: 'PUT',
+      cookie: f.student2.cookie,
+      portal: 'student',
+      body: {
+        expectedRevision: 0,
+        mutationId: 'mut_f1_1_guard',
+        document: { version: 1, ink: { width: 1000, strokes: [] } },
+      },
+    },
+  );
+  assert.equal(correctionWriteDuringHint.status, 409, 'pre-submit hint must not bypass 409 DRAFT_LOCKED on correction phase');
 });
 
 test('X-02 & Blind Anti-Leakage: 课程普通练习逐题模式支持渐进提示且零泄露答案；整卷/after_due 盲评模式严格禁止泄露任何提示或答案', async (t) => {

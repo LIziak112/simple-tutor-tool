@@ -4,6 +4,7 @@
  * Enforces:
  * - A7 / INV-1 blind non-interference (summary & node.feedback === undefined before release)
  * - SPI-1 progressiveHintAssetKeys unlocked strictly by Observation(hint) count & maxDisclosableAssetKeys
+ * - Native pre-verdict progressive hint scaffolds & unscored locked-node reference asset reveal
  * - SPI-3 hasPendingEval exposed safely without correctness leakage
  * - Capability-gated projection (read:run_status / deliveries / observations / verdicts_gated / verdicts_raw / restricted_assets)
  */
@@ -21,6 +22,30 @@ import type {
 } from './contracts.js';
 import { mergePolicyBundle } from './spec-compiler.js';
 import { isFeedbackReleased } from './blind-sanitize.js';
+
+function collectPermittedAssets(
+  node: NodeSpec,
+  restrictedAssetsByItem: ReadonlyMap<string, Readonly<Record<string, unknown>>>,
+  hasRestrictedAssets: boolean,
+  wantedKeys: ReadonlySet<string>,
+  maxAllowedAssets: ReadonlySet<string>
+): Record<string, unknown> {
+  const assets: Record<string, unknown> = {};
+  const itemRefs = [
+    ...node.materialRefs,
+    ...node.slots.filter((s) => s.itemRef !== undefined).map((s) => s.itemRef!),
+  ];
+  for (const ref of itemRefs) {
+    const itemAssets = restrictedAssetsByItem.get(`${ref.itemId}@${ref.version}`);
+    if (!itemAssets) continue;
+    for (const [k, val] of Object.entries(itemAssets)) {
+      if (hasRestrictedAssets || (wantedKeys.has(k) && maxAllowedAssets.has(k))) {
+        assets[k] = val;
+      }
+    }
+  }
+  return assets;
+}
 
 export class DefaultProjectionPolicy implements ProjectionPolicy {
   project(
@@ -94,27 +119,44 @@ export class DefaultProjectionPolicy implements ProjectionPolicy {
           const hintCount = observations.filter((o) => o.observationType === 'hint').length;
           const unlockedHintKeys = (nodePolicy.feedback.progressiveHintAssetKeys ?? []).slice(0, hintCount);
           const wantedKeys = new Set<string>([...rule.assetKeys, ...unlockedHintKeys]);
-
-          const assets: Record<string, unknown> = {};
-          const itemRefs = [
-            ...node.materialRefs,
-            ...node.slots.filter((s) => s.itemRef !== undefined).map((s) => s.itemRef!),
-          ];
-          for (const ref of itemRefs) {
-            const itemAssets = restrictedAssetsByItem.get(`${ref.itemId}@${ref.version}`);
-            if (!itemAssets) continue;
-            for (const [k, val] of Object.entries(itemAssets)) {
-              if (hasRestrictedAssets || (wantedKeys.has(k) && maxAllowedAssets.has(k))) {
-                assets[k] = val;
-              }
-            }
-          }
+          const assets = collectPermittedAssets(
+            node,
+            restrictedAssetsByItem,
+            hasRestrictedAssets,
+            wantedKeys,
+            maxAllowedAssets
+          );
 
           feedback = {
             ...(Object.keys(verdictFields).length > 0 ? { verdictFields } : {}),
             ...(Object.keys(assets).length > 0 ? { assets } : {}),
             ...(hasRawVerdicts ? { unitVerdicts: rState.effective.unitVerdicts } : {}),
           };
+        } else if (nodeReleased) {
+          const hintCount = observations.filter((o) => o.observationType === 'hint').length;
+          const unlockedHintKeys = (nodePolicy.feedback.progressiveHintAssetKeys ?? []).slice(0, hintCount);
+          const shouldAutoRevealUnscoredLocked =
+            tState.revealed ||
+            (deliveries.length > 0 &&
+              !hasPendingEval &&
+              !tState.allowedCommands.includes('submit_delivery') &&
+              nodePolicy.reveal.allowWhen === 'after_any_submit' &&
+              nodePolicy.retry.lockOn.includes('any_submit'));
+          const wantedKeys = new Set<string>(
+            shouldAutoRevealUnscoredLocked
+              ? [...nodePolicy.feedback.onCorrectOrRevealed.assetKeys, ...unlockedHintKeys]
+              : unlockedHintKeys
+          );
+          const assets = collectPermittedAssets(
+            node,
+            restrictedAssetsByItem,
+            hasRestrictedAssets,
+            wantedKeys,
+            maxAllowedAssets
+          );
+          if (Object.keys(assets).length > 0) {
+            feedback = { assets };
+          }
         }
 
         projectedNodes[nodeId] = {

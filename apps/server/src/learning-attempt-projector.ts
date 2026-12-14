@@ -7,6 +7,7 @@
  * 5) WrongPracticeService (wrong-practice attempt detail & submit)
  */
 import { z } from 'zod';
+import { hasDisclosedAnswerOrVerdict } from '@learning-kernel/core';
 import type {
   ActorContext,
   CompiledSpec,
@@ -189,7 +190,7 @@ export function projectLearningAttempt(
     (released ||
       (!settled &&
         summary !== undefined &&
-        Object.values(view.nodes ?? {}).some((node) => node.active && node.feedback !== undefined)));
+        Object.values(view.nodes ?? {}).some((node) => node.active && hasDisclosedAnswerOrVerdict(node.feedback))));
   const canDiscloseVerdicts = perspective === 'teacher' ? summary !== undefined : released;
 
   const hasFinal =

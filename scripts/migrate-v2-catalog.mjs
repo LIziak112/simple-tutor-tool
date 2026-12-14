@@ -33,7 +33,8 @@ function ensureLectureFrontmatter(rawMd, kind, unitDecl) {
 }
 
 async function publishAssignmentCompositeSpec(server, actor, assignmentId, units, perQuestion, revision = '1.0.0') {
-  const specId = `assignment_${assignmentId}_${perQuestion ? 'instant' : 'blind'}_${revision.replaceAll('.', '_')}`;
+  const revSlug = revision.replaceAll('.', '_');
+  const specId = `assignment_${assignmentId}_${perQuestion ? 'instant' : 'blind'}_${revSlug}`;
   const compilerRes = server.handle.app.compilers.get('ownclass.md-dsl');
   if (!compilerRes.ok) throw new Error(compilerRes.error.message);
   const preset = assignmentPreset(perQuestion);
@@ -45,11 +46,11 @@ async function publishAssignmentCompositeSpec(server, actor, assignmentId, units
     const unit = units[index];
     const compiled = compilerRes.value.compile({
       namespaceId: actor.namespaceId, ownerPrincipalId: actor.principalId,
-      specId: `${specId}_${index}`, specVersion: revision, source: unit.markdown, preset, nowIso: new Date().toISOString(),
+      specId: `assignment_${assignmentId}_${revSlug}_${index}`, specVersion: revision, source: unit.markdown, preset, nowIso: new Date().toISOString(),
     });
     if (!compiled.ok) throw new Error(`Assignment ${assignmentId} unit ${unit.v3UnitId} compile failed: ${compiled.error.message}`);
-    const renameItem = (id) => `aq_${sha256Hex(`${specId}:${index}:${id}`)}`;
-    const renameNode = (id) => `an_${sha256Hex(`${specId}:${index}:${id}`)}`;
+    const renameItem = (id) => `aq_${sha256Hex(`${assignmentId}:${revision}:${index}:${id}`)}`;
+    const renameNode = (id) => `an_${sha256Hex(`${assignmentId}:${revision}:${index}:${id}`)}`;
     for (const item of compiled.value.items) items.push({ ...item, itemId: renameItem(item.itemId) });
     for (const node of compiled.value.spec.nodes) {
       const ref = node.slots.find((s) => s.itemRef)?.itemRef;
@@ -69,14 +70,23 @@ async function publishAssignmentCompositeSpec(server, actor, assignmentId, units
     }
   }
 
-  for (const item of items) {
-    const put = await server.handle.app.kernel.engine.putContentItem(actor, item);
-    if (!put.ok && put.error.code !== 'IDEMPOTENCY_CONFLICT') throw new Error(put.error.message);
-  }
-  const reg = await server.handle.app.kernel.registerSpec(actor, {
-    schemaVersion: 1, namespaceId: actor.namespaceId, specId, version: revision, ephemeral: false, nodes,
-    defaultPolicies: preset.buildPolicies(), lockedPolicyKeys: preset.lockedPolicyKeys,
-    startRunOverridableKeys: preset.startRunOverridableKeys, maxDisclosableAssetKeys: preset.maxDisclosableAssetKeys,
+  const hintKeys = [
+    ...new Set(items.flatMap((it) => (it.restrictedAssetKeys ?? []).filter((k) => /^hint_\d+$/.test(k)))),
+  ].sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+  const maxDisclosableAssetKeys = perQuestion
+    ? [...new Set([...preset.maxDisclosableAssetKeys, ...hintKeys])]
+    : preset.maxDisclosableAssetKeys;
+  const reg = await server.handle.app.publishCompiledBatch(actor, {
+    items,
+    specs: [
+      {
+        schemaVersion: 1, namespaceId: actor.namespaceId, specId, version: revision, ephemeral: false, nodes,
+        defaultPolicies: preset.buildPolicies(perQuestion ? { progressiveHintAssetKeys: hintKeys } : undefined),
+        lockedPolicyKeys: preset.lockedPolicyKeys,
+        startRunOverridableKeys: preset.startRunOverridableKeys,
+        maxDisclosableAssetKeys,
+      },
+    ],
   });
   if (!reg.ok) throw new Error(reg.error.message);
   return { specId, origins };

@@ -412,3 +412,138 @@ test('OwnClassKernelApp rejects malformed percent-encoded URLs, empty startRun b
   });
   assert.equal(badTelNull.status, 400);
 });
+
+test('PR-1: OwnClassMdDslCompiler injected lintDocument, dynamic 0-hint & 5-hint bounds, and rollback-safe publishCompiledBatch', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-pr1-batch-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const { lintDocument } = await import('@tutor/md-dsl');
+  let customLintCalls = 0;
+  const app = new OwnClassKernelApp({
+    databasePath: path.join(tmpDir, 'pr1.db'),
+    blobDir: path.join(tmpDir, 'blobs'),
+    mdDslCompilerOptions: {
+      lintDocument: (md, opts) => {
+        customLintCalls += 1;
+        return lintDocument(md, opts);
+      },
+    },
+  });
+  t.after(() => app.close());
+
+  const teacher = {
+    namespaceId: 'ns_pr1',
+    principalId: 't_pr1',
+    principalKind: 'human',
+    learnerId: 's_pr1',
+    auditPurpose: 'pr1-test',
+    hostMeta: { role: 'teacher' },
+  };
+
+  // 1) 0-hint unit has [] progressiveHintAssetKeys and zero phantom hint_* in resolvedMaxDisclosableAssetKeys
+  const zeroHintMd = [
+    '---',
+    'kind: practice',
+    'unit: u_zero',
+    '---',
+    '',
+    '::::question{id=q0 type=choice difficulty=1}',
+    '1+1=?',
+    '- [ ] 1',
+    '- [x] 2',
+    '::::',
+  ].join('\n');
+  const pub0 = await app.compileAndPublish(teacher, {
+    documentKind: 'ownclass.md-dsl',
+    specId: 'sp_zero_hint',
+    specVersion: '1.0.0',
+    presetId: 'host.course_unit_instant',
+    source: zeroHintMd,
+  });
+  assert.equal(pub0.ok, true);
+  assert.equal(customLintCalls, 1);
+  const spec0 = app.kernel.engine.getCompiledSpec('ns_pr1', 'sp_zero_hint', '1.0.0');
+  assert.deepEqual(spec0.defaultPolicies.feedback.progressiveHintAssetKeys, []);
+  assert.deepEqual(spec0.resolvedMaxDisclosableAssetKeys, ['answer', 'solution']);
+
+  // 2) 5-hint unit dynamically expands both progressiveHintAssetKeys and resolvedMaxDisclosableAssetKeys
+  const fiveHintMd = [
+    '---',
+    'kind: practice',
+    'unit: u_five',
+    '---',
+    '',
+    '::::question{id=q5 type=choice difficulty=1}',
+    '2+2=?',
+    '- [ ] 3',
+    '- [x] 4',
+    ':::hint',
+    'H1',
+    ':::',
+    ':::hint',
+    'H2',
+    ':::',
+    ':::hint',
+    'H3',
+    ':::',
+    ':::hint',
+    'H4',
+    ':::',
+    ':::hint',
+    'H5',
+    ':::',
+    '::::',
+  ].join('\n');
+  const pub5 = await app.compileAndPublish(teacher, {
+    documentKind: 'ownclass.md-dsl',
+    specId: 'sp_five_hint',
+    specVersion: '1.0.0',
+    presetId: 'host.course_unit_instant',
+    source: fiveHintMd,
+  });
+  assert.equal(pub5.ok, true);
+  assert.equal(customLintCalls, 2);
+  const spec5 = app.kernel.engine.getCompiledSpec('ns_pr1', 'sp_five_hint', '1.0.0');
+  assert.deepEqual(spec5.defaultPolicies.feedback.progressiveHintAssetKeys, [
+    'hint_1',
+    'hint_2',
+    'hint_3',
+    'hint_4',
+    'hint_5',
+  ]);
+  assert.deepEqual(spec5.resolvedMaxDisclosableAssetKeys, [
+    'answer',
+    'hint_1',
+    'hint_2',
+    'hint_3',
+    'hint_4',
+    'hint_5',
+    'solution',
+  ]);
+
+  // 3) F3.1 Guard: rollback on failed batch MUST NOT poison OwnClassKernelApp.itemCache
+  const compiler = app.compilers.get('ownclass.md-dsl').value;
+  const preset = app.presets.get('host.course_unit_instant').value;
+  const bundle = compiler.compile({
+    namespaceId: 'ns_pr1',
+    ownerPrincipalId: 't_pr1',
+    specId: 'sp_rollback',
+    specVersion: '9.9.9',
+    source: zeroHintMd,
+    preset,
+    nowIso: '2026-12-14T00:00:00.000Z',
+  }).value;
+
+  await assert.rejects(async () => {
+    await app.publishCompiledBatch(
+      teacher,
+      { items: bundle.items, specs: [bundle.spec] },
+      () => {
+        throw new Error('simulated companion SQL failure');
+      },
+    );
+  }, /simulated companion SQL failure/);
+
+  assert.equal(app.itemCache.has('ns_pr1|q0@9.9.9'), false, 'itemCache must stay clean on transaction rollback');
+  assert.equal(app.kernel.engine.getContentItem('ns_pr1', 'q0', '9.9.9'), undefined);
+});

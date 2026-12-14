@@ -15,7 +15,11 @@ import {
   type ArtifactDriver,
   type Clock,
   type CohortId,
+  type CompiledSpec,
+  type ContentItem,
   type DeliveryFact,
+  type ItemId,
+  type ItemVersion,
   type EvaluatorDriver,
   type HostAnchor,
   type KernelCommand,
@@ -37,7 +41,7 @@ import {
 import { DefaultGuard, PersistentSqliteKernel } from '@learning-kernel/runtime';
 import { createSessionHostAuthResolver, resolveActorFromCookies, type SessionStore } from '../auth/session-auth-bridge.js';
 import { ContentCompilerRegistry, type ContentCompiler } from '../compilers/registry.js';
-import { OwnClassMdDslCompiler } from '../compilers/md-dsl-compiler.js';
+import { OwnClassMdDslCompiler, type OwnClassMdDslCompilerOptions } from '../compilers/md-dsl-compiler.js';
 import { AnnotationArtifactDriver } from '../drivers/annotation-artifact-driver.js';
 import { InkArtifactDriver } from '../drivers/ink-artifact-driver.js';
 import { OwnClassObjectiveGradingDriver } from '../drivers/objective-grading-driver.js';
@@ -62,6 +66,7 @@ export interface OwnClassKernelAppOptions {
   readonly sessionStore?: SessionStore;
   /** Explicit opt-in ONLY for local unit/dev tests without cookies. Production defaults to false (fail-closed). */
   readonly allowInsecureDevHeaderAuth?: boolean;
+  readonly mdDslCompilerOptions?: OwnClassMdDslCompilerOptions;
   readonly extraCompilers?: readonly ContentCompiler[];
   readonly extraArtifactDrivers?: readonly ArtifactDriver[];
   readonly extraEvaluatorDrivers?: readonly EvaluatorDriver[];
@@ -76,7 +81,7 @@ export class OwnClassKernelApp {
   private readonly clock: Clock;
   private readonly sessionStore: SessionStore | undefined;
   private readonly allowInsecureDevHeaderAuth: boolean;
-  private readonly itemCache = new Map<string, import('@learning-kernel/core').ContentItem>();
+  private readonly itemCache = new Map<string, ContentItem>();
   private readonly pendingStartCompanions = new Map<string, (run: RunAnchor) => void>();
 
   constructor(options: OwnClassKernelAppOptions) {
@@ -107,7 +112,7 @@ export class OwnClassKernelApp {
     }
 
     this.compilers = new ContentCompilerRegistry();
-    this.compilers.register(new OwnClassMdDslCompiler());
+    this.compilers.register(new OwnClassMdDslCompiler(options.mdDslCompilerOptions));
     for (const c of options.extraCompilers ?? []) {
       this.compilers.register(c);
     }
@@ -132,10 +137,13 @@ export class OwnClassKernelApp {
     const key = this.itemCacheKey(ns, itemId, version);
     const hit = this.itemCache.get(key);
     if (hit) return hit;
-    for (const ci of this.kernel.engine.exportPersistenceSnapshot().contentItems) {
-      this.itemCache.set(this.itemCacheKey(ci.namespaceId, ci.itemId, ci.version), ci);
-    }
-    return this.itemCache.get(key);
+    const found = this.kernel.engine.getContentItem(
+      ns as NamespaceId,
+      itemId as ItemId,
+      version as ItemVersion,
+    );
+    if (found) this.itemCache.set(key, found);
+    return found;
   }
 
   private findEvaluatorDriver(driverId: string): EvaluatorDriver | undefined {
@@ -143,6 +151,28 @@ export class OwnClassKernelApp {
       if (d.driverId === driverId) return d;
     }
     return undefined;
+  }
+
+  async publishCompiledBatch(
+    actor: ActorContext,
+    input: {
+      readonly items: readonly ContentItem[];
+      readonly specs: readonly SpecDocument[];
+    },
+    writeCompanion?: (value: { readonly specs: readonly CompiledSpec[]; readonly insertedItemCount: number }) => void,
+  ): Promise<Result<{ readonly specs: readonly CompiledSpec[]; readonly insertedItemCount: number }>> {
+    const res = await this.kernel.publishCompiledBatch(actor, input, writeCompanion);
+    if (res.ok) {
+      for (const item of input.items) {
+        const key = this.itemCacheKey(item.namespaceId, item.itemId, item.version);
+        if (!this.itemCache.has(key)) {
+          const committed =
+            this.kernel.engine.getContentItem(item.namespaceId, item.itemId, item.version) ?? item;
+          this.itemCache.set(key, committed);
+        }
+      }
+    }
+    return res;
   }
 
   async compileAndPublish(
@@ -173,21 +203,11 @@ export class OwnClassKernelApp {
     });
     if (!compiled.ok) return compiled;
 
-    for (const item of compiled.value.items) {
-      const key = this.itemCacheKey(item.namespaceId, item.itemId, item.version);
-      if (this.itemCache.has(key)) continue;
-      const r = await this.kernel.putContentItem(actor, item);
-      if (!r.ok) {
-        if (r.error.message.includes('already exists')) {
-          this.getCachedContentItem(item.namespaceId, item.itemId, item.version);
-          continue;
-        }
-        return r;
-      }
-      this.itemCache.set(key, item);
-    }
-    const reg = await this.kernel.registerSpec(actor, compiled.value.spec);
-    if (!reg.ok) return reg;
+    const published = await this.publishCompiledBatch(actor, {
+      items: compiled.value.items,
+      specs: [compiled.value.spec],
+    });
+    if (!published.ok) return published;
 
     return {
       ok: true,

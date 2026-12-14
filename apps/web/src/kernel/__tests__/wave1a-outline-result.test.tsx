@@ -571,7 +571,7 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
     expect(within(postFilterGroup).getByRole('button', { name: /待批\s*\(1\)/ })).toBeInTheDocument();
   });
 
-  it('H1-UI: KernelRunPage 在逐题提示解锁后收到同 runSeq 宿主刷新视图时保留已解锁 hint_1，不回退清空提示', async () => {
+  it('H1-UI: KernelRunPage 在逐题提示解锁后收到 DefaultProjectionPolicy 原生输出的同 runSeq 宿主刷新视图时一致展示已解锁 hint_1', async () => {
     const runId = 'run_h1_ui_page' as RunId;
     const nodeId = 'node_hint_1' as NodeIdBrand;
     const item = makePublicItem('item_h1', 'ownclass.question.choice', {
@@ -593,16 +593,12 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
         },
       }),
     };
-    const hintedView: ProjectedView = {
+    const nativeHintedServerView: ProjectedView = {
       ...initialView,
       projectionVersion: { ...baseVersion, runSeq: 1 },
       nodes: makeNodesMap({
         [nodeId]: { ...initialView.nodes![nodeId]!, feedback: { assets: { hint_1: '提示一_PRESERVED_ON_REFRESH' } } },
       }),
-    };
-    const unhintedSameSeqHostView: ProjectedView = {
-      ...initialView,
-      projectionVersion: { ...baseVersion, runSeq: 1 },
     };
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -611,7 +607,7 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
         return jsonRes({ ok: true, value: { runId, namespaceId: NS_FIXTURE, principalId: 'stu_1', learnerOpaqueId: 'op_1', originErasureSeq: 1, spec, publicItems: [item], initialView } });
       }
       if (url.includes('/commands')) {
-        return jsonRes({ ok: true, value: { applied: true, view: hintedView } });
+        return jsonRes({ ok: true, value: { applied: true, view: nativeHintedServerView } });
       }
       return jsonRes({ ok: true, data: {} });
     }));
@@ -619,7 +615,7 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
     let hostLatestView: ProjectedView | undefined;
     const { rerender } = render(
       <MemoryRouter>
-        <KernelRunPage portal="student" runIdOverride={runId} feedbackMode="per_question" latestServerView={hostLatestView} onCommandComplete={() => { hostLatestView = unhintedSameSeqHostView; }} />
+        <KernelRunPage portal="student" runIdOverride={runId} feedbackMode="per_question" latestServerView={hostLatestView} onCommandComplete={() => { hostLatestView = { ...nativeHintedServerView }; }} />
       </MemoryRouter>,
     );
 
@@ -636,7 +632,7 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
     expect(screen.getByRole('button', { name: /给我一点提示/ }).textContent).toContain('剩余 1 条');
   });
 
-  it('H1-UI-standalone: 独立挂载 KernelAttemptWorkspace 时，同投影版本未带提示的 latestServerView 刷新不会抹除交卷前已解锁的 hint_1', async () => {
+  it('H1-UI-standalone: 独立挂载 KernelAttemptWorkspace 时，同投影版本原生带提示的 latestServerView 刷新稳定保持交卷前已解锁的 hint_1', async () => {
     const runId = 'run_h1_ui_standalone' as RunId;
     const nodeId = 'node_hint_standalone' as NodeIdBrand;
     const item = makePublicItem('item_h1_sa', 'ownclass.question.choice', {
@@ -659,22 +655,18 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
         },
       }),
     };
-    const hintedView: ProjectedView = {
+    const nativeHintedServerView: ProjectedView = {
       ...initialView,
       projectionVersion: { ...baseVersion, runSeq: 1 },
       nodes: makeNodesMap({
         [nodeId]: { ...initialView.nodes![nodeId]!, feedback: { assets: { hint_1: '提示一_STANDALONE_PRESERVED' } } },
       }),
     };
-    const unhintedSameSeqHostView: ProjectedView = {
-      ...initialView,
-      projectionVersion: { ...baseVersion, runSeq: 1 },
-    };
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes('/commands')) return jsonRes({ ok: true, value: { applied: true, view: hintedView } });
-      return jsonRes({ ok: true, value: unhintedSameSeqHostView });
+      if (url.includes('/commands')) return jsonRes({ ok: true, value: { applied: true, view: nativeHintedServerView } });
+      return jsonRes({ ok: true, value: nativeHintedServerView });
     }));
     const client = new OwnClassKernelClient({ baseUrl: '' });
 
@@ -686,7 +678,7 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
           learnerOpaqueId={'op_1' as OpaqueIdBrand} originErasureSeq={1}
           spec={spec} publicItems={publicItems} client={client}
           initialView={initialView} latestServerView={latestServerView} feedbackMode="per_question"
-          onCommandComplete={() => { latestServerView = unhintedSameSeqHostView; }}
+          onCommandComplete={() => { latestServerView = { ...nativeHintedServerView }; }}
         />
       </MemoryRouter>,
     );

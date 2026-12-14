@@ -376,7 +376,7 @@ test('H2 [1A X-02]: Legacy persisted course_instant_<digest> spec from v3 upgrad
 
   const db = f.server.handle.app.kernel.store.db;
   const specRow = db
-    .prepare("SELECT spec_id, spec_json FROM compiled_specs WHERE spec_id LIKE 'course_instant_%'")
+    .prepare("SELECT spec_id, version, spec_json FROM compiled_specs WHERE spec_id LIKE 'course_instant_%'")
     .get();
   assert.ok(specRow, 'expected course_instant_* spec row');
   const legacySpec = JSON.parse(specRow.spec_json);
@@ -407,7 +407,11 @@ test('H2 [1A X-02]: Legacy persisted course_instant_<digest> spec from v3 upgrad
     portal: 'student',
   });
   assert.equal(boot2.status, 200);
-  assert.match(boot2.json.value.spec.specId, /^course_instant_h2_/);
+  assert.equal(boot2.json.value.spec.specId, specRow.spec_id);
+  assert.doesNotMatch(boot2.json.value.spec.specId, /_h2_/);
+  const [m1, m2, m3] = specRow.version.split('.');
+  assert.equal(boot2.json.value.spec.version, `${m1}.${m2}.${BigInt(m3) + 1n}`);
+  assert.equal(restarted.handle.app.kernel.engine.getRunAnchor(open1.json.data.runId)?.specVersion, specRow.version);
   const node2 = boot2.json.value.spec.nodes[0];
   const allowed = boot2.json.value.initialView.nodes[node2.nodeId].allowedCommands;
   assert.equal(allowed.includes('request_hint'), true, 'legacy course_instant spec must allow request_hint');
