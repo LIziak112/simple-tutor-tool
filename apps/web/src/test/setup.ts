@@ -3,6 +3,15 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
+import { installJsdomCanvasPngStub } from "../../../../tests/harness/jsdom-canvas-png-stub";
+
+if (
+  typeof HTMLCanvasElement !== "undefined" &&
+  typeof navigator !== "undefined" &&
+  /jsdom/i.test(navigator.userAgent)
+) {
+  installJsdomCanvasPngStub();
+}
 
 // Vitest 的 globals 保持关闭时，Testing Library 无法自行发现全局 afterEach；
 // 显式注册清理，确保每个用例从空 DOM 开始，避免同文件内渲染相互污染。

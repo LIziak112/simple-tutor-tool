@@ -7,6 +7,7 @@
 import type { NodeId, RunId } from "@learning-kernel/core";
 import { OwnClassKernelClient } from "@ownclass/web-sdk";
 import {
+  INK_PAPER_HEIGHT_MAX,
   type NoteBackground,
   type NotebookKernelEvidence,
   type NoteDoc,
@@ -21,6 +22,7 @@ import {
   type EvidenceStroke,
   KernelEvidenceCanvas,
 } from "@/features/ink/components/ink-evidence-canvas";
+import { paddedStrokeBoxesOf, unionOfBoxes } from "@/features/ink/engine/bounds";
 import { useExtendedPracticePreference } from "@/features/practice-prefs/practice-preference-store";
 import { useOptionalPortalRuntime } from "@/features/runtime/portal-runtime";
 import { purgeBrowserOfflineTombstone } from "@/kernel/indexeddb-offline-adapter";
@@ -111,19 +113,15 @@ export function extractNotebookInkPreview(raw: unknown): ReadableInkPreview | nu
   if (Array.isArray(rawStrokes)) {
     const parsedStrokes = z.array(looseStrokeSchema).safeParse(rawStrokes);
     if (parsedStrokes.success) {
-      let maxY = 0;
       const strokes: EvidenceStroke[] = [];
       for (const s of parsedStrokes.data) {
         if (s.deleted === true) continue;
-        const points = s.points.map((pt) => {
-          if (pt.y > maxY) maxY = pt.y;
-          return {
-            x: pt.x,
-            y: pt.y,
-            p: pt.p ?? pt.pressure ?? 0.5,
-            t: Math.max(0, pt.t ?? pt.timestampMs ?? 0),
-          };
-        });
+        const points = s.points.map((pt) => ({
+          x: pt.x,
+          y: pt.y,
+          p: pt.p ?? pt.pressure ?? 0.5,
+          t: Math.max(0, pt.t ?? pt.timestampMs ?? 0),
+        }));
         strokes.push({
           tool: s.tool ?? "pen",
           color: s.color ?? "#1f2328",
@@ -132,11 +130,12 @@ export function extractNotebookInkPreview(raw: unknown): ReadableInkPreview | nu
         });
       }
       if (strokes.length === 0) return null;
+      const maxY = unionOfBoxes(paddedStrokeBoxesOf(strokes))?.maxY ?? 0;
       const rawHeight: unknown = Reflect.get(raw, "paperHeightLogical") ?? Reflect.get(raw, "height");
       const height =
         typeof rawHeight === "number" && Number.isFinite(rawHeight) && rawHeight >= 200
-          ? Math.min(4000, Math.round(rawHeight))
-          : Math.min(4000, Math.max(400, Math.ceil(maxY + 64)));
+          ? Math.min(INK_PAPER_HEIGHT_MAX, Math.round(rawHeight))
+          : Math.min(INK_PAPER_HEIGHT_MAX, Math.max(400, Math.ceil(maxY + 64)));
       const rawBg: unknown = Reflect.get(raw, "background");
       const background: NoteBackground =
         rawBg === "white" || rawBg === "line" || rawBg === "grid" ? rawBg : "grid";

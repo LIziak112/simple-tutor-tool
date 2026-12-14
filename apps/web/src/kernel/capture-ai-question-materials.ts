@@ -9,6 +9,7 @@ import {
   type AiMaterialKind,
   type AiMaterialUploadReceiptData,
 } from '@tutor/contract';
+import { paddedStrokeBoxesOf, strokeBounds, unionOfBoxes } from '@/features/ink/engine/bounds';
 import { callApiData } from '@/lib/api-response';
 import {
   AiCaptureError,
@@ -189,14 +190,7 @@ function computeUnclampedLogicalHeight(
   strokes: readonly RasterStroke[],
   explicitHeight?: number,
 ): number {
-  let maxBottomY = 0;
-  for (const s of strokes) {
-    const halfWeight = s.weight / 2;
-    for (const pt of s.points) {
-      const bottom = pt.y + halfWeight;
-      if (bottom > maxBottomY) maxBottomY = bottom;
-    }
-  }
+  const maxBottomY = unionOfBoxes(paddedStrokeBoxesOf(strokes))?.maxY ?? 0;
   return Math.max(
     MIN_RASTER_HEIGHT,
     isFiniteNum(explicitHeight) && explicitHeight > 0 ? Math.ceil(explicitHeight) : 0,
@@ -548,15 +542,12 @@ function sliceSnapshotIntoPages(
     const sliceEndY = sliceStartY + sliceHeight;
 
     const intersectingStrokes = snapshot.strokes.filter((stroke) => {
-      let minY = Number.POSITIVE_INFINITY;
-      let maxY = Number.NEGATIVE_INFINITY;
-      for (const pt of stroke.points) {
-        const vy = pt.y + strokeYOffset;
-        if (vy < minY) minY = vy;
-        if (vy > maxY) maxY = vy;
-      }
-      const pad = stroke.weight;
-      return maxY + pad >= sliceStartY && minY - pad <= sliceEndY;
+      const box = strokeBounds(stroke, stroke.weight);
+      return (
+        box !== null &&
+        box.maxY + strokeYOffset >= sliceStartY &&
+        box.minY + strokeYOffset <= sliceEndY
+      );
     });
 
     specs.push({
@@ -634,7 +625,7 @@ export async function captureAiQuestionMaterialItems({
 
   for (const sliceSpec of allSliceSpecs) {
     const remainingBudget = AI_MATERIAL_TOTAL_MAX_BYTES - accumulatedBytes;
-    const rasterized = renderMaterialPageSliceToPng(
+    const rasterized = await renderMaterialPageSliceToPng(
       sliceSpec,
       Math.min(AI_MATERIAL_PNG_MAX_BYTES, remainingBudget),
     );

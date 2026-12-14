@@ -13,6 +13,7 @@ import {
   type orderingAnswersSchema, type QuestionType,
   type releasedKernelReviewSchema, selectEffectiveNodeDelivery,
 } from '@tutor/contract';
+import { countStemBlankMarkers } from '@tutor/md-dsl';
 import {
   memo, type MutableRefObject, type ReactNode, useCallback,
   useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
@@ -49,7 +50,7 @@ import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import { createReactBlockRegistry, createReactToolMountRegistry, type KernelToolExtra } from './react-registries.js';
 import {
-  type ChoiceReviewComparisonMeta, countInlineStemBlanks, createReactSlotInputRegistry,
+  type ChoiceReviewComparisonMeta, createReactSlotInputRegistry,
   type FormalInkSlotMountProps, type OwnClassSlotInputContext, readMatchingInput,
 } from './slot-input-renderers.js';
 import { ToolSurfaceHost } from './ToolMountHost.js';
@@ -514,7 +515,7 @@ function KernelQuestionNodeCardImpl({
     ? primaryItem.publicPayload['gradingPolicy']
     : undefined;
   const inlineBlankCount = useMemo(
-    () => (meta.questionType === 'fill' ? countInlineStemBlanks(stemMd) : 0),
+    () => (meta.questionType === 'fill' ? countStemBlankMarkers(stemMd) : 0),
     [meta.questionType, stemMd],
   );
 

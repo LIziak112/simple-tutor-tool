@@ -10,6 +10,7 @@ import {
   type PublicRunSpec,
   type RunBootstrapData,
 } from '@ownclass/web-sdk';
+import { stripDuplicateChoiceOptionsFromStem } from '@tutor/md-dsl';
 import type { ReactNode } from 'react';
 import { DirectiveSessionProvider } from '@/features/markdown/directives/session-context';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
@@ -76,7 +77,26 @@ export function KernelStemContextPreview({
     <div data-slot="stem-context-preview" className="space-y-3 text-sm leading-relaxed text-foreground">
       {stemItem ? (
         <DirectiveSessionProvider fill={null}>
-          {renderReadonlyStemBlock(stemItem)}
+          {renderReadonlyStemBlock(
+            hasChoiceOptions &&
+              meta.options.length >= 2 &&
+              typeof stemItem.publicPayload === 'object' &&
+              stemItem.publicPayload !== null &&
+              !Array.isArray(stemItem.publicPayload) &&
+              typeof (stemItem.publicPayload as Record<string, unknown>)['stemMd'] === 'string'
+              ? {
+                  ...stemItem,
+                  publicPayload: {
+                    ...(stemItem.publicPayload as Record<string, unknown>),
+                    options: undefined,
+                    stemMd: stripDuplicateChoiceOptionsFromStem(
+                      (stemItem.publicPayload as Record<string, unknown>)['stemMd'] as string,
+                      meta.options,
+                    ),
+                  },
+                }
+              : stemItem,
+          )}
         </DirectiveSessionProvider>
       ) : null}
 

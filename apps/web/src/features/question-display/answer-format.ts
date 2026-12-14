@@ -11,7 +11,9 @@ import {
   formatQuestionAnswers,
   HANDWRITTEN_QUESTION_TYPES,
   lettersOf,
-  QUESTION_TYPE_LABELS as QUESTION_TYPE_LABELS_CONTRACT,
+  formatWorkspaceQuestionTypeLabel,
+  QUESTION_TYPE_LABELS,
+  WORKSPACE_QUESTION_TYPE_LABELS,
   wrongAttemptTitleWithLabel,
 } from "@tutor/contract";
 import { mathifyAiReferenceAnswer } from "@tutor/md-dsl";
@@ -23,8 +25,11 @@ import { mathifyAiReferenceAnswer } from "@tutor/md-dsl";
  */
 
 /** 题型 → 中文标签（题卡徽章与结果视图共用；T3.4 起常量收归契约，前后端同一份） */
-export const QUESTION_TYPE_LABELS: Record<QuestionType, string> =
-  QUESTION_TYPE_LABELS_CONTRACT;
+export {
+  formatWorkspaceQuestionTypeLabel,
+  QUESTION_TYPE_LABELS,
+  WORKSPACE_QUESTION_TYPE_LABELS,
+};
 
 /**
  * 手写题型集合（T6R.11 起收归本共享模块）：作答 ink 走 HandwrittenControls，

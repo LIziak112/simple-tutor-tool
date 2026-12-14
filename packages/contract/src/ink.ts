@@ -20,6 +20,9 @@ import { inkRenderingSchema } from "./ink-profile.ts";
 /** 归一化逻辑宽度：atrament 引擎所有 x/y/weight 以「画布宽度 = 1000」为基准存储 */
 export const INK_LOGICAL_WIDTH = 1000 as const;
 
+/** 正式手写与复盘长卡多页切片导出的逻辑高度上限（防异常噪点 OOM，区别于草稿 NoteDoc 的 3000 上限） */
+export const INK_PAPER_HEIGHT_MAX = 12_000 as const;
+
 /** 底层绘制引擎标识（web 侧 InkSurface 适配层后面的实现） */
 const inkEngineKindSchema = z.enum(["atrament", "excalidraw"]);
 

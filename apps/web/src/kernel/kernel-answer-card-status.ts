@@ -23,7 +23,8 @@ import { questionAnnotationDraftKey } from './kernel-evidence-flushers.js';
 import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 import { nodeEvidenceDigestStore } from './node-evidence-digest-store.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
-import { countInlineStemBlanks, readMatchingInput } from './slot-input-renderers.js';
+import { countStemBlankMarkers } from '@tutor/md-dsl';
+import { readMatchingInput } from './slot-input-renderers.js';
 
 export type AnswerCardFilterKey =
   | 'all'
@@ -336,7 +337,7 @@ export function resolveNodeCompletion(
   }
 
   if (qType === 'fill') {
-    const blankCount = Math.max(1, countInlineStemBlanks(stemMd));
+    const blankCount = Math.max(1, countStemBlankMarkers(stemMd));
     if (scalarValue.trim().length === 0) return { state: 'empty', label: emptyLabel };
     const parsed = studentAnswerFromScalar('fill', scalarValue);
     if (blankCount <= 1) {

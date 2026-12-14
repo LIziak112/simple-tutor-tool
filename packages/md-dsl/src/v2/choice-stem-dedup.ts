@@ -1,9 +1,15 @@
 /**
- * 选择题/多选题题干末尾重复选项列表去重工具（`C-D12`）：
- * - 当结构化选项（`options.length >= 2`）已由下方选项槽位渲染器负责呈现，且 `rawStemMd` 末尾仍残留
+ * 选择题/多选题题干末尾重复选项列表去重原语（`@tutor/md-dsl` 单源）：
+ * - 当结构化选项（`options.length >= 2`）已由独立选项列表/槽位呈现，且 `rawStemMd` 末尾仍残留
  *   与结构化选项逐项匹配的 `A./B./C.` 或 `- [ ]` / `- [x]` 列表时，剥离该末尾重复块；
  * - 严格跳过围栏代码块（``` / ~~~）与 Markdown 表格行，且绝不截断项数多于 `structuredOptions.length` 的更长连续清单。
  */
+
+export type ChoiceStemOptionLike =
+  | string
+  | {
+      readonly text?: string | undefined;
+    };
 
 interface ParsedOptionCandidate {
   readonly letterIndex: number | null;
@@ -19,28 +25,56 @@ const LETTERED_LINE_RE =
 const INLINE_LETTER_SPLIT_RE =
   /(?:^|\s{2,}|\t+)(?:[（(]([A-Za-z])[)）]|([A-Za-z])\s*[.、．:：)）])\s*/g;
 
+export function extractChoiceOptionTexts(
+  options: readonly unknown[] | undefined,
+): string[] {
+  if (!options || options.length < 2) return [];
+  const texts: string[] = [];
+  for (const entry of options) {
+    if (typeof entry === "string") {
+      texts.push(entry);
+    } else if (
+      typeof entry === "object" &&
+      entry !== null &&
+      typeof (entry as { readonly text?: unknown }).text === "string"
+    ) {
+      texts.push((entry as { readonly text: string }).text);
+    } else {
+      return [];
+    }
+  }
+  return texts;
+}
+
 function stripOptionalLeadingLetter(text: string, expectedIdx: number): string {
-  const m = /^(?:[（(]([A-Za-z])[)）]|([A-Za-z])\s*[.、．:：)）])\s*(.+)$/.exec(text.trim());
+  const m = /^(?:[（(]([A-Za-z])[)）]|([A-Za-z])\s*[.、．:：)）])\s*(.+)$/.exec(
+    text.trim(),
+  );
   if (!m) return text.trim();
-  const rawLetter = (m[1] ?? m[2] ?? '').toUpperCase();
-  const body = (m[3] ?? '').trim();
+  const rawLetter = (m[1] ?? m[2] ?? "").toUpperCase();
+  const body = (m[3] ?? "").trim();
   if (rawLetter.charCodeAt(0) - 65 === expectedIdx && body.length > 0) {
     return body;
   }
   return text.trim();
 }
 
-export function normalizeOptionTextForDedup(raw: string, expectedIdx?: number): string {
+export function normalizeOptionTextForDedup(
+  raw: string,
+  expectedIdx?: number,
+): string {
   const maybeStripped =
-    expectedIdx !== undefined ? stripOptionalLeadingLetter(raw, expectedIdx) : raw.trim();
+    expectedIdx !== undefined
+      ? stripOptionalLeadingLetter(raw, expectedIdx)
+      : raw.trim();
   return maybeStripped
-    .replace(/^\$\$([\s\S]*)\$\$$/, '$1')
-    .replace(/^\$([^$\n]+)\$$/, '$1')
-    .replace(/\$([^$\n]+)\$/g, '$1')
-    .replace(/^(\*\*|__)(.*)\1$/, '$2')
-    .replace(/^`([^`]+)`$/, '$1')
-    .replace(/\s+/g, ' ')
-    .replace(/[；;。.,，]\s*$/, '')
+    .replace(/^\$\$([\s\S]*)\$\$$/, "$1")
+    .replace(/^\$([^$\n]+)\$$/, "$1")
+    .replace(/\$([^$\n]+)\$/g, "$1")
+    .replace(/^(\*\*|__)(.*)\1$/, "$2")
+    .replace(/^`([^`]+)`$/, "$1")
+    .replace(/\s+/g, " ")
+    .replace(/[；;。.,，]\s*$/, "")
     .trim();
 }
 
@@ -53,7 +87,7 @@ function computeFenceMask(lines: readonly string[]): boolean[] {
     const m = FENCE_OPEN_RE.exec(line);
     if (!activeFenceChar) {
       if (m && m[1]) {
-        activeFenceChar = m[1][0] ?? '`';
+        activeFenceChar = m[1][0] ?? "`";
         activeFenceLen = m[1].length;
         mask.push(true);
         continue;
@@ -61,7 +95,12 @@ function computeFenceMask(lines: readonly string[]): boolean[] {
       mask.push(false);
     } else {
       mask.push(true);
-      if (m && m[1] && m[1][0] === activeFenceChar && m[1].length >= activeFenceLen) {
+      if (
+        m &&
+        m[1] &&
+        m[1][0] === activeFenceChar &&
+        m[1].length >= activeFenceLen
+      ) {
         const rest = line.slice(m[0].length).trim();
         if (rest.length === 0) {
           activeFenceChar = null;
@@ -81,7 +120,7 @@ function parseSingleOptionLine(line: string): ParsedOptionCandidate | null {
     const inner = taskMatch[1].trim();
     const letterInTask = LETTERED_LINE_RE.exec(inner);
     if (letterInTask && letterInTask[3]) {
-      const ch = (letterInTask[1] ?? letterInTask[2] ?? '').toUpperCase();
+      const ch = (letterInTask[1] ?? letterInTask[2] ?? "").toUpperCase();
       return { letterIndex: ch.charCodeAt(0) - 65, body: letterInTask[3] };
     }
     return { letterIndex: null, body: inner };
@@ -89,7 +128,7 @@ function parseSingleOptionLine(line: string): ParsedOptionCandidate | null {
 
   const letterMatch = LETTERED_LINE_RE.exec(line);
   if (letterMatch && letterMatch[3]) {
-    const ch = (letterMatch[1] ?? letterMatch[2] ?? '').toUpperCase();
+    const ch = (letterMatch[1] ?? letterMatch[2] ?? "").toUpperCase();
     return { letterIndex: ch.charCodeAt(0) - 65, body: letterMatch[3] };
   }
 
@@ -101,11 +140,15 @@ function parseInlineOptionRow(line: string): ParsedOptionCandidate[] | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
 
-  const matches: { readonly letterIndex: number; readonly start: number; readonly bodyStart: number }[] = [];
+  const matches: {
+    readonly letterIndex: number;
+    readonly start: number;
+    readonly bodyStart: number;
+  }[] = [];
   INLINE_LETTER_SPLIT_RE.lastIndex = 0;
   let m: RegExpExecArray | null = INLINE_LETTER_SPLIT_RE.exec(trimmed);
   while (m !== null) {
-    const ch = (m[1] ?? m[2] ?? '').toUpperCase();
+    const ch = (m[1] ?? m[2] ?? "").toUpperCase();
     matches.push({
       letterIndex: ch.charCodeAt(0) - 65,
       start: m.index,
@@ -119,7 +162,9 @@ function parseInlineOptionRow(line: string): ParsedOptionCandidate[] | null {
   for (let i = 0; i < matches.length; i += 1) {
     const cur = matches[i]!;
     const next = matches[i + 1];
-    const body = trimmed.slice(cur.bodyStart, next ? next.start : trimmed.length).trim();
+    const body = trimmed
+      .slice(cur.bodyStart, next ? next.start : trimmed.length)
+      .trim();
     if (!body) return null;
     out.push({ letterIndex: cur.letterIndex, body });
   }
@@ -145,7 +190,10 @@ function candidatesMatchStructuredOptions(
     if (cand.letterIndex !== null && cand.letterIndex !== i) {
       return false;
     }
-    const expectedNorm = normalizeOptionTextForDedup(structuredOptions[i] ?? '', i);
+    const expectedNorm = normalizeOptionTextForDedup(
+      structuredOptions[i] ?? "",
+      i,
+    );
     const actualNorm = normalizeOptionTextForDedup(cand.body, i);
     if (!expectedNorm || expectedNorm !== actualNorm) {
       return false;
@@ -154,19 +202,25 @@ function candidatesMatchStructuredOptions(
   return true;
 }
 
-export function stripDuplicateTrailingChoiceOptions(
+export function stripDuplicateChoiceOptionsFromStem(
   rawStemMd: string,
-  structuredOptions: readonly string[],
+  structuredOptions: readonly ChoiceStemOptionLike[],
 ): string {
-  if (!rawStemMd || structuredOptions.length < 2) {
+  const optionTexts = extractChoiceOptionTexts(structuredOptions);
+  if (!rawStemMd || optionTexts.length < 2) {
     return rawStemMd;
   }
 
+  const eol = rawStemMd.includes("\r\n") ? "\r\n" : "\n";
   const lines = rawStemMd.split(/\r?\n/);
   const fenceMask = computeFenceMask(lines);
 
   let endIdx = lines.length - 1;
-  while (endIdx >= 0 && !fenceMask[endIdx] && (lines[endIdx] ?? '').trim().length === 0) {
+  while (
+    endIdx >= 0 &&
+    !fenceMask[endIdx] &&
+    (lines[endIdx] ?? "").trim().length === 0
+  ) {
     endIdx -= 1;
   }
   if (endIdx < 0 || fenceMask[endIdx]) {
@@ -177,11 +231,11 @@ export function stripDuplicateTrailingChoiceOptions(
   let cursor = endIdx;
   let blockStartLine = -1;
 
-  while (cursor >= 0 && collectedReversed.length < structuredOptions.length) {
+  while (cursor >= 0 && collectedReversed.length < optionTexts.length) {
     if (fenceMask[cursor]) {
       return rawStemMd;
     }
-    const line = lines[cursor] ?? '';
+    const line = lines[cursor] ?? "";
     if (line.trim().length === 0) {
       cursor -= 1;
       continue;
@@ -211,7 +265,7 @@ export function stripDuplicateTrailingChoiceOptions(
   }
 
   const candidates = collectedReversed.reverse();
-  if (!candidatesMatchStructuredOptions(candidates, structuredOptions)) {
+  if (!candidatesMatchStructuredOptions(candidates, optionTexts)) {
     return rawStemMd;
   }
 
@@ -220,21 +274,27 @@ export function stripDuplicateTrailingChoiceOptions(
   while (
     prevNonEmptyIdx >= 0 &&
     !fenceMask[prevNonEmptyIdx] &&
-    (lines[prevNonEmptyIdx] ?? '').trim().length === 0
+    (lines[prevNonEmptyIdx] ?? "").trim().length === 0
   ) {
     prevNonEmptyIdx -= 1;
   }
   if (
     prevNonEmptyIdx >= 0 &&
     !fenceMask[prevNonEmptyIdx] &&
-    isOptionOrTaskListLine(lines[prevNonEmptyIdx] ?? '')
+    isOptionOrTaskListLine(lines[prevNonEmptyIdx] ?? "")
   ) {
     return rawStemMd;
   }
 
   let keepEnd = blockStartLine;
-  while (keepEnd > 0 && !fenceMask[keepEnd - 1] && (lines[keepEnd - 1] ?? '').trim().length === 0) {
+  while (
+    keepEnd > 0 &&
+    !fenceMask[keepEnd - 1] &&
+    (lines[keepEnd - 1] ?? "").trim().length === 0
+  ) {
     keepEnd -= 1;
   }
-  return lines.slice(0, keepEnd).join('\n');
+  return lines.slice(0, keepEnd).join(eol);
 }
+
+export { stripDuplicateChoiceOptionsFromStem as stripDuplicateTrailingChoiceOptions };

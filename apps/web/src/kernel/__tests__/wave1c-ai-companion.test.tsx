@@ -318,8 +318,10 @@ describe('Wave 1C — E-D1: Tall ink multi-page slicing (>4096px), pre-capture f
     );
 
     const fillTexts: string[] = [];
-    const { encodeRgbPixelsToPng, uint8ToBase64 } = await import('../pure-png-codec');
-    const realPngBase64 = uint8ToBase64(encodeRgbPixelsToPng(new Uint8Array(400 * 400 * 3).fill(241), 400, 400));
+    const { encodeRgbPixelsToPng } = await import('../../../../../tests/harness/jsdom-canvas-png-stub');
+    const realPngBytes = encodeRgbPixelsToPng(new Uint8Array(400 * 400 * 3).fill(241), 400, 400);
+    const pngPayload = new Uint8Array(realPngBytes.byteLength);
+    pngPayload.set(realPngBytes);
 
     const mockCtx = {
       fillStyle: '', strokeStyle: '', lineWidth: 1, lineCap: 'round', lineJoin: 'round', globalAlpha: 1, font: '',
@@ -329,7 +331,9 @@ describe('Wave 1C — E-D1: Tall ink multi-page slicing (>4096px), pre-capture f
     } as unknown as CanvasRenderingContext2D;
 
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => mockCtx) as unknown as typeof HTMLCanvasElement.prototype.getContext);
-    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue(`data:image/png;base64,${realPngBase64}`);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((cb) => {
+      cb(new Blob([pngPayload], { type: 'image/png' }));
+    });
 
     await captureAndUploadAiQuestionMaterials({
       runId: RUN_ID, questionId: Q_A, taskId: TASK_MCP_ID,

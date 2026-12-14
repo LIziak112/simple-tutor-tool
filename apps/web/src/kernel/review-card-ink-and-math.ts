@@ -3,8 +3,9 @@
  */
 import type { RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
-import { type NoteDoc, noteDocSchema } from '@tutor/contract';
+import { INK_PAPER_HEIGHT_MAX, type NoteDoc, noteDocSchema } from '@tutor/contract';
 import { z } from 'zod';
+import { paddedStrokeBoxesOf, unionOfBoxes } from '@/features/ink/engine/bounds';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { QUESTION_INK_SIZE, readAnnotationDraft, storedInkSchema } from './kernel-annotation-model.js';
 import { parseStoredScratchpadVersion, scratchDraftKey } from './scratchpad-doc-repair.js';
@@ -388,14 +389,12 @@ function toVectorStrokes(
   }[],
 ): { readonly strokes: ReviewCardVectorStroke[]; readonly maxY: number } {
   const strokes: ReviewCardVectorStroke[] = [];
-  let maxY = 0;
   for (const s of rawStrokes) {
     if (s.deleted === true || s.points.length === 0) continue;
     const pts: ReviewCardVectorPoint[] = [];
     for (const pt of s.points) {
       if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
         pts.push({ x: pt.x, y: pt.y });
-        if (pt.y > maxY) maxY = pt.y;
       }
     }
     if (pts.length > 0) {
@@ -407,6 +406,7 @@ function toVectorStrokes(
       });
     }
   }
+  const maxY = unionOfBoxes(paddedStrokeBoxesOf(strokes))?.maxY ?? 0;
   return { strokes, maxY };
 }
 
@@ -468,7 +468,7 @@ export async function collectAccountScopedReviewInkPanels(
           panels.push({
             kind: 'formal_ink', label: '正式手写作答',
             logicalWidth: parsed.data.logicalWidth ?? parsed.data.width ?? 1000,
-            logicalHeight: Math.min(3000, Math.max(260, Math.ceil(maxY + 48))),
+            logicalHeight: Math.min(INK_PAPER_HEIGHT_MAX, Math.max(260, Math.ceil(maxY + 48))),
             strokes, scope: scopeTag,
           });
         }
@@ -485,7 +485,7 @@ export async function collectAccountScopedReviewInkPanels(
           panels.push({
             kind: 'formal_ink', label: '正式手写作答',
             logicalWidth: parsed.data.logicalWidth ?? parsed.data.width ?? 1000,
-            logicalHeight: Math.min(3000, Math.max(260, Math.ceil(maxY + 48))),
+            logicalHeight: Math.min(INK_PAPER_HEIGHT_MAX, Math.max(260, Math.ceil(maxY + 48))),
             strokes, scope: scopeTag,
           });
         }
@@ -505,7 +505,7 @@ export async function collectAccountScopedReviewInkPanels(
           foundAnn = true;
           panels.push({
             kind: 'annotation', label: '题面圈画笔迹', logicalWidth: QUESTION_INK_SIZE,
-            logicalHeight: Math.min(3000, Math.max(240, Math.ceil(maxY + 48))), strokes, scope: scopeTag,
+            logicalHeight: Math.min(INK_PAPER_HEIGHT_MAX, Math.max(240, Math.ceil(maxY + 48))), strokes, scope: scopeTag,
           });
         }
       }
@@ -521,7 +521,7 @@ export async function collectAccountScopedReviewInkPanels(
           if (strokes.length > 0) {
             panels.push({
               kind: 'annotation', label: '题面圈画笔迹', logicalWidth: QUESTION_INK_SIZE,
-              logicalHeight: Math.min(3000, Math.max(240, Math.ceil(maxY + 48))), strokes, scope: scopeTag,
+              logicalHeight: Math.min(INK_PAPER_HEIGHT_MAX, Math.max(240, Math.ceil(maxY + 48))), strokes, scope: scopeTag,
             });
           }
         } else if (remote.kind === 'historical') {

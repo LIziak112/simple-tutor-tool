@@ -1,4 +1,4 @@
-import type { AttemptResultCounts } from "@tutor/contract";
+import { type AttemptResultCounts, WORKSPACE_QUESTION_TYPE_LABELS } from "@tutor/contract";
 import { ArrowLeft, ClipboardList, ListChecks } from "lucide-react";
 import { type ReactNode, useRef } from "react";
 import { Link } from "react-router";
@@ -14,19 +14,7 @@ import {
 import { formatResultCounts } from "@/features/question-display/attempt-time-label";
 import { formatRelativeTime } from "@/lib/time";
 
-export const PRACTICE_QUESTION_TYPE_LABELS: Record<string, string> = {
-  judge: "判断",
-  choice: "单选",
-  multi: "多选",
-  fill: "填空",
-  solve: "手写解答",
-  apply: "应用题",
-  findError: "找错题",
-  "find-error": "找错题",
-  response: "简答",
-  matching: "连线配对",
-  ordering: "排序",
-};
+export const PRACTICE_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = WORKSPACE_QUESTION_TYPE_LABELS;
 
 export function practiceAttemptStatusLabel(status: string): string {
   if (status === "draft") return "进行中";

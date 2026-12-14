@@ -1,4 +1,8 @@
 import { SKIP, visit } from "unist-util-visit";
+import {
+  extractChoiceOptionTexts,
+  stripDuplicateChoiceOptionsFromStem,
+} from "./choice-stem-dedup.ts";
 import { materialRefOf, parseRefAttrs } from "./materials.ts";
 import { lineRange, processor } from "./shared.ts";
 import {
@@ -20,6 +24,16 @@ import {
 
 /** 空填空标记：学生端渲染为下划线空框，不携带任何答案文本 */
 const EMPTY_MARKER = "[[]]";
+
+/**
+ * 统计题干非数学/代码环境内的填空/判断标记数量（与 `scanBlankMarkers` / `publicStemMd` 同一识别基准，
+ * 准确覆盖内嵌方括号区间 `[[[1,2]]]`、`[[[1,2)]]`、`[[(0,1]]]` 并跳过 `$[[1,2]]$` 公式记号）。
+ */
+export function countStemBlankMarkers(stemMd: string): number {
+  if (!stemMd.includes("[") && !stemMd.includes("&")) return 0;
+  const tree = processor.parse(stemMd);
+  return scanBlankMarkers([tree], { source: stemMd }).length;
+}
 
 /**
  * 生成学生端公开题干：非数学/代码环境内的全部填空/判断标记替换为 `[[]]`。
@@ -144,17 +158,23 @@ function stripInlineMaterialRefsMd(source: string): string {
 
 /**
  * 显示侧题干（教师端与学生端 UI 共用）：移除材料结构引用，选项另行
- * 渲染（options 非空）时剥掉内嵌选项列表；原文与引用结构保留，不做答案标记脱敏。
+ * 渲染（options 非空）时剥掉内嵌任务列表及末尾与结构化选项逐项重复的 A./B./C. 选项列表；
+ * 原文与引用结构保留，不做答案标记脱敏。
  */
 export function displayStemMd(question: StudentStemInput): string {
   const stem = stripInlineMaterialRefsMd(question.stemMd);
-  return question.options === undefined || question.options.length === 0
-    ? stem
-    : stripOptionListMd(stem);
+  if (question.options === undefined || question.options.length === 0) {
+    return stem;
+  }
+  const withoutTaskList = stripOptionListMd(stem);
+  const optionTexts = extractChoiceOptionTexts(question.options);
+  return optionTexts.length >= 2
+    ? stripDuplicateChoiceOptionsFromStem(withoutTaskList, optionTexts)
+    : withoutTaskList;
 }
 
 /**
- * 学生端题干唯一投影：剥选项（options 另行下发时）+ [[答案]] → [[]] 脱敏。
+ * 学生端题干唯一投影：剥选项（options 另行下发时，含重复 A./B./C. 末尾块）+ [[答案]] → [[]] 脱敏。
  */
 export function studentStemMd(question: StudentStemInput): string {
   return publicStemMd(displayStemMd(question));

@@ -44,7 +44,7 @@ import {
   TestPortalProvider,
   testPortalRoutes,
 } from '@/test/portal-fixture';
-import { stripDuplicateTrailingChoiceOptions } from '../choice-stem-dedup.js';
+import { stripDuplicateChoiceOptionsFromStem as stripDuplicateTrailingChoiceOptions } from '@tutor/md-dsl';
 import {
   convertLatexCommandsToReadableText,
   parseValidatedReviewInkScope,

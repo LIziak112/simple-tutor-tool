@@ -547,3 +547,36 @@ test('PR-1: OwnClassMdDslCompiler injected lintDocument, dynamic 0-hint & 5-hint
   assert.equal(app.itemCache.has('ns_pr1|q0@9.9.9'), false, 'itemCache must stay clean on transaction rollback');
   assert.equal(app.kernel.engine.getContentItem('ns_pr1', 'q0', '9.9.9'), undefined);
 });
+
+test('PR-4 F-07: tests/harness/jsdom-canvas-png-stub encodeRgbPixelsToPng passes server readableInkPngSize on 1200x1600 in < 45 ms & < 250 KB', async () => {
+  const { readableInkPngSize } = await import('../dist/ink-png.js');
+  const { encodeRgbPixelsToPng } = await import('../../../tests/harness/jsdom-canvas-png-stub.ts');
+  const width = 1200;
+  const height = 1600;
+  const rgb = new Uint8Array(width * height * 3);
+  for (let i = 0; i < rgb.length; i += 3) {
+    rgb[i] = 241;
+    rgb[i + 1] = 239;
+    rgb[i + 2] = 233;
+  }
+  for (let sIdx = 0; sIdx < 150; sIdx += 1) {
+    const row = Math.floor(sIdx / 5);
+    const col = sIdx % 5;
+    const y = 60 + row * 48;
+    const x0 = 40 + col * 220;
+    for (let x = x0; x < x0 + 160 && x < width; x += 1) {
+      const p = (y * width + x) * 3;
+      rgb[p] = 29;
+      rgb[p + 1] = 78;
+      rgb[p + 2] = 216;
+    }
+  }
+  // Warm up once
+  encodeRgbPixelsToPng(new Uint8Array(16 * 16 * 3), 16, 16);
+  const t0 = performance.now();
+  const pngBytes = encodeRgbPixelsToPng(rgb, width, height);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 45, `Expected < 45 ms, got ${elapsedMs.toFixed(2)} ms`);
+  assert.ok(pngBytes.byteLength < 250 * 1024, `Expected < 250 KB, got ${pngBytes.byteLength} B`);
+  assert.deepEqual(readableInkPngSize(Buffer.from(pngBytes)), { width: 1200, height: 1600 });
+});

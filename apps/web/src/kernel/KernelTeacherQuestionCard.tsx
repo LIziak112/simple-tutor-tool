@@ -12,13 +12,13 @@ import {
   formatQuestionAnswers, type PublicOption, studentPickedOptionIndexes,
   structuredStudentAnswerFromScalar, type TeacherAttemptDetailData,
 } from '@tutor/contract';
-import { mathifyAiReferenceAnswer } from '@tutor/md-dsl';
+import { mathifyAiReferenceAnswer, stripDuplicateChoiceOptionsFromStem } from '@tutor/md-dsl';
 import { Clock, HelpCircle, Lightbulb, PencilLine, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { OptionComparisonList, optionCorrectOf } from '@/features/question-display/views/choice-comparison';
-import { stripDuplicateTrailingChoiceOptions } from './choice-stem-dedup.js';
+import { KERNEL_QUESTION_TYPE_LABELS } from './kernel-attempt-formatters.js';
 import { KernelAnnotationPanel, optionInkAnchor } from './KernelAnnotationPanel.js';
 import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
@@ -33,12 +33,6 @@ import { createReactBlockRegistry } from './react-registries.js';
 import { readMatchingInput } from './slot-input-renderers.js';
 
 const SHARED_BLOCK_REGISTRY = createReactBlockRegistry();
-
-const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
-  choice: '单选', 'single-choice': '单选', multi: '多选', 'multi-choice': '多选', 'multiple-choice': '多选',
-  judge: '判断', 'true-false': '判断', fill: '填空', solve: '手写演算', apply: '应用题',
-  'find-error': '找错题', findError: '找错题', response: '简答', matching: '连线配对', ordering: '排序',
-};
 
 const CHOICE_TYPES = new Set(['choice', 'single-choice', 'multi', 'multi-choice', 'multiple-choice']);
 const OUTCOME_LABELS: Readonly<Record<string, string>> = {
@@ -365,7 +359,7 @@ export function KernelTeacherQuestionCard({
           const fallbackRowStemMd =
             slotIndex === 0 && questionMetaRow?.stemMd
               ? (hasChoiceComparison && anchorOptionTexts.length >= 2
-                  ? stripDuplicateTrailingChoiceOptions(questionMetaRow.stemMd, anchorOptionTexts)
+                  ? stripDuplicateChoiceOptionsFromStem(questionMetaRow.stemMd, anchorOptionTexts)
                   : questionMetaRow.stemMd)
               : null;
 

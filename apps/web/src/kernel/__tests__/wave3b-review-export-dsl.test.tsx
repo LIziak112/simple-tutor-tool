@@ -12,7 +12,7 @@ import {
   buildResultReviewStorageKey, clearResultReviewLocationMemory, loadResultReviewLocation,
   ResultReviewLocationContext, writeResultReviewLocation,
 } from '@/features/student/result-review-location-store';
-import { stripDuplicateTrailingChoiceOptions } from '../choice-stem-dedup.js';
+import { stripDuplicateChoiceOptionsFromStem as stripDuplicateTrailingChoiceOptions } from '@tutor/md-dsl';
 import {
   copyQuestionReviewCardPngToClipboard, formatMathMarkdownForReviewCard,
   REVIEW_CARD_MAX_CANVAS_HEIGHT_PX, renderQuestionReviewCardPagesWithPlan, stripMarkdownForReviewCard,

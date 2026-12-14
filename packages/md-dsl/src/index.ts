@@ -7,6 +7,13 @@ export {
   renderSpecMarkdown,
 } from "./spec/gen.ts";
 export {
+  type ChoiceStemOptionLike,
+  extractChoiceOptionTexts,
+  normalizeOptionTextForDedup,
+  stripDuplicateChoiceOptionsFromStem,
+  stripDuplicateTrailingChoiceOptions,
+} from "./v2/choice-stem-dedup.ts";
+export {
   LECTURE_PREFIX_LINES,
   SINGLE_QUESTION_PREFIX_LINES,
   shiftLintIssuesToFragment,
@@ -16,13 +23,16 @@ export {
 export { analyzeLectureStructure } from "./v2/lecture.ts";
 export { parseRefAttrs, slotNumberedContentOf } from "./v2/materials.ts";
 export {
+  isStandaloneCurrencyDollarAt,
   mathifyAiReferenceAnswer,
+  mathifyAnswerText,
   simplifySizedMathDelimiters,
   sizedMathDelimiters,
 } from "./v2/math-delimiters.ts";
 export type { ParseOptions } from "./v2/parse.ts";
 export { parseDocument } from "./v2/parse.ts";
 export {
+  countStemBlankMarkers,
   displayStemMd,
   type StudentStemInput,
   stemMdLeaksAnswers,
@@ -42,3 +52,8 @@ export { expandSelectionIds } from "./v2/references.ts";
 export { processor, QUESTION_FENCE_RE } from "./v2/shared.ts";
 export type { SplitLessonBlocksOptions } from "./v2/split-lesson.ts";
 export { splitLessonBlocks } from "./v2/split-lesson.ts";
+export {
+  type BlankMarkerHit,
+  type ScanBlankMarkersOptions,
+  scanBlankMarkers,
+} from "./v2/stem-markers.ts";

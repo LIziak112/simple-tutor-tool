@@ -8,6 +8,7 @@ import {
   formatQuestionAnswers,
   isGradeableDelivery,
   selectEffectiveNodeDelivery,
+  WORKSPACE_QUESTION_TYPE_LABELS,
 } from '@tutor/contract';
 import type { QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 import {
@@ -98,11 +99,7 @@ export interface FeedbackReleaseNotice {
 
 export const REFERENCE_ANSWER_DISCLAIMER = '参考答案仅供参考，最终以老师批改为准';
 
-export const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
-  choice: '单选', 'single-choice': '单选', multi: '多选', 'multi-choice': '多选', 'multiple-choice': '多选',
-  judge: '判断', 'true-false': '判断', fill: '填空', solve: '手写解答', apply: '应用题',
-  'find-error': '找错题', findError: '找错题', response: '简答', matching: '连线配对', ordering: '排序',
-};
+export const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = WORKSPACE_QUESTION_TYPE_LABELS;
 
 export const SINGLE_CHOICE_TYPES = new Set(['choice', 'single-choice']);
 

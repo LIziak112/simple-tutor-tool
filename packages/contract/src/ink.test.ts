@@ -1,7 +1,9 @@
+import { formatWorkspaceQuestionTypeLabel, WORKSPACE_QUESTION_TYPE_LABELS } from "./content.ts";
 import { describe, expect, it } from "vitest";
 import {
   INK_LOGICAL_WIDTH,
   INK_MAX_UPLOAD_BYTES,
+  INK_PAPER_HEIGHT_MAX,
   inkAtramentDataSchema,
   inkDocSchema,
   inkErrorCodeSchema,
@@ -202,7 +204,12 @@ describe("上传/取回/元数据响应", () => {
     expect(inkErrorCodeSchema.safeParse("INK_MISSING").success).toBe(false);
   });
 
-  it("限额常量锁定：合计 2 MiB", () => {
+  it("限额常量锁定：合计 2 MiB 且正式手写/复盘卡逻辑高上限为 12000", () => {
     expect(INK_MAX_UPLOAD_BYTES).toBe(2 * 1024 * 1024);
+    expect(INK_PAPER_HEIGHT_MAX).toBe(12_000);
+    expect(WORKSPACE_QUESTION_TYPE_LABELS.response).toBe("简答");
+    expect(WORKSPACE_QUESTION_TYPE_LABELS["single-choice"]).toBe("单选");
+    expect(WORKSPACE_QUESTION_TYPE_LABELS.findError).toBe("找错题");
+    expect(formatWorkspaceQuestionTypeLabel("matching")).toBe("连线配对");
   });
 });

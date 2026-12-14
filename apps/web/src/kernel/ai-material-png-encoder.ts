@@ -1,9 +1,10 @@
 import { AI_MATERIAL_PNG_MAX_BYTES, type AiMaterialKind } from '@tutor/contract';
 import {
-  encodeRgbPixelsToPng,
-  readPngHeaderFromBase64,
-  uint8ToBase64,
-} from './pure-png-codec.js';
+  type ChoiceStemOptionLike,
+  stripDuplicateChoiceOptionsFromStem,
+} from '@tutor/md-dsl';
+import { canvasToPngBlob } from '@/features/ink/engine/canvas-png';
+import { drawCanvasStroke } from '@/features/ink/engine/canvas-stroke';
 
 export type AiCaptureErrorCode =
   | 'CANVAS_UNAVAILABLE'
@@ -65,31 +66,15 @@ export interface RasterizedPngSlice {
   readonly byteSize: number;
 }
 
+const PNG_MAGIC = [137, 80, 78, 71, 13, 10, 26, 10] as const;
 const SYSTEM_FONT = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
 const PAPER_BG_HEX = '#F1EFE9';
-const PAPER_BG_RGB = [241, 239, 233] as const;
-const CARD_BG_RGB = [255, 255, 255] as const;
-const ACCENT_RGB = [51, 65, 85] as const;
 
 const KIND_LABELS: Readonly<Record<AiMaterialKind, string>> = {
   annotation: '题面圈画',
   draft: '演算草稿',
   formal_ink: '正式手写',
 };
-
-const INITIAL_JSDOM_GET_CONTEXT =
-  typeof navigator !== 'undefined' &&
-  /jsdom/i.test(navigator.userAgent) &&
-  typeof HTMLCanvasElement !== 'undefined'
-    ? HTMLCanvasElement.prototype.getContext
-    : null;
-
-const INITIAL_JSDOM_TO_DATA_URL =
-  typeof navigator !== 'undefined' &&
-  /jsdom/i.test(navigator.userAgent) &&
-  typeof HTMLCanvasElement !== 'undefined'
-    ? HTMLCanvasElement.prototype.toDataURL
-    : null;
 
 export const FORBIDDEN_CONTEXT_SELECTORS = [
   '[data-ai-capture-exclude="true"]',
@@ -145,11 +130,24 @@ function extractReadableTextWithTex(root: Element, boundary: Element): string {
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
+function normalizeManualStemText(
+  rawStemText: string | undefined,
+  structuredOptions?: readonly ChoiceStemOptionLike[] | undefined,
+): string {
+  if (!rawStemText) return '';
+  const deduped =
+    structuredOptions && structuredOptions.length >= 2
+      ? stripDuplicateChoiceOptionsFromStem(rawStemText, structuredOptions)
+      : rawStemText;
+  return deduped.replace(/\s+/g, ' ').trim();
+}
+
 export function extractVisibleQuestionStemContext(
   questionId: string,
   explicitStemText?: string | undefined,
+  structuredOptions?: readonly ChoiceStemOptionLike[] | undefined,
 ): QuestionStemContext | null {
-  const manualText = explicitStemText?.replace(/\s+/g, ' ').trim() ?? '';
+  const manualText = normalizeManualStemText(explicitStemText, structuredOptions);
   if (typeof document === 'undefined') {
     return manualText ? { headerTitle: `题目 ${questionId}`, stemText: manualText } : null;
   }
@@ -192,7 +190,11 @@ export function extractVisibleQuestionStemContext(
     if (stemFragments.join(' ').length >= 360) break;
   }
 
-  const stemText = stemFragments.join(' ').slice(0, 360).trim();
+  const rawJoined =
+    structuredOptions && structuredOptions.length >= 2
+      ? stripDuplicateChoiceOptionsFromStem(stemFragments.join('\n'), structuredOptions)
+      : stemFragments.join(' ');
+  const stemText = rawJoined.replace(/\s+/g, ' ').slice(0, 360).trim();
   if (!rawHeader && !stemText) return null;
   return { headerTitle, stemText };
 }
@@ -222,113 +224,6 @@ export function computeStemHeaderBandHeight(
   if (kind !== 'annotation') return 44;
   const lineCount = stemContext.stemText ? wrapFixedLines(stemContext.stemText, 48, 4).length : 0;
   return 48 + lineCount * 22;
-}
-
-function parseCssColorRgba(raw: string): readonly [number, number, number, number] {
-  const hex = /^#([0-9a-fA-F]{3,8})$/.exec(raw.trim())?.[1];
-  if (hex) {
-    if (hex.length === 3 || hex.length === 4) {
-      return [
-        Number.parseInt(hex[0] ?? '0', 16) * 17,
-        Number.parseInt(hex[1] ?? '0', 16) * 17,
-        Number.parseInt(hex[2] ?? '0', 16) * 17,
-        hex.length === 4 ? (Number.parseInt(hex[3] ?? 'f', 16) * 17) / 255 : 1,
-      ];
-    }
-    if (hex.length === 6 || hex.length === 8) {
-      return [
-        Number.parseInt(hex.slice(0, 2), 16),
-        Number.parseInt(hex.slice(2, 4), 16),
-        Number.parseInt(hex.slice(4, 6), 16),
-        hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) / 255 : 1,
-      ];
-    }
-  }
-  return [31, 35, 40, 1];
-}
-
-function rasterizeSliceSoftwarePng(
-  spec: MaterialPageSliceSpec,
-  scale: number,
-): RasterizedPngSlice {
-  const width = Math.max(2, Math.min(4096, Math.round(spec.logicalWidth * scale)));
-  const height = Math.max(2, Math.min(4096, Math.round(spec.sliceHeight * scale)));
-  const rgb = new Uint8Array(width * height * 3);
-  for (let i = 0; i < rgb.length; i += 3) {
-    rgb[i] = PAPER_BG_RGB[0];
-    rgb[i + 1] = PAPER_BG_RGB[1];
-    rgb[i + 2] = PAPER_BG_RGB[2];
-  }
-
-  const headerEnd = Math.min(height, Math.max(0, Math.round((spec.headerBandHeight - spec.sliceStartY) * scale)));
-  if (headerEnd > 4) {
-    const padX = Math.min(width - 2, Math.max(4, Math.round(16 * scale)));
-    const boxBottom = Math.max(2, headerEnd - Math.round(6 * scale));
-    for (let y = 2; y < boxBottom; y += 1) {
-      const rowStart = y * width;
-      for (let x = padX; x < width - padX; x += 1) {
-        const c = x < padX + Math.max(2, Math.round(4 * scale)) ? ACCENT_RGB : CARD_BG_RGB;
-        const p = (rowStart + x) * 3;
-        rgb[p] = c[0];
-        rgb[p + 1] = c[1];
-        rgb[p + 2] = c[2];
-      }
-    }
-  }
-
-  for (const stroke of spec.strokes) {
-    const pts = stroke.points;
-    if (pts.length === 0) continue;
-    const [cr, cg, cb, ca] = parseCssColorRgba(stroke.color);
-    const alpha = Math.max(0, Math.min(1, (stroke.tool === 'highlighter' ? 0.38 : 1) * ca));
-    if (alpha <= 0) continue;
-    const inv = 1 - alpha;
-    const radius = Math.max(0.75, (stroke.weight * scale) / 2);
-    const rSq = radius * radius;
-
-    const stampDot = (cx: number, cy: number): void => {
-      const x0 = Math.max(0, Math.floor(cx - radius));
-      const x1 = Math.min(width - 1, Math.ceil(cx + radius));
-      const y0 = Math.max(0, Math.floor(cy - radius));
-      const y1 = Math.min(height - 1, Math.ceil(cy + radius));
-      for (let y = y0; y <= y1; y += 1) {
-        const dy = y - cy;
-        for (let x = x0; x <= x1; x += 1) {
-          const dx = x - cx;
-          if (dx * dx + dy * dy <= rSq) {
-            const p = (y * width + x) * 3;
-            rgb[p] = Math.round((rgb[p] ?? 0) * inv + cr * alpha);
-            rgb[p + 1] = Math.round((rgb[p + 1] ?? 0) * inv + cg * alpha);
-            rgb[p + 2] = Math.round((rgb[p + 2] ?? 0) * inv + cb * alpha);
-          }
-        }
-      }
-    };
-
-    const segs = Math.max(1, pts.length - 1);
-    for (let si = 0; si < segs; si += 1) {
-      const a = pts[si];
-      const b = pts[pts.length === 1 ? 0 : si + 1];
-      if (!a || !b) continue;
-      const ax = a.x * scale;
-      const ay = (a.y + spec.strokeYOffset - spec.sliceStartY) * scale;
-      const bx = b.x * scale;
-      const by = (b.y + spec.strokeYOffset - spec.sliceStartY) * scale;
-      const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / Math.max(0.75, radius * 0.6)));
-      for (let st = 0; st <= steps; st += 1) {
-        const t = st / steps;
-        stampDot(ax + (bx - ax) * t, ay + (by - ay) * t);
-      }
-    }
-  }
-
-  const pngBytes = encodeRgbPixelsToPng(rgb, width, height);
-  return {
-    pixelWidth: width,
-    pixelHeight: height,
-    pngBase64: uint8ToBase64(pngBytes),
-    byteSize: pngBytes.byteLength,
-  };
 }
 
 function drawStemContextHeader2d(
@@ -377,42 +272,84 @@ function drawStemContextHeader2d(
   }
 }
 
-function isUnmockedJsdomCanvas(canvas: HTMLCanvasElement): boolean {
-  return (
-    INITIAL_JSDOM_GET_CONTEXT !== null &&
-    INITIAL_JSDOM_TO_DATA_URL !== null &&
-    canvas.getContext === INITIAL_JSDOM_GET_CONTEXT &&
-    canvas.toDataURL === INITIAL_JSDOM_TO_DATA_URL &&
-    !('mock' in canvas.getContext) &&
-    !('mock' in canvas.toDataURL)
-  );
+function readPngHeaderFromBytes(
+  bytes: Uint8Array,
+): { readonly width: number; readonly height: number } | null {
+  if (bytes.byteLength < 33) return null;
+  for (let i = 0; i < PNG_MAGIC.length; i += 1) {
+    if (bytes[i] !== PNG_MAGIC[i]) return null;
+  }
+  const ihdrLen =
+    (((bytes[8] ?? 0) << 24) |
+      ((bytes[9] ?? 0) << 16) |
+      ((bytes[10] ?? 0) << 8) |
+      (bytes[11] ?? 0)) >>>
+    0;
+  if (
+    ihdrLen !== 13 ||
+    bytes[12] !== 73 || // 'I'
+    bytes[13] !== 72 || // 'H'
+    bytes[14] !== 68 || // 'D'
+    bytes[15] !== 82    // 'R'
+  ) {
+    return null;
+  }
+  const width =
+    (((bytes[16] ?? 0) << 24) |
+      ((bytes[17] ?? 0) << 16) |
+      ((bytes[18] ?? 0) << 8) |
+      (bytes[19] ?? 0)) >>>
+    0;
+  const height =
+    (((bytes[20] ?? 0) << 24) |
+      ((bytes[21] ?? 0) << 16) |
+      ((bytes[22] ?? 0) << 8) |
+      (bytes[23] ?? 0)) >>>
+    0;
+  if (width <= 0 || height <= 0) return null;
+  return { width, height };
 }
 
-export function renderMaterialPageSliceToPng(
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  const chunkSize = 0x8000;
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+    const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + chunkSize));
+    chunks.push(String.fromCharCode.apply(null, Array.from(slice)));
+  }
+  return btoa(chunks.join(''));
+}
+
+export async function renderMaterialPageSliceToPng(
   spec: MaterialPageSliceSpec,
   maxBytes: number,
-): RasterizedPngSlice {
+): Promise<RasterizedPngSlice> {
   if (typeof document === 'undefined') {
-    throw new AiCaptureError('CANVAS_UNAVAILABLE', '当前环境缺少浏览器画布支持，无法生成手写笔迹截图。', { kind: spec.kind });
+    throw new AiCaptureError(
+      'CANVAS_UNAVAILABLE',
+      '当前环境缺少浏览器画布支持，无法生成手写笔迹截图。',
+      { kind: spec.kind },
+    );
   }
   const effectiveBudget = Math.min(AI_MATERIAL_PNG_MAX_BYTES, maxBytes);
   if (effectiveBudget < 128) {
-    throw new AiCaptureError('SIZE_EXCEEDED', '手写截图总大小已超出 8MB 上限，请减少勾选图层后重试。', { kind: spec.kind });
+    throw new AiCaptureError(
+      'SIZE_EXCEEDED',
+      '手写截图总大小已超出 8MB 上限，请减少勾选图层后重试。',
+      { kind: spec.kind },
+    );
   }
 
   let scale = 1;
+  const yShift = spec.strokeYOffset - spec.sliceStartY;
+
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const pixelWidth = Math.max(2, Math.min(4096, Math.round(spec.logicalWidth * scale)));
     const pixelHeight = Math.max(2, Math.min(4096, Math.round(spec.sliceHeight * scale)));
     const canvas = document.createElement('canvas');
-
-    if (isUnmockedJsdomCanvas(canvas)) {
-      const soft = rasterizeSliceSoftwarePng(spec, scale);
-      if (soft.byteSize <= effectiveBudget) return soft;
-      scale *= 0.72;
-      continue;
-    }
-
     canvas.width = pixelWidth;
     canvas.height = pixelHeight;
 
@@ -422,70 +359,82 @@ export function renderMaterialPageSliceToPng(
     } catch (err) {
       canvas.width = 0;
       canvas.height = 0;
-      throw new AiCaptureError('CANVAS_UNAVAILABLE', '手写截图画布初始化失败，请重试或改用纯文字提问。', { kind: spec.kind, cause: err });
+      throw new AiCaptureError(
+        'CANVAS_UNAVAILABLE',
+        '手写截图画布初始化失败，请重试或改用纯文字提问。',
+        { kind: spec.kind, cause: err },
+      );
     }
     if (!ctx) {
       canvas.width = 0;
       canvas.height = 0;
-      throw new AiCaptureError('CANVAS_UNAVAILABLE', '当前浏览器无法分配 2D 截图画布，请重试或下载材料后手动发送。', { kind: spec.kind });
+      throw new AiCaptureError(
+        'CANVAS_UNAVAILABLE',
+        '当前浏览器无法分配 2D 截图画布，请重试或下载材料后手动发送。',
+        { kind: spec.kind },
+      );
     }
 
-    ctx.fillStyle = PAPER_BG_HEX;
-    ctx.fillRect(0, 0, pixelWidth, pixelHeight);
-    drawStemContextHeader2d(ctx, spec, scale, pixelWidth);
-
-    for (const stroke of spec.strokes) {
-      const first = stroke.points[0];
-      if (!first) continue;
-      const firstY = (first.y + spec.strokeYOffset - spec.sliceStartY) * scale;
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.strokeStyle = stroke.color;
-      ctx.fillStyle = stroke.color;
-      ctx.lineWidth = Math.max(1, stroke.weight * scale);
-      ctx.globalAlpha = stroke.tool === 'highlighter' ? 0.38 : 1;
-      if (stroke.points.length === 1) {
-        ctx.beginPath();
-        ctx.arc(first.x * scale, firstY, Math.max(1, (stroke.weight * scale) / 2), 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.beginPath();
-        ctx.moveTo(first.x * scale, firstY);
-        for (let i = 1; i < stroke.points.length; i += 1) {
-          const pt = stroke.points[i];
-          if (pt) ctx.lineTo(pt.x * scale, (pt.y + spec.strokeYOffset - spec.sliceStartY) * scale);
-        }
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    let dataUrl = '';
+    let pngBlob: Blob;
     try {
-      dataUrl = canvas.toDataURL('image/png');
+      ctx.fillStyle = PAPER_BG_HEX;
+      ctx.fillRect(0, 0, pixelWidth, pixelHeight);
+      drawStemContextHeader2d(ctx, spec, scale, pixelWidth);
+
+      const pixels = { x: scale, y: scale, minimumDotRadius: 1 };
+      for (const stroke of spec.strokes) {
+        if (stroke.points.length === 0) continue;
+        const points =
+          yShift === 0
+            ? stroke.points
+            : stroke.points.map((pt) => ({ x: pt.x, y: pt.y + yShift }));
+        drawCanvasStroke(
+          ctx,
+          {
+            points,
+            color: stroke.color,
+            width: Math.max(1 / scale, stroke.weight),
+            tool: stroke.tool,
+          },
+          pixels,
+        );
+      }
+
+      pngBlob = await canvasToPngBlob(canvas);
     } catch (err) {
+      throw new AiCaptureError(
+        'RASTER_FAILED',
+        '导出手写笔迹 PNG 图像失败，请重试或改用纯文字提问。',
+        { kind: spec.kind, cause: err },
+      );
+    } finally {
       canvas.width = 0;
       canvas.height = 0;
-      throw new AiCaptureError('RASTER_FAILED', '导出手写笔迹 PNG 图像失败，请重试或改用纯文字提问。', { kind: spec.kind, cause: err });
     }
-    canvas.width = 0;
-    canvas.height = 0;
 
-    const prefix = 'data:image/png;base64,';
-    if (!dataUrl.startsWith(prefix)) {
-      throw new AiCaptureError('RASTER_FAILED', '手写笔迹导出格式异常（非有效 PNG 数据），请重试。', { kind: spec.kind });
-    }
-    const base64Body = dataUrl.slice(prefix.length).trim();
-    const pngInfo = readPngHeaderFromBase64(base64Body);
+    const bytes = new Uint8Array(await pngBlob.arrayBuffer());
+    const pngInfo = readPngHeaderFromBytes(bytes);
     if (!pngInfo || (pngInfo.width === 1 && pngInfo.height === 1)) {
-      throw new AiCaptureError('RASTER_FAILED', '手写笔迹截图生成失败（图像内容损坏或退化为空白像素），请重试。', { kind: spec.kind });
+      throw new AiCaptureError(
+        'RASTER_FAILED',
+        '手写笔迹截图生成失败（图像内容损坏或退化为空白像素），请重试。',
+        { kind: spec.kind },
+      );
     }
-    if (pngInfo.byteSize <= effectiveBudget) {
-      return { pixelWidth: pngInfo.width, pixelHeight: pngInfo.height, pngBase64: base64Body, byteSize: pngInfo.byteSize };
+    if (bytes.byteLength <= effectiveBudget) {
+      return {
+        pixelWidth: pngInfo.width,
+        pixelHeight: pngInfo.height,
+        pngBase64: encodeBytesToBase64(bytes),
+        byteSize: bytes.byteLength,
+      };
     }
     scale *= 0.72;
   }
 
-  throw new AiCaptureError('SIZE_EXCEEDED', '单张手写笔迹截图超出 2MB 体积上限，请减少勾选图层后重试。', { kind: spec.kind });
+  throw new AiCaptureError(
+    'SIZE_EXCEEDED',
+    '单张手写笔迹截图超出 2MB 体积上限，请减少勾选图层后重试。',
+    { kind: spec.kind },
+  );
 }

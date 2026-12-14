@@ -13,7 +13,7 @@ import {
   type OwnClassKernelClient,
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
-import { slotNumberedContentOf } from '@tutor/md-dsl';
+import { slotNumberedContentOf, stripDuplicateChoiceOptionsFromStem } from '@tutor/md-dsl';
 import { Eye, NotebookPen, Pencil, RotateCcw, Sparkles, TriangleAlert } from 'lucide-react';
 import { Component, Fragment, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
@@ -23,7 +23,6 @@ import {
   resolveQuestionDslVersion,
 } from '@/features/question-display/question-render-context';
 import { UI_COPY } from '@/lib/copy';
-import { stripDuplicateTrailingChoiceOptions } from './choice-stem-dedup.js';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
@@ -365,7 +364,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
         (typeof rawPayloadType === 'string' && OPTION_CARD_TYPES.has(rawPayloadType));
       const displayStem =
         isOptionChoiceBlock && dedupOptions.length >= 2
-          ? stripDuplicateTrailingChoiceOptions(rawStemMd, dedupOptions)
+          ? stripDuplicateChoiceOptionsFromStem(rawStemMd, dedupOptions)
           : rawStemMd;
       const dslVersion = resolveQuestionDslVersion(props, { surface: 'question' });
       return (

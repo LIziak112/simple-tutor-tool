@@ -82,6 +82,30 @@ export const QUESTION_TYPE_LABELS: Record<QuestionType, string> = {
   ordering: "排序",
 };
 
+/**
+ * 作答工作台、教师批改详情、学习引导页与单卷 CSV 导出的扩展题型中文标签（含历史别名键与展示层长名，单源复用）。
+ */
+export const WORKSPACE_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
+  ...QUESTION_TYPE_LABELS,
+  "single-choice": QUESTION_TYPE_LABELS.choice,
+  "multi-choice": QUESTION_TYPE_LABELS.multi,
+  "multiple-choice": QUESTION_TYPE_LABELS.multi,
+  "true-false": QUESTION_TYPE_LABELS.judge,
+  solve: "手写解答",
+  apply: "应用题",
+  "find-error": "找错题",
+  findError: "找错题",
+  response: "简答",
+  matching: "连线配对",
+};
+
+export function formatWorkspaceQuestionTypeLabel(
+  type: string,
+  fallback?: string,
+): string {
+  return WORKSPACE_QUESTION_TYPE_LABELS[type] || type || (fallback ?? "");
+}
+
 /** 化名编号（学生A/学生B…，按名单顺序编号）：字母列号核心算法单一来源 */
 export function lettersOf(index: number): string {
   // 0→A … 25→Z、26→AA（电子表格列号同款进制）

@@ -9,8 +9,10 @@ import {
   displayStemMd,
   stemMdLeaksAnswers,
   stripOptionListMd,
+  countStemBlankMarkers,
   studentStemMd,
 } from "./public-stem.ts";
+import { stripDuplicateChoiceOptionsFromStem } from "./choice-stem-dedup.ts";
 import { processor } from "./shared.ts";
 
 /**
@@ -265,5 +267,40 @@ describe("行内材料引用的显示投影", () => {
     const stemMd =
       "\u0060::ref{material=mat-1}\u0060\n\n$::ref{material=mat-2}$\n\n\\::ref{material=mat-3}\n\n文字 ::ref{slot=slot-1}";
     expect(displayStemMd({ stemMd })).toBe(stemMd);
+  });
+});
+
+describe("stripDuplicateChoiceOptionsFromStem & countStemBlankMarkers（包层单源去重与区间填空扫描）", () => {
+  it("studentStemMd 与 stripDuplicateChoiceOptionsFromStem 剥除末尾重复 A./B./C./D. 选项且保护代码块与更长清单", () => {
+    const opts = [{ text: "$2x + 1$" }, { text: "$2x - 1$" }, { text: "$x^2$" }, { text: "$x - 1$" }];
+    const withLettered = [
+      "已知函数 $f(x) = 2x + 1$，则表达式为（）",
+      "",
+      "A. $2x + 1$",
+      "B. $2x - 1$",
+      "C. $x^2$",
+      "D. $x - 1$",
+    ].join("\n");
+    expect(studentStemMd({ stemMd: withLettered, options: opts })).toBe(
+      "已知函数 $f(x) = 2x + 1$，则表达式为（）",
+    );
+    expect(stripDuplicateChoiceOptionsFromStem(withLettered, opts)).toBe(
+      "已知函数 $f(x) = 2x + 1$，则表达式为（）",
+    );
+
+    const longerChecklist = [
+      "核查以下三项条件：",
+      "- [ ] 条件零",
+      "- [ ] 条件一",
+      "- [ ] 条件二",
+    ].join("\n");
+    expect(stripDuplicateChoiceOptionsFromStem(longerChecklist, ["条件一", "条件二"])).toBe(
+      longerChecklist,
+    );
+  });
+
+  it("countStemBlankMarkers 借助 scanBlankMarkers 精确识别区间答案 [[[1,2]]] 并跳过公式内 $[[1,2]]$", () => {
+    const stem = "设集合 $A = [[1,2]]$，则解集区间为 [[[1,2]]]，左闭右开区间为 [[[1,2)]]，普通空 [[3]]。";
+    expect(countStemBlankMarkers(stem)).toBe(3);
   });
 });

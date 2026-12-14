@@ -21,7 +21,7 @@ import {
   materialPublicSchema,
   questionPublicSchema,
 } from '@tutor/contract';
-import { expandSelectionIds, processor } from '@tutor/md-dsl';
+import { expandSelectionIds, processor, scanBlankMarkers } from '@tutor/md-dsl';
 import { Check, X } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
@@ -57,7 +57,6 @@ const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
   'find-error',
 ]);
 
-const INLINE_BLANK_RE = /\[\[[^[\]]*\]\]/g;
 const JUDGE_TAIL_BLANK_RE = /\s*(?:\[\[\]\]|:blank(?:\[[^\]]*\])?(?:\{[^}]*\})?)\s*$/;
 const PURE_NUMBER_DOT_OPTION_RE = /^(\s*\d+)\.(\s*)$/;
 
@@ -70,42 +69,13 @@ function escapeChoiceOptionSource(text: string): string {
   return text.replace(PURE_NUMBER_DOT_OPTION_RE, '$1\\.$2');
 }
 
-interface AstNodeLike {
-  readonly type?: string;
-  readonly name?: string;
-  readonly value?: unknown;
-  readonly children?: readonly AstNodeLike[];
-}
-
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
-/** 精确统计题干非数学/代码环境内的 `[[...]]` / `:blank` 原位挖空数量（跳过 `$[[1,2]]$` 等公式记号）。 */
-export function countInlineStemBlanks(stemMd: string): number {
-  if (!stemMd.includes('[[') && !stemMd.includes(':blank')) return 0;
-  const root = processor.parse(stemMd) as AstNodeLike;
-  let count = 0;
-  const walk = (node: AstNodeLike): void => {
-    const t = node.type;
-    if (t === 'math' || t === 'inlineMath' || t === 'code' || t === 'inlineCode') {
-      return;
-    }
-    if (t === 'textDirective' && node.name === 'blank') {
-      count += 1;
-      return;
-    }
-    if (t === 'text' && typeof node.value === 'string' && node.value.includes('[[')) {
-      INLINE_BLANK_RE.lastIndex = 0;
-      const matches = node.value.match(INLINE_BLANK_RE);
-      if (matches) count += matches.length;
-    }
-    if (Array.isArray(node.children)) {
-      for (const child of node.children) walk(child);
-    }
-  };
-  walk(root);
-  return count;
+function countStemBlanksViaDsl(stemMd: string): number {
+  if (!stemMd.includes('[') && !stemMd.includes('&')) return 0;
+  return scanBlankMarkers([processor.parse(stemMd)], { source: stemMd }).length;
 }
 
 function readStemMdFromItem(item: PublicItemDto | undefined): string {
@@ -473,7 +443,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     priority: 95,
     matches: (ctx) => ctx.meta.questionType === 'fill',
     render: (ctx: OwnClassSlotInputContext) => {
-      const inlineCount = ctx.meta.inlineBlankCount ?? countInlineStemBlanks(readStemMdFromItem(ctx.item));
+      const inlineCount = ctx.meta.inlineBlankCount ?? countStemBlanksViaDsl(readStemMdFromItem(ctx.item));
       if (inlineCount > 0) {
         return null;
       }

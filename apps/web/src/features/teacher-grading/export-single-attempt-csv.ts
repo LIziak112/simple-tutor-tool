@@ -1,5 +1,6 @@
 import {
   dispatchBehavior,
+  formatWorkspaceQuestionTypeLabel,
   effectiveVerdictOf,
   emptyPublicStructure,
   matchingPublicStructureOf,
@@ -13,24 +14,6 @@ export {
   escapeCsvCell,
   escapeCsvCell as escapeSingleAttemptCsvCell,
 } from "@tutor/contract/lite";
-
-const QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
-  choice: "单选",
-  "single-choice": "单选",
-  multi: "多选",
-  "multi-choice": "多选",
-  "multiple-choice": "多选",
-  judge: "判断",
-  "true-false": "判断",
-  fill: "填空",
-  solve: "手写演算",
-  apply: "应用题",
-  "find-error": "找错题",
-  findError: "找错题",
-  response: "简答",
-  matching: "连线配对",
-  ordering: "排序",
-};
 
 export const SINGLE_ATTEMPT_CSV_HEADERS = [
   "题号",
@@ -157,7 +140,7 @@ export function buildSingleAttemptDetailCsv(
   ).join(",");
 
   const dataLines = meta.questions.map((q) => {
-    const typeLabel = QUESTION_TYPE_LABELS[q.type] ?? q.type;
+    const typeLabel = formatWorkspaceQuestionTypeLabel(q.type);
     const answerStatus = resolveAnswerStatusLabel(meta, q);
     const { verdictLabel, scoreLabel } = resolveVerdictAndScore(meta, q);
     const answerSummary = resolveStudentAnswerSummary(q);

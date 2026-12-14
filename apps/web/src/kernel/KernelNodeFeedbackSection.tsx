@@ -26,7 +26,7 @@ import { OPEN_NODE_CORRECTION_EVENT } from '@/features/student/AttemptReviewFact
 import {
   buildNotebookReturnToPath, sanitizeResultReviewScope, useOptionalResultReviewLocation,
 } from '@/features/student/result-review-location-store';
-import { stripDuplicateTrailingChoiceOptions } from './choice-stem-dedup.js';
+import { stripDuplicateChoiceOptionsFromStem } from '@tutor/md-dsl';
 import {
   buildStructuredReviewCardOptions, copyQuestionReviewCardPngToClipboard,
   downloadQuestionReviewCardPages, formatCopyReviewCardStatus, type QuestionReviewCardInput,
@@ -276,7 +276,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const stemMd = typeof payload?.['stemMd'] === 'string' ? payload['stemMd'] : '';
   const cleanStemMd =
     OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length >= 2
-      ? stripDuplicateTrailingChoiceOptions(stemMd, meta.options)
+      ? stripDuplicateChoiceOptionsFromStem(stemMd, meta.options)
       : stemMd;
   const gradingPolicy = typeof payload?.['gradingPolicy'] === 'string' ? payload['gradingPolicy'] : undefined;
   const payloadAnswerRelease = typeof payload?.['answerRelease'] === 'string' ? payload['answerRelease'] : undefined;

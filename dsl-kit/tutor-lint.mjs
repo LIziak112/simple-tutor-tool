@@ -27679,6 +27679,31 @@ var questionTypeSchema = external_exports.enum([
   "matching",
   "ordering"
 ]);
+var QUESTION_TYPE_LABELS = {
+  judge: "判断",
+  choice: "单选",
+  multi: "多选",
+  fill: "填空",
+  solve: "计算",
+  apply: "应用",
+  "find-error": "找错",
+  response: "开放",
+  matching: "配对",
+  ordering: "排序"
+};
+var WORKSPACE_QUESTION_TYPE_LABELS = {
+  ...QUESTION_TYPE_LABELS,
+  "single-choice": QUESTION_TYPE_LABELS.choice,
+  "multi-choice": QUESTION_TYPE_LABELS.multi,
+  "multiple-choice": QUESTION_TYPE_LABELS.multi,
+  "true-false": QUESTION_TYPE_LABELS.judge,
+  solve: "手写解答",
+  apply: "应用题",
+  "find-error": "找错题",
+  findError: "找错题",
+  response: "简答",
+  matching: "连线配对"
+};
 var documentKindSchema = external_exports.enum([
   "practice",
   "lecture",
@@ -27942,6 +27967,14 @@ var parsedDocumentSchema = external_exports.object({
   issues: external_exports.array(lintIssueSchema).default([])
 });
 
+// packages/contract/src/lite.ts
+var TEACHER_LOGIN_NAME_MIN = 2;
+var TEACHER_LOGIN_NAME_MAX = 32;
+var TEACHER_LOGIN_NAME_RE = /^[\p{Script=Han}A-Za-z0-9_-]+$/u;
+var TEACHER_LOGIN_NAME_MIN_MSG = `登录名至少需要 ${TEACHER_LOGIN_NAME_MIN} 个字符`;
+var TEACHER_LOGIN_NAME_MAX_MSG = `登录名最多 ${TEACHER_LOGIN_NAME_MAX} 个字符`;
+var TEACHER_LOGIN_NAME_RE_MSG = "登录名只能包含中文、字母、数字、下划线或连字符";
+
 // packages/contract/src/auth.ts
 function apiOkExtend(dataSchema) {
   return external_exports.object({
@@ -27951,15 +27984,7 @@ function apiOkExtend(dataSchema) {
 }
 var TEACHER_PASSWORD_MIN = 8;
 var TEACHER_PASSWORD_MAX = 128;
-var TEACHER_LOGIN_NAME_MIN = 2;
-var TEACHER_LOGIN_NAME_MAX = 32;
-var teacherLoginNameSchema = external_exports.string().min(
-  TEACHER_LOGIN_NAME_MIN,
-  `登录名至少需要 ${TEACHER_LOGIN_NAME_MIN} 个字符`
-).max(TEACHER_LOGIN_NAME_MAX, `登录名最多 ${TEACHER_LOGIN_NAME_MAX} 个字符`).regex(
-  /^[\p{Script=Han}A-Za-z0-9_-]+$/u,
-  "登录名只能包含中文、字母、数字、下划线或连字符"
-);
+var teacherLoginNameSchema = external_exports.string().min(TEACHER_LOGIN_NAME_MIN, TEACHER_LOGIN_NAME_MIN_MSG).max(TEACHER_LOGIN_NAME_MAX, TEACHER_LOGIN_NAME_MAX_MSG).regex(TEACHER_LOGIN_NAME_RE, TEACHER_LOGIN_NAME_RE_MSG);
 var teacherPasswordSchema = external_exports.string().min(TEACHER_PASSWORD_MIN, `密码至少需要 ${TEACHER_PASSWORD_MIN} 个字符`).max(TEACHER_PASSWORD_MAX, `密码最多 ${TEACHER_PASSWORD_MAX} 个字符`);
 var teacherSetupRequestSchema = external_exports.object({
   loginName: teacherLoginNameSchema,
@@ -28971,9 +28996,11 @@ var attemptResultCountsSchema = external_exports.object({
   correctCount: external_exports.number().int().min(0),
   totalCount: external_exports.number().int().min(0),
   pendingCount: external_exports.number().int().min(0),
-  pendingSelfReviewCount: external_exports.number().int().min(0)
+  pendingSelfReviewCount: external_exports.number().int().min(0),
+  wrongCount: external_exports.number().int().min(0).optional(),
+  unansweredCount: external_exports.number().int().min(0).optional()
 }).refine(
-  (counts) => counts.correctCount + counts.pendingCount + counts.pendingSelfReviewCount <= counts.totalCount,
+  (counts) => counts.correctCount + (counts.wrongCount ?? 0) + counts.pendingCount + counts.pendingSelfReviewCount <= counts.totalCount && (counts.unansweredCount ?? 0) <= counts.totalCount,
   "已确认与待判题数不能超过总题数"
 );
 var attemptAnswerProgressSchema = external_exports.object({
@@ -32500,6 +32527,128 @@ var attemptContextOkSchema = external_exports.object({
   data: attemptContextDataSchema
 });
 
+// packages/contract/src/student.ts
+function apiOkExtend9(dataSchema) {
+  return external_exports.object({
+    ok: external_exports.literal(true),
+    data: dataSchema
+  });
+}
+var STUDENT_PASSWORD_MIN = 6;
+var STUDENT_PASSWORD_MAX = 128;
+var STUDENT_NAME_MAX = 32;
+var STUDENT_NOTE_MAX = 200;
+var studentDisplayNameSchema = external_exports.string().trim().min(1, "姓名不能为空").max(STUDENT_NAME_MAX, `姓名最多 ${STUDENT_NAME_MAX} 个字符`);
+var studentLoginNameSchema = external_exports.string().trim().min(1, "登录名不能为空").max(STUDENT_NAME_MAX, `登录名最多 ${STUDENT_NAME_MAX} 个字符`);
+var studentPasswordSchema = external_exports.string().min(STUDENT_PASSWORD_MIN, `密码至少需要 ${STUDENT_PASSWORD_MIN} 个字符`).max(STUDENT_PASSWORD_MAX, `密码最多 ${STUDENT_PASSWORD_MAX} 个字符`);
+var studentNoteSchema = external_exports.string().trim().max(STUDENT_NOTE_MAX, `备注最多 ${STUDENT_NOTE_MAX} 个字符`);
+var studentCreateRequestSchema = external_exports.object({
+  displayName: studentDisplayNameSchema,
+  loginName: studentLoginNameSchema,
+  password: studentPasswordSchema.optional(),
+  note: studentNoteSchema.optional()
+});
+var studentUpdateRequestSchema = external_exports.object({
+  displayName: studentDisplayNameSchema.optional(),
+  loginName: studentLoginNameSchema.optional(),
+  linkEnabled: external_exports.boolean().optional(),
+  passwordEnabled: external_exports.boolean().optional(),
+  archived: external_exports.boolean().optional(),
+  note: studentNoteSchema.optional()
+});
+var studentListQuerySchema = external_exports.object({
+  includeArchived: external_exports.stringbool().optional()
+});
+var studentSummarySchema = external_exports.object({
+  /** students.id（crypto.randomUUID） */
+  id: external_exports.uuid(),
+  displayName: external_exports.string().min(1),
+  loginName: external_exports.string().min(1),
+  /** 专属链接登录是否开启 */
+  linkEnabled: external_exports.boolean(),
+  /** 密码登录是否开启 */
+  passwordEnabled: external_exports.boolean(),
+  /** 是否已设置过密码（重置密码 / 自助改密的判断依据；与 passwordEnabled 独立） */
+  hasPassword: external_exports.boolean(),
+  /** 当前可复制的专属链接令牌明文；历史记录未存可逆密文或密钥变更后为 null（需重置链接生成，服务端绝不返回伪造占位串） */
+  linkToken: external_exports.string().min(1).nullable(),
+  /** 备注；未填为 null */
+  note: external_exports.string().nullable(),
+  /** 是否已归档（archivedAt 非空） */
+  archived: external_exports.boolean(),
+  /** 创建时间：UTC ISO 字符串 */
+  createdAt: external_exports.string().min(1),
+  /**
+   * 最近作答时间（T-PR4 Web-4）：该生非作废 attempts 的最近活动时间
+   * （submittedAt ?? startedAt）；无作答为 null。**仅列表接口分发**
+   * （创建 / PATCH 响应缺省）。
+   */
+  lastActivityAt: external_exports.string().min(1).nullable().optional(),
+  /**
+   * 待批数（T-PR4 Web-4）：D4 共享待批谓词计数（见 pending-mark.ts）。
+   * **仅列表接口分发**。
+   */
+  pendingCount: external_exports.number().int().min(0).optional(),
+  /**
+   * 进行中讲练数（T-PR4 Web-4）：该生 draft 且非作废的 lesson 卷数。
+   * **仅列表接口分发**。
+   */
+  inProgressLessonCount: external_exports.number().int().min(0).optional()
+});
+var studentListDataSchema = external_exports.object({
+  students: external_exports.array(studentSummarySchema)
+});
+var studentCreateDataSchema = external_exports.object({
+  student: studentSummarySchema,
+  /** 一次性初始密码明文；教师自备密码时为 null */
+  initialPassword: external_exports.string().min(1).nullable()
+});
+var studentResetPasswordDataSchema = external_exports.object({
+  password: external_exports.string().min(1)
+});
+var studentResetLinkDataSchema = external_exports.object({
+  linkToken: external_exports.string().min(1)
+});
+var studentLoginRequestSchema = external_exports.object({
+  loginName: external_exports.string().trim().min(1, "请输入登录名").max(64),
+  teacherLoginName: external_exports.string().trim().min(1).max(64).optional(),
+  password: external_exports.string().min(1, "请输入密码").max(STUDENT_PASSWORD_MAX)
+});
+var studentMeDataSchema = external_exports.object({
+  id: external_exports.uuid(),
+  displayName: external_exports.string().min(1),
+  loginName: external_exports.string().min(1),
+  linkEnabled: external_exports.boolean(),
+  passwordEnabled: external_exports.boolean(),
+  accountKind: accountKindSchema
+});
+var studentPasswordChangeRequestSchema = external_exports.object({
+  oldPassword: external_exports.string().min(1, "请输入原密码").max(STUDENT_PASSWORD_MAX),
+  newPassword: studentPasswordSchema
+});
+var studentErrorCodeSchema = external_exports.enum([
+  "STUDENT_NOT_FOUND",
+  "LOGIN_NAME_TAKEN",
+  "LINK_INVALID",
+  "INVALID_CREDENTIALS",
+  "LOCKED",
+  "UNAUTHORIZED",
+  "VALIDATION_ERROR"
+]);
+var studentListOkSchema = apiOkExtend9(studentListDataSchema);
+var studentCreateOkSchema = apiOkExtend9(studentCreateDataSchema);
+var studentMeOkSchema = apiOkExtend9(studentMeDataSchema);
+
+// packages/contract/src/auth-api.ts
+var publicSessionSnapshotSchema = external_exports.object({
+  teacher: teacherInfoSchema.nullable(),
+  student: studentMeDataSchema.nullable()
+});
+var publicSessionResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  data: publicSessionSnapshotSchema
+});
+
 // packages/contract/src/backup-api.ts
 var BACKUP_MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 var BACKUP_UPLOAD_BODY_LIMIT = BACKUP_MAX_UPLOAD_BYTES + 1024 * 1024;
@@ -32533,19 +32682,19 @@ var backupErrorCodeSchema = external_exports.enum([
   "BACKUP_RESTORE_FAILED",
   "BACKUP_ROLLBACK_FAILED"
 ]);
-function apiOkExtend9(dataSchema) {
+function apiOkExtend10(dataSchema) {
   return external_exports.object({
     ok: external_exports.literal(true),
     data: dataSchema
   });
 }
-var backupSnapshotListOkSchema = apiOkExtend9(
+var backupSnapshotListOkSchema = apiOkExtend10(
   backupSnapshotListDataSchema
 );
-var backupRestoreOkSchema = apiOkExtend9(backupRestoreResultSchema);
+var backupRestoreOkSchema = apiOkExtend10(backupRestoreResultSchema);
 
 // packages/contract/src/content-api.ts
-function apiOkExtend10(dataSchema) {
+function apiOkExtend11(dataSchema) {
   return external_exports.object({
     ok: external_exports.literal(true),
     data: dataSchema
@@ -32600,7 +32749,7 @@ var contentTreeCourseSchema = external_exports.object({
 var contentTreeSchema = external_exports.object({
   courses: external_exports.array(contentTreeCourseSchema)
 });
-var contentTreeOkSchema = apiOkExtend10(contentTreeSchema);
+var contentTreeOkSchema = apiOkExtend11(contentTreeSchema);
 var libraryQuestionRefSchema = external_exports.object({
   id: external_exports.string().min(1),
   unitId: external_exports.string().min(1)
@@ -32654,7 +32803,7 @@ var reorderRequestSchema = questionAuthoringQuerySchema.extend({
 });
 
 // packages/contract/src/course-api.ts
-function apiOkExtend11(dataSchema) {
+function apiOkExtend12(dataSchema) {
   return external_exports.object({
     ok: external_exports.literal(true),
     data: dataSchema
@@ -32900,9 +33049,9 @@ var courseErrorCodeSchema = external_exports.enum([
   "STUDENT_NOT_FOUND",
   "COURSE_HAS_ATTEMPTS"
 ]);
-var courseListOkSchema = apiOkExtend11(courseListDataSchema);
-var courseDetailOkSchema = apiOkExtend11(courseDetailDataSchema);
-var courseStudentViewOkSchema = apiOkExtend11(
+var courseListOkSchema = apiOkExtend12(courseListDataSchema);
+var courseDetailOkSchema = apiOkExtend12(courseDetailDataSchema);
+var courseStudentViewOkSchema = apiOkExtend12(
   courseStudentViewDataSchema
 );
 
@@ -33552,7 +33701,7 @@ var writeKernelScratchDraftSchema = external_exports.strictObject({
 });
 
 // packages/contract/src/import-api.ts
-function apiOkExtend12(dataSchema) {
+function apiOkExtend13(dataSchema) {
   return external_exports.object({
     ok: external_exports.literal(true),
     data: dataSchema
@@ -33665,8 +33814,8 @@ var importLintErrorBodySchema = external_exports.object({
   message: external_exports.string().min(1),
   _issues: external_exports.array(lintIssueSchema).min(1)
 });
-var importPreviewOkSchema = apiOkExtend12(importPreviewDataSchema);
-var importCommitOkSchema = apiOkExtend12(importCommitDataSchema);
+var importPreviewOkSchema = apiOkExtend13(importPreviewDataSchema);
+var importCommitOkSchema = apiOkExtend13(importCommitDataSchema);
 var importBatchFileInputSchema = external_exports.object({
   path: external_exports.string().min(1, "path 不能为空").max(512, "path 过长"),
   markdown: external_exports.string().min(1, "markdown 不能为空")
@@ -33720,7 +33869,8 @@ var kernelAnswerDraftSchema = external_exports.object({
 var writeKernelAnswerDraftSchema = external_exports.object({
   expectedRevision: external_exports.number().int().nonnegative(),
   studentFlag: studentFlagSchema.nullable().optional(),
-  value: kernelDraftValueSchema.nullable()
+  value: kernelDraftValueSchema.nullable(),
+  clientMutationId: external_exports.string().trim().min(1).max(128).optional()
 }).strict();
 var frozenInkDraftSchema = external_exports.strictObject({
   kind: external_exports.literal("frozen_ink_draft_v1"),
@@ -34179,7 +34329,7 @@ var learningEventBatchDataSchema = external_exports.object({
 });
 
 // packages/contract/src/student-course-api.ts
-function apiOkExtend13(dataSchema) {
+function apiOkExtend14(dataSchema) {
   return external_exports.object({
     ok: external_exports.literal(true),
     data: dataSchema
@@ -34318,19 +34468,19 @@ var studentCourseErrorCodeSchema = external_exports.enum([
   "COURSE_ACCESS_DENIED",
   "NOT_FOUND"
 ]);
-var studentCourseListOkSchema = apiOkExtend13(
+var studentCourseListOkSchema = apiOkExtend14(
   studentCourseListDataSchema
 );
-var studentCourseDetailOkSchema = apiOkExtend13(
+var studentCourseDetailOkSchema = apiOkExtend14(
   studentCourseDetailDataSchema
 );
-var studentUnitLandingOkSchema = apiOkExtend13(
+var studentUnitLandingOkSchema = apiOkExtend14(
   studentUnitLandingDataSchema
 );
-var studentLectureListOkSchema = apiOkExtend13(
+var studentLectureListOkSchema = apiOkExtend14(
   studentLectureListDataSchema
 );
-var studentLectureDetailOkSchema = apiOkExtend13(
+var studentLectureDetailOkSchema = apiOkExtend14(
   studentLectureDetailSchema
 );
 
@@ -34398,7 +34548,7 @@ var lessonLandingDataSchema = external_exports.object({
 });
 
 // packages/contract/src/library-api.ts
-function apiOkExtend14(dataSchema) {
+function apiOkExtend15(dataSchema) {
   return external_exports.object({
     ok: external_exports.literal(true),
     data: dataSchema
@@ -34561,9 +34711,9 @@ var libraryErrorCodeSchema = external_exports.enum([
   "COURSE_NOT_FOUND",
   "RESOURCE_IN_USE"
 ]);
-var libraryFolderListOkSchema = apiOkExtend14(libraryFolderListSchema);
-var libraryUnitListOkSchema = apiOkExtend14(libraryUnitListSchema);
-var libraryUsageOkSchema = apiOkExtend14(libraryUsageSchema);
+var libraryFolderListOkSchema = apiOkExtend15(libraryFolderListSchema);
+var libraryUnitListOkSchema = apiOkExtend15(libraryUnitListSchema);
+var libraryUsageOkSchema = apiOkExtend15(libraryUsageSchema);
 
 // packages/contract/src/mcp-api.ts
 var REPORT_TITLE_MAX = 200;
@@ -34617,7 +34767,7 @@ var mediaUploadResultSchema = external_exports.object({
 });
 
 // packages/contract/src/memo-api.ts
-function apiOkExtend15(dataSchema) {
+function apiOkExtend16(dataSchema) {
   return external_exports.object({ ok: external_exports.literal(true), data: dataSchema });
 }
 var MEMO_TEXT_MAX = 5e3;
@@ -34766,8 +34916,8 @@ var memoAgentCreateSchema = external_exports.object({
   ]).optional(),
   recordedAt: external_exports.iso.datetime({ offset: true }).optional()
 });
-var memoOkSchema = apiOkExtend15(memoSchema);
-var memoListOkSchema = apiOkExtend15(memoListDataSchema);
+var memoOkSchema = apiOkExtend16(memoSchema);
+var memoListOkSchema = apiOkExtend16(memoListDataSchema);
 
 // packages/contract/src/memo-sharing.ts
 var memoShareInputSchema = external_exports.object({ teacherId: external_exports.string().min(1) });
@@ -34822,118 +34972,6 @@ var memoSourceQuestionSchema = external_exports.discriminatedUnion("kind", [
     answer: studentAnswerSchema.nullable()
   }).refine(({ questionNo, questionCount }) => questionNo <= questionCount)
 ]);
-
-// packages/contract/src/student.ts
-function apiOkExtend16(dataSchema) {
-  return external_exports.object({
-    ok: external_exports.literal(true),
-    data: dataSchema
-  });
-}
-var STUDENT_PASSWORD_MIN = 6;
-var STUDENT_PASSWORD_MAX = 128;
-var STUDENT_NAME_MAX = 32;
-var STUDENT_NOTE_MAX = 200;
-var studentDisplayNameSchema = external_exports.string().trim().min(1, "姓名不能为空").max(STUDENT_NAME_MAX, `姓名最多 ${STUDENT_NAME_MAX} 个字符`);
-var studentLoginNameSchema = external_exports.string().trim().min(1, "登录名不能为空").max(STUDENT_NAME_MAX, `登录名最多 ${STUDENT_NAME_MAX} 个字符`);
-var studentPasswordSchema = external_exports.string().min(STUDENT_PASSWORD_MIN, `密码至少需要 ${STUDENT_PASSWORD_MIN} 个字符`).max(STUDENT_PASSWORD_MAX, `密码最多 ${STUDENT_PASSWORD_MAX} 个字符`);
-var studentNoteSchema = external_exports.string().trim().max(STUDENT_NOTE_MAX, `备注最多 ${STUDENT_NOTE_MAX} 个字符`);
-var studentCreateRequestSchema = external_exports.object({
-  displayName: studentDisplayNameSchema,
-  loginName: studentLoginNameSchema,
-  password: studentPasswordSchema.optional(),
-  note: studentNoteSchema.optional()
-});
-var studentUpdateRequestSchema = external_exports.object({
-  displayName: studentDisplayNameSchema.optional(),
-  loginName: studentLoginNameSchema.optional(),
-  linkEnabled: external_exports.boolean().optional(),
-  passwordEnabled: external_exports.boolean().optional(),
-  archived: external_exports.boolean().optional(),
-  note: studentNoteSchema.optional()
-});
-var studentListQuerySchema = external_exports.object({
-  includeArchived: external_exports.stringbool().optional()
-});
-var studentSummarySchema = external_exports.object({
-  /** students.id（crypto.randomUUID） */
-  id: external_exports.uuid(),
-  displayName: external_exports.string().min(1),
-  loginName: external_exports.string().min(1),
-  /** 专属链接登录是否开启 */
-  linkEnabled: external_exports.boolean(),
-  /** 密码登录是否开启 */
-  passwordEnabled: external_exports.boolean(),
-  /** 是否已设置过密码（重置密码 / 自助改密的判断依据；与 passwordEnabled 独立） */
-  hasPassword: external_exports.boolean(),
-  /** 当前可复制的专属链接令牌明文；历史记录未存可逆密文或密钥变更后为 null（需重置链接生成，服务端绝不返回伪造占位串） */
-  linkToken: external_exports.string().min(1).nullable(),
-  /** 备注；未填为 null */
-  note: external_exports.string().nullable(),
-  /** 是否已归档（archivedAt 非空） */
-  archived: external_exports.boolean(),
-  /** 创建时间：UTC ISO 字符串 */
-  createdAt: external_exports.string().min(1),
-  /**
-   * 最近作答时间（T-PR4 Web-4）：该生非作废 attempts 的最近活动时间
-   * （submittedAt ?? startedAt）；无作答为 null。**仅列表接口分发**
-   * （创建 / PATCH 响应缺省）。
-   */
-  lastActivityAt: external_exports.string().min(1).nullable().optional(),
-  /**
-   * 待批数（T-PR4 Web-4）：D4 共享待批谓词计数（见 pending-mark.ts）。
-   * **仅列表接口分发**。
-   */
-  pendingCount: external_exports.number().int().min(0).optional(),
-  /**
-   * 进行中讲练数（T-PR4 Web-4）：该生 draft 且非作废的 lesson 卷数。
-   * **仅列表接口分发**。
-   */
-  inProgressLessonCount: external_exports.number().int().min(0).optional()
-});
-var studentListDataSchema = external_exports.object({
-  students: external_exports.array(studentSummarySchema)
-});
-var studentCreateDataSchema = external_exports.object({
-  student: studentSummarySchema,
-  /** 一次性初始密码明文；教师自备密码时为 null */
-  initialPassword: external_exports.string().min(1).nullable()
-});
-var studentResetPasswordDataSchema = external_exports.object({
-  password: external_exports.string().min(1)
-});
-var studentResetLinkDataSchema = external_exports.object({
-  linkToken: external_exports.string().min(1)
-});
-var studentLoginRequestSchema = external_exports.object({
-  loginName: external_exports.string().trim().min(1, "请输入登录名").max(64),
-  teacherLoginName: external_exports.string().trim().min(1).max(64).optional(),
-  password: external_exports.string().min(1, "请输入密码").max(STUDENT_PASSWORD_MAX)
-});
-var studentMeDataSchema = external_exports.object({
-  id: external_exports.uuid(),
-  displayName: external_exports.string().min(1),
-  loginName: external_exports.string().min(1),
-  linkEnabled: external_exports.boolean(),
-  passwordEnabled: external_exports.boolean(),
-  accountKind: accountKindSchema
-});
-var studentPasswordChangeRequestSchema = external_exports.object({
-  oldPassword: external_exports.string().min(1, "请输入原密码").max(STUDENT_PASSWORD_MAX),
-  newPassword: studentPasswordSchema
-});
-var studentErrorCodeSchema = external_exports.enum([
-  "STUDENT_NOT_FOUND",
-  "LOGIN_NAME_TAKEN",
-  "LINK_INVALID",
-  "INVALID_CREDENTIALS",
-  "LOCKED",
-  "UNAUTHORIZED",
-  "VALIDATION_ERROR"
-]);
-var studentListOkSchema = apiOkExtend16(studentListDataSchema);
-var studentCreateOkSchema = apiOkExtend16(studentCreateDataSchema);
-var studentMeOkSchema = apiOkExtend16(studentMeDataSchema);
 
 // packages/contract/src/personal-api.ts
 function apiOkExtend17(dataSchema) {
@@ -35162,12 +35200,129 @@ var questionReviewDataSchema = external_exports.object({
   questions: external_exports.array(questionReviewRowSchema)
 });
 var questionReviewOkSchema = apiOkExtend18(questionReviewDataSchema);
-var correctionTextSchema = external_exports.string().trim().max(8e3);
+var CORRECTION_TEXT_MAX_LENGTH = 15e3;
+var CORRECTION_REFLECTION_FIELD_MAX_LENGTH = 2e3;
+var CORRECTION_REFLECTION_NOTE_MAX_LENGTH = 8e3;
+var correctionTextSchema = external_exports.string().trim().max(CORRECTION_TEXT_MAX_LENGTH);
+var correctionReflectionFieldSchema = external_exports.string().trim().max(CORRECTION_REFLECTION_FIELD_MAX_LENGTH);
+var correctionReflectionNoteSchema = external_exports.string().trim().max(CORRECTION_REFLECTION_NOTE_MAX_LENGTH);
 var studentCorrectionNoteSchema = external_exports.object({
   text: correctionTextSchema,
+  stuckAt: correctionReflectionFieldSchema.optional(),
+  errorCause: correctionReflectionFieldSchema.optional(),
+  note: correctionReflectionNoteSchema.optional(),
   revision: external_exports.number().int().positive(),
   updatedAt: external_exports.iso.datetime()
 });
+var STUCK_LINE_PREFIX_RE = /^(?:【卡点】\s*)+/;
+var CAUSE_LINE_PREFIX_RE = /^(?:【错因】\s*)+/;
+var NOTE_LINE_PREFIX_RE = /^(?:【笔记】\s*)+/;
+var MARKER_AT_COL0_RE = /^( *【(?:卡点|错因|笔记)】)/;
+var ESCAPED_MARKER_LINE_RE = /^ ( *【(?:卡点|错因|笔记)】)/;
+var STRUCTURED_HEADER_AT_COL0_RE = /^【(?:卡点|错因|笔记)】/;
+function cleanReflectionField(raw, leadingRe) {
+  if (!raw) return "";
+  return raw.replace(/\r\n?/g, "\n").trim().replace(leadingRe, "").trim();
+}
+function escapeContinuationLines(fieldText) {
+  if (!fieldText.includes("\n")) return fieldText;
+  return fieldText.split("\n").map((line, idx) => idx >= 1 && MARKER_AT_COL0_RE.test(line) ? ` ${line}` : line).join("\n");
+}
+function unescapeLine(line) {
+  return ESCAPED_MARKER_LINE_RE.test(line) ? line.slice(1) : line;
+}
+function composeCorrectionReflectionText(parts) {
+  const s = cleanReflectionField(parts.stuckAt, STUCK_LINE_PREFIX_RE);
+  const e = cleanReflectionField(parts.errorCause, CAUSE_LINE_PREFIX_RE);
+  const n = cleanReflectionField(parts.note, NOTE_LINE_PREFIX_RE);
+  if (!s && !e && !n) return "";
+  if (!s && !e) {
+    return MARKER_AT_COL0_RE.test(n) ? `【笔记】${escapeContinuationLines(n)}` : n;
+  }
+  const sections = [];
+  if (s) sections.push(`【卡点】${escapeContinuationLines(s)}`);
+  if (e) sections.push(`【错因】${escapeContinuationLines(e)}`);
+  if (n) sections.push(`【笔记】${escapeContinuationLines(n)}`);
+  return sections.join("\n");
+}
+function parseComposedCorrectionText(rawText) {
+  const trimmed = rawText.replace(/\r\n?/g, "\n").trim();
+  if (!trimmed) {
+    return { stuckAt: "", errorCause: "", note: "", hasStructuredHeaders: false };
+  }
+  const lines = trimmed.split("\n");
+  const firstLine = lines[0] ?? "";
+  if (!STRUCTURED_HEADER_AT_COL0_RE.test(firstLine)) {
+    return { stuckAt: "", errorCause: "", note: trimmed, hasStructuredHeaders: false };
+  }
+  const buckets = {
+    stuckAt: [],
+    errorCause: [],
+    note: []
+  };
+  let active = "note";
+  for (const line of lines) {
+    if (line.startsWith("【卡点】")) {
+      active = "stuckAt";
+      buckets.stuckAt.push(line.slice(4));
+    } else if (line.startsWith("【错因】")) {
+      active = "errorCause";
+      buckets.errorCause.push(line.slice(4));
+    } else if (line.startsWith("【笔记】")) {
+      active = "note";
+      buckets.note.push(line.slice(4));
+    } else {
+      buckets[active].push(unescapeLine(line));
+    }
+  }
+  return {
+    stuckAt: cleanReflectionField(buckets.stuckAt.join("\n"), STUCK_LINE_PREFIX_RE),
+    errorCause: cleanReflectionField(buckets.errorCause.join("\n"), CAUSE_LINE_PREFIX_RE),
+    note: cleanReflectionField(buckets.note.join("\n"), NOTE_LINE_PREFIX_RE),
+    hasStructuredHeaders: true
+  };
+}
+function normalizeCorrectionReflectionWrite(input2) {
+  if (input2.note !== void 0 && input2.note !== null) {
+    const stuckAt = cleanReflectionField(input2.stuckAt, STUCK_LINE_PREFIX_RE);
+    const errorCause = cleanReflectionField(input2.errorCause, CAUSE_LINE_PREFIX_RE);
+    const note = cleanReflectionField(input2.note, NOTE_LINE_PREFIX_RE);
+    return {
+      text: composeCorrectionReflectionText({ stuckAt, errorCause, note }),
+      stuckAt,
+      errorCause,
+      note
+    };
+  }
+  if (input2.stuckAt !== void 0 && input2.stuckAt !== null || input2.errorCause !== void 0 && input2.errorCause !== null) {
+    const stuckAt = cleanReflectionField(input2.stuckAt, STUCK_LINE_PREFIX_RE);
+    const errorCause = cleanReflectionField(input2.errorCause, CAUSE_LINE_PREFIX_RE);
+    const rawTrimmed2 = input2.text.replace(/\r\n?/g, "\n").trim();
+    const note = rawTrimmed2 === "" ? "" : cleanReflectionField(parseComposedCorrectionText(rawTrimmed2).note, NOTE_LINE_PREFIX_RE);
+    return {
+      text: composeCorrectionReflectionText({ stuckAt, errorCause, note }),
+      stuckAt,
+      errorCause,
+      note
+    };
+  }
+  const rawTrimmed = input2.text.replace(/\r\n?/g, "\n").trim();
+  const parsed = parseComposedCorrectionText(rawTrimmed);
+  if (parsed.hasStructuredHeaders) {
+    return {
+      text: composeCorrectionReflectionText(parsed),
+      stuckAt: parsed.stuckAt,
+      errorCause: parsed.errorCause,
+      note: parsed.note
+    };
+  }
+  return {
+    text: rawTrimmed,
+    stuckAt: "",
+    errorCause: "",
+    note: parsed.note
+  };
+}
 var studentQuestionReviewFactSchema = external_exports.object({
   nodeId: external_exports.string().min(1),
   questionKey: external_exports.string().min(1).optional(),
@@ -35186,8 +35341,20 @@ var studentQuestionReviewFactWriteSchema = external_exports.discriminatedUnion("
   external_exports.strictObject({
     kind: external_exports.literal("correction"),
     text: correctionTextSchema,
-    expectedRevision: external_exports.number().int().nonnegative()
-  })
+    stuckAt: correctionReflectionFieldSchema.optional(),
+    errorCause: correctionReflectionFieldSchema.optional(),
+    note: correctionReflectionNoteSchema.optional(),
+    expectedRevision: external_exports.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1)
+  }).refine(
+    (val) => {
+      const normalized = normalizeCorrectionReflectionWrite(val);
+      return normalized.text.length <= CORRECTION_TEXT_MAX_LENGTH && normalized.stuckAt.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH && normalized.errorCause.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH && normalized.note.length <= CORRECTION_REFLECTION_NOTE_MAX_LENGTH;
+    },
+    {
+      message: `订正笔记单栏或合成长度超出上限（卡点/错因 <= ${CORRECTION_REFLECTION_FIELD_MAX_LENGTH}，笔记 <= ${CORRECTION_REFLECTION_NOTE_MAX_LENGTH}，总长 <= ${CORRECTION_TEXT_MAX_LENGTH}）`,
+      path: ["text"]
+    }
+  )
 ]);
 
 // packages/contract/src/review-pack-preview.ts
@@ -35389,7 +35556,8 @@ var aiTaskShareRequestSchema = external_exports.object({
 var aiTaskShareDataSchema = external_exports.object({
   ticketUrl: external_exports.string().min(1),
   snapshotAt: external_exports.string().min(1),
-  expiresAt: external_exports.string().min(1)
+  expiresAt: external_exports.string().min(1),
+  task: aiTaskPublicSchema.optional()
 }).strict();
 var aiTaskShareRevokeDataSchema = external_exports.object({
   revokedCount: external_exports.number().int().min(0)
@@ -36022,9 +36190,24 @@ var teacherAttemptInkSchema = external_exports.object({
   height: external_exports.number().int().positive().optional(),
   documentUrl: external_exports.string().optional()
 });
+var teacherQuestionVerdictLabelSchema = external_exports.enum([
+  "未交卷",
+  "未作答",
+  "已判对",
+  "已判错",
+  "部分得分",
+  "待自评",
+  "待人工批改"
+]);
+var teacherQuestionAuthoritativeScoreSchema = external_exports.object({
+  earned: external_exports.number().int().min(0).nullable(),
+  max: external_exports.number().int().positive(),
+  verdictLabel: teacherQuestionVerdictLabelSchema
+}).strict();
 var teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema.pick({ hasScratch: true, materialIds: true, memoSequences: true }).extend({
   hasAiHelp: external_exports.boolean().optional(),
   rubricReview: rubricReviewSchema.nullable().optional(),
+  authoritativeScore: teacherQuestionAuthoritativeScoreSchema.optional(),
   settlementSeq: external_exports.number().int().positive().nullable().optional(),
   /** 题目 id（来自 DSL） */
   questionId: external_exports.string().min(1),
@@ -36307,6 +36490,8 @@ var studentRecordRowSchema = teacherAttemptSourceSchema.extend({
   /** 最近有效作答确认时间；旧客户端兼容缺省时回退交卷/开始时间。 */
   lastActivityAt: external_exports.iso.datetime().optional(),
   pendingSelfReviewCount: external_exports.number().int().min(0).nullable().optional(),
+  wrongCount: external_exports.number().int().min(0).nullable().optional(),
+  unansweredCount: external_exports.number().int().min(0).nullable().optional(),
   /** attempts.id（点击进入 /s/attempts/:attemptId） */
   attemptId: external_exports.uuid(),
   status: attemptStatusSchema,
@@ -36455,37 +36640,54 @@ var studentAttemptContextSchema = studentRecordRowSchema.extend({
 });
 
 // packages/contract/src/teacher-ai-records-api.ts
-var aiTeacherTaskRecordSchema = external_exports.object({
+var aiHelpCategoryLabelSchema = external_exports.enum([
+  "思路引导",
+  "概念追问",
+  "步骤核查",
+  "错因复盘"
+]);
+var teacherAiHelpMaterialItemSchema = external_exports.object({
+  id: external_exports.uuid(),
+  kind: aiMaterialKindSchema,
+  pageIndex: external_exports.number().int().min(0),
+  pixelWidth: external_exports.number().int().positive(),
+  pixelHeight: external_exports.number().int().positive(),
+  byteSize: external_exports.number().int().positive(),
+  state: external_exports.enum(["pending", "ready", "failed", "missing"]),
+  missingReason: external_exports.string().nullable(),
+  imageUrl: external_exports.string().min(1).nullable()
+}).strict();
+var teacherAiHelpTurnSchema = external_exports.object({
+  turnIndex: external_exports.number().int().min(1),
+  categoryLabel: aiHelpCategoryLabelSchema,
+  studentPromptMd: external_exports.string().min(1),
+  aiReplyMd: external_exports.string().nullable(),
+  createdAt: external_exports.string().min(1),
+  completedAt: external_exports.string().nullable()
+}).strict();
+var teacherAiHelpTaskItemSchema = external_exports.object({
   taskId: external_exports.uuid(),
+  attemptId: external_exports.uuid(),
   questionId: external_exports.string().min(1),
-  status: aiTaskStatusSchema,
   channel: aiChannelSchema,
+  status: aiTaskStatusSchema,
   modeAtSend: aiTeachingModeSchema,
   beforeSubmit: external_exports.boolean(),
-  question: external_exports.string().min(1),
-  hasReply: external_exports.boolean(),
-  replyDeliveredAt: external_exports.string().nullable(),
+  categoryLabel: aiHelpCategoryLabelSchema,
+  studentPromptMd: external_exports.string().min(1),
+  aiReplyMd: external_exports.string().nullable(),
   errorText: external_exports.string().nullable(),
-  retryCount: external_exports.number().int().min(0),
-  archivedAt: external_exports.string().nullable(),
-  cancelRequestedAt: external_exports.string().nullable(),
   createdAt: external_exports.string().min(1),
-  facts: external_exports.array(aiTeacherFactSchema)
+  completedAt: external_exports.string().nullable(),
+  replyDeliveredAt: external_exports.string().nullable(),
+  materials: external_exports.array(teacherAiHelpMaterialItemSchema),
+  turns: external_exports.array(teacherAiHelpTurnSchema)
 }).strict();
-var aiTeacherAttemptRecordsDataSchema = external_exports.object({
+var teacherAttemptAiHelpDataSchema = external_exports.object({
   attemptId: external_exports.uuid(),
-  questions: external_exports.array(
-    external_exports.object({
-      questionId: external_exports.string().min(1),
-      facts: aiHelpQuestionFactsSchema
-    }).strict()
-  ),
-  records: external_exports.array(aiTeacherTaskRecordSchema)
-}).strict();
-var aiTeacherTaskDetailDataSchema = external_exports.object({
-  task: aiTaskTeacherSchema,
-  messages: external_exports.array(aiMessageSchema),
-  facts: external_exports.array(aiTeacherFactSchema)
+  runId: external_exports.string().min(1),
+  questionId: external_exports.string().min(1).nullable(),
+  tasks: external_exports.array(teacherAiHelpTaskItemSchema)
 }).strict();
 
 // packages/contract/src/teacher-mark-errors.ts

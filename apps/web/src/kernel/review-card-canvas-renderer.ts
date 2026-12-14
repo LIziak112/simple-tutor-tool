@@ -1,6 +1,9 @@
 /**
  * 复盘卡片离线 2D Canvas 排版、`#F1EFE9` 纸面矢量笔迹绘制与 `<= 4096px` 多页切片渲染器（`B-D5` / `C-M5` / `A-M3`）。
  */
+import { strokeBounds } from '@/features/ink/engine/bounds';
+import { canvasToPngBlob } from '@/features/ink/engine/canvas-png';
+import { drawCanvasStroke } from '@/features/ink/engine/canvas-stroke';
 import type { ReviewCardInkPanel } from './review-card-ink-and-math.js';
 
 export const REVIEW_CARD_WIDTH = 760;
@@ -165,28 +168,7 @@ export function planReviewCardPages(input: {
   });
 }
 
-function dataUrlToBlob(dataUrl: string): Blob | null {
-  const commaIdx = dataUrl.indexOf(',');
-  if (commaIdx < 0 || typeof atob !== 'function') return null;
-  try {
-    const bin = atob(dataUrl.slice(commaIdx + 1));
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-    return new Blob([bytes], { type: 'image/png' });
-  } catch {
-    return null;
-  }
-}
-
-async function exportCanvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
-  if (typeof canvas.toBlob === 'function') {
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'));
-    if (blob) return blob;
-  }
-  return typeof canvas.toDataURL === 'function' ? dataUrlToBlob(canvas.toDataURL('image/png')) : null;
-}
-
-function paintInkSlice(
+function drawReviewInkBlock(
   ctx: CanvasRenderingContext2D,
   slice: ReviewCardInkSliceSpec,
   x: number,
@@ -224,27 +206,34 @@ function paintInkSlice(
   }
 
   const scale = paperW / Math.max(1, slice.panel.logicalWidth);
+  const sliceMinY = slice.logicalSliceStartY;
+  const sliceMaxY = sliceMinY + slice.logicalSliceHeight;
+
   for (const stroke of slice.panel.strokes) {
-    if (stroke.points.length === 0) continue;
-    ctx.save();
-    ctx.strokeStyle = stroke.color;
-    ctx.lineWidth = Math.max(1, stroke.weight * scale);
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.globalAlpha = stroke.tool === 'highlighter' ? 0.35 : 1;
-    ctx.beginPath();
-    const p0 = stroke.points[0]!;
-    ctx.moveTo(paperX + p0.x * scale, paperY + (p0.y - slice.logicalSliceStartY) * scale);
-    if (stroke.points.length === 1) {
-      ctx.lineTo(paperX + p0.x * scale + 0.5, paperY + (p0.y - slice.logicalSliceStartY) * scale + 0.5);
-    } else {
-      for (let i = 1; i < stroke.points.length; i += 1) {
-        const pt = stroke.points[i]!;
-        ctx.lineTo(paperX + pt.x * scale, paperY + (pt.y - slice.logicalSliceStartY) * scale);
-      }
-    }
-    ctx.stroke();
-    ctx.restore();
+    const bounds = strokeBounds(stroke, stroke.weight / 2);
+    if (!bounds || bounds.maxY < sliceMinY || bounds.minY > sliceMaxY) continue;
+    const mappedPoints =
+      stroke.points.length === 1
+        ? [
+            {
+              x: paperX + stroke.points[0]!.x * scale,
+              y: paperY + (stroke.points[0]!.y - sliceMinY) * scale,
+            },
+            {
+              x: paperX + stroke.points[0]!.x * scale + 0.5,
+              y: paperY + (stroke.points[0]!.y - sliceMinY) * scale + 0.5,
+            },
+          ]
+        : stroke.points.map((pt) => ({
+            x: paperX + pt.x * scale,
+            y: paperY + (pt.y - sliceMinY) * scale,
+          }));
+    drawCanvasStroke(ctx, {
+      points: mappedPoints,
+      color: stroke.color,
+      width: Math.max(1, stroke.weight * scale),
+      tool: stroke.tool,
+    });
   }
   ctx.restore();
 }
@@ -308,7 +297,7 @@ export async function renderPlannedPagesToBlobs(params: {
           });
           cursorY += boxHeight + SECTION_GAP;
         } else {
-          paintInkSlice(ctx, block, REVIEW_CARD_PADDING, cursorY, innerWidth);
+          drawReviewInkBlock(ctx, block, REVIEW_CARD_PADDING, cursorY, innerWidth);
           cursorY += 44 + block.renderedHeight + SECTION_GAP;
         }
       }
@@ -318,8 +307,12 @@ export async function renderPlannedPagesToBlobs(params: {
       const footerPage = plan.totalPages > 1 ? ` · 第 ${plan.pageIndex + 1}/${plan.totalPages} 页` : '';
       ctx.fillText(`OwnClass 复盘卡片 · 导出时间 ${params.dateIso}${footerPage}`, REVIEW_CARD_PADDING, cursorY + 18);
 
-      const blob = await exportCanvasToPngBlob(canvas);
-      if (!blob) return [];
+      let blob: Blob;
+      try {
+        blob = await canvasToPngBlob(canvas);
+      } catch {
+        return [];
+      }
       blobs.push(blob);
     } finally {
       canvas.width = 0;
