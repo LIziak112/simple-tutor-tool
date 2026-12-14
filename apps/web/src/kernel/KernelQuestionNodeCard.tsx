@@ -33,12 +33,12 @@ import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
 import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import { resolveChoiceReviewComparison } from './KernelNodeFeedbackSection.js';
-import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 import { KernelQuestionCardHeader } from './KernelQuestionCardHeader.js';
 import {
   KernelQuestionFeedbackMount, QuestionAiDockContainer, resolveNodeOutcomeBadge, useEffectiveNodeSelfReviewState,
 } from './KernelQuestionFeedbackMount.js';
 import { readStoredScratchStrokeCount, type useStudentSubmittedEvidence } from './KernelScratchpadPanel.js';
+import type { ScratchpadLayoutMode } from './KernelScratchpadSurface.js';
 import { KernelStemContextPreview } from './KernelStemContextPreview.js';
 import {
   deriveNodeFlags, extractScalarDraftsFromView, type IndexedNode, OPTION_CARD_TYPES,
@@ -191,8 +191,9 @@ function QuestionInkPreviewList({
 }
 
 function QuestionStemAndSlots(p: {
-  readonly runId: RunId; readonly nodeSpec: SpecNode; readonly stemItem: PublicItem | undefined;
-  readonly primaryItem: PublicItem | undefined; readonly publicItems: PublicItemMap; readonly client: OwnClassKernelClient;
+  readonly runId: RunId; readonly localScope: string | undefined; readonly nodeSpec: SpecNode;
+  readonly stemItem: PublicItem | undefined; readonly primaryItem: PublicItem | undefined;
+  readonly publicItems: PublicItemMap; readonly client: OwnClassKernelClient;
   readonly readOnly: boolean; readonly canWrite: boolean; readonly isHandwritten: boolean; readonly isSubmitPending: boolean;
   readonly annotationTargetId: string; readonly submittedInk: ReturnType<typeof submittedInkLocator>;
   readonly drafts: KernelDraftJournalController; readonly inlineBlankCount: number;
@@ -232,7 +233,10 @@ function QuestionStemAndSlots(p: {
           const hasFormalInkOnSlot = !p.readOnly && p.canWrite && p.isHandwritten;
           const formalInkProps: FormalInkSlotMountProps | undefined = hasFormalInkOnSlot
             ? {
-                draftKey, inputEnabled: p.canWrite && !p.isSubmitPending,
+                draftKey,
+                localScope: p.localScope,
+                runId: p.runId,
+                inputEnabled: p.canWrite && !p.isSubmitPending,
                 initial: p.drafts.inkDrafts[draftKey],
                 onInkChange: (doc) => p.drafts.changeInkDraft(draftKey, doc),
                 stemPreview: p.stemPreviewNode, expanded: p.formalInkExpanded,
@@ -269,9 +273,16 @@ function QuestionStemAndSlots(p: {
               const draftKey = `${p.nodeSpec.nodeId}:${slot.slotId}`;
               return (
                 <KernelFormalInkWorkspace
-                  key={slot.slotId} draftKey={draftKey} inputEnabled={p.canWrite && !p.isSubmitPending}
-                  initial={p.drafts.inkDrafts[draftKey]} onInkChange={(doc) => p.drafts.changeInkDraft(draftKey, doc)}
-                  stemPreview={p.stemPreviewNode} expanded={p.formalInkExpanded} onExpandedChange={p.onFormalInkExpandedChange}
+                  key={slot.slotId}
+                  draftKey={draftKey}
+                  localScope={p.localScope}
+                  runId={p.runId}
+                  inputEnabled={p.canWrite && !p.isSubmitPending}
+                  initial={p.drafts.inkDrafts[draftKey]}
+                  onInkChange={(doc) => p.drafts.changeInkDraft(draftKey, doc)}
+                  stemPreview={p.stemPreviewNode}
+                  expanded={p.formalInkExpanded}
+                  onExpandedChange={p.onFormalInkExpandedChange}
                 />
               );
             })
@@ -713,13 +724,14 @@ function KernelQuestionNodeCardImpl({
           >
             <div className="min-w-0 space-y-3">
               <QuestionStemAndSlots
-                runId={shared.runId} nodeSpec={nodeSpec} stemItem={stemItem} primaryItem={primaryItem}
-                publicItems={shared.publicItems} client={shared.client} readOnly={shared.readOnly}
-                canWrite={flags.canWrite} isHandwritten={isHandwritten} isSubmitPending={isSubmitPending}
-                annotationTargetId={annotationTargetId} submittedInk={submittedInk} drafts={shared.drafts}
-                inlineBlankCount={inlineBlankCount} fillSessionState={fillSessionState}
-                stemPreviewNode={stemPreviewNode} formalInkExpanded={formalInkExpanded}
-                reviewComparison={choiceReviewComparison} hideReviewSpoilers={hideReviewSpoilers}
+                runId={shared.runId} localScope={shared.localScope} nodeSpec={nodeSpec} stemItem={stemItem}
+                primaryItem={primaryItem} publicItems={shared.publicItems} client={shared.client}
+                readOnly={shared.readOnly} canWrite={flags.canWrite} isHandwritten={isHandwritten}
+                isSubmitPending={isSubmitPending} annotationTargetId={annotationTargetId}
+                submittedInk={submittedInk} drafts={shared.drafts} inlineBlankCount={inlineBlankCount}
+                fillSessionState={fillSessionState} stemPreviewNode={stemPreviewNode}
+                formalInkExpanded={formalInkExpanded} reviewComparison={choiceReviewComparison}
+                hideReviewSpoilers={hideReviewSpoilers}
                 onFormalInkExpandedChange={(next) => {
                   userToggledFormalInkRef.current = true;
                   setFormalInkExpanded(next);

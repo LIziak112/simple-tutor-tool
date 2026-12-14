@@ -1,105 +1,129 @@
+import type { ClientTombstoneSignal } from '@ownclass/workspace-shell/core';
 import {
+  type DraftScopeMeta,
   getBrowserOfflineStore,
   hasVaultKvTransactionSupport,
-  idbReqToPromise,
   idbTxDone,
+  isVaultEntryTombstoned,
+  matchesVaultRecordTombstone,
+  registerVaultTombstonePurgeHandler,
   resetBrowserOfflineStoreForTest,
+  resolveVaultKeyMeta,
   STORE_VAULT_KV,
 } from '../indexeddb-offline-adapter.js';
+import {
+  commitSingleVaultRecordToIdb,
+  hydrateVaultRecordsAndTombstonesFromIdb,
+  readSingleLegacyVaultLocalStorageKey,
+  removeLegacyVaultLocalStorageKey,
+  scanLegacyVaultLocalStorage,
+  VaultBroadcastBridge,
+  type VaultBroadcastPayload,
+  wipeAllLegacyVaultLocalStorageKeys,
+} from './ink-vault-io-adapter.js';
 
-export const LEGACY_INK_VAULT_PREFIXES = [
-  'ownclass:formal-answer:v1:',
-  'ownclass:formal-ink-height:v1:',
-  'ownclass:formal-ink-bg:v1',
-  'ownclass:correction-pad:v1:',
-  'ownclass:scratchpad:v1:',
-  'ownclass:question-ink:v1:',
-] as const;
-
-const VAULT_BROADCAST_CHANNEL = 'ownclass_ink_draft_vault_v1';
-
-type VaultRecord = { key: string; value: string; updatedAt?: number };
-type VaultBroadcastMessage =
-  | { type: 'set'; tabId: string; key: string; value: string }
-  | { type: 'remove'; tabId: string; key: string }
-  | { type: 'clear'; tabId: string };
-
-function parseVaultRecord(raw: unknown): VaultRecord | null {
-  if (typeof raw !== 'object' || raw === null) return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.key !== 'string' || r.key.length === 0 || typeof r.value !== 'string') return null;
-  if (r.updatedAt !== undefined && (typeof r.updatedAt !== 'number' || !Number.isFinite(r.updatedAt))) {
-    return null;
-  }
-  return r.updatedAt === undefined
-    ? { key: r.key, value: r.value }
-    : { key: r.key, value: r.value, updatedAt: r.updatedAt };
+export interface VaultWriteOptions {
+  readonly meta?: DraftScopeMeta | undefined;
+  readonly coalesceMs?: number | undefined;
+  readonly parsedHint?: unknown;
+  readonly onSuccess?: (() => void) | undefined;
+  readonly onFailure?: ((err: unknown) => void) | undefined;
 }
 
-function parseVaultBroadcast(raw: unknown): VaultBroadcastMessage | null {
-  if (typeof raw !== 'object' || raw === null) return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.tabId !== 'string') return null;
-  if (r.type === 'set' && typeof r.key === 'string' && typeof r.value === 'string') {
-    return { type: 'set', tabId: r.tabId, key: r.key, value: r.value };
-  }
-  if (r.type === 'remove' && typeof r.key === 'string') {
-    return { type: 'remove', tabId: r.tabId, key: r.key };
-  }
-  if (r.type === 'clear') {
-    return { type: 'clear', tabId: r.tabId };
-  }
-  return null;
-}
+export type VaultInternalLifecycleEvent =
+  | {
+      readonly type: 'write';
+      readonly key: string;
+      readonly value: string | null;
+      readonly parsedHint?: unknown;
+    }
+  | {
+      readonly type: 'idb_ack';
+      readonly key: string;
+    }
+  | {
+      readonly type: 'idb_fault';
+      readonly key: string;
+    }
+  | {
+      readonly type: 'external_tab_update';
+      readonly key: string | null;
+      readonly newValue: string | null;
+    }
+  | {
+      readonly type: 'tombstone_purge';
+      readonly purgedKeys: ReadonlyArray<string>;
+    }
+  | {
+      readonly type: 'reset';
+    };
 
+export type VaultInternalLifecycleListener = (event: VaultInternalLifecycleEvent) => void;
 export type VaultExternalChangeListener = (key: string | null, newValue: string | null) => void;
 export type VaultWriteFaultInjector = (key: string, value: string | null) => Error | null | undefined;
 
-function isLegacyVaultStorageKey(key: string): boolean {
-  return LEGACY_INK_VAULT_PREFIXES.some((prefix) => key.startsWith(prefix));
-}
-
-function makeTabId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `tab_${Math.random().toString(36).slice(2)}`;
+interface PendingCoalescedWrite {
+  readonly key: string;
+  value: string;
+  seq: number;
+  readonly epoch: number;
+  meta: DraftScopeMeta | undefined;
+  timer: ReturnType<typeof setTimeout>;
+  readonly promise: Promise<boolean>;
+  readonly resolve: (ok: boolean) => void;
+  readonly onSuccessList: Array<() => void>;
+  latestOnFailure: ((err: unknown) => void) | undefined;
 }
 
 /**
- * Write-through memory mirror + async IndexedDB persistence + synchronous teardown flush (`IR-08a`).
- *
- * Timing invariants:
- * 1. Hydration Gate: `hydrateScope` / `ensureHydrated` resolves only after IndexedDB `ink_vault_kv`
- *    records and legacy `localStorage` migrations are loaded into `memoryMirror`, allowing callers
- *    to hold `'loading'` state and block stale cloud snapshots from overwriting unhydrated offline ink.
- * 2. In-Flight vs Failed Separation: `inFlightWrites` tracks pending async IDB transactions without
- *    flagging `failedWrites`; `await drainVaultWrites()` awaits all active IDB transactions on 0ms submit.
- * 3. Synchronous Teardown Commit: `flushSyncOnTeardown()` opens a `readwrite` transaction directly on
- *    the cached `IDBDatabase` reference inside the synchronous unmount / question-switch / `pagehide`
- *    call stack, completely immune to view-level `AbortController.abort()`.
+ * Write-through memory mirror + async/coalesced IndexedDB persistence + synchronous teardown flush
+ * + Domain 5 `TombstoneMirror` anti-resurrection + permanent internal lifecycle stream (`IR-08a` & PR-3).
  */
 export class InkDraftVault {
-  private readonly tabId = makeTabId();
   private readonly memoryMirror = new Map<string, string>();
+  private readonly metaByKey = new Map<string, DraftScopeMeta>();
   private readonly sessionTouchedKeys = new Set<string>();
   private readonly dirtyPendingSyncFlush = new Map<string, string | null>();
+  private readonly pendingCoalescedWrites = new Map<string, PendingCoalescedWrite>();
   private readonly writeSeqByKey = new Map<string, number>();
   private readonly persistedSeqByKey = new Map<string, number>();
   private writeSeq = 0;
   private readonly inFlightWrites = new Set<Promise<void>>();
   private readonly failedWrites = new Map<string, { readonly value: string | null; readonly seq: number }>();
   private readonly externalListeners = new Set<VaultExternalChangeListener>();
+  private readonly permanentInternalSubscribers = new Set<VaultInternalLifecycleListener>();
   private hydrationPromise: Promise<void> | null = null;
   private hydrated = false;
   private epoch = 0;
-  private channel: BroadcastChannel | null = null;
   private lifecycleBound = false;
   private faultInjector: VaultWriteFaultInjector | null = null;
   private readFaultForTest: Error | null = null;
+  private readonly broadcastBridge = new VaultBroadcastBridge((msg) => this.handleRemoteBroadcast(msg));
 
   constructor() {
     this.ensureLifecycleListeners();
+    registerVaultTombstonePurgeHandler((signal) => {
+      this.handleTombstonePurgeSync(signal);
+    });
+  }
+
+  private handleRemoteBroadcast(msg: VaultBroadcastPayload): void {
+    if (msg.type === 'set') {
+      if (isVaultEntryTombstoned(msg.key, this.metaByKey.get(msg.key))) return;
+      this.memoryMirror.set(msg.key, msg.value);
+      this.emitInternal({ type: 'external_tab_update', key: msg.key, newValue: msg.value });
+      this.notifyExternalListeners(msg.key, msg.value);
+    } else if (msg.type === 'remove') {
+      this.memoryMirror.delete(msg.key);
+      this.metaByKey.delete(msg.key);
+      this.emitInternal({ type: 'external_tab_update', key: msg.key, newValue: null });
+      this.notifyExternalListeners(msg.key, null);
+    } else {
+      this.memoryMirror.clear();
+      this.metaByKey.clear();
+      this.emitInternal({ type: 'external_tab_update', key: null, newValue: null });
+      this.notifyExternalListeners(null, null);
+    }
   }
 
   private ensureLifecycleListeners(): void {
@@ -122,44 +146,12 @@ export class InkDraftVault {
         }
       });
     }
-    this.ensureBroadcastChannel();
+    this.broadcastBridge.ensureOpen();
   }
 
-  private ensureBroadcastChannel(): void {
-    if (this.channel || typeof BroadcastChannel === 'undefined') return;
-    try {
-      const ch = new BroadcastChannel(VAULT_BROADCAST_CHANNEL);
-      ch.onmessage = (event: MessageEvent<unknown>) => {
-        const msg = parseVaultBroadcast(event.data);
-        if (!msg || msg.tabId === this.tabId) return;
-        if (msg.type === 'set') {
-          this.memoryMirror.set(msg.key, msg.value);
-          this.notifyExternalListeners(msg.key, msg.value);
-        } else if (msg.type === 'remove') {
-          this.memoryMirror.delete(msg.key);
-          this.notifyExternalListeners(msg.key, null);
-        } else {
-          this.memoryMirror.clear();
-          this.notifyExternalListeners(null, null);
-        }
-      };
-      this.channel = ch;
-    } catch {
-      this.channel = null;
-    }
-  }
-
-  private broadcast(
-    payload:
-      | { readonly type: 'set'; readonly key: string; readonly value: string }
-      | { readonly type: 'remove'; readonly key: string }
-      | { readonly type: 'clear' },
-  ): void {
-    this.ensureBroadcastChannel();
-    try {
-      this.channel?.postMessage({ ...payload, tabId: this.tabId });
-    } catch {
-      // Ignore closed or restricted BroadcastChannel
+  private emitInternal(event: VaultInternalLifecycleEvent): void {
+    for (const subscriber of this.permanentInternalSubscribers) {
+      subscriber(event);
     }
   }
 
@@ -169,8 +161,102 @@ export class InkDraftVault {
     }
   }
 
+  private recordFailedWrite(key: string, value: string | null, seq: number): void {
+    this.failedWrites.set(key, { value, seq });
+    this.emitInternal({ type: 'idb_fault', key });
+  }
+
+  private clearFailedWriteAndAck(key: string): void {
+    this.failedWrites.delete(key);
+    this.emitInternal({ type: 'idb_ack', key });
+  }
+
+  private resolveEffectiveMeta(key: string, explicitMeta?: DraftScopeMeta | undefined): DraftScopeMeta | undefined {
+    const resolved = explicitMeta ?? this.metaByKey.get(key) ?? resolveVaultKeyMeta(key);
+    if (resolved) {
+      this.metaByKey.set(key, resolved);
+    }
+    return resolved;
+  }
+
+  private cancelPendingCoalescedKey(key: string, resolveWith: boolean): PendingCoalescedWrite | undefined {
+    const existing = this.pendingCoalescedWrites.get(key);
+    if (!existing) return undefined;
+    clearTimeout(existing.timer);
+    this.pendingCoalescedWrites.delete(key);
+    existing.resolve(resolveWith);
+    return existing;
+  }
+
+  private flushSingleCoalescedWrite(key: string): void {
+    const entry = this.pendingCoalescedWrites.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.pendingCoalescedWrites.delete(key);
+    if (entry.epoch !== this.epoch || isVaultEntryTombstoned(entry.key, entry.meta)) {
+      this.dirtyPendingSyncFlush.delete(entry.key);
+      entry.resolve(false);
+      return;
+    }
+    this.broadcastBridge.post({ type: 'set', key: entry.key, value: entry.value });
+    void this.persistToIdbAsync(entry.key, entry.value, entry.seq, entry.epoch, {
+      recordFailure: true,
+      rethrow: false,
+      meta: entry.meta,
+      onSuccess: () => {
+        for (const fn of entry.onSuccessList) fn();
+      },
+      onFailure: entry.latestOnFailure,
+    }).then(
+      (ok) => entry.resolve(ok),
+      () => entry.resolve(false),
+    );
+  }
+
+  private flushAllCoalescedWritesNow(keyPrefix?: string): void {
+    for (const key of [...this.pendingCoalescedWrites.keys()]) {
+      if (!keyPrefix || key.startsWith(keyPrefix)) {
+        this.flushSingleCoalescedWrite(key);
+      }
+    }
+  }
+
+  private handleTombstonePurgeSync(signal: ClientTombstoneSignal): void {
+    const candidateKeys = new Set<string>([
+      ...this.memoryMirror.keys(),
+      ...this.dirtyPendingSyncFlush.keys(),
+      ...this.pendingCoalescedWrites.keys(),
+      ...this.failedWrites.keys(),
+    ]);
+    const purgedKeys: string[] = [];
+    for (const key of candidateKeys) {
+      if (!matchesVaultRecordTombstone(signal, key, this.metaByKey.get(key))) continue;
+      this.cancelPendingCoalescedKey(key, false);
+      this.memoryMirror.delete(key);
+      this.metaByKey.delete(key);
+      this.dirtyPendingSyncFlush.delete(key);
+      this.failedWrites.delete(key);
+      this.writeSeqByKey.delete(key);
+      this.persistedSeqByKey.delete(key);
+      purgedKeys.push(key);
+    }
+    if (purgedKeys.length > 0) {
+      this.emitInternal({ type: 'tombstone_purge', purgedKeys });
+      for (const key of purgedKeys) {
+        this.notifyExternalListeners(key, null);
+      }
+    }
+  }
+
+  subscribePermanentInternal(listener: VaultInternalLifecycleListener): () => void {
+    this.permanentInternalSubscribers.add(listener);
+    return () => {
+      this.permanentInternalSubscribers.delete(listener);
+    };
+  }
+
   subscribeExternalChanges(listener: VaultExternalChangeListener): () => void {
-    this.ensureBroadcastChannel();
+    this.broadcastBridge.ensureOpen();
     this.externalListeners.add(listener);
     return () => {
       this.externalListeners.delete(listener);
@@ -196,63 +282,42 @@ export class InkDraftVault {
   /**
    * Seamlessly migrates legacy `ownclass:*` draft/ink keys out of `window.localStorage`
    * into `memoryMirror` + IndexedDB and deletes the legacy `localStorage` keys to reclaim quota.
+   * Never imports entries matching `TombstoneMirror`.
    */
   migrateLegacyLocalStorage(prefixFilter?: string): void {
-    if (typeof window === 'undefined') return;
-    let storage: Storage;
-    try {
-      storage = window.localStorage;
-    } catch {
-      return;
-    }
-    const matched: Array<{ readonly key: string; readonly value: string }> = [];
-    try {
-      const len = storage.length;
-      for (let i = 0; i < len; i += 1) {
-        const k = storage.key(i);
-        if (!k || !isLegacyVaultStorageKey(k)) continue;
-        if (prefixFilter && !k.startsWith(prefixFilter)) continue;
-        const val = storage.getItem(k);
-        if (val !== null) {
-          matched.push({ key: k, value: val });
-        }
-      }
-    } catch {
-      return;
-    }
+    const matched = scanLegacyVaultLocalStorage(prefixFilter);
     for (const { key, value } of matched) {
-      if (!this.memoryMirror.has(key) && !this.sessionTouchedKeys.has(key)) {
+      const meta = this.resolveEffectiveMeta(key);
+      if (
+        !this.memoryMirror.has(key) &&
+        !this.sessionTouchedKeys.has(key) &&
+        !isVaultEntryTombstoned(key, meta)
+      ) {
         this.memoryMirror.set(key, value);
         this.dirtyPendingSyncFlush.set(key, value);
         const seq = ++this.writeSeq;
         this.writeSeqByKey.set(key, seq);
-        void this.persistToIdbAsync(key, value, seq, this.epoch, { recordFailure: false });
+        this.emitInternal({ type: 'write', key, value });
+        void this.persistToIdbAsync(key, value, seq, this.epoch, { recordFailure: false, meta });
       }
-      try {
-        storage.removeItem(key);
-      } catch {
-        // Ignore restricted removeItem
-      }
+      removeLegacyVaultLocalStorageKey(key);
     }
   }
 
   private migrateSingleLegacyKeyIfPresent(key: string): void {
-    if (this.memoryMirror.has(key) || this.sessionTouchedKeys.has(key) || !isLegacyVaultStorageKey(key)) {
-      return;
-    }
-    if (typeof window === 'undefined') return;
-    try {
-      const raw = window.localStorage.getItem(key);
-      if (raw === null) return;
+    if (this.memoryMirror.has(key) || this.sessionTouchedKeys.has(key)) return;
+    const raw = readSingleLegacyVaultLocalStorageKey(key);
+    if (raw === null) return;
+    const meta = this.resolveEffectiveMeta(key);
+    if (!isVaultEntryTombstoned(key, meta)) {
       this.memoryMirror.set(key, raw);
       this.dirtyPendingSyncFlush.set(key, raw);
       const seq = ++this.writeSeq;
       this.writeSeqByKey.set(key, seq);
-      void this.persistToIdbAsync(key, raw, seq, this.epoch, { recordFailure: false });
-      window.localStorage.removeItem(key);
-    } catch {
-      // Restricted localStorage in private mode — continue with memory/IDB
+      this.emitInternal({ type: 'write', key, value: raw });
+      void this.persistToIdbAsync(key, raw, seq, this.epoch, { recordFailure: false, meta });
     }
+    removeLegacyVaultLocalStorageKey(key);
   }
 
   tryHydrateSynchronously(): boolean {
@@ -284,30 +349,16 @@ export class InkDraftVault {
     if (!this.hydrationPromise) {
       const capturedEpoch = this.epoch;
       this.hydrationPromise = (async () => {
-        const store = getBrowserOfflineStore();
-        if (store) {
-          try {
-            const db = await store.getDatabase();
-            if (capturedEpoch !== this.epoch) return;
-            if (hasVaultKvTransactionSupport(db)) {
-              const tx = db.transaction([STORE_VAULT_KV], 'readonly');
-              const kvStore = tx.objectStore(STORE_VAULT_KV);
-              const rows = await idbReqToPromise<unknown[]>(kvStore.getAll());
-              await idbTxDone(tx);
-              if (capturedEpoch !== this.epoch) return;
-              for (const rawRow of rows) {
-                const parsed = parseVaultRecord(rawRow);
-                if (!parsed) continue;
-                if (!this.sessionTouchedKeys.has(parsed.key)) {
-                  this.memoryMirror.set(parsed.key, parsed.value);
-                }
-              }
-            }
-          } catch {
-            // Restricted or unavailable IDB degrades gracefully to write-through memory mirror
+        const records = await hydrateVaultRecordsAndTombstonesFromIdb(() => capturedEpoch !== this.epoch);
+        if (capturedEpoch !== this.epoch) return;
+        for (const parsed of records) {
+          const meta = this.resolveEffectiveMeta(parsed.key, parsed.meta);
+          if (isVaultEntryTombstoned(parsed.key, meta)) continue;
+          if (!this.sessionTouchedKeys.has(parsed.key)) {
+            this.memoryMirror.set(parsed.key, parsed.value);
+            this.emitInternal({ type: 'write', key: parsed.key, value: parsed.value });
           }
         }
-        if (capturedEpoch !== this.epoch) return;
         this.migrateLegacyLocalStorage();
         this.hydrated = true;
       })().finally(() => {
@@ -324,9 +375,6 @@ export class InkDraftVault {
     await this.ensureHydrated();
   }
 
-  /**
-   * Synchronous O(1) read from write-through memory mirror (with one-shot legacy migration fallback).
-   */
   readSync(key: string): string | undefined {
     this.migrateSingleLegacyKeyIfPresent(key);
     return this.memoryMirror.get(key);
@@ -372,6 +420,7 @@ export class InkDraftVault {
     options: {
       readonly recordFailure: boolean;
       readonly rethrow?: boolean | undefined;
+      readonly meta?: DraftScopeMeta | undefined;
       readonly onSuccess?: (() => void) | undefined;
       readonly onFailure?: ((err: unknown) => void) | undefined;
     } = { recordFailure: true, rethrow: false },
@@ -380,6 +429,14 @@ export class InkDraftVault {
       try {
         const injected = this.faultInjector?.(key, value);
         if (injected) throw injected;
+
+        const effectiveMeta = options.meta ?? this.metaByKey.get(key) ?? resolveVaultKeyMeta(key);
+        if (value !== null && isVaultEntryTombstoned(key, effectiveMeta)) {
+          this.dirtyPendingSyncFlush.delete(key);
+          this.memoryMirror.delete(key);
+          if (options.rethrow) throw new Error('Draft scope has been tombstoned');
+          return false;
+        }
 
         if (
           capturedEpoch !== this.epoch ||
@@ -392,7 +449,7 @@ export class InkDraftVault {
             (this.persistedSeqByKey.get(key) ?? 0) >= seq
           ) {
             this.dirtyPendingSyncFlush.delete(key);
-            this.failedWrites.delete(key);
+            this.clearFailedWriteAndAck(key);
             options.onSuccess?.();
           }
           return capturedEpoch === this.epoch;
@@ -402,41 +459,38 @@ export class InkDraftVault {
         if (store) {
           const db = await store.getDatabase();
           if (capturedEpoch !== this.epoch) return false;
+          if (value !== null && isVaultEntryTombstoned(key, effectiveMeta)) {
+            this.dirtyPendingSyncFlush.delete(key);
+            this.memoryMirror.delete(key);
+            if (options.rethrow) throw new Error('Draft scope has been tombstoned');
+            return false;
+          }
           if (
             this.writeSeqByKey.get(key) !== seq ||
             (this.persistedSeqByKey.get(key) ?? 0) >= seq
           ) {
             if (this.writeSeqByKey.get(key) === seq && (this.persistedSeqByKey.get(key) ?? 0) >= seq) {
               this.dirtyPendingSyncFlush.delete(key);
-              this.failedWrites.delete(key);
+              this.clearFailedWriteAndAck(key);
               options.onSuccess?.();
             }
             return true;
           }
-          if (hasVaultKvTransactionSupport(db)) {
-            const tx = db.transaction([STORE_VAULT_KV], 'readwrite');
-            const kvStore = tx.objectStore(STORE_VAULT_KV);
-            if (value === null) {
-              kvStore.delete(key);
-            } else {
-              kvStore.put({ key, value, updatedAt: Date.now() });
-            }
-            await idbTxDone(tx);
-            if (capturedEpoch === this.epoch && (this.persistedSeqByKey.get(key) ?? 0) < seq) {
-              this.persistedSeqByKey.set(key, seq);
-            }
+          const committed = await commitSingleVaultRecordToIdb(db, key, value, effectiveMeta);
+          if (committed && capturedEpoch === this.epoch && (this.persistedSeqByKey.get(key) ?? 0) < seq) {
+            this.persistedSeqByKey.set(key, seq);
           }
         }
 
         if (capturedEpoch === this.epoch && this.writeSeqByKey.get(key) === seq) {
           this.dirtyPendingSyncFlush.delete(key);
-          this.failedWrites.delete(key);
+          this.clearFailedWriteAndAck(key);
           options.onSuccess?.();
         }
         return true;
       } catch (err) {
         if (capturedEpoch === this.epoch && this.writeSeqByKey.get(key) === seq && options.recordFailure) {
-          this.failedWrites.set(key, { value, seq });
+          this.recordFailedWrite(key, value, seq);
           options.onFailure?.(err);
         }
         if (options.rethrow) throw err;
@@ -448,60 +502,138 @@ export class InkDraftVault {
   }
 
   /**
-   * Write-through update: updates `memoryMirror` synchronously in O(1), then commits
-   * asynchronously to IndexedDB `ink_vault_kv` tracked in `inFlightWrites`.
+   * Write-through update: updates `memoryMirror` and `dirtyPendingSyncFlush` synchronously at `0ms` in O(1),
+   * then commits immediately (`coalesceMs: 0` default) or coalesces rapid scalar keystrokes across `coalesceMs`
+   * while tracking a deferred promise in `inFlightWrites` from `0ms`.
    */
-  write(
-    key: string,
-    value: string,
-    callbacks?: {
-      readonly onSuccess?: (() => void) | undefined;
-      readonly onFailure?: ((err: unknown) => void) | undefined;
-    },
-  ): Promise<boolean> {
+  write(key: string, value: string, options?: VaultWriteOptions): Promise<boolean> {
     this.ensureLifecycleListeners();
+    const meta = this.resolveEffectiveMeta(key, options?.meta);
+    if (isVaultEntryTombstoned(key, meta)) {
+      this.cancelPendingCoalescedKey(key, false);
+      this.memoryMirror.delete(key);
+      this.dirtyPendingSyncFlush.delete(key);
+      return Promise.resolve(false);
+    }
+
     this.sessionTouchedKeys.add(key);
     this.memoryMirror.set(key, value);
     this.dirtyPendingSyncFlush.set(key, value);
     this.failedWrites.delete(key);
     const seq = ++this.writeSeq;
     this.writeSeqByKey.set(key, seq);
-    this.broadcast({ type: 'set', key, value });
+    this.emitInternal({
+      type: 'write',
+      key,
+      value,
+      ...(options?.parsedHint !== undefined ? { parsedHint: options.parsedHint } : {}),
+    });
+
+    const coalesceMs = options?.coalesceMs ?? 0;
+    if (coalesceMs > 0) {
+      const existing = this.pendingCoalescedWrites.get(key);
+      if (existing && existing.epoch === this.epoch) {
+        clearTimeout(existing.timer);
+        existing.value = value;
+        existing.seq = seq;
+        if (meta) existing.meta = meta;
+        if (options?.onSuccess) existing.onSuccessList.push(options.onSuccess);
+        if (options?.onFailure) existing.latestOnFailure = options.onFailure;
+        existing.timer = setTimeout(() => {
+          this.flushSingleCoalescedWrite(key);
+        }, coalesceMs);
+        return existing.promise;
+      }
+
+      let resolveDeferred!: (ok: boolean) => void;
+      const deferredPromise = new Promise<boolean>((r) => {
+        resolveDeferred = r;
+      });
+      void this.trackWork(deferredPromise);
+      const timer = setTimeout(() => {
+        this.flushSingleCoalescedWrite(key);
+      }, coalesceMs);
+      const entry: PendingCoalescedWrite = {
+        key,
+        value,
+        seq,
+        epoch: this.epoch,
+        meta,
+        timer,
+        promise: deferredPromise,
+        resolve: resolveDeferred,
+        onSuccessList: options?.onSuccess ? [options.onSuccess] : [],
+        latestOnFailure: options?.onFailure,
+      };
+      this.pendingCoalescedWrites.set(key, entry);
+      return deferredPromise;
+    }
+
+    const superseded = this.cancelPendingCoalescedKey(key, true);
+    this.broadcastBridge.post({ type: 'set', key, value });
     return this.persistToIdbAsync(key, value, seq, this.epoch, {
       recordFailure: true,
       rethrow: false,
-      onSuccess: callbacks?.onSuccess,
-      onFailure: callbacks?.onFailure,
+      meta,
+      onSuccess: () => {
+        if (superseded) {
+          for (const fn of superseded.onSuccessList) fn();
+        }
+        options?.onSuccess?.();
+      },
+      onFailure: options?.onFailure,
     });
   }
 
   /**
-   * Write-through + strict IDB durability check (rejects if IndexedDB commit fails).
+   * Write-through + strict IDB durability check (rejects if IndexedDB commit fails or tombstoned).
    */
-  async writeStrict(key: string, value: string): Promise<void> {
+  async writeStrict(
+    key: string,
+    value: string,
+    options?: Pick<VaultWriteOptions, 'meta' | 'parsedHint'>,
+  ): Promise<void> {
     this.ensureLifecycleListeners();
+    const meta = this.resolveEffectiveMeta(key, options?.meta);
+    if (isVaultEntryTombstoned(key, meta)) {
+      this.cancelPendingCoalescedKey(key, false);
+      this.memoryMirror.delete(key);
+      this.dirtyPendingSyncFlush.delete(key);
+      throw new Error('Draft scope has been tombstoned');
+    }
+    this.cancelPendingCoalescedKey(key, true);
     this.sessionTouchedKeys.add(key);
     this.memoryMirror.set(key, value);
     this.dirtyPendingSyncFlush.set(key, value);
     this.failedWrites.delete(key);
     const seq = ++this.writeSeq;
     this.writeSeqByKey.set(key, seq);
-    this.broadcast({ type: 'set', key, value });
+    this.emitInternal({
+      type: 'write',
+      key,
+      value,
+      ...(options?.parsedHint !== undefined ? { parsedHint: options.parsedHint } : {}),
+    });
+    this.broadcastBridge.post({ type: 'set', key, value });
     await this.persistToIdbAsync(key, value, seq, this.epoch, {
       recordFailure: true,
       rethrow: true,
+      meta,
     });
   }
 
   remove(key: string): Promise<boolean> {
     this.ensureLifecycleListeners();
+    this.cancelPendingCoalescedKey(key, true);
     this.sessionTouchedKeys.add(key);
     this.memoryMirror.delete(key);
+    this.metaByKey.delete(key);
     this.dirtyPendingSyncFlush.set(key, null);
     this.failedWrites.delete(key);
     const seq = ++this.writeSeq;
     this.writeSeqByKey.set(key, seq);
-    this.broadcast({ type: 'remove', key });
+    this.emitInternal({ type: 'write', key, value: null });
+    this.broadcastBridge.post({ type: 'remove', key });
     return this.persistToIdbAsync(key, null, seq, this.epoch, {
       recordFailure: false,
       rethrow: false,
@@ -509,11 +641,15 @@ export class InkDraftVault {
   }
 
   /**
-   * Awaits all in-flight IndexedDB writes (`IR-08a` Invariant 2: 0ms lift-pen -> submit).
+   * Immediately cancels pending coalesce timers and awaits all in-flight IndexedDB writes (`IR-08a` Invariant 2).
    */
   async drainVaultWrites(): Promise<void> {
-    while (this.inFlightWrites.size > 0) {
-      await Promise.allSettled([...this.inFlightWrites]);
+    this.flushAllCoalescedWritesNow();
+    while (this.inFlightWrites.size > 0 || this.pendingCoalescedWrites.size > 0) {
+      this.flushAllCoalescedWritesNow();
+      if (this.inFlightWrites.size > 0) {
+        await Promise.allSettled([...this.inFlightWrites]);
+      }
     }
   }
 
@@ -523,12 +659,15 @@ export class InkDraftVault {
   async retryFailedWrites(entries?: ReadonlyMap<string, string>): Promise<boolean> {
     if (entries) {
       for (const [k, v] of entries) {
+        const meta = this.resolveEffectiveMeta(k);
+        if (isVaultEntryTombstoned(k, meta)) continue;
         const seq = ++this.writeSeq;
         this.sessionTouchedKeys.add(k);
         this.memoryMirror.set(k, v);
         this.writeSeqByKey.set(k, seq);
         this.dirtyPendingSyncFlush.set(k, v);
-        this.failedWrites.set(k, { value: v, seq });
+        this.emitInternal({ type: 'write', key: k, value: v });
+        this.recordFailedWrite(k, v, seq);
       }
     }
     if (this.failedWrites.size === 0) return true;
@@ -537,9 +676,16 @@ export class InkDraftVault {
     for (const key of failedKeys) {
       const failed = this.failedWrites.get(key);
       if (!failed) continue;
+      const meta = this.resolveEffectiveMeta(key);
+      if (failed.value !== null && isVaultEntryTombstoned(key, meta)) {
+        this.failedWrites.delete(key);
+        this.dirtyPendingSyncFlush.delete(key);
+        this.memoryMirror.delete(key);
+        continue;
+      }
       const currentSeq = this.writeSeqByKey.get(key) ?? failed.seq;
       if (currentSeq > failed.seq || (this.persistedSeqByKey.get(key) ?? 0) >= currentSeq) {
-        this.failedWrites.delete(key);
+        this.clearFailedWriteAndAck(key);
         continue;
       }
       const latestValue = this.memoryMirror.has(key) ? (this.memoryMirror.get(key) ?? null) : null;
@@ -547,6 +693,7 @@ export class InkDraftVault {
       const ok = await this.persistToIdbAsync(key, latestValue, currentSeq, this.epoch, {
         recordFailure: true,
         rethrow: false,
+        meta,
       });
       if (!ok && this.writeSeqByKey.get(key) === currentSeq) {
         allOk = false;
@@ -556,22 +703,58 @@ export class InkDraftVault {
   }
 
   /**
-   * Synchronously initiates an IndexedDB `readwrite` transaction using the cached `IDBDatabase`
-   * reference inside the unmount / question-switch / `pagehide` call stack (`IR-08a` Invariant 3).
-   * Immune to view-level `AbortController.abort()`.
+   * Synchronously cancels matching coalesce timers and initiates an IndexedDB `readwrite` transaction
+   * using the cached `IDBDatabase` reference inside unmount / question-switch / `pagehide` (`IR-08a` Invariant 3),
+   * while rejecting any entry matching `TombstoneMirror` in O(1) (`F-03`).
    */
   flushSyncOnTeardown(keyPrefix?: string): number {
-    if (this.dirtyPendingSyncFlush.size === 0) return 0;
-    const entries: Array<readonly [string, string | null, number]> = [];
-    for (const [key, val] of this.dirtyPendingSyncFlush.entries()) {
-      if (!keyPrefix || key.startsWith(keyPrefix)) {
-        entries.push([key, val, this.writeSeqByKey.get(key) ?? this.writeSeq]);
+    const db = getBrowserOfflineStore()?.getSyncDatabase() ?? null;
+    if (!hasVaultKvTransactionSupport(db)) {
+      this.flushAllCoalescedWritesNow(keyPrefix);
+      return 0;
+    }
+
+    const cancelledCoalesced: PendingCoalescedWrite[] = [];
+    for (const [k, pending] of [...this.pendingCoalescedWrites.entries()]) {
+      if (!keyPrefix || k.startsWith(keyPrefix)) {
+        clearTimeout(pending.timer);
+        this.pendingCoalescedWrites.delete(k);
+        if (!isVaultEntryTombstoned(k, pending.meta)) {
+          this.broadcastBridge.post({ type: 'set', key: pending.key, value: pending.value });
+          cancelledCoalesced.push(pending);
+        } else {
+          this.dirtyPendingSyncFlush.delete(k);
+          this.memoryMirror.delete(k);
+          pending.resolve(false);
+        }
       }
     }
-    if (entries.length === 0) return 0;
 
-    const db = getBrowserOfflineStore()?.getSyncDatabase() ?? null;
-    if (!hasVaultKvTransactionSupport(db)) return 0;
+    if (this.dirtyPendingSyncFlush.size === 0) {
+      for (const item of cancelledCoalesced) {
+        for (const fn of item.onSuccessList) fn();
+        item.resolve(true);
+      }
+      return 0;
+    }
+
+    const entries: Array<readonly [string, string | null, number, DraftScopeMeta | undefined]> = [];
+    for (const [key, val] of [...this.dirtyPendingSyncFlush.entries()]) {
+      if (keyPrefix && !key.startsWith(keyPrefix)) continue;
+      const meta = this.resolveEffectiveMeta(key);
+      if (val !== null && isVaultEntryTombstoned(key, meta)) {
+        this.dirtyPendingSyncFlush.delete(key);
+        this.memoryMirror.delete(key);
+        continue;
+      }
+      entries.push([key, val, this.writeSeqByKey.get(key) ?? this.writeSeq, meta]);
+    }
+    if (entries.length === 0) {
+      for (const item of cancelledCoalesced) {
+        item.resolve(false);
+      }
+      return 0;
+    }
 
     const capturedEpoch = this.epoch;
     try {
@@ -579,7 +762,7 @@ export class InkDraftVault {
       const kvStore = tx.objectStore(STORE_VAULT_KV);
       let committedCount = 0;
       const prevPersistedSeq = new Map<string, number | undefined>();
-      for (const [key, value, seq] of entries) {
+      for (const [key, value, seq, meta] of entries) {
         if ((this.persistedSeqByKey.get(key) ?? 0) >= seq) continue;
         const injected = this.faultInjector?.(key, value);
         if (injected) throw injected;
@@ -587,7 +770,12 @@ export class InkDraftVault {
         if (value === null) {
           kvStore.delete(key);
         } else {
-          kvStore.put({ key, value, updatedAt: Date.now() });
+          kvStore.put({
+            key,
+            value,
+            updatedAt: Date.now(),
+            ...(meta ? { meta } : {}),
+          });
         }
         this.persistedSeqByKey.set(key, seq);
         committedCount += 1;
@@ -598,15 +786,25 @@ export class InkDraftVault {
       void this.trackWork(
         idbTxDone(tx)
           .then(() => {
-            if (capturedEpoch !== this.epoch) return;
+            if (capturedEpoch !== this.epoch) {
+              for (const item of cancelledCoalesced) item.resolve(false);
+              return;
+            }
             for (const [key, , seq] of entries) {
               if (this.writeSeqByKey.get(key) === seq) {
-                this.failedWrites.delete(key);
+                this.clearFailedWriteAndAck(key);
               }
             }
+            for (const item of cancelledCoalesced) {
+              for (const fn of item.onSuccessList) fn();
+              item.resolve(true);
+            }
           })
-          .catch(() => {
-            if (capturedEpoch !== this.epoch) return;
+          .catch((err) => {
+            if (capturedEpoch !== this.epoch) {
+              for (const item of cancelledCoalesced) item.resolve(false);
+              return;
+            }
             for (const [key, val, seq] of entries) {
               if (prevPersistedSeq.has(key) && this.persistedSeqByKey.get(key) === seq) {
                 const prior = prevPersistedSeq.get(key);
@@ -614,17 +812,25 @@ export class InkDraftVault {
                 else this.persistedSeqByKey.set(key, prior);
               }
               if (this.writeSeqByKey.get(key) === seq) {
-                this.failedWrites.set(key, { value: val, seq });
+                this.recordFailedWrite(key, val, seq);
               }
+            }
+            for (const item of cancelledCoalesced) {
+              item.latestOnFailure?.(err);
+              item.resolve(false);
             }
           }),
       );
       return committedCount;
-    } catch {
+    } catch (err) {
       for (const [key, val, seq] of entries) {
         if (this.writeSeqByKey.get(key) === seq) {
-          this.failedWrites.set(key, { value: val, seq });
+          this.recordFailedWrite(key, val, seq);
         }
+      }
+      for (const item of cancelledCoalesced) {
+        item.latestOnFailure?.(err);
+        item.resolve(false);
       }
       return 0;
     }
@@ -635,7 +841,11 @@ export class InkDraftVault {
    */
   clearAllOnLogout(): void {
     this.epoch += 1;
+    for (const key of [...this.pendingCoalescedWrites.keys()]) {
+      this.cancelPendingCoalescedKey(key, false);
+    }
     this.memoryMirror.clear();
+    this.metaByKey.clear();
     this.sessionTouchedKeys.clear();
     this.dirtyPendingSyncFlush.clear();
     this.writeSeqByKey.clear();
@@ -643,22 +853,10 @@ export class InkDraftVault {
     this.failedWrites.clear();
     this.hydrationPromise = null;
     this.hydrated = false;
+    this.emitInternal({ type: 'reset' });
 
-    if (typeof window !== 'undefined') {
-      try {
-        const storage = window.localStorage;
-        const toRemove: string[] = [];
-        for (let i = 0; i < storage.length; i += 1) {
-          const k = storage.key(i);
-          if (k && isLegacyVaultStorageKey(k)) toRemove.push(k);
-        }
-        for (const k of toRemove) storage.removeItem(k);
-      } catch {
-        // Ignore restricted localStorage
-      }
-    }
-
-    this.broadcast({ type: 'clear' });
+    wipeAllLegacyVaultLocalStorageKeys();
+    this.broadcastBridge.post({ type: 'clear' });
     const store = getBrowserOfflineStore();
     if (store) {
       void store.clearAllVaultAndDraftStores().catch(() => {
@@ -678,35 +876,38 @@ export class InkDraftVault {
   simulateExternalTabWriteForTest(key: string, value: string | null): void {
     if (value === null) {
       this.memoryMirror.delete(key);
+      this.metaByKey.delete(key);
     } else {
+      if (isVaultEntryTombstoned(key, this.metaByKey.get(key))) return;
       this.memoryMirror.set(key, value);
     }
+    this.emitInternal({ type: 'external_tab_update', key, newValue: value });
     this.notifyExternalListeners(key, value);
   }
 
   resetForTest(): void {
     this.epoch += 1;
+    for (const key of [...this.pendingCoalescedWrites.keys()]) {
+      this.cancelPendingCoalescedKey(key, false);
+    }
     this.memoryMirror.clear();
+    this.metaByKey.clear();
     this.sessionTouchedKeys.clear();
     this.dirtyPendingSyncFlush.clear();
     this.writeSeqByKey.clear();
     this.persistedSeqByKey.clear();
     this.inFlightWrites.clear();
     this.failedWrites.clear();
+    // NOTE: permanentInternalSubscribers is intentionally preserved across resetForTest();
+    // subscribers clear their internal digest caches in response to `{ type: 'reset' }`.
     this.externalListeners.clear();
     this.hydrationPromise = null;
     this.hydrated = false;
     this.faultInjector = null;
     this.readFaultForTest = null;
-    if (this.channel) {
-      try {
-        this.channel.close();
-      } catch {
-        // Ignore channel close errors
-      }
-      this.channel = null;
-    }
+    this.broadcastBridge.close();
     resetBrowserOfflineStoreForTest();
+    this.emitInternal({ type: 'reset' });
   }
 }
 

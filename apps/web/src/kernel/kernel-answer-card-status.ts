@@ -11,7 +11,6 @@ import { expandSelectionIds } from '@tutor/md-dsl';
 import { z } from 'zod';
 import type { QuestionPillItem, QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 import { getAnnotationSyncStatus, getNodeActiveAnnotationFlag } from './annotation-sync-registry.js';
-import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { readStoredScratchStrokeCount } from './KernelScratchpadPanel.js';
 import {
   classifySettledNodeOutcome,
@@ -22,6 +21,7 @@ import {
 import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
 import { questionAnnotationDraftKey } from './kernel-evidence-flushers.js';
 import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
+import { nodeEvidenceDigestStore } from './node-evidence-digest-store.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import { countInlineStemBlanks, readMatchingInput } from './slot-input-renderers.js';
 
@@ -90,17 +90,6 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
-function hasActiveStrokeList(rawStrokes: unknown): boolean {
-  if (!Array.isArray(rawStrokes)) return false;
-  return rawStrokes.some(
-    (s) =>
-      isPlainRecord(s) &&
-      s['deleted'] !== true &&
-      Array.isArray(s['points']) &&
-      s['points'].length > 0,
-  );
-}
-
 export function readStoredAnnotationIndicator(
   localScope: string | undefined,
   runId: string | undefined,
@@ -115,32 +104,9 @@ export function readStoredAnnotationIndicator(
   if (!localScope) return liveActive || hasLiveUnsynced;
   try {
     const key = questionAnnotationDraftKey(localScope, runId, nodeId);
-    const raw = inkDraftVault.readSync(key);
-    if (!raw) return liveActive || hasLiveUnsynced;
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) return false;
-    const pending = isPlainRecord(parsed['pending']) ? parsed['pending'] : null;
-    const pendingDraft = pending && isPlainRecord(pending['draft']) ? pending['draft'] : null;
-    if (pendingDraft) {
-      return (
-        liveActive ||
-        hasActiveStrokeList(pendingDraft['strokes']) ||
-        (Array.isArray(pendingDraft['marks']) && pendingDraft['marks'].length > 0)
-      );
-    }
-    const confirmed = isPlainRecord(parsed['confirmed']) ? parsed['confirmed'] : null;
-    if (confirmed) {
-      return (
-        liveActive ||
-        hasActiveStrokeList(confirmed['strokes']) ||
-        (Array.isArray(confirmed['marks']) && confirmed['marks'].length > 0)
-      );
-    }
-    return (
-      liveActive ||
-      hasActiveStrokeList(parsed['strokes']) ||
-      (Array.isArray(parsed['marks']) && parsed['marks'].length > 0)
-    );
+    const digest = nodeEvidenceDigestStore.getAnnotationDigest(key);
+    if (!digest) return liveActive || hasLiveUnsynced;
+    return liveActive || digest.hasAnyActiveContent;
   } catch {
     return liveActive || hasLiveUnsynced;
   }

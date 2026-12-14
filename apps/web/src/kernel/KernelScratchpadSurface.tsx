@@ -17,7 +17,8 @@ import type { InkEngine } from '@/features/ink/engine/ink-engine';
 import { PaperEditor } from '@/features/ink/PaperEditor';
 import { PaperPresentation } from '@/features/ink/PaperPresentation';
 import type { ScratchpadLayoutPreference } from '@/features/practice-prefs/scratchpad-layout-store';
-import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
+
+export type ScratchpadLayoutMode = 'bottom' | 'side' | 'fullscreen';
 
 const PREF_LAYOUT_OPTIONS: ReadonlyArray<{
   readonly value: ScratchpadLayoutPreference;

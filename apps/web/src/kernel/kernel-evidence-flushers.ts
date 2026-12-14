@@ -1,5 +1,5 @@
 /**
- * 后台未挂载题卡的演草纸与题干圈画云端刷盘器 + 已交卷只读本机离线仓幂等安全清理（`A-M4` / `B-D7` / `B-D10` / `R5-F1`）。
+ * 后台未挂载题卡的演草纸与题干圈画云端刷盘器 + 已交卷只读本机离线仓幂等安全清理（`A-M4` / `B-D7` / `B-D10` / `R5-F1` & PR-3）。
  */
 import type { NodeId, ProjectedNodeView, ProjectedView, RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec } from '@ownclass/web-sdk';
@@ -17,8 +17,7 @@ import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import {
   compactConfirmedNativeStrokes,
   inkChange,
-  mergeStrokes,
-  readAnnotationDraft,
+  saveNodeAnnotationWithConflictMerge,
   storedInkSchema,
 } from './kernel-annotation-model.js';
 import {
@@ -29,8 +28,11 @@ import {
   submissionJournal,
 } from './kernel-draft-journal.js';
 import {
+  buildAnnotationVaultHint,
+  nodeEvidenceDigestStore,
+} from './node-evidence-digest-store.js';
+import {
   parseStoredScratchpadVersion,
-  repairNoteDoc,
   type ScratchpadDeniedKind,
   scratchDraftKey,
   type StoredScratchVersion,
@@ -38,21 +40,9 @@ import {
 import {
   resolveScratchpadSyncKey,
   runScratchpadSingleFlight,
-  scratchDraftUrl,
   writeScratchpadCloud,
   writeScratchpadVaultAndNotify,
 } from './scratchpad-inflight-coordinator.js';
-
-const UNSYNCED_SCRATCH_STATUSES = new Set([
-  'pending',
-  'syncing',
-  'offline',
-  'failed',
-  'conflict',
-  'denied',
-  'denied_access',
-  'denied_content',
-]);
 
 const UNSYNCED_ANNOTATION_STATUSES = new Set(['pending', 'failed', 'denied']);
 const UNSYNCED_FORMAL_STATUSES = new Set(['pending', 'failed', 'conflict', 'denied', 'error', 'locked']);
@@ -73,6 +63,7 @@ export async function performStoredScratchpadFlushUnlocked(
   runId: RunId,
   nodeId: string,
   scope: string,
+  client?: OwnClassKernelClient | undefined,
 ): Promise<{
   readonly ok: boolean;
   readonly denied?: ScratchpadDeniedKind | undefined;
@@ -80,7 +71,6 @@ export async function performStoredScratchpadFlushUnlocked(
   try {
     await inkDraftVault.ensureHydrated();
     const key = scratchDraftKey(scope, nodeId);
-    const url = scratchDraftUrl(runId, nodeId);
 
     for (let pass = 0; pass < 4; pass += 1) {
       const raw = inkDraftVault.readSync(key);
@@ -93,8 +83,13 @@ export async function performStoredScratchpadFlushUnlocked(
         return { ok: false, denied: version.deniedReason };
       }
 
-      const cleanDoc = repairNoteDoc(version.document).doc;
-      const result = await writeScratchpadCloud(url, version, AbortSignal.timeout(8_000));
+      const result = await writeScratchpadCloud(
+        runId,
+        nodeId,
+        version,
+        AbortSignal.timeout(8_000),
+        client,
+      );
 
       if (result.kind === 'denied') {
         if (inkDraftVault.readSync(key) === raw) {
@@ -105,7 +100,7 @@ export async function performStoredScratchpadFlushUnlocked(
 
       let confirmedRevision: number;
       if (result.kind === 'conflict') {
-        if (JSON.stringify(result.remote.document) !== JSON.stringify(cleanDoc)) {
+        if (JSON.stringify(result.remote.document) !== JSON.stringify(version.document)) {
           return { ok: false };
         }
         confirmedRevision = result.remote.revision;
@@ -118,7 +113,7 @@ export async function performStoredScratchpadFlushUnlocked(
       if (!latestParsed || latestParsed.version.mutationId === version.mutationId) {
         const wrote = await writeScratchpadVaultAndNotify(
           key,
-          { revision: confirmedRevision, document: cleanDoc },
+          { revision: confirmedRevision, document: version.document },
           version.mutationId,
         );
         return { ok: wrote };
@@ -146,13 +141,14 @@ export async function flushStoredScratchpadWithCircuitBreaker(
   runId: RunId,
   nodeId: string,
   scope: string,
+  client?: OwnClassKernelClient | undefined,
 ): Promise<{
   readonly ok: boolean;
   readonly denied?: ScratchpadDeniedKind | undefined;
 }> {
   const syncKey = resolveScratchpadSyncKey(runId, nodeId, scope);
   return await runScratchpadSingleFlight(syncKey, () =>
-    performStoredScratchpadFlushUnlocked(runId, nodeId, scope),
+    performStoredScratchpadFlushUnlocked(runId, nodeId, scope, client),
   );
 }
 
@@ -176,16 +172,17 @@ export async function commitUnmountedConfirmedScratchpadFlush(params: {
   readonly runId: RunId;
   readonly nodeId: string;
   readonly scope: string | undefined;
+  readonly client?: OwnClassKernelClient | undefined;
   readonly onAdvanced?: (() => void) | undefined;
 }): Promise<boolean> {
-  const { flushKey, sentVersion, newRevision, runId, nodeId, scope, onAdvanced } = params;
+  const { flushKey, sentVersion, newRevision, runId, nodeId, scope, client, onAdvanced } = params;
   if (!flushKey) return true;
   const rawNow = inkDraftVault.readSync(flushKey) ?? null;
   const parsedNow = rawNow !== null ? parseStoredScratchpadVersion(rawNow) : null;
   if (!parsedNow || parsedNow.version.mutationId === sentVersion.mutationId) {
     const confirmed: StoredScratchVersion = {
       revision: newRevision,
-      document: repairNoteDoc(sentVersion.document).doc,
+      document: sentVersion.document,
     };
     return await writeScratchpadVaultAndNotify(flushKey, confirmed, sentVersion.mutationId);
   }
@@ -197,7 +194,7 @@ export async function commitUnmountedConfirmedScratchpadFlush(params: {
     await writeScratchpadVaultAndNotify(flushKey, advanced, sentVersion.mutationId);
     onAdvanced?.();
     if (scope && !advanced.deniedReason) {
-      const chained = await performStoredScratchpadFlushUnlocked(runId, nodeId, scope);
+      const chained = await performStoredScratchpadFlushUnlocked(runId, nodeId, scope, client);
       return chained.ok;
     }
     return false;
@@ -222,48 +219,15 @@ export async function flushStoredNodeAnnotation(
     if (!parsed.data.pending) return true;
     if (parsed.data.syncStatus === 'denied') return false;
 
-    let change = inkChange(parsed.data.pending);
-    let confirmed = parsed.data.confirmed;
-
-    let result = await client.saveNodeAnnotation(
-      {
-        runId,
-        nodeId,
-        mutationId: change.mutationId,
-        expectedRevision: change.draft.revision,
-        draft: change.payload,
-      },
-      AbortSignal.timeout(8_000),
-    );
-
-    if (
-      result.ok &&
-      result.value.status === 'revision_conflict' &&
-      change.draft.kind === 'native'
-    ) {
-      const latest = await client.getNodeAnnotation(runId, nodeId, AbortSignal.timeout(8_000));
-      const remote = latest.ok ? readAnnotationDraft(latest.value, nodeId) : undefined;
-      if (remote?.kind === 'native') {
-        change = inkChange({
-          draft: {
-            ...remote,
-            strokes: mergeStrokes(confirmed, change.draft, remote),
-          },
-          mutationId: crypto.randomUUID(),
-        });
-        confirmed = remote;
-        result = await client.saveNodeAnnotation(
-          {
-            runId,
-            nodeId,
-            mutationId: change.mutationId,
-            expectedRevision: change.draft.revision,
-            draft: change.payload,
-          },
-          AbortSignal.timeout(8_000),
-        );
-      }
-    }
+    const reconciled = await saveNodeAnnotationWithConflictMerge({
+      client,
+      runId,
+      nodeId,
+      change: inkChange(parsed.data.pending),
+      confirmed: parsed.data.confirmed,
+      signal: AbortSignal.timeout(8_000),
+    });
+    const { result, change } = reconciled;
 
     if (result.ok && result.value.status === 'saved' && change.draft.kind === 'native') {
       if ((inkDraftVault.readSync(key) ?? undefined) !== raw) return false;
@@ -275,6 +239,12 @@ export async function flushStoredNodeAnnotation(
       const ok = await inkDraftVault.write(
         key,
         JSON.stringify({ confirmed: nextConfirmed, syncStatus: 'synced' }),
+        {
+          parsedHint: buildAnnotationVaultHint({
+            confirmed: nextConfirmed,
+            syncStatus: 'synced',
+          }),
+        },
       );
       setNodeActiveAnnotationFlag(
         runId,
@@ -293,6 +263,13 @@ export async function flushStoredNodeAnnotation(
       await inkDraftVault.write(
         key,
         JSON.stringify({ ...parsed.data, syncStatus: nextStatus }),
+        {
+          parsedHint: buildAnnotationVaultHint({
+            confirmed: parsed.data.confirmed,
+            pending: parsed.data.pending,
+            syncStatus: nextStatus,
+          }),
+        },
       );
     }
     setAnnotationSyncStatus(runId, nodeId, nextStatus, undefined, { localScope });
@@ -348,24 +325,8 @@ function shouldPreserveScratchpadEntry(
   if (live && (live.hasPendingMutation || !live.localSaved || live.syncStatus !== 'idle')) {
     return true;
   }
-  let rawObj: unknown;
-  try {
-    rawObj = JSON.parse(rawValue);
-  } catch {
-    return true;
-  }
-  if (!isPlainRecord(rawObj)) return true;
-  if (typeof rawObj['mutationId'] === 'string' && rawObj['mutationId'].trim().length > 0) {
-    return true;
-  }
-  if (typeof rawObj['deniedReason'] === 'string' && rawObj['deniedReason'].trim().length > 0) {
-    return true;
-  }
-  if (typeof rawObj['syncStatus'] === 'string' && UNSYNCED_SCRATCH_STATUSES.has(rawObj['syncStatus'])) {
-    return true;
-  }
-  const parsed = parseStoredScratchpadVersion(rawValue);
-  if (!parsed || Boolean(parsed.version.mutationId) || Boolean(parsed.version.deniedReason)) {
+  const digest = nodeEvidenceDigestStore.getScratchpadDigest(key, rawValue);
+  if (!digest || !digest.valid || digest.hasUnsyncedStatusFlag) {
     return true;
   }
   return false;
@@ -399,28 +360,13 @@ function shouldPreserveAnnotationEntry(
   ) {
     return true;
   }
-  let rawObj: unknown;
-  try {
-    rawObj = JSON.parse(rawValue);
-  } catch {
-    return true;
-  }
-  if (!isPlainRecord(rawObj)) return true;
-  if (rawObj['pending'] !== undefined && rawObj['pending'] !== null && rawObj['pending'] !== false) {
-    return true;
-  }
-  if (rawObj['localSaveFailed'] === true) return true;
+  const digest = nodeEvidenceDigestStore.getAnnotationDigest(key, rawValue);
   if (
-    typeof rawObj['syncStatus'] === 'string' &&
-    UNSYNCED_ANNOTATION_STATUSES.has(rawObj['syncStatus'])
-  ) {
-    return true;
-  }
-  const parsed = storedInkSchema.safeParse(rawObj);
-  if (
-    !parsed.success ||
-    parsed.data.pending !== undefined ||
-    (parsed.data.syncStatus !== undefined && parsed.data.syncStatus !== 'synced')
+    !digest ||
+    !digest.valid ||
+    digest.localSaveFailed ||
+    digest.hasPending ||
+    (digest.syncStatus !== undefined && digest.syncStatus !== 'synced')
   ) {
     return true;
   }
@@ -657,23 +603,6 @@ export function isOperationAlreadyDelivered(
 ): boolean {
   const nodeView = view?.nodes?.[nodeId as NodeId];
   return Boolean(nodeView?.attempts?.some((a) => a.deliveries.some((d) => d.operationId === operationId)));
-}
-
-export function detectDomMaterialInkIssue(nodeId: string): {
-  readonly state: 'pending' | 'failed' | 'local_only' | null;
-  readonly reason?: string;
-} {
-  if (typeof document === 'undefined') return { state: null };
-  const cardEl = document.querySelector(`[data-question-id="${nodeId}"]`) ?? document.getElementById(`node-${nodeId}`);
-  const section = cardEl?.closest('[data-material-group-key]');
-  if (!section) return { state: null };
-  for (const notice of section.querySelectorAll('[data-testid^="material-ink-local-notice-"]')) {
-    const text = notice.textContent ?? '';
-    if (text.includes('未保存')) return { state: 'failed', reason: '阅读材料圈画本机保存未完成' };
-    if (text.includes('保存中')) return { state: 'pending', reason: '阅读材料圈画正在写入本机' };
-    if (text.includes('已存')) return { state: 'local_only' };
-  }
-  return { state: null };
 }
 
 export function collectDeliveredInkDigests(nodeView: ProjectedNodeView | undefined): ReadonlySet<string> {

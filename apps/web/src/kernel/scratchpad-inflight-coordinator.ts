@@ -1,38 +1,21 @@
 /**
  * Shared per-`storageKey` single-flight cloud `PUT` serializer + same-tab `inkDraftVault`
- * notification coordinator (`R5-F1` / `R6-F1` / `B-D2`).
- *
- * Ensures at most one cloud `PUT` is in flight per scratchpad draft across mounted/unmounted
- * `KernelScratchpadPanel` instances and background pre-submit `flushStoredScratchpadWithCircuitBreaker`
- * calls, while keeping any mounted panel's `localSnapshot` and `revision` monotonically aligned.
+ * notification coordinator + SDK scratch-draft transport (`R5-F1` / `R6-F1` / `B-D2` & PR-3).
  */
+import type { RunId } from '@learning-kernel/core';
+import { OwnClassKernelClient } from '@ownclass/web-sdk';
+import { SingleFlightKeyedRunner } from '@ownclass/workspace-shell';
 import type { NoteDoc } from '@tutor/contract';
-import { z } from 'zod';
+import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
+import { buildScratchpadVaultHint } from './node-evidence-digest-store.js';
 import {
   BLANK_SCRATCHPAD_DOC,
-  classifyScratchpadHttpFailure,
   repairNoteDoc,
   type ScratchpadDeniedKind,
   scratchDraftKey,
   type StoredScratchVersion,
 } from './scratchpad-doc-repair.js';
-
-const cloudReadSchema = z.object({
-  ok: z.literal(true),
-  value: z.object({
-    revision: z.number().int().nonnegative(),
-    document: z.unknown().nullable(),
-  }),
-});
-
-const cloudWriteSchema = z.object({
-  ok: z.literal(true),
-  value: z.object({
-    status: z.literal('saved'),
-    newRevision: z.number().int().positive(),
-  }),
-});
 
 export interface SameTabScratchpadVaultEvent {
   readonly storageKey: string;
@@ -48,11 +31,18 @@ export type WriteScratchpadCloudResult =
   | { readonly kind: 'conflict'; readonly remote: StoredScratchVersion }
   | { readonly kind: 'denied'; readonly deniedKind: ScratchpadDeniedKind; readonly status: number };
 
-const inFlightBySyncKey = new Map<string, Promise<unknown>>();
+const singleFlightRunner = new SingleFlightKeyedRunner();
 const sameTabListenersByKey = new Map<string, Set<SameTabScratchpadVaultListener>>();
 
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val);
+const defaultScratchpadClient = new OwnClassKernelClient({
+  baseUrl: '',
+  onTombstone: purgeBrowserOfflineTombstone,
+});
+
+export function resolveScratchpadClient(
+  client?: OwnClassKernelClient | undefined,
+): OwnClassKernelClient {
+  return client ?? defaultScratchpadClient;
 }
 
 export function resolveScratchpadSyncKey(
@@ -67,25 +57,15 @@ export function runScratchpadSingleFlight<T>(
   syncKey: string,
   task: () => Promise<T>,
 ): Promise<T> {
-  const prev = inFlightBySyncKey.get(syncKey);
-  const run = prev ? prev.catch(() => undefined).then(task) : task();
-  const tracked = run.finally(() => {
-    if (inFlightBySyncKey.get(syncKey) === tracked) {
-      inFlightBySyncKey.delete(syncKey);
-    }
-  });
-  inFlightBySyncKey.set(syncKey, tracked);
-  return run;
+  return singleFlightRunner.run(syncKey, task);
 }
 
 export function hasScratchpadInflight(syncKey: string): boolean {
-  return inFlightBySyncKey.has(syncKey);
+  return singleFlightRunner.hasInFlight(syncKey);
 }
 
-export async function waitForScratchpadInflight(syncKey: string): Promise<void> {
-  while (inFlightBySyncKey.has(syncKey)) {
-    await inFlightBySyncKey.get(syncKey)?.catch(() => undefined);
-  }
+export function waitForScratchpadInflight(syncKey: string): Promise<void> {
+  return singleFlightRunner.waitForInFlight(syncKey);
 }
 
 export function subscribeSameTabScratchpadVault(
@@ -124,7 +104,9 @@ export async function writeScratchpadVaultAndNotify(
   excludeListener?: SameTabScratchpadVaultListener | undefined,
 ): Promise<boolean> {
   const rawEnvelope = JSON.stringify(version);
-  const writePromise = inkDraftVault.write(storageKey, rawEnvelope);
+  const writePromise = inkDraftVault.write(storageKey, rawEnvelope, {
+    parsedHint: buildScratchpadVaultHint(version),
+  });
   notifySameTabScratchpadVault(
     { storageKey, rawEnvelope, version, confirmedMutationId },
     excludeListener,
@@ -133,66 +115,59 @@ export async function writeScratchpadVaultAndNotify(
 }
 
 export function resetScratchpadInflightForTest(): void {
-  inFlightBySyncKey.clear();
+  singleFlightRunner.clear();
   sameTabListenersByKey.clear();
 }
 
-export function scratchDraftUrl(runId: string, nodeId: string): string {
-  return `/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}`;
-}
-
 export async function readScratchpadCloud(
-  url: string,
+  runId: RunId,
+  nodeId: string,
   signal: AbortSignal,
+  client?: OwnClassKernelClient | undefined,
 ): Promise<StoredScratchVersion> {
-  const response = await fetch(url, {
-    headers: { 'x-portal': 'student' },
-    credentials: 'include',
-    signal,
-  });
-  if (!response.ok) throw new Error('Scratch draft unavailable');
-  const { value } = cloudReadSchema.parse(await response.json());
-  const repairedDoc =
-    value.document !== null ? repairNoteDoc(value.document).doc : BLANK_SCRATCHPAD_DOC;
-  return { revision: value.revision, document: repairedDoc };
+  const res = await resolveScratchpadClient(client).getScratchDraft(runId, nodeId, { signal });
+  if (!res.ok) {
+    throw new Error(res.error.message || 'Scratch draft unavailable');
+  }
+  const { revision, document, rawDocument } = res.value;
+  const resolvedDoc =
+    document !== null
+      ? document
+      : rawDocument !== null && rawDocument !== undefined
+        ? repairNoteDoc(rawDocument).doc
+        : BLANK_SCRATCHPAD_DOC;
+  return { revision, document: resolvedDoc };
 }
 
 export async function writeScratchpadCloud(
-  url: string,
+  runId: RunId,
+  nodeId: string,
   version: StoredScratchVersion,
   signal: AbortSignal,
+  client?: OwnClassKernelClient | undefined,
 ): Promise<WriteScratchpadCloudResult> {
-  const cleanDoc = repairNoteDoc(version.document).doc;
-  const response = await fetch(url, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', 'x-portal': 'student' },
-    credentials: 'include',
+  const effectiveClient = resolveScratchpadClient(client);
+  const res = await effectiveClient.putScratchDraft(runId, nodeId, {
+    expectedRevision: version.revision,
+    ...(version.mutationId !== undefined ? { mutationId: version.mutationId } : {}),
+    document: version.document,
     signal,
-    body: JSON.stringify({
-      expectedRevision: version.revision,
-      mutationId: version.mutationId,
-      document: cleanDoc,
-    }),
   });
-  if (!response.ok) {
-    let errorCode: string | undefined;
-    try {
-      const errBody: unknown = await response.json();
-      if (isPlainRecord(errBody) && typeof errBody['error'] === 'string') {
-        errorCode = errBody['error'];
-      }
-    } catch {
-      // Ignore non-JSON failure responses
-    }
-    const failureKind = classifyScratchpadHttpFailure(response.status, errorCode);
-    if (failureKind === 'denied_access' || failureKind === 'denied_content') {
-      return { kind: 'denied', deniedKind: failureKind, status: response.status };
-    }
-    if (failureKind === 'conflict') {
-      return { kind: 'conflict', remote: await readScratchpadCloud(url, signal) };
-    }
-    throw new Error(`Scratch draft save failed (${response.status})`);
+  if (!res.ok) {
+    throw new Error(res.error.message || 'Scratch draft save failed');
   }
-  const { value } = cloudWriteSchema.parse(await response.json());
-  return { kind: 'saved', revision: value.newRevision, document: cleanDoc };
+  if (res.value.status === 'saved') {
+    return { kind: 'saved', revision: res.value.newRevision, document: version.document };
+  }
+  if (res.value.status === 'denied') {
+    return {
+      kind: 'denied',
+      deniedKind: res.value.deniedKind,
+      status: res.value.httpStatus,
+    };
+  }
+  return {
+    kind: 'conflict',
+    remote: await readScratchpadCloud(runId, nodeId, signal, effectiveClient),
+  };
 }

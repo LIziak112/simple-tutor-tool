@@ -55,7 +55,7 @@ import {
   resolveWorkspaceSaveIndicator, SINGLE_CHOICE_TYPES,
 } from './kernel-attempt-formatters.js';
 import { type KernelDraftJournalController, useKernelDraftJournal } from './kernel-draft-journal.js';
-import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
+import { kernelEvidenceSyncLedger, useEvidenceLedgerVersion } from './kernel-evidence-sync-ledger.js';
 import type { KernelToolExtra } from './react-registries.js';
 import { ToolMountHost } from './ToolMountHost.js';
 import {
@@ -330,6 +330,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const { activeToolNodeIds, activeInkEditorNodeIds } = useActiveToolNodeState(toolController, nodeIds);
   const lazyMount = useLazyQuestionMount(nodeIds, focusedSpec?.nodeId, flushBridge.dirtyNodeIds, layoutMode, activeToolNodeIds);
   const vaultRevision = useVaultExternalRevision(answerCardOpen);
+  const evidenceLedgerVersion = useEvidenceLedgerVersion();
 
   const reviewData = useMemo(() => releasedKernelReviewSchema.safeParse(submission.reviewUpdate ?? p.releasedReviews), [submission.reviewUpdate, p.releasedReviews]);
   const orderingReferences = useMemo(() => z.record(z.string(), orderingAnswersSchema).safeParse(p.releasedOrderingReferences), [p.releasedOrderingReferences]);
@@ -373,15 +374,39 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }, [p.reviewSupplemental?.contextMeta, p.spec.nodes, projection.view]);
 
   const reviewContextValue = useMemo<KernelReviewWorkspaceContextValue>(() => ({
-    runId: p.runId, localScope: p.localScope, namespaceId: p.namespaceId,
+    runId: p.runId,
+    localScope: p.localScope,
+    namespaceId: p.namespaceId,
     accountId: p.principalId ?? extendedPref.accountId ?? runtime?.subject?.id,
-    reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl ?? '', readOnly,
-    answersReleased: effectiveAnswersReleased, questionNoByNodeId,
+    learnerOpaqueId: p.learnerOpaqueId,
+    originErasureSeq: p.originErasureSeq,
+    client: p.client,
+    reviewAttemptId: p.reviewAttemptId,
+    baseUrl: p.baseUrl ?? '',
+    readOnly,
+    answersReleased: effectiveAnswersReleased,
+    questionNoByNodeId,
     reviewFactByNodeId: p.reviewSupplemental?.reviewFactByNodeId ?? new Map(),
     rubricByNodeId: p.reviewSupplemental?.rubricByNodeId ?? new Map(),
     onCorrectionSaved: (nid, note) => p.reviewSupplemental?.updateCorrectionNote(nid, note),
     onRubricUpdated: (nid, rev) => p.reviewSupplemental?.updateRubricReview(nid, rev),
-  }), [effectiveAnswersReleased, extendedPref.accountId, p.baseUrl, p.localScope, p.namespaceId, p.principalId, p.reviewAttemptId, p.reviewSupplemental, p.runId, questionNoByNodeId, readOnly, runtime?.subject?.id]);
+  }), [
+    effectiveAnswersReleased,
+    extendedPref.accountId,
+    p.baseUrl,
+    p.client,
+    p.learnerOpaqueId,
+    p.localScope,
+    p.namespaceId,
+    p.originErasureSeq,
+    p.principalId,
+    p.reviewAttemptId,
+    p.reviewSupplemental,
+    p.runId,
+    questionNoByNodeId,
+    readOnly,
+    runtime?.subject?.id,
+  ]);
 
   const deliveredScalars = useMemo(
     () => (projection.view ? extractScalarDraftsFromView(projection.view) : {}),
@@ -436,6 +461,68 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     onOpenShortcutsDialog: () => setShortcutsOpen(true),
   });
 
+  const memoizedQuestionStatus = useMemo(() => {
+    void vaultRevision;
+    void evidenceLedgerVersion;
+    if (!projection.view) {
+      return {
+        cards: [] as ReturnType<typeof buildQuestionStatusItems>['cards'],
+        cardByNodeId: new Map<string, ReturnType<typeof buildQuestionStatusItems>['cards'][number]>(),
+        answeredCount: 0,
+        submittedCount: 0,
+      };
+    }
+    const draftSnap = {
+      scalarDrafts: drafts.scalarDrafts,
+      inkDrafts: drafts.inkDrafts,
+      frozenInk: drafts.frozenInk,
+      dirtyInkKeys: drafts.dirtyInkKeys,
+    };
+    const { cards } = buildQuestionStatusItems(
+      p.spec,
+      projection.view,
+      p.publicItems,
+      draftSnap,
+      focusedSpec?.nodeId,
+      readOnly,
+      flags.flagged,
+      flags.unsure,
+      layoutMode,
+      effectiveAnswersReleased,
+      submission.reviewUpdate ?? p.releasedReviews,
+      p.reviewSupplemental?.reviewFactByNodeId,
+      { localScope: p.localScope, runId: p.runId, sealedScratchNodeIds },
+    );
+    return {
+      cards,
+      cardByNodeId: new Map(cards.map((c) => [c.nodeId, c])),
+      answeredCount: cards.filter((c) => c.answered).length,
+      submittedCount: cards.filter((c) => c.submitted).length,
+    };
+  }, [
+    drafts.dirtyInkKeys,
+    drafts.frozenInk,
+    drafts.inkDrafts,
+    drafts.scalarDrafts,
+    effectiveAnswersReleased,
+    evidenceLedgerVersion,
+    flags.flagged,
+    flags.unsure,
+    focusedSpec?.nodeId,
+    layoutMode,
+    p.localScope,
+    p.publicItems,
+    p.releasedReviews,
+    p.reviewSupplemental?.reviewFactByNodeId,
+    p.runId,
+    p.spec,
+    projection.view,
+    readOnly,
+    sealedScratchNodeIds,
+    submission.reviewUpdate,
+    vaultRevision,
+  ]);
+
   if (!readOnly && (drafts.draftReceipt === 'loading' || drafts.draftReceipt === 'read_error')) {
     return <div role="status" className="w-full py-8 text-sm">{drafts.draftReceipt === 'loading' ? '正在读取本机草稿…' : <button type="button" onClick={drafts.retryDraftRead}>本机草稿读取失败 · 重试</button>}</div>;
   }
@@ -444,17 +531,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }
 
   const view = projection.view;
-  void vaultRevision;
-  const { cards } = buildQuestionStatusItems(
-    p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly,
-    flags.flagged, flags.unsure, layoutMode, effectiveAnswersReleased,
-    submission.reviewUpdate ?? p.releasedReviews,
-    p.reviewSupplemental?.reviewFactByNodeId,
-    { localScope: p.localScope, runId: p.runId, sealedScratchNodeIds },
-  );
-  const cardByNodeId = new Map(cards.map((c) => [c.nodeId, c]));
-  const answeredCount = cards.filter((c) => c.answered).length;
-  const submittedCount = cards.filter((c) => c.submitted).length;
+  const { cards, cardByNodeId, answeredCount, submittedCount } = memoizedQuestionStatus;
   const unansweredCount = cards.length - answeredCount;
   const showCardSubmitBar = isPerQuestionMode && (isLesson || layoutMode === 'list');
   const jumpNextUnanswered = () => {

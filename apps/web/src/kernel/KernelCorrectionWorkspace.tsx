@@ -2,11 +2,11 @@
  * 干净原题防剧透重做订正工作台 + 跨题复盘上下文桥：
  * - 默认遮蔽原错选、参考答案与解析，配「查看原答案与解析」显隐开关；
  * - 客观题（单选/多选/判断/填空）支持订正台内重选并即时本地核对正误；
- * - 挂载绑定 `/api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 的白名单 `PaperEditor` 订正演算纸（按账号作用域隔离本机保险库，离线未同步笔迹重挂载自动合并自愈）；
+ * - 通过 `OwnClassKernelClient`（`phase: 'correction'`）同步白名单 `PaperEditor` 订正演算纸，并显式写入 `DraftScopeMeta` 支持域五 4 表原子擦除；
  * - 集成错因反思笔记保存（未作答或未开放订正时自动关闭云端保存防 409）与按需展开 `GET /api/student/notebook/questions/:questionId` 跨卷历史。
  */
-import type { RunId } from '@learning-kernel/core';
-import { optionIndexToLetter, type ParsedQuestionMeta } from '@ownclass/web-sdk';
+import type { ActorOpaqueId, RunId } from '@learning-kernel/core';
+import { optionIndexToLetter, OwnClassKernelClient, type ParsedQuestionMeta } from '@ownclass/web-sdk';
 import {
   evaluateCorrectionRedo, INK_LOGICAL_WIDTH, type InkDeletedStroke, type InkDoc,
   NOTE_MAX_DELETED_POINTS, NOTE_PAPER_HEIGHT_MAX, type NoteBackground, type NoteDoc,
@@ -28,6 +28,12 @@ import { getExtendedPracticePreference, useExtendedPracticePreference } from '@/
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { currentLearnerSession } from '@/lib/learner-session-epoch';
 import { randomUuid } from '@/lib/uuid';
+import {
+  type DraftScopeMeta,
+  purgeBrowserOfflineTombstone,
+  registerRunScopeTombstoneMeta,
+  resolveVaultKeyMeta,
+} from './indexeddb-offline-adapter.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { KernelCorrectionReflectionPanel, useCorrectionReflectionController } from './KernelCorrectionReflectionPanel.js';
 
@@ -36,6 +42,9 @@ export interface KernelReviewWorkspaceContextValue {
   readonly localScope?: string | undefined;
   readonly namespaceId?: string | undefined;
   readonly accountId?: string | undefined;
+  readonly learnerOpaqueId?: ActorOpaqueId | undefined;
+  readonly originErasureSeq?: number | undefined;
+  readonly client?: OwnClassKernelClient | undefined;
   readonly reviewAttemptId: string | undefined;
   readonly baseUrl: string;
   readonly readOnly: boolean;
@@ -73,14 +82,7 @@ export interface StoredCorrectionPadRecord {
 const BLANK_CORRECTION_DOC: NoteDoc = {
   version: 1, ink: { width: INK_LOGICAL_WIDTH, strokes: [] }, paperHeightLogical: 400, background: 'grid',
 };
-const scratchCloudReadSchema = z.object({
-  ok: z.literal(true),
-  value: z.object({ revision: z.number().int().nonnegative(), document: noteDocSchema.nullable() }),
-});
-const scratchCloudWriteSchema = z.object({
-  ok: z.literal(true),
-  value: z.object({ status: z.literal('saved'), newRevision: z.number().int().positive() }),
-});
+
 const storedCorrectionPadEnvelopeSchema = z.object({
   envelopeVersion: z.literal(1),
   revision: z.number().int().nonnegative(),
@@ -267,6 +269,9 @@ export interface KernelCorrectionWorkspaceProps {
   readonly localScope?: string | undefined;
   readonly namespaceId?: string | undefined;
   readonly accountId?: string | undefined;
+  readonly learnerOpaqueId?: ActorOpaqueId | undefined;
+  readonly originErasureSeq?: number | undefined;
+  readonly client?: OwnClassKernelClient | undefined;
   readonly attemptId?: string | undefined;
   readonly questionId?: string | undefined;
   readonly questionNo: number;
@@ -285,9 +290,10 @@ export interface KernelCorrectionWorkspaceProps {
 }
 
 export function KernelCorrectionWorkspace({
-  runId, nodeId, localScope, namespaceId, accountId, attemptId, questionId, questionNo,
-  stemMd, meta, releasedAnswers, fallbackAnswerText, studentOriginalDisplay, solutionMarkdowns,
-  initialFact, canSaveCorrectionNote, spoilerVisible, onSpoilerVisibleChange, baseUrl = '', onCorrectionSaved,
+  runId, nodeId, localScope, namespaceId, accountId, learnerOpaqueId, originErasureSeq, client,
+  attemptId, questionId, questionNo, stemMd, meta, releasedAnswers, fallbackAnswerText,
+  studentOriginalDisplay, solutionMarkdowns, initialFact, canSaveCorrectionNote,
+  spoilerVisible, onSpoilerVisibleChange, baseUrl = '', onCorrectionSaved,
 }: KernelCorrectionWorkspaceProps) {
   const reviewCtx = useKernelReviewWorkspaceContext();
   const runtime = useOptionalPortalRuntime();
@@ -313,8 +319,6 @@ export function KernelCorrectionWorkspace({
   const userEditedSinceMountRef = useRef(false);
   const [padStatus, setPadStatus] = useState<'loading' | 'ready' | 'saving' | 'saved' | 'local_only'>('loading');
 
-
-
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyData, setHistoryData] = useState<StudentNotebookData | null>(null);
   const [historyKey, setHistoryKey] = useState<string | undefined>(() => questionId);
@@ -331,9 +335,22 @@ export function KernelCorrectionWorkspace({
     nodeId, attemptId, allowCloudSave: allowCloudCorrectionSave, baseUrl,
     initialCorrection: initialFact?.correction, onCorrectionSaved,
   });
-  const correctionScratchUrl = `${baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}?phase=correction`;
+
+  const effectiveBaseUrl = baseUrl || reviewCtx?.baseUrl || '';
+  const fallbackSdkClient = useMemo(
+    () =>
+      new OwnClassKernelClient({
+        baseUrl: effectiveBaseUrl,
+        onTombstone: purgeBrowserOfflineTombstone,
+      }),
+    [effectiveBaseUrl],
+  );
+  const effectiveClient = client ?? reviewCtx?.client ?? fallbackSdkClient;
+
   const effectiveLocalScope = localScope ?? reviewCtx?.localScope;
   const effectiveNamespaceId = namespaceId ?? reviewCtx?.namespaceId;
+  const effectiveLearnerOpaqueId = learnerOpaqueId ?? reviewCtx?.learnerOpaqueId;
+  const effectiveOriginErasureSeq = originErasureSeq ?? reviewCtx?.originErasureSeq;
   const inkBoundAccountId = getInkProfileAccount()?.id;
   const effectiveAccountId =
     accountId ?? reviewCtx?.accountId ?? runtime?.subject?.id ?? extendedPref.accountId ?? inkBoundAccountId ?? undefined;
@@ -346,54 +363,79 @@ export function KernelCorrectionWorkspace({
     () => correctionPadStorageKey(runId, nodeId, padScope),
     [inkBoundAccountId, inkEpoch, inkProfileSel.profileId, nodeId, padScope, runId],
   );
+  const draftMeta = useMemo<DraftScopeMeta | undefined>(() => {
+    if (effectiveLearnerOpaqueId !== undefined && effectiveOriginErasureSeq !== undefined) {
+      const [ns, acct] = resolveCorrectionPadScopeTuple(padScope);
+      const m: DraftScopeMeta = {
+        runId,
+        learnerOpaqueId: effectiveLearnerOpaqueId,
+        originErasureSeq: effectiveOriginErasureSeq,
+      };
+      registerRunScopeTombstoneMeta(m, { namespaceId: ns, accountId: acct });
+      return m;
+    }
+    return resolveVaultKeyMeta(storageKey);
+  }, [effectiveLearnerOpaqueId, effectiveOriginErasureSeq, padScope, runId, storageKey]);
 
   async function flushCorrectionPadCloud(docToSave: NoteDoc) {
     setPadStatus('saving');
     try {
       const sendPut = (expectedRevision: number, documentPayload: NoteDoc) =>
-        fetch(correctionScratchUrl, {
-          method: 'PUT', credentials: 'include',
-          headers: { 'content-type': 'application/json', 'x-portal': 'student' },
-          body: JSON.stringify({ expectedRevision, mutationId: randomUuid(), document: documentPayload }),
+        effectiveClient.putScratchDraft(runId, nodeId, {
+          expectedRevision,
+          mutationId: randomUuid(),
+          document: documentPayload,
+          phase: 'correction',
         });
 
       const res = await sendPut(padRevisionRef.current, docToSave);
-      if (res.status === 409) {
-        const conflictBody: unknown = await res.json().catch(() => null);
-        if (typeof conflictBody === 'object' && conflictBody !== null && Reflect.get(conflictBody, 'error') === 'DRAFT_LOCKED') {
+      if (!res.ok) {
+        setPadStatus('local_only');
+        return;
+      }
+      if (res.value.status === 'denied') {
+        setPadStatus('local_only');
+        return;
+      }
+      if (res.value.status === 'conflict') {
+        const latestRes = await effectiveClient.getScratchDraft(runId, nodeId, { phase: 'correction' });
+        if (!latestRes.ok || (latestRes.value.document === null && latestRes.value.rawDocument !== null)) {
           setPadStatus('local_only');
           return;
         }
-        const latestRes = await fetch(correctionScratchUrl, { credentials: 'include', headers: { 'x-portal': 'student' } });
-        if (!latestRes.ok) { setPadStatus('local_only'); return; }
-        const latestParsed = scratchCloudReadSchema.safeParse(await latestRes.json());
-        if (!latestParsed.success) { setPadStatus('local_only'); return; }
-        const remoteRevision = latestParsed.data.value.revision;
-        const remoteDoc = latestParsed.data.value.document ?? BLANK_CORRECTION_DOC;
+        const remoteRevision = latestRes.value.revision;
+        const remoteDoc = latestRes.value.document ?? BLANK_CORRECTION_DOC;
         const mergedDoc = mergeCorrectionPadNoteDocs(latestPadDocRef.current ?? docToSave, remoteDoc);
         padRevisionRef.current = remoteRevision;
         latestPadDocRef.current = mergedDoc;
         setPadDoc(mergedDoc);
         engineRef.current?.load(noteDocToAtrament(mergedDoc));
-        void inkDraftVault.write(storageKey, serializeCorrectionPadEnvelope(mergedDoc, remoteRevision, true));
+        void inkDraftVault.write(
+          storageKey,
+          serializeCorrectionPadEnvelope(mergedDoc, remoteRevision, true),
+          draftMeta ? { meta: draftMeta } : undefined,
+        );
 
         const retryRes = await sendPut(remoteRevision, mergedDoc);
-        if (!retryRes.ok) { setPadStatus('local_only'); return; }
-        const retryParsed = scratchCloudWriteSchema.safeParse(await retryRes.json());
-        if (retryParsed.success) padRevisionRef.current = retryParsed.data.value.newRevision;
+        if (!retryRes.ok || retryRes.value.status !== 'saved') {
+          setPadStatus('local_only');
+          return;
+        }
+        padRevisionRef.current = retryRes.value.newRevision;
         void inkDraftVault.write(
           storageKey,
           serializeCorrectionPadEnvelope(latestPadDocRef.current, padRevisionRef.current, latestPadDocRef.current !== mergedDoc),
+          draftMeta ? { meta: draftMeta } : undefined,
         );
         setPadStatus('saved');
         return;
       }
-      if (!res.ok) { setPadStatus('local_only'); return; }
-      const parsed = scratchCloudWriteSchema.safeParse(await res.json());
-      if (parsed.success) padRevisionRef.current = parsed.data.value.newRevision;
+
+      padRevisionRef.current = res.value.newRevision;
       void inkDraftVault.write(
         storageKey,
         serializeCorrectionPadEnvelope(latestPadDocRef.current, padRevisionRef.current, latestPadDocRef.current !== docToSave),
+        draftMeta ? { meta: draftMeta } : undefined,
       );
       setPadStatus('saved');
     } catch {
@@ -411,14 +453,16 @@ export function KernelCorrectionWorkspace({
       const localRecord = readStoredCorrectionPadRecord(runId, nodeId, padScope);
 
       try {
-        const res = await fetch(correctionScratchUrl, {
-          credentials: 'include', headers: { 'x-portal': 'student' }, signal: ac.signal,
+        const readRes = await effectiveClient.getScratchDraft(runId, nodeId, {
+          phase: 'correction',
+          signal: ac.signal,
         });
         if (ac.signal.aborted || userEditedSinceMountRef.current) return;
-        if (!res.ok) throw new Error('unavailable');
-        const parsed = scratchCloudReadSchema.parse(await res.json());
-        const cloudRevision = parsed.value.revision;
-        const cloudDoc = parsed.value.document;
+        if (!readRes.ok || (readRes.value.document === null && readRes.value.rawDocument !== null)) {
+          throw new Error('unavailable');
+        }
+        const cloudRevision = readRes.value.revision;
+        const cloudDoc = readRes.value.document;
         padRevisionRef.current = cloudRevision;
 
         let effectiveLocal = localRecord;
@@ -462,7 +506,11 @@ export function KernelCorrectionWorkspace({
         setPadDoc(resolved);
         engineRef.current?.load(noteDocToAtrament(resolved));
         if (needsSync || effectiveLocal !== null || resolved.ink.strokes.length > 0 || cloudRevision > 0) {
-          void inkDraftVault.write(storageKey, serializeCorrectionPadEnvelope(resolved, cloudRevision, needsSync));
+          void inkDraftVault.write(
+            storageKey,
+            serializeCorrectionPadEnvelope(resolved, cloudRevision, needsSync),
+            draftMeta ? { meta: draftMeta } : undefined,
+          );
         }
         setPadStatus('ready');
         if (needsSync) {
@@ -485,7 +533,7 @@ export function KernelCorrectionWorkspace({
       ac.abort();
       clearTimeout(saveTimerRef.current);
     };
-  }, [correctionScratchUrl, effectiveNamespaceId, nodeId, padScope, runId, storageKey]);
+  }, [draftMeta, effectiveClient, effectiveNamespaceId, nodeId, padScope, runId, storageKey]);
 
   function schedulePadSave(updater: (cur: NoteDoc) => NoteDoc) {
     setPadDoc((cur) => {
@@ -493,7 +541,11 @@ export function KernelCorrectionWorkspace({
       if (!parsed.success) return cur;
       userEditedSinceMountRef.current = true;
       latestPadDocRef.current = parsed.data;
-      void inkDraftVault.write(storageKey, serializeCorrectionPadEnvelope(parsed.data, padRevisionRef.current, true));
+      void inkDraftVault.write(
+        storageKey,
+        serializeCorrectionPadEnvelope(parsed.data, padRevisionRef.current, true),
+        draftMeta ? { meta: draftMeta } : undefined,
+      );
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => { void flushCorrectionPadCloud(parsed.data); }, 220);
       return parsed.data;
@@ -506,7 +558,7 @@ export function KernelCorrectionWorkspace({
     setHistoryLoading(true);
     void (async () => {
       try {
-        const res = await fetch(`${baseUrl}/api/student/notebook/questions/${encodeURIComponent(questionId)}`, {
+        const res = await fetch(`${effectiveBaseUrl}/api/student/notebook/questions/${encodeURIComponent(questionId)}`, {
           credentials: 'include', headers: { 'x-portal': 'student' }, signal: ac.signal,
         });
         if (ac.signal.aborted || !res.ok) return;
@@ -516,7 +568,7 @@ export function KernelCorrectionWorkspace({
       finally { if (!ac.signal.aborted) setHistoryLoading(false); }
     })();
     return () => ac.abort();
-  }, [activeHistoryData, baseUrl, historyOpen, questionId]);
+  }, [activeHistoryData, effectiveBaseUrl, historyOpen, questionId]);
 
   const initialAtrament = useMemo(() => noteDocToAtrament(padDoc), []);
 

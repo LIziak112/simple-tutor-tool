@@ -1,4 +1,5 @@
 import type { RunId } from '@learning-kernel/core';
+import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import {
   type NoteDoc, noteDocSchema, type ScratchEvidence,
   scratchEvidenceSchema, submittedInkStateSchema,
@@ -9,22 +10,22 @@ import { KernelEvidenceCanvas } from '@/features/ink/components/ink-evidence-can
 import { useScratchpadLayoutPreference } from '@/features/practice-prefs/scratchpad-layout-store';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
-import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
-import { KernelScratchpadSurface } from './KernelScratchpadSurface.js';
+import { KernelScratchpadSurface, type ScratchpadLayoutMode } from './KernelScratchpadSurface.js';
 import {
   commitUnmountedConfirmedScratchpadFlush, commitUnmountedDeniedScratchpadFlush,
 } from './kernel-evidence-flushers.js';
 import {
   flushStoredScratchpadWithCircuitBreaker, kernelEvidenceSyncLedger,
 } from './kernel-evidence-sync-ledger.js';
+import { nodeEvidenceDigestStore } from './node-evidence-digest-store.js';
 import {
   BLANK_SCRATCHPAD_DOC, parseStoredScratchpadVersion,
-  repairNoteDoc, type ScratchpadDeniedKind, scratchDraftKey,
+  type ScratchpadDeniedKind, scratchDraftKey,
   type StoredScratchVersion, trimOversizedNoteDoc,
 } from './scratchpad-doc-repair.js';
 import {
   hasScratchpadInflight, readScratchpadCloud, resolveScratchpadSyncKey,
-  runScratchpadSingleFlight, type SameTabScratchpadVaultListener, scratchDraftUrl,
+  runScratchpadSingleFlight, type SameTabScratchpadVaultListener,
   subscribeSameTabScratchpadVault, waitForScratchpadInflight, writeScratchpadCloud,
   writeScratchpadVaultAndNotify,
 } from './scratchpad-inflight-coordinator.js';
@@ -121,27 +122,31 @@ type ScratchpadSyncStatus = 'idle' | 'syncing' | 'offline' | 'failed' | 'conflic
 export function readStoredScratchStrokeCount(scope: string | undefined, nodeId: string): number {
   if (!scope) return 0;
   try {
-    const raw = inkDraftVault.readSync(scratchDraftKey(scope, nodeId));
-    if (!raw) return 0;
-    const parsed = parseStoredScratchpadVersion(raw);
-    return parsed ? parsed.version.document.ink.strokes.length : 0;
+    const digest = nodeEvidenceDigestStore.getScratchpadDigest(scratchDraftKey(scope, nodeId));
+    return digest?.valid ? digest.strokeCount : 0;
   } catch {
     return 0;
   }
 }
 
-export async function flushStoredScratchpad(runId: RunId, nodeId: string, scope: string): Promise<boolean> {
-  const res = await flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope);
+export async function flushStoredScratchpad(
+  runId: RunId,
+  nodeId: string,
+  scope: string,
+  client?: OwnClassKernelClient | undefined,
+): Promise<boolean> {
+  const res = await flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope, client);
   return res.ok;
 }
 
 export function KernelScratchpadPanel({
-  runId, nodeId, scope, inputEnabled, onSettling,
+  runId, nodeId, scope, client, inputEnabled, onSettling,
   layout: controlledLayout, onLayoutChange, onStrokeCountChange, stemPreview,
 }: {
   readonly runId: RunId;
   readonly nodeId: string;
   readonly scope: string | undefined;
+  readonly client?: OwnClassKernelClient | undefined;
   readonly inputEnabled: boolean;
   readonly onSettling?: ((flush: (() => Promise<boolean>) | undefined) => void) | undefined;
   readonly layout?: ScratchpadLayoutMode | undefined;
@@ -149,7 +154,6 @@ export function KernelScratchpadPanel({
   readonly onStrokeCountChange?: ((count: number) => void) | undefined;
   readonly stemPreview?: ReactNode | undefined;
 }) {
-  const url = scratchDraftUrl(runId, nodeId);
   const key = scope ? scratchDraftKey(scope, nodeId) : undefined;
   const syncKey = resolveScratchpadSyncKey(runId, nodeId, scope);
   const [preferredLayout, setPreferredLayout] = useScratchpadLayoutPreference(scope);
@@ -172,6 +176,8 @@ export function KernelScratchpadPanel({
   const localReadError = useRef(false);
   const localSnapshot = useRef<string | null>(null);
   const selfVaultListenerRef = useRef<SameTabScratchpadVaultListener | undefined>(undefined);
+  const clientRef = useRef(client);
+  clientRef.current = client;
   const onStrokeCountChangeRef = useRef(onStrokeCountChange);
   onStrokeCountChangeRef.current = onStrokeCountChange;
 
@@ -336,7 +342,12 @@ export function KernelScratchpadPanel({
       await waitForScratchpadInflight(syncKey);
       if (loadAc.signal.aborted) return;
       try {
-        const value = await readScratchpadCloud(url, AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]));
+        const value = await readScratchpadCloud(
+          runId,
+          nodeId,
+          AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]),
+          clientRef.current,
+        );
         if (loadAc.signal.aborted) return;
         const local = live.current;
         const sameDoc = Boolean(
@@ -402,6 +413,7 @@ export function KernelScratchpadPanel({
     document.addEventListener('visibilitychange', onVisibility, { signal: loadAc.signal });
     return () => {
       const pendingVersion = live.current;
+      const activeClient = clientRef.current;
       const hadPendingTimer =
         timer.current !== undefined ||
         (!draftReadDoneRef.current && Boolean(pendingVersion?.mutationId) && !hasScratchpadInflight(syncKey));
@@ -416,24 +428,24 @@ export function KernelScratchpadPanel({
       loadAc.abort();
       if (hadPendingTimer && !hadInFlight && !blocked) {
         if (scope && key && inkDraftVault.readSync(key) !== undefined) {
-          void flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope).then(() => {
+          void flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope, activeClient).then(() => {
             kernelEvidenceSyncLedger.bump();
           });
         } else if (pendingVersion?.mutationId) {
           void runScratchpadSingleFlight(syncKey, () =>
-            writeScratchpadCloud(url, pendingVersion, AbortSignal.timeout(8_000)),
+            writeScratchpadCloud(runId, nodeId, pendingVersion, AbortSignal.timeout(8_000), activeClient),
           ).catch(() => {});
         }
       }
     };
-  }, [key, nodeId, runId, scope, syncKey, url]);
+  }, [key, nodeId, runId, scope, syncKey]);
 
   async function flush(options?: { readonly forceManualRetry?: boolean }): Promise<boolean> {
     clearTimeout(timer.current);
     timer.current = undefined;
     const epochAc = loadAbortRef.current;
     const flushKey = key;
-    const flushUrl = url;
+    const activeClient = clientRef.current;
     if (!epochAc) return false;
     if (inFlight.current) return inFlight.current;
     if (hasScratchpadInflight(syncKey)) await waitForScratchpadInflight(syncKey);
@@ -463,7 +475,13 @@ export function KernelScratchpadPanel({
           ) {
             return false;
           }
-          const result = await writeScratchpadCloud(flushUrl, version, AbortSignal.timeout(8_000));
+          const result = await writeScratchpadCloud(
+            runId,
+            nodeId,
+            version,
+            AbortSignal.timeout(8_000),
+            activeClient,
+          );
           const epochEnded = !isMountedRef.current || epochAc.signal.aborted;
           if (result.kind === 'denied') {
             const mutId = version.mutationId!;
@@ -500,6 +518,7 @@ export function KernelScratchpadPanel({
           if (epochEnded) {
             const ok = await commitUnmountedConfirmedScratchpadFlush({
               flushKey, sentVersion: version, newRevision: revision, runId, nodeId, scope,
+              client: activeClient,
               onAdvanced: () => kernelEvidenceSyncLedger.bump(),
             });
             kernelEvidenceSyncLedger.bump();
@@ -513,7 +532,7 @@ export function KernelScratchpadPanel({
                   document: live.current.document,
                   ...(live.current.mutationId ? { mutationId: live.current.mutationId } : {}),
                 }
-              : { revision, document: repairNoteDoc(version.document).doc };
+              : { revision, document: version.document };
           update(next);
           const ok = await persistLocal(next);
           if (isMountedRef.current && !epochAc.signal.aborted) setLocalSaved(ok);
@@ -538,7 +557,7 @@ export function KernelScratchpadPanel({
   useEffect(() => {
     onSettling?.(() => flush());
     return () => onSettling?.(undefined);
-  }, [onSettling, url, key, syncKey]);
+  }, [onSettling, runId, nodeId, key, syncKey]);
 
   usePwaUpdateGuard(
     async () => {
@@ -566,7 +585,7 @@ export function KernelScratchpadPanel({
     conflict.current = undefined;
     deniedLatchRef.current = null;
     const version: LocalVersion = useLocal
-      ? { revision: remote.revision, document: repairNoteDoc(live.current.document).doc, mutationId: crypto.randomUUID() }
+      ? { revision: remote.revision, document: live.current.document, mutationId: crypto.randomUUID() }
       : remote;
     update(version);
     void persistLocal(version).then((ok) => {
@@ -581,7 +600,12 @@ export function KernelScratchpadPanel({
     if (!loadAc || loadAc.signal.aborted) return;
     if (isMountedRef.current) setSyncStatus('syncing');
     try {
-      const remote = await readScratchpadCloud(url, AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]));
+      const remote = await readScratchpadCloud(
+        runId,
+        nodeId,
+        AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]),
+        clientRef.current,
+      );
       if (loadAc.signal.aborted) return;
       deniedLatchRef.current = null;
       conflict.current = undefined;
@@ -622,8 +646,7 @@ export function KernelScratchpadPanel({
   function applyDocEdit(updater: (currentDoc: NoteDoc) => NoteDoc) {
     const latest = live.current;
     if (!latest || !inputEnabled) return;
-    const repairedCandidate = repairNoteDoc(updater(latest.document));
-    const parsed = noteDocSchema.safeParse(repairedCandidate.doc);
+    const parsed = noteDocSchema.safeParse(updater(latest.document));
     if (!parsed.success) {
       setLimitError(true);
       return;

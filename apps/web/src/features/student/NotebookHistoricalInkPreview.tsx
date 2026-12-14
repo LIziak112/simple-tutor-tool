@@ -2,8 +2,10 @@
  * 题目笔记本历史订正与补充稿只读手写笔迹预览原语（`B-M3`）：
  * - 支持内联 `NoteDoc` / `InkDoc` / 矢量笔画数组的即时只读渲染；
  * - 支持历史 `NoteRecordMeta.currentVersionId` 的按需点开加载（初始挂载零旧版笔记请求）；
- * - 支持 V3 订正演算纸（`GET /api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 及账号隔离本机保险库兜底）只读回显。
+ * - 支持 V3 订正演算纸（`OwnClassKernelClient.getScratchDraft(runId, nodeId, { phase: 'correction' })` 及账号隔离本机保险库兜底）只读回显。
  */
+import type { NodeId, RunId } from "@learning-kernel/core";
+import { OwnClassKernelClient } from "@ownclass/web-sdk";
 import {
   type NoteBackground,
   type NotebookKernelEvidence,
@@ -21,6 +23,7 @@ import {
 } from "@/features/ink/components/ink-evidence-canvas";
 import { useExtendedPracticePreference } from "@/features/practice-prefs/practice-preference-store";
 import { useOptionalPortalRuntime } from "@/features/runtime/portal-runtime";
+import { purgeBrowserOfflineTombstone } from "@/kernel/indexeddb-offline-adapter";
 import { inkDraftVault } from "@/kernel/ink-vault/ink-draft-vault";
 import {
   type CorrectionPadScopeInput,
@@ -53,12 +56,9 @@ const looseStrokeSchema = z.object({
   points: z.array(loosePointSchema).min(1),
 });
 
-const cloudCorrectionPadReadSchema = z.object({
-  ok: z.literal(true),
-  value: z.object({
-    revision: z.number().int().nonnegative(),
-    document: noteDocSchema.nullable(),
-  }),
+const notebookScratchClient = new OwnClassKernelClient({
+  baseUrl: "",
+  onTombstone: purgeBrowserOfflineTombstone,
 });
 
 function notePaperStyle(height: number, background: NoteBackground) {
@@ -309,35 +309,37 @@ export function useRoundCorrectionPadPreview(
       const localFallback = localRecord ? noteDocToPreview(localRecord.document) : null;
 
       try {
-        const res = await fetch(
-          `/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}?phase=correction`,
-          {
-            credentials: "include",
-            headers: { "x-portal": "student" },
-            signal: ac.signal,
-          },
+        const readRes = await notebookScratchClient.getScratchDraft(
+          runId as RunId,
+          nodeId as NodeId,
+          { phase: "correction", signal: ac.signal },
         );
         if (ac.signal.aborted) return;
-        if (!res.ok) {
-          if (localFallback) {
-            setResult({ key: storageScopeKey, preview: localFallback, revision: localRecord?.revision ?? 0 });
+        if (!readRes.ok) {
+          const postReadLocal = readStoredCorrectionPadRecord(runId, nodeId, effectiveScope);
+          const postReadFallback = postReadLocal ? noteDocToPreview(postReadLocal.document) : null;
+          if (postReadFallback) {
+            setResult({
+              key: storageScopeKey,
+              preview: postReadFallback,
+              revision: postReadLocal?.revision ?? 0,
+            });
+          } else {
+            setResult({ key: storageScopeKey, preview: null, revision: 0 });
           }
           return;
         }
-        const json: unknown = await res.json();
-        if (ac.signal.aborted) return;
 
-        const cloudParsed = cloudCorrectionPadReadSchema.safeParse(json);
-        if (cloudParsed.success) {
-          const { revision, document: cloudDoc } = cloudParsed.data.value;
-          if (cloudDoc !== null) {
-            const effectiveDoc =
-              localRecord?.dirty === true
-                ? mergeCorrectionPadNoteDocs(localRecord.document, cloudDoc)
-                : cloudDoc;
-            setResult({ key: storageScopeKey, preview: noteDocToPreview(effectiveDoc), revision });
-            return;
-          }
+        const { revision, document: cloudDoc, rawDocument } = readRes.value;
+        if (cloudDoc !== null) {
+          const effectiveDoc =
+            localRecord?.dirty === true
+              ? mergeCorrectionPadNoteDocs(localRecord.document, cloudDoc)
+              : cloudDoc;
+          setResult({ key: storageScopeKey, preview: noteDocToPreview(effectiveDoc), revision });
+          return;
+        }
+        if (rawDocument === null) {
           if (revision > 0) {
             const preview = localRecord?.dirty === true ? localFallback : null;
             setResult({ key: storageScopeKey, preview, revision });
@@ -347,15 +349,8 @@ export function useRoundCorrectionPadPreview(
           return;
         }
 
-        const valObj: unknown = typeof json === "object" && json !== null ? Reflect.get(json, "value") : undefined;
-        const revRaw: unknown = typeof valObj === "object" && valObj !== null ? Reflect.get(valObj, "revision") : 0;
-        const revision = typeof revRaw === "number" && Number.isInteger(revRaw) && revRaw > 0 ? revRaw : 0;
-        const hasCloudDocObj =
-          typeof valObj === "object" &&
-          valObj !== null &&
-          typeof Reflect.get(valObj, "document") === "object" &&
-          Reflect.get(valObj, "document") !== null;
-        const extracted = extractNotebookInkPreview(json);
+        const hasCloudDocObj = typeof rawDocument === "object" && rawDocument !== null;
+        const extracted = extractNotebookInkPreview({ value: { revision, document: rawDocument } });
         const preview =
           extracted ??
           (revision > 0 || hasCloudDocObj

@@ -6,6 +6,7 @@
  * - 计算/应用/纠错（`solve / apply / find-error`）：`最终答案` + `[普通输入 | 数学键盘]` + 单行 `h-11` `<input type="text">`；
  * - 开放论述（`response`）：保留多行 `<textarea>`，支持实时字数统计（`countResponseWords`）与字数范围提示，不挂数学键盘切换。
  */
+import type { RunId } from '@learning-kernel/core';
 import {
   optionIndexToLetter,
   type PublicItemDto,
@@ -115,6 +116,8 @@ function readStemMdFromItem(item: PublicItemDto | undefined): string {
 
 export interface FormalInkSlotMountProps {
   readonly draftKey: string;
+  readonly localScope?: string | undefined;
+  readonly runId?: RunId | undefined;
   readonly inputEnabled: boolean;
   readonly initial?: KernelInkDoc | undefined;
   readonly onInkChange: (doc: KernelInkDoc) => void;

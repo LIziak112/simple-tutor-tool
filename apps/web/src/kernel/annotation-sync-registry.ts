@@ -1,8 +1,9 @@
 /**
- * 题干圈画云端同步状态注册表与后台刷盘调度原语（`A-D1`）：
- * 供题卡、答题卡徽章、AI 伴学截图、保存详情抽屉与交卷前未同步检查统一读取每道题圈画的实时状态
- * （`synced` / `pending` / `failed` / `denied` + 活动笔迹标记）并按需触发立即刷盘。
+ * 题干圈画与阅读材料圈画状态注册表及后台刷盘调度原语（`A-D1` & PR-3）：
+ * 供题卡、答题卡徽章、AI 伴学截图、保存详情抽屉与交卷前未同步检查统一读取每道题圈画及所属材料圈画的实时结构化状态
+ * （`synced` / `pending` / `failed` / `denied` + 材料本机状态 `pending | failed | local_only`）并按需触发单路刷盘。
  */
+import { computeExponentialBackoffMs } from '@ownclass/workspace-shell';
 import { useEffect } from 'react';
 import { registerAiMaterialCaptureFlushHook } from './capture-ai-question-materials.js';
 import type { AnnotationSyncStatus } from './kernel-annotation-model.js';
@@ -29,7 +30,10 @@ export function isTerminalAnnotationDeniedError(error: {
 }
 
 export function computeAnnotationRetryDelayMs(attemptIndex: number): number {
-  return Math.min(ANNOTATION_RETRY_MAX_MS, ANNOTATION_RETRY_BASE_MS * 2 ** Math.max(0, attemptIndex));
+  return computeExponentialBackoffMs(attemptIndex, {
+    baseMs: ANNOTATION_RETRY_BASE_MS,
+    maxMs: ANNOTATION_RETRY_MAX_MS,
+  });
 }
 
 export interface AnnotationSyncEntry {
@@ -42,6 +46,18 @@ export interface AnnotationSyncEntry {
   readonly localSaveFailed?: boolean | undefined;
 }
 
+export interface MaterialInkLiveIssue {
+  readonly state: 'pending' | 'failed' | 'local_only' | null;
+  readonly reason?: string | undefined;
+}
+
+interface MaterialInkGroupEntry {
+  readonly runId: string;
+  readonly materialKey: string;
+  readonly nodeIds: ReadonlySet<string>;
+  readonly issue: MaterialInkLiveIssue;
+}
+
 interface ActiveStrokeFlagEntry {
   readonly runId: string;
   readonly nodeId: string;
@@ -52,6 +68,7 @@ interface ActiveStrokeFlagEntry {
 
 const registry = new Map<string, AnnotationSyncEntry>();
 const activeStrokeFlags = new Map<string, ActiveStrokeFlagEntry>();
+const materialInkByGroup = new Map<string, MaterialInkGroupEntry>();
 const listeners = new Set<() => void>();
 let updateSeq = 0;
 
@@ -63,6 +80,10 @@ function entryKey(runId: string, nodeId: string, localScope?: string | null): st
   return `${normalizeScope(localScope)}::${runId}::${nodeId}`;
 }
 
+function materialGroupKey(runId: string, materialKey: string): string {
+  return `${runId}::${materialKey}`;
+}
+
 function nextUpdateTimestamp(): number {
   updateSeq += 1;
   return Date.now() * 1_000 + (updateSeq % 1_000);
@@ -72,6 +93,60 @@ function emit(): void {
   for (const fn of [...listeners]) {
     fn();
   }
+}
+
+export function setMaterialInkLiveStatus(
+  runId: string,
+  materialKey: string,
+  nodeIds: readonly string[],
+  issue: MaterialInkLiveIssue | null,
+): void {
+  const key = materialGroupKey(runId, materialKey);
+  if (!issue || issue.state === null) {
+    if (materialInkByGroup.delete(key)) {
+      emit();
+    }
+    return;
+  }
+  const prev = materialInkByGroup.get(key);
+  if (
+    prev &&
+    prev.issue.state === issue.state &&
+    prev.issue.reason === issue.reason &&
+    prev.nodeIds.size === nodeIds.length &&
+    nodeIds.every((id) => prev.nodeIds.has(id))
+  ) {
+    return;
+  }
+  materialInkByGroup.set(key, {
+    runId,
+    materialKey,
+    nodeIds: new Set(nodeIds),
+    issue,
+  });
+  emit();
+}
+
+export function getNodeMaterialInkIssue(
+  runId: string,
+  nodeId: string,
+): MaterialInkLiveIssue {
+  if (!runId || !nodeId || materialInkByGroup.size === 0) {
+    return { state: null };
+  }
+  let best: MaterialInkLiveIssue = { state: null };
+  for (const entry of materialInkByGroup.values()) {
+    if (entry.runId !== runId || !entry.nodeIds.has(nodeId)) continue;
+    if (entry.issue.state === 'failed') {
+      return entry.issue;
+    }
+    if (entry.issue.state === 'pending' && best.state !== 'pending') {
+      best = entry.issue;
+    } else if (entry.issue.state === 'local_only' && best.state === null) {
+      best = entry.issue;
+    }
+  }
+  return best;
 }
 
 export function setAnnotationSyncStatus(
@@ -257,9 +332,10 @@ export function subscribeAnnotationSyncRegistry(listener: () => void): () => voi
 }
 
 export function resetAnnotationSyncRegistryForTest(): void {
-  const hadData = registry.size > 0 || activeStrokeFlags.size > 0;
+  const hadData = registry.size > 0 || activeStrokeFlags.size > 0 || materialInkByGroup.size > 0;
   registry.clear();
   activeStrokeFlags.clear();
+  materialInkByGroup.clear();
   updateSeq = 0;
   if (hadData) emit();
 }
@@ -279,16 +355,6 @@ export function useAnnotationImmediateFlushListeners(params: {
         await onFlush();
       },
     );
-    const onCaptureFlushEvent = (event: Event) => {
-      const detail: unknown = Reflect.get(event, 'detail');
-      if (typeof detail === 'object' && detail !== null) {
-        const targetRunId: unknown = Reflect.get(detail, 'runId');
-        const targetQuestionId: unknown = Reflect.get(detail, 'questionId');
-        if (typeof targetRunId === 'string' && targetRunId !== runId) return;
-        if (typeof targetQuestionId === 'string' && targetQuestionId !== nodeId) return;
-      }
-      void onFlush();
-    };
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         void onFlush();
@@ -299,7 +365,6 @@ export function useAnnotationImmediateFlushListeners(params: {
     };
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('ownclass:ai-capture-flush', onCaptureFlushEvent);
       window.addEventListener('pagehide', onPageHide);
     }
     if (typeof document !== 'undefined') {
@@ -308,7 +373,6 @@ export function useAnnotationImmediateFlushListeners(params: {
     return () => {
       unregisterHook();
       if (typeof window !== 'undefined') {
-        window.removeEventListener('ownclass:ai-capture-flush', onCaptureFlushEvent);
         window.removeEventListener('pagehide', onPageHide);
       }
       if (typeof document !== 'undefined') {

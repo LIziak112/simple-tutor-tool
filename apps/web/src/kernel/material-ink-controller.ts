@@ -22,6 +22,10 @@ import {
   type SharedAnnotationBrushPreset,
   updateSharedAnnotationBrushPreset,
 } from '@/features/ink/annotation-brush-preset-store';
+import {
+  type MaterialInkLiveIssue,
+  setMaterialInkLiveStatus,
+} from './annotation-sync-registry.js';
 import { appliesOfflineTombstone, type BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
 import type { KernelInkPreferences } from './use-kernel-ink-preferences.js';
 
@@ -116,12 +120,30 @@ function parseMaterialStrokes(rawStrokes: unknown): readonly InkKitStroke[] {
   return out;
 }
 
+function deriveStructuredMaterialInkIssue(
+  snap: MaterialInkSnapshot,
+  readOnly: boolean,
+): MaterialInkLiveIssue | null {
+  if (readOnly || snap.erased) return null;
+  if (snap.localSaveError !== null) {
+    return { state: 'failed', reason: '阅读材料圈画本机保存未完成' };
+  }
+  if (snap.localSavePending) {
+    return { state: 'pending', reason: '阅读材料圈画正在写入本机' };
+  }
+  if (snap.localSaved && snap.visibleStrokeCount > 0 && snap.activeStroke === null) {
+    return { state: 'local_only' };
+  }
+  return null;
+}
+
 export class MaterialInkController {
   readonly engine: InkCanvasEngine;
   readonly frozenMaterialKey: string;
   readonly namespaceId: NamespaceId;
   readonly principalId: PrincipalId;
   readonly runId: RunId;
+  readonly nodeIds: readonly string[];
   private readonly origin: StoredDraftRecord['meta'];
   private readonly offlineStore: MaterialInkStore;
   private readonly readOnly: boolean;
@@ -154,6 +176,7 @@ export class MaterialInkController {
     readonly frozenMaterialKey: string;
     readonly offlineStore: MaterialInkStore;
     readonly readOnly?: boolean;
+    readonly nodeIds?: readonly string[] | undefined;
   }) {
     this.namespaceId = deps.namespaceId;
     this.principalId = deps.principalId;
@@ -162,12 +185,24 @@ export class MaterialInkController {
     this.frozenMaterialKey = deps.frozenMaterialKey;
     this.offlineStore = deps.offlineStore;
     this.readOnly = deps.readOnly ?? false;
+    this.nodeIds = deps.nodeIds ? [...deps.nodeIds] : [];
     this.engine = new InkCanvasEngine({
       toolbar: { ...DEFAULT_INK_TOOLBAR, color: '#C83E37', width: 2.5 },
       allowTouchDraw: false,
       deferEraseUntilPointerUp: true,
     });
     this.snapshotCache = this.computeSnapshot();
+    this.publishStructuredEvidenceStatus();
+  }
+
+  private publishStructuredEvidenceStatus(): void {
+    if (this.nodeIds.length === 0) return;
+    if (this.disposed) {
+      setMaterialInkLiveStatus(this.runId, this.frozenMaterialKey, this.nodeIds, null);
+      return;
+    }
+    const issue = deriveStructuredMaterialInkIssue(this.snapshotCache, this.readOnly);
+    setMaterialInkLiveStatus(this.runId, this.frozenMaterialKey, this.nodeIds, issue);
   }
 
   private localScopeKey(version: 1 | 2) {
@@ -280,6 +315,7 @@ export class MaterialInkController {
   private emit(): void {
     if (this.disposed) return;
     this.snapshotCache = this.computeSnapshot();
+    this.publishStructuredEvidenceStatus();
     for (const fn of this.listeners) fn();
   }
 
@@ -297,7 +333,10 @@ export class MaterialInkController {
     this.unwatchTombstone ??= this.offlineStore.onTombstone((signal) => {
       if (appliesOfflineTombstone(signal, this.origin)) this.clearErasedDraft();
     });
-    if (this.hydrated) return;
+    if (this.hydrated) {
+      this.publishStructuredEvidenceStatus();
+      return;
+    }
     const revision = ++this.loadRevision;
     try {
       const [current, prior] = await Promise.allSettled([
@@ -496,6 +535,7 @@ export class MaterialInkController {
 
   dispose(): void {
     this.disposed = true;
+    this.publishStructuredEvidenceStatus();
     this.unwatchTombstone?.();
     this.unwatchTombstone = undefined;
     this.listeners.clear();

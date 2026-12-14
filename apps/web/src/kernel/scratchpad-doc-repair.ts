@@ -2,7 +2,8 @@
  * 演草纸矢量文档非破坏性自愈修复（`repairNoteDoc`）与云端同步终态拒绝分级：
  * - 过滤非有限点坐标（`NaN` / `Infinity`），夹紧越界坐标、线宽与透明度；
  * - 剔除零点畸形空笔画，均匀抽稀单笔或全稿超限点数，完整保留学生有效笔迹轨迹；
- * - 区分 403 / 409(DRAFT_LOCKED) 权限封存终态（`denied_access`）与 413 / 422 / 400 内容超限终态（`denied_content`）。
+ * - 区分 403 / 409(DRAFT_LOCKED) 权限封存终态（`denied_access`）与 413 / 422 / 400 内容超限终态（`denied_content`）；
+ * - `parseStoredScratchpadVersion` 优先直通 `storedScratchVersionSchema.safeParse`，仅在未受信脏数据越界时才回退调用 `repairNoteDoc`。
  */
 import {
   INK_LOGICAL_WIDTH,
@@ -456,6 +457,10 @@ export function parseStoredScratchpadVersion(rawJson: string): {
   try {
     const raw: unknown = JSON.parse(rawJson);
     if (!isPlainRecord(raw)) return null;
+    const direct = storedScratchVersionSchema.safeParse(raw);
+    if (direct.success) {
+      return { version: direct.data, repaired: false };
+    }
     const docRepair = repairNoteDoc(raw['document']);
     const candidate = {
       revision: typeof raw['revision'] === 'number' && Number.isInteger(raw['revision']) && raw['revision'] >= 0

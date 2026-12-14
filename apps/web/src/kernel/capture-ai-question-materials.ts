@@ -1,3 +1,5 @@
+import type { RunId } from '@learning-kernel/core';
+import { OwnClassKernelClient } from '@ownclass/web-sdk';
 import {
   AI_MATERIAL_MAX_COUNT,
   AI_MATERIAL_PNG_MAX_BYTES,
@@ -64,15 +66,44 @@ interface RegisteredCaptureFlushHook {
 }
 
 const captureFlushHooks = new Set<RegisteredCaptureFlushHook>();
+let externalCaptureFlushBridgeBound = false;
+
+function ensureExternalCaptureFlushBridge(): void {
+  if (externalCaptureFlushBridgeBound || typeof window === 'undefined') return;
+  externalCaptureFlushBridgeBound = true;
+  window.addEventListener('ownclass:ai-capture-flush', (event: Event) => {
+    const detail: unknown = 'detail' in event ? (event as CustomEvent<unknown>).detail : undefined;
+    const targetRunId =
+      typeof detail === 'object' && detail !== null && typeof (detail as Record<string, unknown>)['runId'] === 'string'
+        ? ((detail as Record<string, unknown>)['runId'] as string)
+        : undefined;
+    const targetQuestionId =
+      typeof detail === 'object' && detail !== null && typeof (detail as Record<string, unknown>)['questionId'] === 'string'
+        ? ((detail as Record<string, unknown>)['questionId'] as string)
+        : undefined;
+    for (const hook of [...captureFlushHooks]) {
+      if (targetRunId !== undefined && hook.runId !== targetRunId) continue;
+      if (
+        targetQuestionId !== undefined &&
+        hook.questionId !== undefined &&
+        hook.questionId !== targetQuestionId
+      ) {
+        continue;
+      }
+      void hook.flush();
+    }
+  });
+}
 
 /**
  * 注册题面圈画 / 演算草稿 / 正式手写活动画布在 AI 截图前的显式刷盘钩子。
- * 在采集任何笔迹层前统一触发并等待落盘完成，防止刚落笔的最后一笔丢失。
+ * 在采集任何笔迹层前通过单一钩子总线触发并等待落盘完成（零重复 CustomEvent 双发），防止刚落笔的最后一笔丢失。
  */
 export function registerAiMaterialCaptureFlushHook(
   scope: { readonly runId: string; readonly questionId?: string | undefined },
   flush: () => Promise<void> | void,
 ): () => void {
+  ensureExternalCaptureFlushBridge();
   const entry: RegisteredCaptureFlushHook = {
     runId: scope.runId,
     questionId: scope.questionId,
@@ -90,13 +121,6 @@ async function flushActiveInkBeforeCapture(
   onBeforeCaptureFlush?: (() => Promise<void> | void) | undefined,
 ): Promise<void> {
   try {
-    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(
-        new CustomEvent('ownclass:ai-capture-flush', {
-          detail: { runId, questionId },
-        }),
-      );
-    }
     if (onBeforeCaptureFlush) {
       await onBeforeCaptureFlush();
     }
@@ -263,7 +287,7 @@ async function collectAnnotationLayer(
   runId: string,
   questionId: string,
   accountId: string | null | undefined,
-  fetchFn: typeof fetch,
+  client: OwnClassKernelClient,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
   for (const entry of readVaultOrLegacyEntries('ownclass:question-ink:v1:')) {
@@ -295,15 +319,9 @@ async function collectAnnotationLayer(
     }
   }
 
-  const remote = await fetchJsonSafely(
-    fetchFn,
-    `/api/v3/annotations/${encodeURIComponent(runId)}/${encodeURIComponent(questionId)}`,
-    signal,
-  );
-  const payload =
-    isPlainObject(remote) && isPlainObject(remote['value']) ? remote['value'] : remote;
-  if (!isPlainObject(payload) || !isPlainObject(payload['draft'])) return null;
-  const draft = payload['draft'];
+  const remoteRes = await client.getNodeAnnotation(runId as RunId, questionId, signal);
+  if (!remoteRes.ok || !isPlainObject(remoteRes.value.draft)) return null;
+  const draft = remoteRes.value.draft;
 
   if (isPlainObject(draft['ink']) && Array.isArray(draft['ink']['strokes'])) {
     const strokes = parseStrokeList(draft['ink']['strokes']);
@@ -340,7 +358,7 @@ async function collectDraftScratchLayer(
   runId: string,
   questionId: string,
   accountId: string | null | undefined,
-  fetchFn: typeof fetch,
+  client: OwnClassKernelClient,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
   const candidates = readVaultOrLegacyEntries('ownclass:scratchpad:v1:');
@@ -370,29 +388,23 @@ async function collectDraftScratchLayer(
     }
   }
 
-  const remote = await fetchJsonSafely(
-    fetchFn,
-    `/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(questionId)}`,
-    signal,
-  );
-  if (
-    isPlainObject(remote) &&
-    isPlainObject(remote['value']) &&
-    isPlainObject(remote['value']['document'])
-  ) {
-    const doc = remote['value']['document'];
-    const ink = isPlainObject(doc['ink']) ? doc['ink'] : null;
-    const strokes = ink ? parseStrokeList(ink['strokes']) : [];
-    if (strokes.length > 0) {
-      const width =
-        ink && isFiniteNum(ink['width']) && ink['width'] > 0 ? ink['width'] : DEFAULT_LOGICAL_WIDTH;
-      const height = isFiniteNum(doc['paperHeightLogical']) ? doc['paperHeightLogical'] : undefined;
-      return {
-        kind: 'draft',
-        logicalWidth: width,
-        logicalHeight: computeUnclampedLogicalHeight(strokes, height),
-        strokes,
-      };
+  const remoteRes = await client.getScratchDraft(runId as RunId, questionId, { signal });
+  if (remoteRes.ok) {
+    const rawDoc = remoteRes.value.document ?? remoteRes.value.rawDocument;
+    if (isPlainObject(rawDoc)) {
+      const ink = isPlainObject(rawDoc['ink']) ? rawDoc['ink'] : null;
+      const strokes = ink ? parseStrokeList(ink['strokes']) : [];
+      if (strokes.length > 0) {
+        const width =
+          ink && isFiniteNum(ink['width']) && ink['width'] > 0 ? ink['width'] : DEFAULT_LOGICAL_WIDTH;
+        const height = isFiniteNum(rawDoc['paperHeightLogical']) ? rawDoc['paperHeightLogical'] : undefined;
+        return {
+          kind: 'draft',
+          logicalWidth: width,
+          logicalHeight: computeUnclampedLogicalHeight(strokes, height),
+          strokes,
+        };
+      }
     }
   }
   return null;
@@ -577,16 +589,21 @@ export async function captureAiQuestionMaterialItems({
   fetchImpl,
   signal,
 }: CaptureAiQuestionMaterialItemsInput): Promise<readonly AiMaterialBatchUploadItem[]> {
-  const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const fetchFn: typeof fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const sdkClient = new OwnClassKernelClient({
+    baseUrl: '',
+    headers: { 'x-portal': 'student' },
+    fetchImpl: fetchFn,
+  });
   await flushActiveInkBeforeCapture(runId, questionId, onBeforeCaptureFlush);
 
   const snapshots: LayerVectorSnapshot[] = [];
   if (selection.annotation) {
-    const snap = await collectAnnotationLayer(runId, questionId, accountId, fetchFn, signal);
+    const snap = await collectAnnotationLayer(runId, questionId, accountId, sdkClient, signal);
     if (snap) snapshots.push(snap);
   }
   if (selection.draft) {
-    const snap = await collectDraftScratchLayer(runId, questionId, accountId, fetchFn, signal);
+    const snap = await collectDraftScratchLayer(runId, questionId, accountId, sdkClient, signal);
     if (snap) snapshots.push(snap);
   }
   if (selection.formalInk) {
@@ -641,7 +658,7 @@ export async function finalizeEmptyAiQuestionMaterials(
   taskId: string,
   options?: { readonly fetchImpl?: typeof fetch | undefined; readonly signal?: AbortSignal | undefined },
 ): Promise<AiMaterialUploadReceiptData> {
-  const fetchFn = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const fetchFn: typeof fetch = options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   return callApiData(aiMaterialUploadReceiptDataSchema, () =>
     fetchFn(`/api/student/ai/tasks/${encodeURIComponent(taskId)}/materials`, {
       method: 'POST',
@@ -659,9 +676,6 @@ export async function finalizeEmptyAiQuestionMaterials(
 /**
  * 收集勾选的三层单题笔迹并离线栅格化为分页高清纸底 PNG，发起单次原子上传：
  * `POST /api/student/ai/tasks/:taskId/materials`（`{ items, finalize: true }`）。
- * - 适用于全部三通道（`inapp` / `mcp` / `link`）；
- * - 若勾选的图层尚无任何笔画，则发送 `{ items: [], finalize: true }` 立即释放服务端等待锁；
- * - 若存在笔画但栅格化失败，抛出 `AiCaptureError`，绝不上传假 1×1 空白图片。
  */
 export async function captureAndUploadAiQuestionMaterials({
   runId,
@@ -674,7 +688,7 @@ export async function captureAndUploadAiQuestionMaterials({
   fetchImpl,
   signal,
 }: CaptureAiQuestionMaterialsInput): Promise<AiMaterialUploadReceiptData> {
-  const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const fetchFn: typeof fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   const items = await captureAiQuestionMaterialItems({
     runId,
     questionId,

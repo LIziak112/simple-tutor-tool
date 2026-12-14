@@ -1,11 +1,13 @@
 /**
- * Stage 3C + PR-9 Hardening: Thin Kernel-Native Frontend SDK (`OwnClassKernelClient`)
+ * Stage 3C + PR-9 + PR-3 Hardening: Thin Kernel-Native Frontend SDK (`OwnClassKernelClient`)
  *
  * - Runtime `valueSchema` validation on every response (zero blind `as T` casting).
  * - Bounded default timeouts: `15_000ms` for standard APIs, `2_000ms` non-blocking for telemetry.
  * - Weak-network transient classification: HTTP `408`, `425`, `429`, and `500..599` (including
  *   non-JSON Caddy/Nginx HTML error pages or truncated JSON) always classify as `retryable: true`
  *   so client submission journals are never mistakenly wiped.
+ * - Plane 3 scratch-draft transport (`getScratchDraft` / `putScratchDraft`) with dynamic
+ *   `globalThis.fetch` resolution and `404 STATE_NOT_ALLOWED` `onTombstone` callback propagation.
  */
 import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type {
@@ -28,6 +30,7 @@ import type {
 } from '@learning-kernel/core';
 import {
   type KernelAnswerDraft,
+  type NoteDoc,
   type WriteKernelAnswerDraft,
   kernelAnswerDraftSchema,
   writeKernelAnswerDraftSchema,
@@ -35,16 +38,29 @@ import {
 import {
   type CognitiveChatErrorCode,
   type Plane2ClientContext,
+  type PutScratchDraftOutcome,
   type SaveNodeAnnotationOutcome,
+  type ScratchDraftDeniedKind,
+  type ScratchDraftPhase,
+  type ScratchDraftReadValue,
   getCognitiveChatOp,
   getNodeAnnotationOp,
+  getScratchDraftOp,
   isKernelErrorCode,
   isTransientHttpStatus,
+  putScratchDraftOp,
   saveCognitiveChatOp,
   saveNodeAnnotationOp,
 } from './plane2-client-ops.js';
 
-export { isKernelErrorCode, isTransientHttpStatus };
+export {
+  isKernelErrorCode,
+  isTransientHttpStatus,
+  type PutScratchDraftOutcome,
+  type ScratchDraftDeniedKind,
+  type ScratchDraftPhase,
+  type ScratchDraftReadValue,
+};
 
 export const DEFAULT_KERNEL_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_KERNEL_COMMAND_TIMEOUT_MS = DEFAULT_KERNEL_REQUEST_TIMEOUT_MS;
@@ -131,8 +147,6 @@ export type KernelClientResult<T, ErrorCode extends string = KernelErrorCode> =
   | { readonly ok: false; readonly error: { readonly code: ErrorCode; readonly message: string; readonly retryable: boolean } };
 
 export type ErrorCodeGuard<ErrorCode extends string> = (code: string) => code is ErrorCode;
-
-
 
 function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
   return typeof raw === 'object' && raw !== null && !Array.isArray(raw);
@@ -362,7 +376,7 @@ export class OwnClassKernelClient {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.headers = options.headers ?? {};
     this.credentials = options.credentials ?? 'include';
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     if (options.onTombstone) this.onTombstone = options.onTombstone;
     this.requestTimeoutMs = resolvePositiveTimeoutMs(
       options.requestTimeoutMs ?? options.commandTimeoutMs,
@@ -381,6 +395,7 @@ export class OwnClassKernelClient {
       headers: this.headers,
       credentials: this.credentials,
       fetchImpl: this.fetchImpl,
+      onTombstone: this.onTombstone,
       withRequestTimeout: (sig?: AbortSignal) => this.withTimeout(sig, this.requestTimeoutMs),
       awaitWithSignal: awaitWithAbort,
       request: this.request.bind(this),
@@ -735,6 +750,28 @@ export class OwnClassKernelClient {
     signal?: AbortSignal,
   ): Promise<Result<SaveNodeAnnotationOutcome>> {
     return saveNodeAnnotationOp(this.plane2Ctx, input, signal);
+  }
+
+  getScratchDraft(
+    runId: RunId,
+    nodeId: string,
+    options?: { readonly phase?: ScratchDraftPhase | undefined; readonly signal?: AbortSignal | undefined },
+  ): Promise<Result<ScratchDraftReadValue>> {
+    return getScratchDraftOp(this.plane2Ctx, runId, nodeId, options);
+  }
+
+  putScratchDraft(
+    runId: RunId,
+    nodeId: string,
+    input: {
+      readonly expectedRevision: number;
+      readonly mutationId?: string | undefined;
+      readonly document: NoteDoc;
+      readonly phase?: ScratchDraftPhase | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<Result<PutScratchDraftOutcome>> {
+    return putScratchDraftOp(this.plane2Ctx, runId, nodeId, input);
   }
 
   getCognitiveChat(

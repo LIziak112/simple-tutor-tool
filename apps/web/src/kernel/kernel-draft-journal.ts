@@ -14,6 +14,7 @@ import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import { type AnswerDraftSlot, useAnswerDrafts } from './use-answer-drafts.js';
 
 export type DraftReceiptState = 'loading' | 'ready' | 'saved' | 'read_error' | 'write_error';
+export const SCALAR_DRAFT_VAULT_COALESCE_MS = 150;
 type SpecNode = PublicRunSpec['nodes'][number];
 type SpecNodeSlot = SpecNode['slots'][number];
 type PublicItemMap = ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
@@ -186,7 +187,7 @@ interface CloudSlotFactoryDeps {
   readonly setScalarDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   readonly setInkDrafts: React.Dispatch<React.SetStateAction<Record<string, KernelInkDoc>>>;
   readonly setFrozenInk: React.Dispatch<React.SetStateAction<Record<string, ArtifactRef | undefined>>>;
-  readonly storeDraft: (kind: 'scalar' | 'ink', key: string, value: string | KernelInkDoc | ArtifactRef) => void;
+  readonly storeDraft: (kind: 'scalar' | 'ink', key: string, value: string | KernelInkDoc | ArtifactRef, coalesceMs?: number) => void;
   readonly markInkDirty: (key: string) => void;
 }
 
@@ -452,10 +453,16 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     setScalarDrafts, setInkDrafts, setFrozenInk, dirtyInkKeysRef, setDirtyInkKeys, setDraftReceipt,
   );
 
-  const enqueueVaultWrite = (capturedScope: string | undefined, storageKey: string, json: string) => {
+  const enqueueVaultWrite = (
+    capturedScope: string | undefined,
+    storageKey: string,
+    json: string,
+    coalesceMs?: number,
+  ) => {
     if (!capturedScope || activeScopeRef.current !== capturedScope) return;
     failedDraftWrites.current.delete(storageKey);
     void inkDraftVault.write(storageKey, json, {
+      ...(coalesceMs !== undefined ? { coalesceMs } : {}),
       onSuccess: () => {
         if (activeScopeRef.current === capturedScope && failedDraftWrites.current.size === 0) {
           setDraftReceipt('saved');
@@ -472,10 +479,15 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
   const retryLocalDraftWrites = () => {
     void flushFailedWritesToVault(failedDraftWrites.current, setDraftReceipt);
   };
-  const storeDraft = (kind: 'scalar' | 'ink', key: string, val: string | KernelInkDoc | ArtifactRef) => {
+  const storeDraft = (
+    kind: 'scalar' | 'ink',
+    key: string,
+    val: string | KernelInkDoc | ArtifactRef,
+    coalesceMs?: number,
+  ) => {
     const scope = activeScopeRef.current;
     if (!scope) return;
-    enqueueVaultWrite(scope, draftStorageKey(scope, kind, key), JSON.stringify(val));
+    enqueueVaultWrite(scope, draftStorageKey(scope, kind, key), JSON.stringify(val), coalesceMs);
   };
   const persistDirtyInkSet = () => {
     const scope = activeScopeRef.current;
@@ -606,7 +618,7 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
       editedScalars.current.set(key, val);
       latestScalarDraftsRef.current = { ...latestScalarDraftsRef.current, [key]: val };
       setScalarDrafts((prev) => ({ ...prev, [key]: val }));
-      storeDraft('scalar', key, val);
+      storeDraft('scalar', key, val, SCALAR_DRAFT_VAULT_COALESCE_MS);
       const slotEntry = cloudSlot(nodeId, slot, 'scalar');
       if (slotEntry) cloudDrafts.queue(slotEntry, val);
     },

@@ -544,3 +544,77 @@ export function eraserHitsProjectedStroke(
   }
   return false;
 }
+
+export interface SaveNodeAnnotationWithConflictMergeInput {
+  readonly client: Pick<
+    import('@ownclass/web-sdk').OwnClassKernelClient,
+    'saveNodeAnnotation' | 'getNodeAnnotation'
+  >;
+  readonly runId: import('@learning-kernel/core').RunId;
+  readonly nodeId: string;
+  readonly change: AnnotationChange;
+  readonly confirmed?: NativeDraft | undefined;
+  readonly signal: AbortSignal;
+  readonly isAborted?: (() => boolean) | undefined;
+  readonly resolveDesiredChangeOnConflict?: (() => AnnotationChange) | undefined;
+  readonly onConflictRebased?:
+    | ((remote: NativeDraft, rebasedChange: AnnotationChange) => Promise<void> | void)
+    | undefined;
+}
+
+export async function saveNodeAnnotationWithConflictMerge(
+  input: SaveNodeAnnotationWithConflictMergeInput,
+): Promise<{
+  readonly result: Awaited<ReturnType<import('@ownclass/web-sdk').OwnClassKernelClient['saveNodeAnnotation']>>;
+  readonly change: AnnotationChange;
+  readonly confirmed: NativeDraft | undefined;
+  readonly aborted: boolean;
+}> {
+  let change = input.change;
+  let confirmed = input.confirmed;
+  const send = (next: AnnotationChange) =>
+    input.client.saveNodeAnnotation(
+      {
+        runId: input.runId,
+        nodeId: input.nodeId,
+        mutationId: next.mutationId,
+        expectedRevision: next.draft.revision,
+        draft: next.payload,
+      },
+      input.signal,
+    );
+
+  let result = await send(change);
+  if (input.isAborted?.()) {
+    return { result, change, confirmed, aborted: true };
+  }
+  if (
+    result.ok &&
+    result.value.status === 'revision_conflict' &&
+    change.draft.kind === 'native'
+  ) {
+    const latest = await input.client.getNodeAnnotation(input.runId, input.nodeId, input.signal);
+    if (input.isAborted?.()) {
+      return { result, change, confirmed, aborted: true };
+    }
+    const remote = latest.ok ? readAnnotationDraft(latest.value, input.nodeId) : undefined;
+    if (remote?.kind === 'native') {
+      const desired = input.resolveDesiredChangeOnConflict?.() ?? change;
+      const localDraft = desired.draft.kind === 'native' ? desired.draft : change.draft;
+      change = inkChange({
+        draft: {
+          ...remote,
+          strokes: mergeStrokes(confirmed, localDraft, remote),
+        },
+        mutationId: crypto.randomUUID(),
+      });
+      confirmed = remote;
+      await input.onConflictRebased?.(remote, change);
+      if (input.isAborted?.()) {
+        return { result, change, confirmed, aborted: true };
+      }
+      result = await send(change);
+    }
+  }
+  return { result, change, confirmed, aborted: Boolean(input.isAborted?.()) };
+}

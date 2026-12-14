@@ -736,7 +736,17 @@ describe('Wave 2B — Card Lesson Reveal, Scratchpad Layout/Keep-Alive/Repair/Ci
 
     const client = new OwnClassKernelClient({
       baseUrl: 'http://localhost',
-      fetchImpl: vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, value: { revision: 0, draft: null } }), { status: 200, headers: { 'content-type': 'application/json' } })),
+      fetchImpl: (input, init) => {
+        if (String(input).includes('/api/v3/scratch-drafts/')) {
+          return globalThis.fetch(input, init);
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, value: { revision: 0, draft: null } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      },
     });
 
     try {

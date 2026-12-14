@@ -1,3 +1,4 @@
+import type { RunId } from '@learning-kernel/core';
 import type { KernelInkDoc, NoteBackground } from '@tutor/contract';
 import { Check, ChevronDown, ChevronUp, Maximize2, Minimize2, Plus } from 'lucide-react';
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -18,6 +19,7 @@ import { useInkProfileSelection } from '@/features/ink/ink-profile-store';
 import { NoteToolbar } from '@/features/ink/NoteToolbar';
 import { MAX_PAPER_HEIGHT_LOGICAL } from '@/features/ink/PaperEditor';
 import { PaperPresentation } from '@/features/ink/PaperPresentation';
+import { useFormalInkBackgroundPreference } from '@/features/practice-prefs/scratchpad-layout-store';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { KernelInkPad, type KernelInkPadController } from './KernelInkPad.js';
 
@@ -25,7 +27,6 @@ const DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL = 640;
 const FORMAL_GROW_TRIGGER_LOGICAL = 120;
 const FORMAL_GROW_STEP_LOGICAL = 400;
 const FORMAL_HEIGHT_KEY_PREFIX = 'ownclass:formal-ink-height:v1:';
-const FORMAL_BG_KEY = 'ownclass:formal-ink-bg:v1';
 
 const PAPER_BG_OPTIONS: ReadonlyArray<{
   readonly value: NoteBackground;
@@ -35,6 +36,18 @@ const PAPER_BG_OPTIONS: ReadonlyArray<{
   { value: 'line', label: '横线' },
   { value: 'white', label: '白纸' },
 ];
+
+export function formalInkHeightStorageKey(
+  draftKey: string,
+  localScope?: string | undefined,
+  runId?: RunId | string | undefined,
+): string {
+  const scopePart = localScope ?? runId;
+  if (scopePart && scopePart.length > 0) {
+    return `${FORMAL_HEIGHT_KEY_PREFIX}${JSON.stringify([scopePart, draftKey])}`;
+  }
+  return `${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`;
+}
 
 function inferLogicalHeightFromStrokes(doc: KernelInkDoc | undefined): number {
   let maxY = 0;
@@ -73,9 +86,9 @@ function computeKernelInkAutoGrowHeight(doc: KernelInkDoc, currentHeight: number
   );
 }
 
-function readStoredPaperHeight(draftKey: string, doc: KernelInkDoc | undefined): number {
+function readStoredPaperHeight(heightStorageKey: string, doc: KernelInkDoc | undefined): number {
   const inferred = inferLogicalHeightFromStrokes(doc);
-  const raw = inkDraftVault.readSync(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`);
+  const raw = inkDraftVault.readSync(heightStorageKey);
   const parsed = raw ? Number(raw) : Number.NaN;
   if (Number.isFinite(parsed) && parsed >= 200) {
     return Math.min(MAX_PAPER_HEIGHT_LOGICAL, Math.max(inferred, Math.round(parsed)));
@@ -83,14 +96,10 @@ function readStoredPaperHeight(draftKey: string, doc: KernelInkDoc | undefined):
   return inferred;
 }
 
-function readStoredBackground(): NoteBackground {
-  const raw = inkDraftVault.readSync(FORMAL_BG_KEY);
-  if (raw === 'grid' || raw === 'line' || raw === 'white') return raw;
-  return 'grid';
-}
-
 export interface KernelFormalInkWorkspaceProps {
   readonly draftKey: string;
+  readonly localScope?: string | undefined;
+  readonly runId?: RunId | undefined;
   readonly inputEnabled: boolean;
   readonly initial?: KernelInkDoc | undefined;
   readonly onInkChange?: ((doc: KernelInkDoc) => void) | undefined;
@@ -103,6 +112,8 @@ export interface KernelFormalInkWorkspaceProps {
 
 export function KernelFormalInkWorkspace({
   draftKey,
+  localScope,
+  runId,
   inputEnabled,
   initial,
   onInkChange,
@@ -113,11 +124,12 @@ export function KernelFormalInkWorkspace({
   label = '正式手写答题纸',
 }: KernelFormalInkWorkspaceProps) {
   const profile = useInkProfileSelection();
+  const heightStorageKey = formalInkHeightStorageKey(draftKey, localScope, runId);
+  const [background, setBackground] = useFormalInkBackgroundPreference(localScope);
   const controllerRef = useRef<KernelInkPadController | null>(null);
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(defaultExpanded);
   const isExpanded = controlledExpanded ?? uncontrolledExpanded;
   const [fullscreen, setFullscreen] = useState(false);
-  const [background, setBackground] = useState<NoteBackground>(readStoredBackground);
   const [tool, setTool] = useState<'pen' | 'eraser'>('pen');
   const [color, setColor] = useState<InkPenColor>(profile.config.color);
   const [size, setSize] = useState<InkPenSize>(profile.config.size);
@@ -127,7 +139,7 @@ export function KernelFormalInkWorkspace({
     () => initial ?? { engine: 'ink-kit', logicalWidth: 1000, strokes: [] },
   );
   const [paperHeightLogical, setPaperHeightLogical] = useState<number>(() =>
-    readStoredPaperHeight(draftKey, initial),
+    readStoredPaperHeight(heightStorageKey, initial),
   );
   const latestKernelDocRef = useRef<KernelInkDoc>(
     initial ?? { engine: 'ink-kit', logicalWidth: 1000, strokes: [] },
@@ -140,24 +152,23 @@ export function KernelFormalInkWorkspace({
 
   useEffect(() => {
     let cancelled = false;
-    setPaperHeightLogical(readStoredPaperHeight(draftKey, latestKernelDocRef.current));
+    setPaperHeightLogical(readStoredPaperHeight(heightStorageKey, latestKernelDocRef.current));
     void inkDraftVault
       .ensureHydrated()
       .then(() => {
         if (cancelled) return;
         setPaperHeightLogical((cur) =>
-          Math.max(cur, readStoredPaperHeight(draftKey, latestKernelDocRef.current)),
+          Math.max(cur, readStoredPaperHeight(heightStorageKey, latestKernelDocRef.current)),
         );
-        setBackground(readStoredBackground());
       })
       .catch(() => {
         // Ignore restricted IDB read errors
       });
     return () => {
       cancelled = true;
-      inkDraftVault.flushSyncOnTeardown(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`);
+      inkDraftVault.flushSyncOnTeardown(heightStorageKey);
     };
-  }, [draftKey]);
+  }, [heightStorageKey]);
 
   useEffect(() => {
     if (!initial) return;
@@ -201,7 +212,7 @@ export function KernelFormalInkWorkspace({
   const persistHeight = (nextHeight: number, emitChange = true) => {
     const clamped = Math.min(MAX_PAPER_HEIGHT_LOGICAL, Math.max(200, Math.round(nextHeight)));
     setPaperHeightLogical(clamped);
-    void inkDraftVault.write(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`, String(clamped));
+    void inkDraftVault.write(heightStorageKey, String(clamped));
     if (
       emitChange &&
       latestKernelDocRef.current.strokes.some((s) => !s.deleted && s.points.length > 0)
@@ -212,7 +223,6 @@ export function KernelFormalInkWorkspace({
 
   const changeBackground = (nextBg: NoteBackground) => {
     setBackground(nextBg);
-    void inkDraftVault.write(FORMAL_BG_KEY, nextBg);
   };
 
   // B-D3: Never mount a live 2000x1280 <canvas> in DOM while collapsed (!isExpanded)

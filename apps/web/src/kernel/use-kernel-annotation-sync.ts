@@ -23,12 +23,13 @@ import {
   annotationResponseSchema,
   compactConfirmedNativeStrokes,
   inkChange,
-  mergeStrokes,
   type NativeDraft,
   type PendingInk,
   readAnnotationDraft,
+  saveNodeAnnotationWithConflictMerge,
   storedInkSchema,
 } from './kernel-annotation-model.js';
+import { buildAnnotationVaultHint } from './node-evidence-digest-store.js';
 
 export { ANNOTATION_RETRY_BASE_MS, ANNOTATION_RETRY_MAX_MS, ANNOTATION_SYNC_DEBOUNCE_MS, ANNOTATION_SYNC_MAX_WAIT_MS };
 
@@ -181,7 +182,13 @@ export function useKernelAnnotationSync({
           syncStatus: persistedStatus,
         });
         copy.raw = raw;
-        return await inkDraftVault.write(copy.key, raw);
+        return await inkDraftVault.write(copy.key, raw, {
+          parsedHint: buildAnnotationVaultHint({
+            confirmed,
+            pending: unconfirmed,
+            syncStatus: persistedStatus,
+          }),
+        });
       } catch {
         return false;
       }
@@ -239,12 +246,6 @@ export function useKernelAnnotationSync({
         updateSyncStatus('pending');
         setStatus('正在保存…');
 
-        const send = (next: AnnotationChange) =>
-          client.saveNodeAnnotation(
-            { runId, nodeId, mutationId: next.mutationId, expectedRevision: next.draft.revision, draft: next.payload },
-            AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]),
-          );
-
         try {
           for (;;) {
             setPending(change);
@@ -257,21 +258,16 @@ export function useKernelAnnotationSync({
               );
               if (!ac.signal.aborted) setLocalSaved(savedOk);
             }
-            let result = await send(change);
-            if (ac.signal.aborted) return;
-            if (
-              result.ok &&
-              result.value.status === 'revision_conflict' &&
-              change.draft.kind === 'native'
-            ) {
-              const latest = await client.getNodeAnnotation(
-                runId,
-                nodeId,
-                AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]),
-              );
-              if (ac.signal.aborted) return;
-              const remote = latest.ok ? readAnnotationDraft(latest.value, nodeId) : undefined;
-              if (remote?.kind === 'native') {
+
+            const reconciled = await saveNodeAnnotationWithConflictMerge({
+              client,
+              runId,
+              nodeId,
+              change,
+              confirmed,
+              signal: AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]),
+              isAborted: () => ac.signal.aborted,
+              resolveDesiredChangeOnConflict: () => {
                 const latestDesired =
                   debouncedSaveRef.current?.change ?? queuedSaveRef.current?.change ?? change;
                 if (debouncedSaveRef.current) {
@@ -279,33 +275,27 @@ export function useKernelAnnotationSync({
                   debouncedSaveRef.current = null;
                 }
                 queuedSaveRef.current = null;
-                change = inkChange({
-                  draft: {
-                    ...remote,
-                    strokes: mergeStrokes(
-                      confirmed,
-                      latestDesired.draft.kind === 'native' ? latestDesired.draft : change.draft,
-                      remote,
-                    ),
-                  },
-                  mutationId: crypto.randomUUID(),
-                });
-                confirmed = remote;
+                return latestDesired;
+              },
+              onConflictRebased: async (remote, rebasedChange) => {
                 if (localKey) lastNativeRef.current = { key: localKey, draft: remote };
                 setState(remote);
-                setPending(change);
-                if (change.draft.kind === 'native') {
+                setPending(rebasedChange);
+                if (rebasedChange.draft.kind === 'native') {
                   const savedOk = await remember(
                     remote,
-                    { draft: change.draft, mutationId: change.mutationId },
+                    { draft: rebasedChange.draft, mutationId: rebasedChange.mutationId },
                     'pending',
                   );
                   if (!ac.signal.aborted) setLocalSaved(savedOk);
                 }
-                result = await send(change);
-              }
-            }
-            if (ac.signal.aborted) return;
+              },
+            });
+            if (reconciled.aborted || ac.signal.aborted) return;
+            const { result } = reconciled;
+            change = reconciled.change;
+            confirmed = reconciled.confirmed;
+
             if (result.ok && result.value.status === 'saved') {
               retryAttemptRef.current = 0;
               clearRetryTimer();
@@ -700,6 +690,12 @@ export function useKernelAnnotationSync({
                   await inkDraftVault.write(
                     localKey,
                     JSON.stringify({ confirmed: nextConfirmed, syncStatus: 'synced' }),
+                    {
+                      parsedHint: buildAnnotationVaultHint({
+                        confirmed: nextConfirmed,
+                        syncStatus: 'synced',
+                      }),
+                    },
                   );
                 }
               }

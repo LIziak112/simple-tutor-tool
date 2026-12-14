@@ -12,6 +12,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { UI_COPY } from '@/lib/copy';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import type { KernelWorkspaceDraftBridge } from './attempt-session-adapter.js';
+import { registerLocalScopeTombstoneMeta } from './indexeddb-offline-adapter.js';
 import {
   type AnswerCardDraftSnapshot,
   type AnswerCardQuestionItem,
@@ -34,7 +35,7 @@ import type {
 
 /**
  * 专注作答舱本机作用域校验与整卷交卷前草稿排空 / 空白节点封存桥接器（`KernelWorkspaceDraftBridge`）：
- * - 严格校验多租户 / 账号代际 / 擦除序号一致性，防止跨账号草稿串味；
+ * - 严格校验多租户 / 账号代际 / 擦除序号一致性，同步注册 `DraftScopeMeta` 到 `STORE_VAULT_KV` 墓碑索引；
  * - 统一协调宿主交卷确认流程前的未交草稿落盘、未答/待检查扫描、空白题封存与 PWA 热更新前置落盘。
  */
 
@@ -88,7 +89,15 @@ export function resolveValidatedLocalScope(input: {
     return undefined;
   }
 
-  return JSON.stringify([input.namespaceId, input.principalId, authEpoch, input.runId, incarnation]);
+  const localScope = JSON.stringify([input.namespaceId, input.principalId, authEpoch, input.runId, incarnation]);
+  if (hasOpaque && input.learnerOpaqueId !== undefined && input.originErasureSeq !== undefined) {
+    registerLocalScopeTombstoneMeta(localScope, {
+      runId: input.runId,
+      learnerOpaqueId: input.learnerOpaqueId,
+      originErasureSeq: input.originErasureSeq,
+    });
+  }
+  return localScope;
 }
 
 export function countNodeDeliveries(nodeView: ProjectedNodeView | undefined): number {

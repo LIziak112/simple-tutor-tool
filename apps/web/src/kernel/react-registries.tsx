@@ -27,8 +27,8 @@ import { stripDuplicateTrailingChoiceOptions } from './choice-stem-dedup.js';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
-import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 import { KernelScratchpadPanel } from './KernelScratchpadPanel.js';
+import type { ScratchpadLayoutMode } from './KernelScratchpadSurface.js';
 import { OPTION_CARD_TYPES } from './kernel-attempt-formatters.js';
 import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
 import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
@@ -625,6 +625,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
         <KernelScratchpadPanel
           runId={ctx.extra.runId}
           nodeId={ctx.nodeId}
+          client={ctx.extra.client}
           scope={ctx.extra.scratchScope}
           inputEnabled={ctx.isActive && !ctx.readOnly && !ctx.extra.scratchBusy}
           onSettling={ctx.extra.onScratchSettling}

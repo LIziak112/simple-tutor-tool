@@ -1,31 +1,34 @@
 /**
- * Cross-layer student evidence sync ledger (`A-M4`, `B-D4`, `D-M4`, `D-D5`, `B-D10`).
+ * Cross-layer student evidence sync ledger (`A-M4`, `B-D4`, `D-M4`, `D-D5`, `B-D10` & PR-3).
  *
- * Scans and flushes all 4 student evidence layers across a run:
+ * Scans and flushes all 4 student evidence layers across a run in O(1) per node via `NodeEvidenceDigestStore`:
  *   1. Scalar answer drafts (`scalarDrafts` + `useAnswerDrafts` + `inkDraftVault` `scalar` / `submission`)
  *   2. Formal handwritten ink (`inkDrafts` / `frozenInk` + `useAnswerDrafts` `ink:` / `__ink`)
- *   3. Scratchpad notes (`ownclass:scratchpad:v1:...` + live `KernelScratchpadPanel` flushers)
- *   4. Question annotations & material ink (`ownclass:question-ink:v1:...` + material ink notices)
+ *   3. Scratchpad notes (`ownclass:scratchpad:v1:...` cached digests + live `KernelScratchpadPanel` flushers)
+ *   4. Question annotations & material ink (`ownclass:question-ink:v1:...` cached digests + structured `MaterialInkController` status)
  */
 import type { NodeId, ProjectedView, RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import { type MutableRefObject, useCallback, useEffect, useSyncExternalStore } from 'react';
 import {
-  getAnnotationSyncEntry, getNodeActiveAnnotationFlag,
-  resetAnnotationSyncRegistryForTest, subscribeAnnotationSyncRegistry,
+  getAnnotationSyncEntry,
+  getNodeActiveAnnotationFlag,
+  getNodeMaterialInkIssue,
+  resetAnnotationSyncRegistryForTest,
+  subscribeAnnotationSyncRegistry,
 } from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
-import { storedInkSchema } from './kernel-annotation-model.js';
 import { extractScalarDraftsFromView } from './kernel-attempt-formatters.js';
 import {
   draftStorageKey, hasActiveInkStrokes, type KernelDraftJournalController, readSubmissionJournalSafely,
 } from './kernel-draft-journal.js';
 import {
-  collectDeliveredInkDigests, detectDomMaterialInkIssue, flushNodeAnnotationEvidence,
+  collectDeliveredInkDigests, flushNodeAnnotationEvidence,
   flushStoredNodeAnnotation, flushStoredScratchpadWithCircuitBreaker, isOperationAlreadyDelivered,
   pruneSettledRunVaultEntries, questionAnnotationDraftKey, resolveNodeQuestionNo,
 } from './kernel-evidence-flushers.js';
-import { parseStoredScratchpadVersion, type ScratchpadDeniedKind, scratchDraftKey } from './scratchpad-doc-repair.js';
+import { nodeEvidenceDigestStore } from './node-evidence-digest-store.js';
+import { type ScratchpadDeniedKind, scratchDraftKey } from './scratchpad-doc-repair.js';
 import { resetScratchpadInflightForTest } from './scratchpad-inflight-coordinator.js';
 
 export {
@@ -113,6 +116,7 @@ class KernelEvidenceSyncLedger {
 
   constructor() {
     inkDraftVault.subscribeExternalChanges(() => this.bump());
+    nodeEvidenceDigestStore.onLifecycleBump(() => this.bump());
     subscribeAnnotationSyncRegistry(() => this.bump());
   }
 
@@ -230,6 +234,7 @@ class KernelEvidenceSyncLedger {
     this.wholeSubmitBypassRuns.clear();
     this.pendingConfirm = null;
     this.bottomBarMountedCount = 0;
+    nodeEvidenceDigestStore.resetForTest();
     resetAnnotationSyncRegistryForTest();
     resetScratchpadInflightForTest();
     this.bump();
@@ -398,15 +403,14 @@ function scanNodeScratchpadStatus(
   if ((key && failedVaultKeys.has(key)) || live?.localSaved === false) {
     return { kind: 'scratchpad', state: 'failed', label: '本机未保存', issueReason: '演草纸本机保存未完成' };
   }
-  const raw = key ? inkDraftVault.readSync(key) : undefined;
-  const parsed = raw !== undefined ? parseStoredScratchpadVersion(raw) : null;
-  if (raw !== undefined && parsed === null) {
+  const digest = key ? nodeEvidenceDigestStore.getScratchpadDigest(key) : undefined;
+  if (digest !== undefined && !digest.valid) {
     return { kind: 'scratchpad', state: 'failed', label: '草稿异常', issueReason: '演草纸草稿异常尚未同步' };
   }
   const deniedReason =
     live?.syncStatus === 'denied_content' || live?.syncStatus === 'denied_access'
       ? live.syncStatus
-      : parsed?.version.deniedReason;
+      : digest?.deniedReason;
   if (deniedReason === 'denied_content') {
     return { kind: 'scratchpad', state: 'denied', label: '同步受拒', issueReason: '演草纸体积超限同步受拒' };
   }
@@ -416,7 +420,7 @@ function scanNodeScratchpadStatus(
   if (live?.syncStatus === 'conflict') {
     return { kind: 'scratchpad', state: 'conflict', label: '版本冲突', issueReason: '演草纸存在云端版本冲突' };
   }
-  if (parsed?.version.mutationId || live?.hasPendingMutation) {
+  if (digest?.mutationId || live?.hasPendingMutation) {
     const failed = live?.syncStatus === 'failed' || live?.syncStatus === 'offline';
     return {
       kind: 'scratchpad',
@@ -425,8 +429,8 @@ function scanNodeScratchpadStatus(
       issueReason: '演草纸尚未同步到云端',
     };
   }
-  const strokeCount = live?.strokeCount ?? parsed?.version.document.ink.strokes.length ?? 0;
-  const rev = live?.revision ?? parsed?.version.revision ?? 0;
+  const strokeCount = live?.strokeCount ?? digest?.strokeCount ?? 0;
+  const rev = live?.revision ?? digest?.revision ?? 0;
   return strokeCount > 0 || rev > 0
     ? { kind: 'scratchpad', state: 'synced', label: '已同步' }
     : { kind: 'scratchpad', state: 'empty', label: '未使用' };
@@ -452,36 +456,30 @@ function scanNodeAnnotationStatus(
   if (liveEntry?.status === 'pending') {
     return { kind: 'annotation', state: 'pending', label: '待同步', issueReason: '题干圈画尚未同步到云端' };
   }
-  const raw = key ? inkDraftVault.readSync(key) : undefined;
+  const digest = key ? nodeEvidenceDigestStore.getAnnotationDigest(key) : undefined;
   let hasSyncedStrokes = false;
-  if (raw !== undefined) {
-    try {
-      const parsed = storedInkSchema.safeParse(JSON.parse(raw));
-      if (!parsed.success) {
-        return { kind: 'annotation', state: 'failed', label: '草稿异常', issueReason: '题干圈画尚未同步到云端' };
-      }
-      if (parsed.data.pending !== undefined) {
-        if (parsed.data.syncStatus === 'denied') {
-          return { kind: 'annotation', state: 'denied', label: '同步受拒', issueReason: '题干圈画同步受拒，无法保存到云端' };
-        }
-        const failed = parsed.data.syncStatus === 'failed';
-        return {
-          kind: 'annotation',
-          state: failed ? 'failed' : 'pending',
-          label: failed ? '同步失败' : '待同步',
-          issueReason: '题干圈画尚未同步到云端',
-        };
-      }
-      hasSyncedStrokes =
-        parsed.data.confirmed.strokes.some((s) => !s.deleted) || Boolean(parsed.data.confirmed.marks?.length);
-    } catch {
+  if (digest !== undefined) {
+    if (!digest.valid) {
       return { kind: 'annotation', state: 'failed', label: '草稿异常', issueReason: '题干圈画尚未同步到云端' };
     }
+    if (digest.hasPending) {
+      if (digest.syncStatus === 'denied') {
+        return { kind: 'annotation', state: 'denied', label: '同步受拒', issueReason: '题干圈画同步受拒，无法保存到云端' };
+      }
+      const failed = digest.syncStatus === 'failed';
+      return {
+        kind: 'annotation',
+        state: failed ? 'failed' : 'pending',
+        label: failed ? '同步失败' : '待同步',
+        issueReason: '题干圈画尚未同步到云端',
+      };
+    }
+    hasSyncedStrokes = digest.hasConfirmedContent;
   }
   if (!hasSyncedStrokes && getNodeActiveAnnotationFlag(runId, nodeId, localScope) === true) {
     hasSyncedStrokes = true;
   }
-  const matIssue = detectDomMaterialInkIssue(nodeId);
+  const matIssue = getNodeMaterialInkIssue(runId, nodeId);
   if (matIssue.state === 'failed' || matIssue.state === 'pending') {
     return {
       kind: 'annotation',
@@ -589,7 +587,7 @@ export async function flushAndRetryRunEvidence(input?: {
     nodeIds.map(async (nodeId) => {
       const mountedFlusher = session.scratchFlushers.current.get(nodeId);
       if (mountedFlusher) await mountedFlusher();
-      else if (scope) await flushStoredScratchpadWithCircuitBreaker(session.runId, nodeId, scope);
+      else if (scope) await flushStoredScratchpadWithCircuitBreaker(session.runId, nodeId, scope, session.client);
       await flushNodeAnnotationEvidence(session.client, session.runId, nodeId, scope, () =>
         notifyEvidenceLedgerChanged(),
       );

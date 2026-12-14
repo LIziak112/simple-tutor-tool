@@ -1,12 +1,13 @@
 /**
- * Plane 2 (`/api/v3/annotations/*` & `/api/v3/cognitive/*`) HTTP Client Operations
- *
- * Narrow internal collaborator for `OwnClassKernelClient`.
+ * Plane 2 & Plane 3 (`/api/v3/annotations/*`, `/api/v3/scratch-drafts/*` & `/api/v3/cognitive/*`)
+ * HTTP Client Operations — narrow internal collaborator for `OwnClassKernelClient`.
  */
-import type { KernelErrorCode, Result, RunId } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN, type ActorOpaqueId, type KernelErrorCode, type Result, type RunId } from '@learning-kernel/core';
+import { type NoteDoc, noteDocSchema } from '@tutor/contract';
 import type {
   ErrorCodeGuard,
   KernelClientResult,
+  KernelTombstoneSignal,
   KernelValueSchema,
 } from './kernel-client.js';
 
@@ -35,12 +36,35 @@ export function isTransientHttpStatus(status: number): boolean {
 
 export type CognitiveChatErrorCode = KernelErrorCode | 'NOT_FOUND';
 export type AnnotationPhase = 'scratch' | 'correction';
+export type ScratchDraftPhase = 'attempt' | 'scratch' | 'correction';
+export type ScratchDraftDeniedKind = 'denied_access' | 'denied_content';
+
+export interface ScratchDraftReadValue {
+  readonly revision: number;
+  readonly document: NoteDoc | null;
+  readonly rawDocument: unknown;
+}
+
+export type PutScratchDraftOutcome =
+  | { readonly status: 'saved'; readonly newRevision: number }
+  | {
+      readonly status: 'conflict';
+      readonly conflictKind: 'revision_conflict' | 'idempotency_conflict';
+      readonly latestRevision?: number | undefined;
+    }
+  | {
+      readonly status: 'denied';
+      readonly deniedKind: ScratchDraftDeniedKind;
+      readonly httpStatus: number;
+      readonly errorCode?: string | undefined;
+    };
 
 export interface Plane2ClientContext {
   readonly baseUrl: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly credentials: RequestCredentials;
   readonly fetchImpl: typeof fetch;
+  readonly onTombstone?: ((signal: KernelTombstoneSignal) => void) | undefined;
   withRequestTimeout(signal?: AbortSignal): AbortSignal;
   awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>;
   request<T, AdditionalErrorCode extends string = never>(
@@ -58,6 +82,85 @@ export interface Plane2ClientContext {
 
 function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
   return typeof raw === 'object' && raw !== null && !Array.isArray(raw);
+}
+
+function isKernelId(raw: unknown): raw is string {
+  return typeof raw === 'string' && raw.length > 0 && raw.length <= 128 && KERNEL_ID_PATTERN.test(raw);
+}
+
+function parseTombstoneSignal(raw: unknown): KernelTombstoneSignal | null {
+  if (!isPlainRecord(raw)) return null;
+  if (raw['kind'] === 'run_erased' && isKernelId(raw['runId'])) {
+    return { kind: 'run_erased', runId: raw['runId'] as RunId };
+  }
+  if (
+    raw['kind'] === 'subject_erased' &&
+    isKernelId(raw['learnerOpaqueId']) &&
+    typeof raw['erasedThroughSeq'] === 'number' &&
+    Number.isSafeInteger(raw['erasedThroughSeq']) &&
+    raw['erasedThroughSeq'] >= 0
+  ) {
+    return {
+      kind: 'subject_erased',
+      learnerOpaqueId: raw['learnerOpaqueId'] as ActorOpaqueId,
+      erasedThroughSeq: raw['erasedThroughSeq'],
+    };
+  }
+  return null;
+}
+
+function maybeDispatch404Tombstone(
+  ctx: Plane2ClientContext,
+  httpStatus: number,
+  parsedJson: unknown,
+): KernelTombstoneSignal | null {
+  if (httpStatus !== 404 || !isPlainRecord(parsedJson)) return null;
+  const tombstone = parseTombstoneSignal(parsedJson['tombstone']);
+  if (!tombstone) return null;
+  const rawErr = parsedJson['error'];
+  const code = isPlainRecord(rawErr) ? rawErr['code'] : rawErr;
+  if (code === undefined || code === 'STATE_NOT_ALLOWED' || code === 'NOT_FOUND') {
+    ctx.onTombstone?.(tombstone);
+    return tombstone;
+  }
+  return null;
+}
+
+async function readResponseJson(
+  ctx: Plane2ClientContext,
+  res: Response,
+  effectiveSignal: AbortSignal,
+): Promise<{ readonly ok: true; readonly data: unknown } | { readonly ok: false }> {
+  const ct = typeof res.headers?.get === 'function' ? (res.headers.get('content-type') ?? '') : 'application/json';
+  if (ct.length > 0 && !ct.includes('application/json') && !ct.includes('+json')) {
+    return { ok: false };
+  }
+  if (typeof res.text === 'function') {
+    const rawText = await ctx.awaitWithSignal(res.text(), effectiveSignal);
+    try {
+      return { ok: true, data: JSON.parse(rawText) };
+    } catch {
+      return { ok: false };
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      return { ok: true, data: await ctx.awaitWithSignal(res.json(), effectiveSignal) };
+    } catch (err) {
+      if (effectiveSignal.aborted) throw err;
+      return { ok: false };
+    }
+  }
+  return { ok: false };
+}
+
+function extractErrorCodeString(parsed: Record<string, unknown>): string | undefined {
+  const rawErr = parsed['error'];
+  if (typeof rawErr === 'string' && rawErr.length > 0) return rawErr;
+  if (isPlainRecord(rawErr) && typeof rawErr['code'] === 'string' && rawErr['code'].length > 0) {
+    return rawErr['code'];
+  }
+  return undefined;
 }
 
 function isCognitiveChatAdditionalErrorCode(code: string): code is 'NOT_FOUND' {
@@ -195,35 +298,15 @@ export async function saveNodeAnnotationOp(
     const transient = isTransientHttpStatus(res.status);
     const fallbackCode: KernelErrorCode =
       res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE';
-    const ct = res.headers.get('content-type') ?? '';
-    if (!ct.includes('application/json')) {
+    const body = await readResponseJson(ctx, res, effectiveSignal);
+    if (!body.ok) {
       return {
         ok: false,
-        error: { code: fallbackCode, message: `HTTP ${res.status}`, retryable: transient },
+        error: { code: fallbackCode, message: `HTTP ${res.status}`, retryable: transient || res.ok },
       };
     }
-    let parsed: unknown;
-    if (typeof res.text === 'function') {
-      const rawText = await ctx.awaitWithSignal(res.text(), effectiveSignal);
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        return {
-          ok: false,
-          error: { code: fallbackCode, message: `Malformed JSON response (HTTP ${res.status}).`, retryable: transient || res.ok },
-        };
-      }
-    } else {
-      try {
-        parsed = await ctx.awaitWithSignal(res.json(), effectiveSignal);
-      } catch (parseOrAbortErr) {
-        if (effectiveSignal.aborted) throw parseOrAbortErr;
-        return {
-          ok: false,
-          error: { code: fallbackCode, message: `Malformed JSON response (HTTP ${res.status}).`, retryable: transient || res.ok },
-        };
-      }
-    }
+    const parsed = body.data;
+    maybeDispatch404Tombstone(ctx, res.status, parsed);
     if (isPlainRecord(parsed)) {
       const outcome = saveNodeAnnotationOutcomeSchema.safeParse(parsed['value']);
       if (outcome.success) {
@@ -261,6 +344,228 @@ export async function saveNodeAnnotationOp(
       error: {
         code: 'CAPABILITY_UNAVAILABLE',
         message: err instanceof Error ? err.message : 'Network error',
+        retryable: true,
+      },
+    };
+  }
+}
+
+export async function getScratchDraftOp(
+  ctx: Plane2ClientContext,
+  runId: RunId,
+  nodeId: string,
+  options?: { readonly phase?: ScratchDraftPhase | undefined; readonly signal?: AbortSignal | undefined },
+): Promise<Result<ScratchDraftReadValue>> {
+  const qs = options?.phase === 'correction' ? '?phase=correction' : '';
+  const effectiveSignal = ctx.withRequestTimeout(options?.signal);
+  try {
+    const res = await ctx.awaitWithSignal(
+      ctx.fetchImpl(
+        `${ctx.baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}${qs}`,
+        {
+          credentials: ctx.credentials,
+          headers: { 'x-portal': 'student', ...ctx.headers },
+          signal: effectiveSignal,
+        },
+      ),
+      effectiveSignal,
+    );
+    const transient = isTransientHttpStatus(res.status);
+    const body = await readResponseJson(ctx, res, effectiveSignal);
+    if (body.ok) {
+      const tomb = maybeDispatch404Tombstone(ctx, res.status, body.data);
+      if (!res.ok) {
+        const rawCode = isPlainRecord(body.data) ? extractErrorCodeString(body.data) : undefined;
+        const code: KernelErrorCode =
+          tomb || rawCode === 'STATE_NOT_ALLOWED'
+            ? 'STATE_NOT_ALLOWED'
+            : res.status === 401 || res.status === 403 || rawCode === 'UNAUTHORIZED'
+              ? 'UNAUTHORIZED'
+              : res.status === 400 || rawCode === 'VALIDATION_FAILED'
+                ? 'VALIDATION_FAILED'
+                : 'CAPABILITY_UNAVAILABLE';
+        return {
+          ok: false,
+          error: {
+            code,
+            message: `Scratch draft read failed (HTTP ${res.status}).`,
+            retryable: transient,
+          },
+        };
+      }
+      if (isPlainRecord(body.data) && body.data['ok'] === true && isPlainRecord(body.data['value'])) {
+        const val = body.data['value'];
+        const revision = val['revision'];
+        if (typeof revision === 'number' && Number.isInteger(revision) && revision >= 0) {
+          const rawDoc = val['document'] ?? null;
+          if (rawDoc === null) {
+            return { ok: true, value: { revision, document: null, rawDocument: null } };
+          }
+          const parsedDoc = noteDocSchema.safeParse(rawDoc);
+          return {
+            ok: true,
+            value: {
+              revision,
+              document: parsedDoc.success ? parsedDoc.data : null,
+              rawDocument: rawDoc,
+            },
+          };
+        }
+      }
+      return {
+        ok: false,
+        error: {
+          code: transient ? 'CAPABILITY_UNAVAILABLE' : 'VALIDATION_FAILED',
+          message: `Invalid scratch draft response (HTTP ${res.status}).`,
+          retryable: transient,
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: {
+        code: res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE',
+        message: `Scratch draft unavailable (HTTP ${res.status}).`,
+        retryable: transient || res.ok,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: 'CAPABILITY_UNAVAILABLE',
+        message: err instanceof Error ? err.message : 'Scratch draft unavailable',
+        retryable: true,
+      },
+    };
+  }
+}
+
+export async function putScratchDraftOp(
+  ctx: Plane2ClientContext,
+  runId: RunId,
+  nodeId: string,
+  input: {
+    readonly expectedRevision: number;
+    readonly mutationId?: string | undefined;
+    readonly document: NoteDoc;
+    readonly phase?: ScratchDraftPhase | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<Result<PutScratchDraftOutcome>> {
+  const qs = input.phase === 'correction' ? '?phase=correction' : '';
+  const effectiveSignal = ctx.withRequestTimeout(input.signal);
+  try {
+    const res = await ctx.awaitWithSignal(
+      ctx.fetchImpl(
+        `${ctx.baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}${qs}`,
+        {
+          method: 'PUT',
+          credentials: ctx.credentials,
+          headers: { 'content-type': 'application/json', 'x-portal': 'student', ...ctx.headers },
+          body: JSON.stringify({
+            expectedRevision: input.expectedRevision,
+            ...(input.mutationId !== undefined ? { mutationId: input.mutationId } : {}),
+            document: input.document,
+          }),
+          signal: effectiveSignal,
+        },
+      ),
+      effectiveSignal,
+    );
+    const transient = isTransientHttpStatus(res.status);
+    const body = await readResponseJson(ctx, res, effectiveSignal);
+    const parsed = body.ok && isPlainRecord(body.data) ? body.data : null;
+    const tomb = maybeDispatch404Tombstone(ctx, res.status, parsed);
+
+    if (res.ok) {
+      const rawVal = parsed && parsed['ok'] === true && isPlainRecord(parsed['value']) ? parsed['value'] : null;
+      const newRevision = rawVal ? rawVal['newRevision'] : undefined;
+      if (
+        rawVal &&
+        rawVal['status'] === 'saved' &&
+        typeof newRevision === 'number' &&
+        Number.isInteger(newRevision) &&
+        newRevision > 0
+      ) {
+        return { ok: true, value: { status: 'saved', newRevision } };
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'VALIDATION_FAILED',
+          message: `Malformed scratch draft save receipt (HTTP ${res.status}).`,
+          retryable: true,
+        },
+      };
+    }
+
+    const errorCode = parsed ? extractErrorCodeString(parsed) : undefined;
+    if (res.status === 403 || (res.status === 404 && (tomb !== null || errorCode === 'STATE_NOT_ALLOWED'))) {
+      return {
+        ok: true,
+        value: {
+          status: 'denied',
+          deniedKind: 'denied_access',
+          httpStatus: res.status,
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        },
+      };
+    }
+    if (res.status === 409) {
+      if (errorCode === 'DRAFT_LOCKED' || errorCode === 'STATE_NOT_ALLOWED') {
+        return {
+          ok: true,
+          value: {
+            status: 'denied',
+            deniedKind: 'denied_access',
+            httpStatus: 409,
+            errorCode,
+          },
+        };
+      }
+      const val = parsed && isPlainRecord(parsed['value']) ? parsed['value'] : null;
+      const conflictKind =
+        val && val['status'] === 'idempotency_conflict' ? 'idempotency_conflict' : 'revision_conflict';
+      const latestRevision =
+        val && typeof val['latestRevision'] === 'number' && Number.isFinite(val['latestRevision'])
+          ? val['latestRevision']
+          : undefined;
+      return {
+        ok: true,
+        value: {
+          status: 'conflict',
+          conflictKind,
+          ...(latestRevision !== undefined ? { latestRevision } : {}),
+        },
+      };
+    }
+    if (res.status === 400 || res.status === 413 || res.status === 422) {
+      return {
+        ok: true,
+        value: {
+          status: 'denied',
+          deniedKind: 'denied_content',
+          httpStatus: res.status,
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        },
+      };
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: res.status === 401 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE',
+        message: `Scratch draft save failed (${res.status})`,
+        retryable: transient || res.status !== 401,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: 'CAPABILITY_UNAVAILABLE',
+        message: err instanceof Error ? err.message : 'Scratch draft save failed',
         retryable: true,
       },
     };

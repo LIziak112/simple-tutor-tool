@@ -100,28 +100,35 @@ function isPassageMaterialRef(
 function createMaterialControllerMap(p: MaterialInkControllersParams): Map<string, MaterialInkController> {
   const map = new Map<string, MaterialInkController>();
   const scope = resolveMaterialControllerScope(p);
-  const hasPassageMaterial = p.nodes.some((n) =>
-    n.materialRefs.some((ref) => isPassageMaterialRef(ref, p.publicItems)),
-  );
-  const offlineStore = scope && hasPassageMaterial ? getBrowserOfflineStore() : null;
-  if (!scope || !offlineStore) return map;
-
+  const nodeIdsByMaterialKey = new Map<string, string[]>();
   for (const node of p.nodes) {
     for (const ref of node.materialRefs) {
       if (!isPassageMaterialRef(ref, p.publicItems)) continue;
       const key = `${ref.itemId}@${ref.version}`;
-      if (!map.has(key)) {
-        map.set(
-          key,
-          new MaterialInkController({
-            ...scope,
-            frozenMaterialKey: key,
-            offlineStore,
-            readOnly: p.readOnly,
-          }),
-        );
+      let list = nodeIdsByMaterialKey.get(key);
+      if (!list) {
+        list = [];
+        nodeIdsByMaterialKey.set(key, list);
+      }
+      if (!list.includes(node.nodeId)) {
+        list.push(node.nodeId);
       }
     }
+  }
+  const offlineStore = scope && nodeIdsByMaterialKey.size > 0 ? getBrowserOfflineStore() : null;
+  if (!scope || !offlineStore) return map;
+
+  for (const [key, nodeIds] of nodeIdsByMaterialKey.entries()) {
+    map.set(
+      key,
+      new MaterialInkController({
+        ...scope,
+        frozenMaterialKey: key,
+        offlineStore,
+        readOnly: p.readOnly,
+        nodeIds,
+      }),
+    );
   }
   return map;
 }
