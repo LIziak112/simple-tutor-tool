@@ -1,11 +1,10 @@
 /**
- * 订正工作台结构化「卡在哪一步 / 错因分析 / 补充订正笔记」反思输入面板与保存控制器（`B-D6`）：
+ * 订正工作台结构化「卡在哪一步 / 错因分析 / 补充订正笔记」反思输入面板与保存控制器（`B-D6` / `R5-F2`）：
  * - 提供常见数学错因快捷点选胶囊（支持点选切换追加，亦可自由编辑文本，绝不覆盖自定义描述）；
  * - 经 `@tutor/contract` 结构化字段（`stuckAt` / `errorCause` / `note`）无损持久化并合成 `text`，
  *   清空后保留递增后的 tombstone `revision` 防止折叠重开触发 409 冲突；
- * - 追踪 `prevNodeIdRef` / `hydratedRevisionRef` / `userEditedRef`，绝不在异步 `GET /review-facts`
- *   由 `undefined -> null` 落定瞬间冲掉学生已输入的未保存内容；
- * - 全部交互控件满足粗指针设备 >= 44x44px（`min-h-11`）触控热区红线。
+ * - 追踪 `prevNodeIdRef` / `nodeEpochRef` / `hydratedRevisionRef` / `userEditedRef`，切题时立即解除 `noteBusy`，
+ *   并对在途 `saveCorrectionNote()` 施加 `nodeId` 代际隔离栅栏，绝不把上一题返回写入当前题状态。
  */
 import { QueryClientContext } from '@tanstack/react-query';
 import {
@@ -72,7 +71,12 @@ export function useCorrectionReflectionController({
   const queryClient = useContext(QueryClientContext);
   const initialParts = splitCorrectionReflectionText(initialCorrection ?? { text: '' });
 
+  const currentScopeKey = `${attemptId ?? ''}::${nodeId}`;
+  const activeScopeKeyRef = useRef<string>(currentScopeKey);
+  activeScopeKeyRef.current = currentScopeKey;
   const prevNodeIdRef = useRef<string>(nodeId);
+  const prevAttemptIdRef = useRef<string | undefined>(attemptId);
+  const nodeEpochRef = useRef<number>(0);
   const hydratedRevisionRef = useRef<number>(initialCorrection?.revision ?? 0);
   const userEditedRef = useRef<boolean>(false);
 
@@ -100,10 +104,13 @@ export function useCorrectionReflectionController({
   }, []);
 
   useEffect(() => {
-    if (prevNodeIdRef.current !== nodeId) {
+    if (prevNodeIdRef.current !== nodeId || prevAttemptIdRef.current !== attemptId) {
       prevNodeIdRef.current = nodeId;
+      prevAttemptIdRef.current = attemptId;
+      nodeEpochRef.current += 1;
       userEditedRef.current = false;
       hydratedRevisionRef.current = initialCorrection?.revision ?? 0;
+      setNoteBusy(false);
       setNoteStatus(null);
       setNoteError(null);
       if (!initialCorrection) {
@@ -146,10 +153,20 @@ export function useCorrectionReflectionController({
         setNoteRevision(incomingRev);
       }
     }
-  }, [nodeId, initialCorrection]);
+  }, [attemptId, nodeId, initialCorrection]);
 
   async function saveCorrectionNote(): Promise<void> {
-    if (!attemptId || !allowCloudSave) return;
+    const targetAttemptId = attemptId;
+    const targetNodeId = nodeId;
+    if (!targetAttemptId || !allowCloudSave) return;
+    const targetScopeKey = `${targetAttemptId}::${targetNodeId}`;
+    const saveEpoch = nodeEpochRef.current;
+    const baseRevision = noteRevision;
+    const isCurrentEpoch = () =>
+      activeScopeKeyRef.current === targetScopeKey &&
+      prevNodeIdRef.current === targetNodeId &&
+      nodeEpochRef.current === saveEpoch;
+
     setNoteBusy(true);
     setNoteError(null);
     setNoteStatus(null);
@@ -167,12 +184,12 @@ export function useCorrectionReflectionController({
       stuckAt: canonical.stuckAt,
       errorCause: canonical.errorCause,
       note: canonical.note,
-      expectedRevision: noteRevision,
+      expectedRevision: baseRevision,
     };
 
     try {
       const res = await fetch(
-        `${baseUrl}/api/student/attempts/${encodeURIComponent(attemptId)}/review-facts/${encodeURIComponent(nodeId)}`,
+        `${baseUrl}/api/student/attempts/${encodeURIComponent(targetAttemptId)}/review-facts/${encodeURIComponent(targetNodeId)}`,
         {
           method: 'PUT',
           credentials: 'include',
@@ -191,7 +208,20 @@ export function useCorrectionReflectionController({
             : '保存订正笔记失败，请重试。';
         throw new Error(msg);
       }
-      const nextRev = noteRevision + 1;
+      const nextRev = baseRevision + 1;
+      const savedCorrection: StudentCorrectionNote = {
+        text: composedText,
+        stuckAt: canonical.stuckAt,
+        errorCause: canonical.errorCause,
+        note: canonical.note,
+        revision: nextRev,
+        updatedAt: new Date().toISOString(),
+      };
+      onCorrectionSaved?.(targetNodeId, savedCorrection);
+      if (queryClient) {
+        void queryClient.invalidateQueries({ queryKey: ['student', 'attempt-review-facts', targetAttemptId] });
+      }
+      if (!isCurrentEpoch()) return;
       hydratedRevisionRef.current = nextRev;
       userEditedRef.current = false;
       setStuckAtState(canonical.stuckAt);
@@ -199,21 +229,13 @@ export function useCorrectionReflectionController({
       setNoteTextState(canonical.note);
       setNoteRevision(nextRev);
       setNoteStatus(composedText.length > 0 ? '错因订正笔记已保存' : '订正笔记已清空');
-      onCorrectionSaved?.(nodeId, {
-        text: composedText,
-        stuckAt: canonical.stuckAt,
-        errorCause: canonical.errorCause,
-        note: canonical.note,
-        revision: nextRev,
-        updatedAt: new Date().toISOString(),
-      });
-      if (queryClient) {
-        void queryClient.invalidateQueries({ queryKey: ['student', 'attempt-review-facts', attemptId] });
-      }
     } catch (err) {
+      if (!isCurrentEpoch()) return;
       setNoteError(err instanceof Error ? err.message : '保存订正笔记失败。');
     } finally {
-      setNoteBusy(false);
+      if (isCurrentEpoch()) {
+        setNoteBusy(false);
+      }
     }
   }
 

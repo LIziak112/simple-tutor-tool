@@ -1,10 +1,9 @@
 /**
- * 后台未挂载题卡的演草纸与题干圈画云端刷盘器 + 已交卷只读本机离线仓幂等安全清理（`A-M4` / `B-D7` / `B-D10`）。
+ * 后台未挂载题卡的演草纸与题干圈画云端刷盘器 + 已交卷只读本机离线仓幂等安全清理（`A-M4` / `B-D7` / `B-D10` / `R5-F1`）。
  */
 import type { NodeId, ProjectedNodeView, ProjectedView, RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec } from '@ownclass/web-sdk';
-import { kernelInkDocSchema, noteDocSchema, selectEffectiveNodeDelivery } from '@tutor/contract';
-import { z } from 'zod';
+import { kernelInkDocSchema, selectEffectiveNodeDelivery } from '@tutor/contract';
 import {
   clearAnnotationSyncEntry,
   getAnnotationSyncEntry,
@@ -30,27 +29,19 @@ import {
   submissionJournal,
 } from './kernel-draft-journal.js';
 import {
-  classifyScratchpadHttpFailure,
   parseStoredScratchpadVersion,
+  repairNoteDoc,
   type ScratchpadDeniedKind,
   scratchDraftKey,
+  type StoredScratchVersion,
 } from './scratchpad-doc-repair.js';
-
-const cloudScratchReadSchema = z.object({
-  ok: z.literal(true),
-  value: z.object({
-    revision: z.number().int().nonnegative(),
-    document: noteDocSchema.nullable(),
-  }),
-});
-
-const cloudScratchWriteSchema = z.object({
-  ok: z.literal(true),
-  value: z.object({
-    status: z.literal('saved'),
-    newRevision: z.number().int().positive(),
-  }),
-});
+import {
+  resolveScratchpadSyncKey,
+  runScratchpadSingleFlight,
+  scratchDraftUrl,
+  writeScratchpadCloud,
+  writeScratchpadVaultAndNotify,
+} from './scratchpad-inflight-coordinator.js';
 
 const UNSYNCED_SCRATCH_STATUSES = new Set([
   'pending',
@@ -78,11 +69,7 @@ export function questionAnnotationDraftKey(
   return 'ownclass:question-ink:v1:' + JSON.stringify([localScope, runId, nodeId]);
 }
 
-function scratchDraftEndpointUrl(runId: string, nodeId: string): string {
-  return `/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}`;
-}
-
-export async function flushStoredScratchpadWithCircuitBreaker(
+export async function performStoredScratchpadFlushUnlocked(
   runId: RunId,
   nodeId: string,
   scope: string,
@@ -93,103 +80,129 @@ export async function flushStoredScratchpadWithCircuitBreaker(
   try {
     await inkDraftVault.ensureHydrated();
     const key = scratchDraftKey(scope, nodeId);
-    const raw = inkDraftVault.readSync(key);
-    if (raw === undefined) return { ok: true };
-    const parsed = parseStoredScratchpadVersion(raw);
-    if (!parsed) return { ok: false };
-    const { version } = parsed;
-    if (!version.mutationId) return { ok: true };
-    if (version.deniedReason) {
-      return { ok: false, denied: version.deniedReason };
-    }
-    const url = scratchDraftEndpointUrl(runId, nodeId);
-    const signal = AbortSignal.timeout(8_000);
-    const response = await fetch(url, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json', 'x-portal': 'student' },
-      credentials: 'include',
-      signal,
-      body: JSON.stringify({
-        expectedRevision: version.revision,
-        mutationId: version.mutationId,
-        document: version.document,
-      }),
-    });
+    const url = scratchDraftUrl(runId, nodeId);
 
-    if (!response.ok) {
-      let errCode: string | undefined;
-      try {
-        const errBody: unknown = await response.json();
-        if (isPlainRecord(errBody) && typeof errBody['error'] === 'string') {
-          errCode = errBody['error'];
-        }
-      } catch {
-        // Ignore non-JSON error body
+    for (let pass = 0; pass < 4; pass += 1) {
+      const raw = inkDraftVault.readSync(key);
+      if (raw === undefined) return { ok: true };
+      const parsed = parseStoredScratchpadVersion(raw);
+      if (!parsed) return { ok: false };
+      const { version } = parsed;
+      if (!version.mutationId) return { ok: true };
+      if (version.deniedReason) {
+        return { ok: false, denied: version.deniedReason };
       }
-      const kind = classifyScratchpadHttpFailure(response.status, errCode);
-      if (kind === 'denied_access' || kind === 'denied_content') {
+
+      const cleanDoc = repairNoteDoc(version.document).doc;
+      const result = await writeScratchpadCloud(url, version, AbortSignal.timeout(8_000));
+
+      if (result.kind === 'denied') {
         if (inkDraftVault.readSync(key) === raw) {
-          await inkDraftVault.write(
-            key,
-            JSON.stringify({ ...version, deniedReason: kind }),
-          );
+          await writeScratchpadVaultAndNotify(key, { ...version, deniedReason: result.deniedKind });
         }
-        return { ok: false, denied: kind };
+        return { ok: false, denied: result.deniedKind };
       }
-      if (kind === 'conflict') {
-        const readRes = await fetch(url, {
-          headers: { 'x-portal': 'student' },
-          credentials: 'include',
-          signal,
-        });
-        if (readRes.ok) {
-          const remote = cloudScratchReadSchema.safeParse(await readRes.json());
-          if (
-            remote.success &&
-            JSON.stringify(remote.data.value.document) === JSON.stringify(version.document) &&
-            inkDraftVault.readSync(key) === raw
-          ) {
-            const wrote = await inkDraftVault.write(
-              key,
-              JSON.stringify({
-                revision: remote.data.value.revision,
-                document: version.document,
-              }),
-            );
-            return { ok: wrote };
-          }
-        }
-      }
-      return { ok: false };
-    }
 
-    const saved = cloudScratchWriteSchema.safeParse(await response.json());
-    if (!saved.success) return { ok: false };
-    const latestRaw = inkDraftVault.readSync(key);
-    if (latestRaw !== raw) {
-      const latestParsed = latestRaw !== undefined ? parseStoredScratchpadVersion(latestRaw) : null;
-      if (latestParsed?.version.mutationId && latestParsed.version.mutationId !== version.mutationId) {
-        await inkDraftVault.write(
-          key,
-          JSON.stringify({
-            ...latestParsed.version,
-            revision: Math.max(latestParsed.version.revision, saved.data.value.newRevision),
-          }),
-        );
+      let confirmedRevision: number;
+      if (result.kind === 'conflict') {
+        if (JSON.stringify(result.remote.document) !== JSON.stringify(cleanDoc)) {
+          return { ok: false };
+        }
+        confirmedRevision = result.remote.revision;
+      } else {
+        confirmedRevision = result.revision;
       }
-      return { ok: false };
+
+      const latestRaw = inkDraftVault.readSync(key);
+      const latestParsed = latestRaw !== undefined ? parseStoredScratchpadVersion(latestRaw) : null;
+      if (!latestParsed || latestParsed.version.mutationId === version.mutationId) {
+        const wrote = await writeScratchpadVaultAndNotify(
+          key,
+          { revision: confirmedRevision, document: cleanDoc },
+          version.mutationId,
+        );
+        return { ok: wrote };
+      }
+      if (!latestParsed.version.mutationId) {
+        return { ok: true };
+      }
+
+      const advanced: StoredScratchVersion = {
+        ...latestParsed.version,
+        revision: Math.max(latestParsed.version.revision, confirmedRevision),
+      };
+      await writeScratchpadVaultAndNotify(key, advanced, version.mutationId);
+      if (advanced.deniedReason) {
+        return { ok: false, denied: advanced.deniedReason };
+      }
     }
-    const wrote = await inkDraftVault.write(
-      key,
-      JSON.stringify({
-        revision: saved.data.value.newRevision,
-        document: version.document,
-      }),
-    );
-    return { ok: wrote };
+    return { ok: false };
   } catch {
     return { ok: false };
   }
+}
+
+export async function flushStoredScratchpadWithCircuitBreaker(
+  runId: RunId,
+  nodeId: string,
+  scope: string,
+): Promise<{
+  readonly ok: boolean;
+  readonly denied?: ScratchpadDeniedKind | undefined;
+}> {
+  const syncKey = resolveScratchpadSyncKey(runId, nodeId, scope);
+  return await runScratchpadSingleFlight(syncKey, () =>
+    performStoredScratchpadFlushUnlocked(runId, nodeId, scope),
+  );
+}
+
+export async function commitUnmountedDeniedScratchpadFlush(
+  flushKey: string | undefined,
+  sentVersion: StoredScratchVersion,
+  latchedVersion: StoredScratchVersion,
+): Promise<void> {
+  if (!flushKey) return;
+  const rawNow = inkDraftVault.readSync(flushKey) ?? null;
+  const parsedNow = rawNow !== null ? parseStoredScratchpadVersion(rawNow) : null;
+  if (!parsedNow || parsedNow.version.mutationId === sentVersion.mutationId) {
+    await writeScratchpadVaultAndNotify(flushKey, latchedVersion);
+  }
+}
+
+export async function commitUnmountedConfirmedScratchpadFlush(params: {
+  readonly flushKey: string | undefined;
+  readonly sentVersion: StoredScratchVersion;
+  readonly newRevision: number;
+  readonly runId: RunId;
+  readonly nodeId: string;
+  readonly scope: string | undefined;
+  readonly onAdvanced?: (() => void) | undefined;
+}): Promise<boolean> {
+  const { flushKey, sentVersion, newRevision, runId, nodeId, scope, onAdvanced } = params;
+  if (!flushKey) return true;
+  const rawNow = inkDraftVault.readSync(flushKey) ?? null;
+  const parsedNow = rawNow !== null ? parseStoredScratchpadVersion(rawNow) : null;
+  if (!parsedNow || parsedNow.version.mutationId === sentVersion.mutationId) {
+    const confirmed: StoredScratchVersion = {
+      revision: newRevision,
+      document: repairNoteDoc(sentVersion.document).doc,
+    };
+    return await writeScratchpadVaultAndNotify(flushKey, confirmed, sentVersion.mutationId);
+  }
+  if (parsedNow.version.mutationId) {
+    const advanced: StoredScratchVersion = {
+      ...parsedNow.version,
+      revision: Math.max(parsedNow.version.revision, newRevision),
+    };
+    await writeScratchpadVaultAndNotify(flushKey, advanced, sentVersion.mutationId);
+    onAdvanced?.();
+    if (scope && !advanced.deniedReason) {
+      const chained = await performStoredScratchpadFlushUnlocked(runId, nodeId, scope);
+      return chained.ok;
+    }
+    return false;
+  }
+  return true;
 }
 
 export async function flushStoredNodeAnnotation(

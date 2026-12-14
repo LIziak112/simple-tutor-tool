@@ -12,14 +12,21 @@ import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 import { KernelScratchpadSurface } from './KernelScratchpadSurface.js';
 import {
-  flushStoredScratchpadWithCircuitBreaker,
-  kernelEvidenceSyncLedger,
+  commitUnmountedConfirmedScratchpadFlush, commitUnmountedDeniedScratchpadFlush,
+} from './kernel-evidence-flushers.js';
+import {
+  flushStoredScratchpadWithCircuitBreaker, kernelEvidenceSyncLedger,
 } from './kernel-evidence-sync-ledger.js';
 import {
-  BLANK_SCRATCHPAD_DOC, classifyScratchpadHttpFailure, parseStoredScratchpadVersion,
+  BLANK_SCRATCHPAD_DOC, parseStoredScratchpadVersion,
   repairNoteDoc, type ScratchpadDeniedKind, scratchDraftKey,
   type StoredScratchVersion, trimOversizedNoteDoc,
 } from './scratchpad-doc-repair.js';
+import {
+  readScratchpadCloud, resolveScratchpadSyncKey, runScratchpadSingleFlight,
+  type SameTabScratchpadVaultListener, scratchDraftUrl, subscribeSameTabScratchpadVault,
+  waitForScratchpadInflight, writeScratchpadCloud, writeScratchpadVaultAndNotify,
+} from './scratchpad-inflight-coordinator.js';
 
 export { scratchDraftKey };
 
@@ -107,21 +114,8 @@ export function KernelSealedScratchpad({ evidence }: { readonly evidence: Scratc
   }
 }
 
-const cloudRead = z.object({
-  ok: z.literal(true),
-  value: z.object({ revision: z.number().int().nonnegative(), document: z.unknown().nullable() }),
-});
-const cloudWrite = z.object({
-  ok: z.literal(true),
-  value: z.object({ status: z.literal('saved'), newRevision: z.number().int().positive() }),
-});
-
 type LocalVersion = StoredScratchVersion;
 type ScratchpadSyncStatus = 'idle' | 'syncing' | 'offline' | 'failed' | 'conflict' | ScratchpadDeniedKind;
-
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val);
-}
 
 export function readStoredScratchStrokeCount(scope: string | undefined, nodeId: string): number {
   if (!scope) return 0;
@@ -133,112 +127,6 @@ export function readStoredScratchStrokeCount(scope: string | undefined, nodeId: 
   } catch {
     return 0;
   }
-}
-
-function scratchDraftUrl(runId: RunId, nodeId: string) {
-  return '/api/v3/scratch-drafts/' + encodeURIComponent(runId) + '/' + encodeURIComponent(nodeId);
-}
-
-async function readCloud(url: string, signal: AbortSignal): Promise<LocalVersion> {
-  const response = await fetch(url, {
-    headers: { 'x-portal': 'student' }, credentials: 'include', signal,
-  });
-  if (!response.ok) throw new Error('Scratch draft unavailable');
-  const { value } = cloudRead.parse(await response.json());
-  const repairedDoc = value.document !== null ? repairNoteDoc(value.document).doc : BLANK_SCRATCHPAD_DOC;
-  return { revision: value.revision, document: repairedDoc };
-}
-
-type WriteCloudResult =
-  | { readonly kind: 'saved'; readonly revision: number; readonly document: NoteDoc }
-  | { readonly kind: 'conflict'; readonly remote: LocalVersion }
-  | { readonly kind: 'denied'; readonly deniedKind: ScratchpadDeniedKind; readonly status: number };
-
-async function writeCloud(
-  url: string,
-  version: LocalVersion,
-  signal: AbortSignal,
-): Promise<WriteCloudResult> {
-  const cleanDoc = repairNoteDoc(version.document).doc;
-  const response = await fetch(url, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', 'x-portal': 'student' },
-    credentials: 'include',
-    signal,
-    body: JSON.stringify({
-      expectedRevision: version.revision,
-      mutationId: version.mutationId,
-      document: cleanDoc,
-    }),
-  });
-  if (!response.ok) {
-    let errorCode: string | undefined;
-    try {
-      const errBody: unknown = await response.json();
-      if (isPlainRecord(errBody) && typeof errBody['error'] === 'string') errorCode = errBody['error'];
-    } catch {
-      // Ignore non-JSON failure responses
-    }
-    const failureKind = classifyScratchpadHttpFailure(response.status, errorCode);
-    if (failureKind === 'denied_access' || failureKind === 'denied_content') {
-      return { kind: 'denied', deniedKind: failureKind, status: response.status };
-    }
-    if (failureKind === 'conflict') {
-      return { kind: 'conflict', remote: await readCloud(url, signal) };
-    }
-    throw new Error(`Scratch draft save failed (${response.status})`);
-  }
-  const { value } = cloudWrite.parse(await response.json());
-  return { kind: 'saved', revision: value.newRevision, document: cleanDoc };
-}
-
-async function commitUnmountedDeniedFlush(
-  flushKey: string | undefined,
-  sentVersion: LocalVersion,
-  latchedVersion: LocalVersion,
-): Promise<void> {
-  if (!flushKey) return;
-  const rawNow = inkDraftVault.readSync(flushKey) ?? null;
-  const parsedNow = rawNow !== null ? parseStoredScratchpadVersion(rawNow) : null;
-  if (!parsedNow || parsedNow.version.mutationId === sentVersion.mutationId) {
-    await inkDraftVault.write(flushKey, JSON.stringify(latchedVersion));
-  }
-}
-
-async function commitUnmountedConfirmedFlush(params: {
-  readonly flushKey: string | undefined;
-  readonly sentVersion: LocalVersion;
-  readonly newRevision: number;
-  readonly runId: RunId;
-  readonly nodeId: string;
-  readonly scope: string | undefined;
-}): Promise<boolean> {
-  const { flushKey, sentVersion, newRevision, runId, nodeId, scope } = params;
-  if (!flushKey) return true;
-  const rawNow = inkDraftVault.readSync(flushKey) ?? null;
-  const parsedNow = rawNow !== null ? parseStoredScratchpadVersion(rawNow) : null;
-  if (!parsedNow || parsedNow.version.mutationId === sentVersion.mutationId) {
-    const confirmed: LocalVersion = {
-      revision: newRevision,
-      document: repairNoteDoc(sentVersion.document).doc,
-    };
-    await inkDraftVault.write(flushKey, JSON.stringify(confirmed));
-    return true;
-  }
-  if (parsedNow.version.mutationId) {
-    const advanced: LocalVersion = {
-      ...parsedNow.version,
-      revision: Math.max(parsedNow.version.revision, newRevision),
-    };
-    await inkDraftVault.write(flushKey, JSON.stringify(advanced));
-    kernelEvidenceSyncLedger.bump();
-    if (scope && !advanced.deniedReason) {
-      const chained = await flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope);
-      return chained.ok;
-    }
-    return false;
-  }
-  return true;
 }
 
 export async function flushStoredScratchpad(runId: RunId, nodeId: string, scope: string): Promise<boolean> {
@@ -262,6 +150,7 @@ export function KernelScratchpadPanel({
 }) {
   const url = scratchDraftUrl(runId, nodeId);
   const key = scope ? scratchDraftKey(scope, nodeId) : undefined;
+  const syncKey = resolveScratchpadSyncKey(runId, nodeId, scope);
   const [preferredLayout, setPreferredLayout] = useScratchpadLayoutPreference(scope);
   const [current, setCurrent] = useState<LocalVersion>();
   const [localSaved, setLocalSaved] = useState<boolean>();
@@ -281,14 +170,13 @@ export function KernelScratchpadPanel({
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const localReadError = useRef(false);
   const localSnapshot = useRef<string | null>(null);
+  const selfVaultListenerRef = useRef<SameTabScratchpadVaultListener | undefined>(undefined);
   const onStrokeCountChangeRef = useRef(onStrokeCountChange);
   onStrokeCountChangeRef.current = onStrokeCountChange;
 
   useEffect(() => {
     isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
+    return () => { isMountedRef.current = false; };
   }, []);
 
   function update(version: LocalVersion | undefined) {
@@ -302,16 +190,13 @@ export function KernelScratchpadPanel({
     if (!key || localReadError.current) return false;
     const currentStored = inkDraftVault.readSync(key) ?? null;
     if (currentStored !== localSnapshot.current) return false;
-    const serialized = JSON.stringify(version);
-    localSnapshot.current = serialized;
-    return await inkDraftVault.write(key, serialized);
+    localSnapshot.current = JSON.stringify(version);
+    return await writeScratchpadVaultAndNotify(key, version, undefined, selfVaultListenerRef.current);
   }
 
   useEffect(() => {
     if (!current) {
-      return () => {
-        kernelEvidenceSyncLedger.setScratchpadLiveStatus(runId, nodeId, null);
-      };
+      return () => { kernelEvidenceSyncLedger.setScratchpadLiveStatus(runId, nodeId, null); };
     }
     kernelEvidenceSyncLedger.setScratchpadLiveStatus(runId, nodeId, {
       syncStatus,
@@ -320,9 +205,7 @@ export function KernelScratchpadPanel({
       strokeCount: current.document.ink.strokes.length,
       revision: current.revision,
     });
-    return () => {
-      kernelEvidenceSyncLedger.setScratchpadLiveStatus(runId, nodeId, null);
-    };
+    return () => { kernelEvidenceSyncLedger.setScratchpadLiveStatus(runId, nodeId, null); };
   }, [current, localSaved, nodeId, runId, syncStatus]);
 
   useEffect(() => {
@@ -339,6 +222,38 @@ export function KernelScratchpadPanel({
     setSyncStatus('idle');
     setLimitError(false);
 
+    const sameTabListener: SameTabScratchpadVaultListener = (event) => {
+      if (!isMountedRef.current || loadAc.signal.aborted) return;
+      localSnapshot.current = event.rawEnvelope;
+      const curLive = live.current;
+      if (!curLive) return;
+      if (event.version.deniedReason && curLive.mutationId === event.version.mutationId) {
+        clearTimeout(timer.current);
+        timer.current = undefined;
+        deniedLatchRef.current = { kind: event.version.deniedReason, mutationId: event.version.mutationId! };
+        update(event.version);
+        setLocalSaved(true);
+        setSyncStatus(event.version.deniedReason);
+        return;
+      }
+      if (!event.version.mutationId && event.confirmedMutationId && curLive.mutationId === event.confirmedMutationId) {
+        clearTimeout(timer.current);
+        timer.current = undefined;
+        deniedLatchRef.current = null;
+        conflict.current = undefined;
+        update({ revision: Math.max(curLive.revision, event.version.revision), document: curLive.document });
+        setLocalSaved(true);
+        setSyncStatus('idle');
+        return;
+      }
+      if (event.version.revision > curLive.revision) {
+        update({ ...curLive, revision: event.version.revision });
+        setLocalSaved(true);
+      }
+    };
+    selfVaultListenerRef.current = sameTabListener;
+    const unsubscribeSameTab = key ? subscribeSameTabScratchpadVault(key, sameTabListener) : () => {};
+
     const unsubscribeExternal = inkDraftVault.subscribeExternalChanges((changedKey, newValue) => {
       if (key && (changedKey === key || changedKey === null) && newValue !== localSnapshot.current) {
         if (isMountedRef.current && !loadAc.signal.aborted) setLocalSaved(false);
@@ -349,35 +264,51 @@ export function KernelScratchpadPanel({
       return Boolean(key && (inkDraftVault.readSync(key) ?? null) === localSnapshot.current);
     }
 
+    function refreshLocalFromVault() {
+      if (!key) return { local: undefined as LocalVersion | undefined, repaired: false };
+      const latestRaw = inkDraftVault.readSync(key) ?? null;
+      localSnapshot.current = latestRaw;
+      if (latestRaw === null) return { local: undefined as LocalVersion | undefined, repaired: false };
+      const parsed = parseStoredScratchpadVersion(latestRaw);
+      if (!parsed) {
+        localReadError.current = true;
+        if (isMountedRef.current && !loadAc.signal.aborted) setLocalSaved(false);
+        return { local: undefined as LocalVersion | undefined, repaired: false };
+      }
+      if (parsed.version.mutationId && parsed.version.deniedReason) {
+        deniedLatchRef.current = { kind: parsed.version.deniedReason, mutationId: parsed.version.mutationId };
+      }
+      return { local: parsed.version, repaired: parsed.repaired };
+    }
+
     draftRead.current = (async () => {
       let local: LocalVersion | undefined;
       let repairedDuringLoad = false;
       try {
         await inkDraftVault.ensureHydrated();
         if (loadAc.signal.aborted) return;
-        const raw = key ? (inkDraftVault.readSync(key) ?? null) : null;
-        localSnapshot.current = raw;
-        if (raw !== null) {
-          const parsed = parseStoredScratchpadVersion(raw);
-          if (!parsed) {
-            localReadError.current = true;
-            if (isMountedRef.current) setLocalSaved(false);
-          } else {
-            local = parsed.version;
-            repairedDuringLoad = parsed.repaired;
-            if (local.mutationId && local.deniedReason) {
-              deniedLatchRef.current = { kind: local.deniedReason, mutationId: local.mutationId };
-            }
-          }
-        }
+        const snap = refreshLocalFromVault();
+        local = snap.local;
+        repairedDuringLoad = snap.repaired;
       } catch {
         localReadError.current = true;
         if (isMountedRef.current && !loadAc.signal.aborted) setLocalSaved(false);
       }
       if (loadAc.signal.aborted) return;
       try {
-        const value = await readCloud(url, AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]));
+        const value = await readScratchpadCloud(url, AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]));
         if (loadAc.signal.aborted) return;
+        if (key && (inkDraftVault.readSync(key) ?? null) !== localSnapshot.current) {
+          const snap = refreshLocalFromVault();
+          local = snap.local;
+          repairedDuringLoad = snap.repaired;
+        } else if (key && localSnapshot.current !== null) {
+          const parsedLatest = parseStoredScratchpadVersion(localSnapshot.current);
+          if (parsedLatest) {
+            local = parsedLatest.version;
+            repairedDuringLoad = parsedLatest.repaired;
+          }
+        }
         const sameDoc =
           value.document && local && JSON.stringify(value.document) === JSON.stringify(local.document);
         if (local?.mutationId && !sameDoc) {
@@ -394,21 +325,23 @@ export function KernelScratchpadPanel({
             conflict.current = value;
             if (isMountedRef.current) setSyncStatus('conflict');
           } else {
-            timer.current = setTimeout(() => {
-              void flush();
-            }, 300);
+            timer.current = setTimeout(() => { void flush(); }, 300);
           }
           return;
         }
         deniedLatchRef.current = null;
-        const confirmed = value;
-        if (!localReadError.current && (value.document || local)) {
+        const confirmed = local && !local.mutationId && local.revision > value.revision ? local : value;
+        if (!localReadError.current && (confirmed.document || local)) {
           const ok = await persistLocal(confirmed);
           if (!loadAc.signal.aborted && isMountedRef.current) setLocalSaved(ok);
         }
         if (!loadAc.signal.aborted) update(confirmed);
       } catch {
         if (loadAc.signal.aborted) return;
+        if (key && localSnapshot.current !== null) {
+          const parsedLatest = parseStoredScratchpadVersion(localSnapshot.current);
+          if (parsedLatest) local = parsedLatest.version;
+        }
         if (local && repairedDuringLoad && !localReadError.current) {
           const ok = await persistLocal(local);
           if (!loadAc.signal.aborted && isMountedRef.current) setLocalSaved(ok);
@@ -426,10 +359,7 @@ export function KernelScratchpadPanel({
 
     const isDeniedLatched = () =>
       Boolean(live.current?.mutationId && deniedLatchRef.current?.mutationId === live.current.mutationId);
-
-    const retry = () => {
-      if (live.current?.mutationId && !isDeniedLatched()) void flush();
-    };
+    const retry = () => { if (live.current?.mutationId && !isDeniedLatched()) void flush(); };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
         if (key) inkDraftVault.flushSyncOnTeardown(key);
@@ -447,8 +377,9 @@ export function KernelScratchpadPanel({
       clearTimeout(timer.current);
       timer.current = undefined;
       if (key) inkDraftVault.flushSyncOnTeardown(key);
+      unsubscribeSameTab();
+      selfVaultListenerRef.current = undefined;
       unsubscribeExternal();
-      // 仅中止初始云端读取 GET 与全局事件监听，绝不中止已在途的云端保存 PUT（R3-F3 / R4-F1）！
       loadAc.abort();
       if (hadPendingTimer && !hadInFlight && !blocked) {
         if (scope && key && inkDraftVault.readSync(key) !== undefined) {
@@ -456,11 +387,13 @@ export function KernelScratchpadPanel({
             kernelEvidenceSyncLedger.bump();
           });
         } else if (pendingVersion?.mutationId) {
-          void writeCloud(url, pendingVersion, AbortSignal.timeout(8_000)).catch(() => {});
+          void runScratchpadSingleFlight(syncKey, () =>
+            writeScratchpadCloud(url, pendingVersion, AbortSignal.timeout(8_000)),
+          ).catch(() => {});
         }
       }
     };
-  }, [key, nodeId, runId, scope, url]);
+  }, [key, nodeId, runId, scope, syncKey, url]);
 
   async function flush(options?: { readonly forceManualRetry?: boolean }): Promise<boolean> {
     clearTimeout(timer.current);
@@ -472,7 +405,10 @@ export function KernelScratchpadPanel({
     if (!draftReadDoneRef.current) await draftRead.current;
     if (epochAc.signal.aborted || conflict.current) return false;
     if (inFlight.current) return inFlight.current;
-    if (!live.current?.mutationId) return true;
+    if (!live.current?.mutationId) {
+      await waitForScratchpadInflight(syncKey);
+      return !conflict.current && !live.current?.mutationId;
+    }
     if (
       !options?.forceManualRetry &&
       deniedLatchRef.current &&
@@ -482,17 +418,25 @@ export function KernelScratchpadPanel({
     }
 
     if (isMountedRef.current && !epochAc.signal.aborted) setSyncStatus('syncing');
-    const pending = (async () => {
+    const pending = runScratchpadSingleFlight(syncKey, async () => {
       try {
         while (live.current?.mutationId) {
+          if (conflict.current) return false;
           const version = live.current;
-          const result = await writeCloud(flushUrl, version, AbortSignal.timeout(8_000));
+          if (
+            !options?.forceManualRetry &&
+            deniedLatchRef.current &&
+            deniedLatchRef.current.mutationId === version.mutationId
+          ) {
+            return false;
+          }
+          const result = await writeScratchpadCloud(flushUrl, version, AbortSignal.timeout(8_000));
           const epochEnded = !isMountedRef.current || epochAc.signal.aborted;
           if (result.kind === 'denied') {
             const mutId = version.mutationId!;
             const latchedVersion: LocalVersion = { ...version, deniedReason: result.deniedKind };
             if (epochEnded) {
-              await commitUnmountedDeniedFlush(flushKey, version, latchedVersion);
+              await commitUnmountedDeniedScratchpadFlush(flushKey, version, latchedVersion);
               kernelEvidenceSyncLedger.bump();
               return false;
             }
@@ -521,13 +465,9 @@ export function KernelScratchpadPanel({
             revision = result.revision;
           }
           if (epochEnded) {
-            const ok = await commitUnmountedConfirmedFlush({
-              flushKey,
-              sentVersion: version,
-              newRevision: revision,
-              runId,
-              nodeId,
-              scope,
+            const ok = await commitUnmountedConfirmedScratchpadFlush({
+              flushKey, sentVersion: version, newRevision: revision, runId, nodeId, scope,
+              onAdvanced: () => kernelEvidenceSyncLedger.bump(),
             });
             kernelEvidenceSyncLedger.bump();
             return ok;
@@ -557,7 +497,7 @@ export function KernelScratchpadPanel({
       } finally {
         if (!epochAc.signal.aborted) inFlight.current = undefined;
       }
-    })();
+    });
     inFlight.current = pending;
     return pending;
   }
@@ -565,7 +505,7 @@ export function KernelScratchpadPanel({
   useEffect(() => {
     onSettling?.(() => flush());
     return () => onSettling?.(undefined);
-  }, [onSettling, url, key]);
+  }, [onSettling, url, key, syncKey]);
 
   usePwaUpdateGuard(
     async () => {
@@ -608,7 +548,7 @@ export function KernelScratchpadPanel({
     if (!loadAc || loadAc.signal.aborted) return;
     if (isMountedRef.current) setSyncStatus('syncing');
     try {
-      const remote = await readCloud(url, AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]));
+      const remote = await readScratchpadCloud(url, AbortSignal.any([loadAc.signal, AbortSignal.timeout(8_000)]));
       if (loadAc.signal.aborted) return;
       deniedLatchRef.current = null;
       conflict.current = undefined;
@@ -663,9 +603,7 @@ export function KernelScratchpadPanel({
       if (isMountedRef.current && !loadAbortRef.current?.signal.aborted) setLocalSaved(ok);
     });
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => {
-      void flush();
-    }, 300);
+    timer.current = setTimeout(() => { void flush(); }, 300);
   }
 
   if (!current) {

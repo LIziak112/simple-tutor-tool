@@ -63,6 +63,32 @@ function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
   return (typeof val === 'object' || typeof val === 'function') && val !== null && typeof Reflect.get(val, 'then') === 'function';
 }
 
+export function mergeReviewFactsMonotonically(
+  prev: ReadonlyMap<string, StudentQuestionReviewFact>,
+  incoming: readonly StudentQuestionReviewFact[],
+): Map<string, StudentQuestionReviewFact> {
+  const next = new Map<string, StudentQuestionReviewFact>();
+  for (const q of incoming) {
+    const existing = prev.get(q.nodeId);
+    const resolvedKey = q.questionKey ?? existing?.questionKey;
+    const existingRev = existing?.correction?.revision ?? 0;
+    const incomingRev = q.correction?.revision ?? 0;
+    const correction =
+      existing?.correction && existingRev > incomingRev ? existing.correction : q.correction;
+    next.set(q.nodeId, {
+      ...q,
+      ...(resolvedKey ? { questionKey: resolvedKey } : {}),
+      correction,
+    });
+  }
+  for (const [nodeId, existing] of prev) {
+    if (!next.has(nodeId) && (existing.correction?.revision ?? 0) > 0) {
+      next.set(nodeId, existing);
+    }
+  }
+  return next;
+}
+
 async function fetchParsedStudentJson<T>(
   url: string,
   schema: z.ZodType<T>,
@@ -214,14 +240,7 @@ export function useAttemptReviewSupplementalData({
       const parsed = await fetchParsedStudentJson(`${baseUrl}/api/student/attempts/${encodedId}/review-facts`, reviewFactsEnvelopeSchema, ac.signal);
       if (parsed) {
         for (const q of parsed.data.questions) { if (q.questionKey) keys.set(q.nodeId, q.questionKey); }
-        setReviewFactByNodeId((prev) => {
-          const next = new Map<string, StudentQuestionReviewFact>();
-          for (const q of parsed.data.questions) {
-            const resolvedKey = q.questionKey ?? prev.get(q.nodeId)?.questionKey;
-            next.set(q.nodeId, resolvedKey ? { ...q, questionKey: resolvedKey } : q);
-          }
-          return next;
-        });
+        setReviewFactByNodeId((prev) => mergeReviewFactsMonotonically(prev, parsed.data.questions));
       }
       return keys;
     })();
@@ -289,14 +308,7 @@ export function useAttemptReviewSupplementalData({
         mergeContextQuestionFacts(freshCtx);
       }
       if (freshFacts) {
-        setReviewFactByNodeId((prev) => {
-          const next = new Map<string, StudentQuestionReviewFact>();
-          for (const q of freshFacts) {
-            const resolvedKey = q.questionKey ?? prev.get(q.nodeId)?.questionKey;
-            next.set(q.nodeId, resolvedKey ? { ...q, questionKey: resolvedKey } : q);
-          }
-          return next;
-        });
+        setReviewFactByNodeId((prev) => mergeReviewFactsMonotonically(prev, freshFacts));
       }
       if (freshCtx || freshFacts) {
         const mergedKeys = new Map<string, string>(questionKeysStateRef.current.settledMap);
@@ -326,8 +338,11 @@ export function useAttemptReviewSupplementalData({
   const updateCorrectionNote = useCallback(
     (nodeId: string, correction: StudentCorrectionNote | null) => {
       setReviewFactByNodeId((prev) => {
+        const existing = prev.get(nodeId);
+        const existingRev = existing?.correction?.revision ?? 0;
+        const incomingRev = correction?.revision ?? 0;
+        if (existing?.correction && existingRev > incomingRev) return prev;
         const next = new Map(prev);
-        const existing = next.get(nodeId);
         next.set(nodeId, existing ? { ...existing, correction } : { nodeId, questionNo: 1, stemMd: '', studentFlag: null, canFlag: false, canCorrect: true, correction });
         return next;
       });

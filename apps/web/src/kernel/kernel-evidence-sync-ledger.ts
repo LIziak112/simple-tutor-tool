@@ -11,66 +11,34 @@ import type { NodeId, ProjectedView, RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import { type MutableRefObject, useCallback, useEffect, useSyncExternalStore } from 'react';
 import {
-  getAnnotationSyncEntry,
-  getNodeActiveAnnotationFlag,
-  resetAnnotationSyncRegistryForTest,
-  subscribeAnnotationSyncRegistry,
+  getAnnotationSyncEntry, getNodeActiveAnnotationFlag,
+  resetAnnotationSyncRegistryForTest, subscribeAnnotationSyncRegistry,
 } from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { storedInkSchema } from './kernel-annotation-model.js';
 import { extractScalarDraftsFromView } from './kernel-attempt-formatters.js';
 import {
-  draftStorageKey,
-  hasActiveInkStrokes,
-  type KernelDraftJournalController,
-  readSubmissionJournalSafely,
+  draftStorageKey, hasActiveInkStrokes, type KernelDraftJournalController, readSubmissionJournalSafely,
 } from './kernel-draft-journal.js';
 import {
-  collectDeliveredInkDigests,
-  detectDomMaterialInkIssue,
-  flushNodeAnnotationEvidence,
-  flushStoredNodeAnnotation,
-  flushStoredScratchpadWithCircuitBreaker,
-  isOperationAlreadyDelivered,
-  pruneSettledRunVaultEntries,
-  questionAnnotationDraftKey,
-  resolveNodeQuestionNo,
+  collectDeliveredInkDigests, detectDomMaterialInkIssue, flushNodeAnnotationEvidence,
+  flushStoredNodeAnnotation, flushStoredScratchpadWithCircuitBreaker, isOperationAlreadyDelivered,
+  pruneSettledRunVaultEntries, questionAnnotationDraftKey, resolveNodeQuestionNo,
 } from './kernel-evidence-flushers.js';
-import {
-  parseStoredScratchpadVersion,
-  type ScratchpadDeniedKind,
-  scratchDraftKey,
-} from './scratchpad-doc-repair.js';
+import { parseStoredScratchpadVersion, type ScratchpadDeniedKind, scratchDraftKey } from './scratchpad-doc-repair.js';
+import { resetScratchpadInflightForTest } from './scratchpad-inflight-coordinator.js';
 
 export {
-  flushNodeAnnotationEvidence,
-  flushStoredNodeAnnotation,
-  flushStoredScratchpadWithCircuitBreaker,
-  pruneSettledRunVaultEntries,
-  questionAnnotationDraftKey,
-  resolveNodeQuestionNo,
+  flushNodeAnnotationEvidence, flushStoredNodeAnnotation, flushStoredScratchpadWithCircuitBreaker,
+  pruneSettledRunVaultEntries, questionAnnotationDraftKey, resolveNodeQuestionNo,
 };
 
 export const OFFLINE_SUBMIT_GUARD_MSG =
   '当前处于离线状态，无法交卷或提交本题；本机草稿与笔迹已保留，请恢复网络连接后再试。';
 
 export type EvidenceLayerKind = 'answer' | 'formal_ink' | 'scratchpad' | 'annotation';
-export type EvidenceSyncState =
-  | 'empty'
-  | 'synced'
-  | 'local_only'
-  | 'pending'
-  | 'failed'
-  | 'conflict'
-  | 'denied';
-
-export type ScratchpadLiveSyncStatus =
-  | 'idle'
-  | 'syncing'
-  | 'offline'
-  | 'failed'
-  | 'conflict'
-  | ScratchpadDeniedKind;
+export type EvidenceSyncState = 'empty' | 'synced' | 'local_only' | 'pending' | 'failed' | 'conflict' | 'denied';
+export type ScratchpadLiveSyncStatus = 'idle' | 'syncing' | 'offline' | 'failed' | 'conflict' | ScratchpadDeniedKind;
 
 export interface EvidenceLayerStatus {
   readonly kind: EvidenceLayerKind;
@@ -263,6 +231,7 @@ class KernelEvidenceSyncLedger {
     this.pendingConfirm = null;
     this.bottomBarMountedCount = 0;
     resetAnnotationSyncRegistryForTest();
+    resetScratchpadInflightForTest();
     this.bump();
   }
 }
