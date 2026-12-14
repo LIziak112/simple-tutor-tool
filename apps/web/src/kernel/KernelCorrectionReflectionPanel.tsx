@@ -127,13 +127,23 @@ export function useCorrectionReflectionController({
 
     const incomingRev = initialCorrection.revision;
     if (incomingRev > hydratedRevisionRef.current) {
-      hydratedRevisionRef.current = incomingRev;
-      setNoteRevision(incomingRev);
       if (!userEditedRef.current) {
+        hydratedRevisionRef.current = incomingRev;
+        setNoteRevision(incomingRev);
         const parts = splitCorrectionReflectionText(initialCorrection);
         setStuckAtState(parts.stuckAt);
         setErrorCauseState(parts.errorCause);
         setNoteTextState(parts.note);
+        return;
+      }
+      const hasUnseenServerContent =
+        initialCorrection.text.trim().length > 0 ||
+        Boolean(initialCorrection.stuckAt?.trim()) ||
+        Boolean(initialCorrection.errorCause?.trim()) ||
+        Boolean(initialCorrection.note?.trim());
+      if (!hasUnseenServerContent) {
+        hydratedRevisionRef.current = incomingRev;
+        setNoteRevision(incomingRev);
       }
     }
   }, [nodeId, initialCorrection]);

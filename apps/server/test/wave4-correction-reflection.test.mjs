@@ -182,6 +182,32 @@ test('B-D6 SQLite migration: upgrades pre-existing 6-column host_question_correc
     revision: 7,
     updatedAt: '2026-12-13T09:11:00.000Z',
   });
+
+  // [R4-F4] 4 字段纯笔记保存后：expectedRevision=0 幂等重试返回 true（不论 1 字段或 4 字段），且 1 字段未改动保存不额外递增 revision
+  const r4Scope = { namespaceId: 'ns_1', runId: 'run_r4_f4', nodeId: 'node_r4' };
+  const teacherNote = '老师讲评：\n【卡点】辅助线没画';
+  assert.equal(
+    saveQuestionCorrection(
+      db,
+      r4Scope,
+      { text: teacherNote, stuckAt: '', errorCause: '', note: teacherNote },
+      0,
+      '2026-12-13T09:12:00.000Z',
+    ),
+    true,
+  );
+  assert.equal(readQuestionCorrection(db, r4Scope)?.text, teacherNote);
+  assert.equal(readQuestionCorrection(db, r4Scope)?.revision, 1);
+  assert.equal(
+    saveQuestionCorrection(db, r4Scope, { text: teacherNote }, 0, '2026-12-13T09:12:05.000Z'),
+    true,
+  );
+  assert.equal(
+    saveQuestionCorrection(db, r4Scope, { text: teacherNote }, 1, '2026-12-13T09:12:10.000Z'),
+    true,
+  );
+  assert.equal(readQuestionCorrection(db, r4Scope)?.revision, 1);
+  assert.equal(readQuestionCorrection(db, r4Scope)?.note, teacherNote);
 });
 
 test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structured stuckAt/errorCause idempotently, enforce anti-leakage before release, and clear cleanly', async (t) => {
@@ -642,4 +668,54 @@ test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structur
   assert.equal(r3Rev16?.stuckAt, '顶部摘要栏改卡点\n【笔记】仍带附注');
   assert.equal(r3Rev16?.errorCause, r3Cause);
   assert.equal(r3Rev16?.note, r3Note);
+
+  // 12) [R4-F3] 最坏转义长度 (2000 + 2000 + 8000 -> 14411 <= 15000) HTTP 端到端写入与读回完全无损
+  const worstS = `a${'\n【卡点】'.repeat(399)}bbbb`;
+  const worstE = `a${'\n【错因】'.repeat(399)}bbbb`;
+  const worstN = `a${'\n【笔记】'.repeat(1599)}bbbb`;
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    { kind: 'correction', text: '', stuckAt: worstS, errorCause: worstE, note: worstN, expectedRevision: 16 },
+    200,
+    'PUT',
+  );
+  const r4Rev17 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(r4Rev17?.revision, 17);
+  assert.equal(r4Rev17?.text.length, 14411);
+  assert.equal(r4Rev17?.stuckAt, worstS);
+  assert.equal(r4Rev17?.errorCause, worstE);
+  assert.equal(r4Rev17?.note, worstN);
+
+  // 13) [R4-F4] HTTP 4 字段纯笔记零多余转义空格 + 1 字段 AttemptReviewFacts 旧版本号幂等重试(200) + 未改动 1 字段保存不升 revision + 缩进纯文本无损
+  const indentedPlain = '错题小结：\n 【卡点】移项变号\n  【错因】漏乘常数项';
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    { kind: 'correction', text: indentedPlain, stuckAt: '', errorCause: '', note: indentedPlain, expectedRevision: 17 },
+    200,
+    'PUT',
+  );
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    { kind: 'correction', text: indentedPlain, expectedRevision: 17 },
+    200,
+    'PUT',
+  );
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    { kind: 'correction', text: indentedPlain, expectedRevision: 18 },
+    200,
+    'PUT',
+  );
+  const r4Rev18 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(r4Rev18?.revision, 18);
+  assert.equal(r4Rev18?.text, indentedPlain);
+  assert.equal(r4Rev18?.note, indentedPlain);
 });

@@ -125,7 +125,7 @@ export type QuestionReviewRow = z.infer<typeof questionReviewRowSchema>;
 export type QuestionReviewData = z.infer<typeof questionReviewDataSchema>;
 
 // 已清空的订正笔记保留递增后的 revision，防止过期编辑器复活旧内容。
-export const CORRECTION_TEXT_MAX_LENGTH = 12200;
+export const CORRECTION_TEXT_MAX_LENGTH = 15000;
 export const CORRECTION_REFLECTION_FIELD_MAX_LENGTH = 2000;
 export const CORRECTION_REFLECTION_NOTE_MAX_LENGTH = 8000;
 
@@ -183,8 +183,8 @@ export interface ParsedComposedCorrectionText {
 
 /**
  * 双射合成结构化订正反思文本（第 0 列 `^【卡点】`/`^【错因】`/`^【笔记】` 严格保留给顶层节头）：
- * - 字段内部第 `i >= 1` 行若匹配 `/^( *【(?:卡点|错因|笔记)】)/`，前置单空格 `' '` 无损转义；
- * - 当仅 `note` 非空且首行不以 `【卡点】`/`【错因】`/`【笔记】` 起始时，不强加 `【笔记】` 节头（仍转义续行）。
+ * - 当输出至少一个第 0 列顶层节头时，字段内部第 `i >= 1` 行若匹配 `/^( *【(?:卡点|错因|笔记)】)/` 前置单空格 `' '` 无损转义；
+ * - 当仅 `note` 非空且首行不以 `【卡点】`/`【错因】`/`【笔记】` 起始时，原样输出 `n`（不强加 `【笔记】` 节头，亦不改动续行空格）。
  */
 export function composeCorrectionReflectionText(parts: CorrectionReflectionParts): string {
   const s = cleanReflectionField(parts.stuckAt, STUCK_LINE_PREFIX_RE);
@@ -195,7 +195,7 @@ export function composeCorrectionReflectionText(parts: CorrectionReflectionParts
   if (!s && !e) {
     return MARKER_AT_COL0_RE.test(n)
       ? `【笔记】${escapeContinuationLines(n)}`
-      : escapeContinuationLines(n);
+      : n;
   }
 
   const sections: string[] = [];
@@ -207,7 +207,7 @@ export function composeCorrectionReflectionText(parts: CorrectionReflectionParts
 
 /**
  * `composeCorrectionReflectionText` 的精确无状态逆映射：
- * - 首行不以第 0 列 `【卡点】`/`【错因】`/`【笔记】`（零前导空格）起始时，整段还原为纯笔记（`hasStructuredHeaders: false`）；
+ * - 首行不以第 0 列 `【卡点】`/`【错因】`/`【笔记】`（零前导空格）起始时，原样还原整段纯笔记（`hasStructuredHeaders: false`，不剥离续行空格）；
  * - 首行以第 0 列节头起始时，仅第 0 列零缩进节头切换分栏，转义行 `' 【...】'` 留在当前分栏并还原单层转义空格。
  */
 export function parseComposedCorrectionText(rawText: string): ParsedComposedCorrectionText {
@@ -218,8 +218,7 @@ export function parseComposedCorrectionText(rawText: string): ParsedComposedCorr
   const lines = trimmed.split("\n");
   const firstLine = lines[0] ?? "";
   if (!STRUCTURED_HEADER_AT_COL0_RE.test(firstLine)) {
-    const note = lines.map((line, idx) => (idx >= 1 ? unescapeLine(line) : line)).join("\n");
-    return { stuckAt: "", errorCause: "", note, hasStructuredHeaders: false };
+    return { stuckAt: "", errorCause: "", note: trimmed, hasStructuredHeaders: false };
   }
 
   const buckets: Record<"stuckAt" | "errorCause" | "note", string[]> = {

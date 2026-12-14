@@ -461,8 +461,8 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
     });
   });
 
-  it("[F1] 2000+2000+8000 满额结构化反思在写读两端对称通过 12200 上限，且拦截任何合成超限写入", () => {
-    expect(CORRECTION_TEXT_MAX_LENGTH).toBe(12200);
+  it("[F1] 2000+2000+8000 满额结构化反思在写读两端对称通过 15000 上限，且拦截任何合成超限写入", () => {
+    expect(CORRECTION_TEXT_MAX_LENGTH).toBe(15000);
     const f1ReproWrite = {
       kind: "correction" as const,
       stuckAt: "卡".repeat(2000),
@@ -606,5 +606,89 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
         }
       }
     }
+  });
+
+  it("[R4-F3 & R4-F4] 最坏转义长度 14411 <= 15000 完整放行（单栏 2000/2000/8000 严控）、纯笔记续行零多余空格、缩进旧文本无损保留与 31×31×31=29791 双射", () => {
+    const worstS = `a${"\n【卡点】".repeat(399)}bbbb`;
+    const worstE = `a${"\n【错因】".repeat(399)}bbbb`;
+    const worstN = `a${"\n【笔记】".repeat(1599)}bbbb`;
+    expect([worstS.length, worstE.length, worstN.length]).toEqual([2000, 2000, 8000]);
+    const worstComposed = composeCorrectionReflectionText({ stuckAt: worstS, errorCause: worstE, note: worstN });
+    expect(worstComposed.length).toBe(14411);
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction",
+        text: worstComposed,
+        stuckAt: worstS,
+        errorCause: worstE,
+        note: worstN,
+        expectedRevision: 0,
+      }).success,
+    ).toBe(true);
+    expect(
+      studentCorrectionNoteSchema.safeParse({
+        text: worstComposed,
+        stuckAt: worstS,
+        errorCause: worstE,
+        note: worstN,
+        revision: 1,
+        updatedAt: "2026-12-13T12:00:00.000Z",
+      }).success,
+    ).toBe(true);
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction",
+        text: "笔".repeat(8001),
+        expectedRevision: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction",
+        text: `【卡点】${"卡".repeat(2001)}`,
+        expectedRevision: 0,
+      }).success,
+    ).toBe(false);
+
+    // R4-F4: 纯笔记首行无节头时原样输出零多余转义空格，旧缩进纯文本反解零吞空格
+    expect(
+      composeCorrectionReflectionText({ stuckAt: "", errorCause: "", note: "老师讲评：\n【卡点】辅助线没画" }),
+    ).toBe("老师讲评：\n【卡点】辅助线没画");
+    const legacyIndented = "错题小结：\n 【卡点】移项变号\n  【错因】漏乘常数项";
+    expect(parseComposedCorrectionText(legacyIndented)).toEqual({
+      stuckAt: "",
+      errorCause: "",
+      note: legacyIndented,
+      hasStructuredHeaders: false,
+    });
+    expect(splitCorrectionReflectionText({ text: legacyIndented })).toEqual({
+      stuckAt: "",
+      errorCause: "",
+      note: legacyIndented,
+    });
+
+    const base31 = [
+      "", "单行", "A\nB", "A\n\nB", "A\n【卡点】", "A\n【错因】", "A\n【笔记】",
+      "A\n【卡点】B", "A\n【错因】B", "A\n【笔记】B", "A\n 【卡点】1", "A\n 【错因】1", "A\n 【笔记】1",
+      "A\n  【卡点】2", "A\n  【错因】2", "A\n  【笔记】2", "A\n   【笔记】3",
+      "A\n【卡点】1\n【错因】2\n【笔记】3", "A\n 【卡点】1\n  【错因】2\n   【笔记】3",
+      "A\n【笔记】\n【笔记】双空", "A\n 【笔记】\n  【笔记】缩进", "行内【卡点】x\n【笔记】y",
+      "行内【错因】x\n 【卡点】y", "行内【笔记】x\n  【错因】y", "1\n2\n【笔记】3\n4",
+      "1\n【卡点】2\n3\n 【错因】4", "末行\n【笔记】", "末行单空\n 【卡点】", "末行双空\n  【错因】",
+    ];
+    const sPool = [...base31, "【错因】首行错因", "【笔记】首行笔记\n【卡点】续"];
+    const ePool = [...base31, "【卡点】首行卡点", "【笔记】首行笔记\n【错因】续"];
+    const nPool = [...base31, "【卡点】首行卡点", "【错因】首行错因\n 【笔记】续"];
+    let checked = 0;
+    for (const s of sPool) {
+      for (const e of ePool) {
+        for (const n of nPool) {
+          checked += 1;
+          const composed = composeCorrectionReflectionText({ stuckAt: s, errorCause: e, note: n });
+          expect(splitCorrectionReflectionText({ text: composed })).toEqual({ stuckAt: s, errorCause: e, note: n });
+        }
+      }
+    }
+    expect(checked).toBe(29791);
   });
 });

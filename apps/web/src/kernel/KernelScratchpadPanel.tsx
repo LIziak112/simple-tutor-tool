@@ -192,13 +192,53 @@ async function writeCloud(
   return { kind: 'saved', revision: value.newRevision, document: cleanDoc };
 }
 
-async function commitUnmountedFlushVersion(flushKey: string | undefined, version: LocalVersion, target: LocalVersion): Promise<void> {
+async function commitUnmountedDeniedFlush(
+  flushKey: string | undefined,
+  sentVersion: LocalVersion,
+  latchedVersion: LocalVersion,
+): Promise<void> {
   if (!flushKey) return;
   const rawNow = inkDraftVault.readSync(flushKey) ?? null;
   const parsedNow = rawNow !== null ? parseStoredScratchpadVersion(rawNow) : null;
-  if (!parsedNow || parsedNow.version.mutationId === version.mutationId) {
-    await inkDraftVault.write(flushKey, JSON.stringify(target));
+  if (!parsedNow || parsedNow.version.mutationId === sentVersion.mutationId) {
+    await inkDraftVault.write(flushKey, JSON.stringify(latchedVersion));
   }
+}
+
+async function commitUnmountedConfirmedFlush(params: {
+  readonly flushKey: string | undefined;
+  readonly sentVersion: LocalVersion;
+  readonly newRevision: number;
+  readonly runId: RunId;
+  readonly nodeId: string;
+  readonly scope: string | undefined;
+}): Promise<boolean> {
+  const { flushKey, sentVersion, newRevision, runId, nodeId, scope } = params;
+  if (!flushKey) return true;
+  const rawNow = inkDraftVault.readSync(flushKey) ?? null;
+  const parsedNow = rawNow !== null ? parseStoredScratchpadVersion(rawNow) : null;
+  if (!parsedNow || parsedNow.version.mutationId === sentVersion.mutationId) {
+    const confirmed: LocalVersion = {
+      revision: newRevision,
+      document: repairNoteDoc(sentVersion.document).doc,
+    };
+    await inkDraftVault.write(flushKey, JSON.stringify(confirmed));
+    return true;
+  }
+  if (parsedNow.version.mutationId) {
+    const advanced: LocalVersion = {
+      ...parsedNow.version,
+      revision: Math.max(parsedNow.version.revision, newRevision),
+    };
+    await inkDraftVault.write(flushKey, JSON.stringify(advanced));
+    kernelEvidenceSyncLedger.bump();
+    if (scope && !advanced.deniedReason) {
+      const chained = await flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope);
+      return chained.ok;
+    }
+    return false;
+  }
+  return true;
 }
 
 export async function flushStoredScratchpad(runId: RunId, nodeId: string, scope: string): Promise<boolean> {
@@ -401,15 +441,16 @@ export function KernelScratchpadPanel({
     document.addEventListener('visibilitychange', onVisibility, { signal: loadAc.signal });
     return () => {
       const hadPendingTimer = timer.current !== undefined;
+      const hadInFlight = inFlight.current !== undefined;
       const pendingVersion = live.current;
       const blocked = Boolean(conflict.current || isDeniedLatched() || pendingVersion?.deniedReason);
       clearTimeout(timer.current);
       timer.current = undefined;
       if (key) inkDraftVault.flushSyncOnTeardown(key);
       unsubscribeExternal();
-      // 仅中止初始云端读取 GET 与全局事件监听，绝不中止已在途的云端保存 PUT（R3-F3）！
+      // 仅中止初始云端读取 GET 与全局事件监听，绝不中止已在途的云端保存 PUT（R3-F3 / R4-F1）！
       loadAc.abort();
-      if (hadPendingTimer && !blocked) {
+      if (hadPendingTimer && !hadInFlight && !blocked) {
         if (scope && key && inkDraftVault.readSync(key) !== undefined) {
           void flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope).then(() => {
             kernelEvidenceSyncLedger.bump();
@@ -451,7 +492,7 @@ export function KernelScratchpadPanel({
             const mutId = version.mutationId!;
             const latchedVersion: LocalVersion = { ...version, deniedReason: result.deniedKind };
             if (epochEnded) {
-              await commitUnmountedFlushVersion(flushKey, version, latchedVersion);
+              await commitUnmountedDeniedFlush(flushKey, version, latchedVersion);
               kernelEvidenceSyncLedger.bump();
               return false;
             }
@@ -480,10 +521,16 @@ export function KernelScratchpadPanel({
             revision = result.revision;
           }
           if (epochEnded) {
-            const confirmed: LocalVersion = { revision, document: repairNoteDoc(version.document).doc };
-            await commitUnmountedFlushVersion(flushKey, version, confirmed);
+            const ok = await commitUnmountedConfirmedFlush({
+              flushKey,
+              sentVersion: version,
+              newRevision: revision,
+              runId,
+              nodeId,
+              scope,
+            });
             kernelEvidenceSyncLedger.bump();
-            return true;
+            return ok;
           }
           deniedLatchRef.current = null;
           const next: LocalVersion =

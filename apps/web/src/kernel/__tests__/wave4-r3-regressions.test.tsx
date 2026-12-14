@@ -21,7 +21,7 @@ import { useAttemptReviewSupplementalData } from '../KernelAttemptResultSummary.
 import { KernelAttemptWorkspace, resolveValidatedLocalScope } from '../KernelAttemptWorkspace.js';
 import { KernelCorrectionWorkspace, KernelReviewWorkspaceContext } from '../KernelCorrectionWorkspace.js';
 import { KernelNodeFeedbackSection } from '../KernelNodeFeedbackSection.js';
-import { KernelScratchpadPanel } from '../KernelScratchpadPanel.js';
+import { flushStoredScratchpad, KernelScratchpadPanel } from '../KernelScratchpadPanel.js';
 import { kernelEvidenceSyncLedger, scanRunEvidenceRows } from '../kernel-evidence-sync-ledger.js';
 import { parseStoredScratchpadVersion, scratchDraftKey } from '../scratchpad-doc-repair.js';
 
@@ -111,7 +111,7 @@ describe('Wave 4 R3 Regressions — R3-F1 / R3-F2 / R3-F3', () => {
     vi.unstubAllGlobals();
   });
 
-  it('[R3-F1] AttemptReviewFacts 文本框 maxLength 对齐 CORRECTION_TEXT_MAX_LENGTH (12200)，完整承载并提交 >8000 字结构化订正反思', async () => {
+  it('[R3-F1] AttemptReviewFacts 文本框 maxLength 对齐 CORRECTION_TEXT_MAX_LENGTH (15000)，完整承载并提交 >8000 字结构化订正反思', async () => {
     const attemptId = '01950000-0000-7000-8000-000000000701';
     const nodeId = 'q_r3_f1';
     const composedLong = composeCorrectionReflectionText({
@@ -487,5 +487,279 @@ describe('Wave 4 R3 Regressions — R3-F1 / R3-F2 / R3-F3', () => {
       expect(stored?.version.revision).toBe(1);
       expect(stored?.version.mutationId).toBeUndefined();
     });
+  });
+
+  it('[R4-F1] 第 1 笔 PUT 在途时补画第 2 笔并卸载面板：PUT #1 返回 newRevision=1 后自动推进本机 revision 并链式上传第 2 笔至 revision=2（零 409 冲突、2 笔完整落云）', async () => {
+    const localScope = resolveValidatedLocalScope({ namespaceId: NS_ID, principalId: STU_ID, runId: RUN_ID })!;
+
+    for (const waitSecondDebounceBeforeUnmount of [false, true]) {
+      const nodeId = waitSecondDebounceBeforeUnmount ? 'q_r4_f1_after_timer' : 'q_r4_f1_before_timer';
+      let cloudRev = 0;
+      let cloudStrokeCount = 0;
+      let conflict409Count = 0;
+      const putPayloads: Array<{ expectedRevision: number; mutationId: string; strokeCount: number }> = [];
+      let resolvePut1!: (resp: Response) => void;
+      let notifyPut1InFlight!: () => void;
+      const put1InFlight = new Promise<void>((resolve) => {
+        notifyPut1InFlight = resolve;
+      });
+
+      vi.stubGlobal('fetch', vi.fn<typeof fetch>((input, init) => {
+        const url = new URL(String(input), 'http://kernel.test');
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.pathname === `/api/v3/scratch-drafts/${RUN_ID}/${nodeId}` && method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            expectedRevision: number;
+            mutationId: string;
+            document: { ink: { strokes: unknown[] } };
+          };
+          putPayloads.push({
+            expectedRevision: body.expectedRevision,
+            mutationId: body.mutationId,
+            strokeCount: body.document.ink.strokes.length,
+          });
+          if (putPayloads.length === 1) {
+            notifyPut1InFlight();
+            return new Promise<Response>((resolve) => {
+              resolvePut1 = resolve;
+            });
+          }
+          if (body.expectedRevision !== cloudRev) {
+            conflict409Count += 1;
+            return Promise.resolve(
+              Response.json({ ok: false, error: 'REVISION_CONFLICT', message: '409' }, { status: 409 }),
+            );
+          }
+          cloudRev += 1;
+          cloudStrokeCount = body.document.ink.strokes.length;
+          return Promise.resolve(
+            Response.json({ ok: true, value: { status: 'saved', newRevision: cloudRev } }),
+          );
+        }
+        return Promise.resolve(Response.json({ ok: true, value: { revision: cloudRev, document: null } }));
+      }));
+
+      const { unmount } = render(
+        <KernelScratchpadPanel runId={RUN_ID} nodeId={nodeId} scope={localScope} inputEnabled />,
+      );
+      const canvas = await screen.findByRole('img', { name: '独立演算纸画布' });
+      mockBox(canvas, 800, 500);
+
+      // 第 1 笔进入网络在途态 (expectedRevision: 0, M1)
+      drawPenStroke(canvas, 51, 20, 30, 120, 90);
+      await act(async () => {
+        await put1InFlight;
+      });
+      expect(putPayloads).toHaveLength(1);
+      expect(putPayloads[0]?.expectedRevision).toBe(0);
+      expect(putPayloads[0]?.strokeCount).toBe(1);
+
+      // PUT #1 仍在途时画第 2 笔 (M2, 2 strokes, local revision=0)
+      drawPenStroke(canvas, 52, 130, 95, 240, 175);
+      await waitFor(() => expect(canvas.getAttribute('data-stroke-count')).toBe('2'));
+      if (waitSecondDebounceBeforeUnmount) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 340));
+        });
+      }
+
+      // 卸载面板：绝不并发抢发 expectedRevision=0 的冲突 PUT
+      unmount();
+      expect(putPayloads).toHaveLength(1);
+
+      // 放行 PUT #1 (cloudRev: 0 -> 1)：自动推进 M2 的 revision=1 并链式上传 PUT #2 (expectedRevision=1 -> newRevision=2)
+      await act(async () => {
+        cloudRev = 1;
+        cloudStrokeCount = 1;
+        resolvePut1(Response.json({ ok: true, value: { status: 'saved', newRevision: 1 } }));
+      });
+
+      await waitFor(() => {
+        expect(putPayloads).toHaveLength(2);
+        const stored = parseStoredScratchpadVersion(inkDraftVault.readSync(scratchDraftKey(localScope, nodeId)) ?? '');
+        expect(stored?.version.revision).toBe(2);
+        expect(stored?.version.mutationId).toBeUndefined();
+        expect(stored?.version.document.ink.strokes).toHaveLength(2);
+      });
+      expect(conflict409Count).toBe(0);
+      expect(putPayloads[1]?.expectedRevision).toBe(1);
+      expect(putPayloads[1]?.strokeCount).toBe(2);
+      expect(putPayloads[1]?.mutationId).not.toBe(putPayloads[0]?.mutationId);
+      expect(cloudRev).toBe(2);
+      expect(cloudStrokeCount).toBe(2);
+
+      const rows = scanRunEvidenceRows({
+        runId: RUN_ID,
+        localScope,
+        nodeIds: [nodeId as NodeId],
+        view: makeView([nodeId as NodeId]),
+      });
+      expect(rows[0]?.scratchpad.state).toBe('synced');
+      expect(rows[0]?.issues).toEqual([]);
+
+      // 再次调用 flushStoredScratchpad 幂等直通 true，零额外请求、零自残 409
+      const flushedOk = await flushStoredScratchpad(RUN_ID, nodeId, localScope);
+      expect(flushedOk).toBe(true);
+      expect(putPayloads).toHaveLength(2);
+      expect(conflict409Count).toBe(0);
+    }
+  });
+
+  it('[R4-F2] GET /review-facts 未返回前已开始盲编时：若服务端返回非空已有笔记 (revision=2) 绝不静默推进 noteRevision 绕过 CAS 409；若返回空 tombstone (revision=3) 则安全推进', async () => {
+    const attemptId = '01950000-0000-7000-8000-000000000742';
+    const nodeId = 'q_r4_f2_nonempty';
+    const choiceItem = makeQuestionItem(nodeId as NodeId, 'choice', '解方程 $4x - 8 = 0$');
+
+    let serverNote = {
+      text: '【卡点】去分母漏乘常数项\n【笔记】原已保存的200字详细复盘步骤',
+      stuckAt: '去分母漏乘常数项',
+      errorCause: '',
+      note: '原已保存的200字详细复盘步骤',
+      revision: 2,
+      updatedAt: '2026-12-13T10:00:00.000Z',
+    };
+    let resolveFacts!: (resp: Response) => void;
+    const deferredFacts = new Promise<Response>((resolve) => {
+      resolveFacts = resolve;
+    });
+    const putBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>((input, init) => {
+      const url = new URL(String(input), 'http://kernel.test');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === `/api/student/attempts/${attemptId}/review-facts` && method === 'GET') {
+        return deferredFacts;
+      }
+      if (url.pathname === `/api/student/attempts/${attemptId}/review-facts/${nodeId}` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        putBodies.push(body);
+        if (body.expectedRevision !== serverNote.revision) {
+          return Promise.resolve(
+            Response.json(
+              { ok: false, error: 'REVISION_CONFLICT', message: '笔记已在另一处更新，请刷新后再保存。' },
+              { status: 409 },
+            ),
+          );
+        }
+        serverNote = {
+          text: String(body.text ?? ''),
+          stuckAt: String(body.stuckAt ?? ''),
+          errorCause: String(body.errorCause ?? ''),
+          note: String(body.note ?? ''),
+          revision: serverNote.revision + 1,
+          updatedAt: '2026-12-13T10:05:00.000Z',
+        };
+        return Promise.resolve(Response.json({ ok: true, data: null }));
+      }
+      if (url.pathname.startsWith('/api/v3/scratch-drafts/')) {
+        return Promise.resolve(Response.json({ ok: true, value: { revision: 0, document: null } }));
+      }
+      return Promise.resolve(Response.json({ ok: true, data: { questionFacts: [], rounds: [] } }));
+    }));
+
+    const attId = 'att_r4_f2' as AttemptId;
+    const deliveryFact: DeliveryFact = {
+      envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: 'del_r4_f2' as DeliveryId,
+      runSeq: 1, runId: RUN_ID, operationId: 'op_r4_f2' as OperationId,
+      payloadHash: ('sha256:jcs-v1:' + 'c'.repeat(64)) as DeliveryFact['payloadHash'],
+      actorOpaqueId: 'opq_r4' as ActorOpaqueId, actorKind: 'human', recordedAt: '2026-12-13T08:00:00.000Z',
+      nodeId: nodeId as NodeId, attemptId: attId, isPostReveal: false,
+      entries: [{ slotId: SLOT_RESP, payload: { kind: 'scalar', value: JSON.stringify({ kind: 'choice', index: 0 }) } }],
+    };
+    const settledNode: ProjectedNodeView = {
+      ...makeOpenNode(nodeId as NodeId), completed: true, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [],
+      feedback: { verdictFields: { outcome: 'incorrect' }, assets: { answer: { kind: 'choice', index: 1 }, solution: 'x = 2' } },
+      attempts: [{ attemptId: attId, sequence: 1, deliveries: [deliveryFact] }],
+    };
+
+    function R4F2Harness() {
+      const supp = useAttemptReviewSupplementalData({
+        enabled: true, attemptId, baseUrl: '', runId: RUN_ID, publicItems: new Map(),
+      });
+      return (
+        <KernelReviewWorkspaceContext.Provider value={{
+          runId: RUN_ID, reviewAttemptId: attemptId, baseUrl: '', readOnly: true, answersReleased: true,
+          questionNoByNodeId: new Map([[nodeId, 1]]), reviewFactByNodeId: supp.reviewFactByNodeId,
+          rubricByNodeId: supp.rubricByNodeId, onCorrectionSaved: supp.updateCorrectionNote,
+          onRubricUpdated: supp.updateRubricReview,
+        }}>
+          <div data-testid="r4-facts-loaded">{supp.reviewFactByNodeId.has(nodeId) ? 'loaded' : 'loading'}</div>
+          <KernelNodeFeedbackSection
+            nodeSpec={{ nodeId: nodeId as NodeId, materialRefs: [], slots: [{ slotId: SLOT_RESP, acceptKinds: ['scalar'] }] }}
+            nodeView={settledNode}
+            primarySlot={{ slotId: SLOT_RESP, acceptKinds: ['scalar'] }}
+            primaryItem={choiceItem}
+            publicItems={new Map()}
+          />
+        </KernelReviewWorkspaceContext.Provider>
+      );
+    }
+
+    const { unmount } = render(<MemoryRouter><R4F2Harness /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: '原题重做订正' }));
+    fireEvent.change(screen.getByLabelText('卡在哪一步'), { target: { value: '未见旧笔记时的盲写卡点' } });
+    fireEvent.change(screen.getByLabelText('补充订正笔记'), { target: { value: '短笔记草稿' } });
+
+    // GET /review-facts 返回非空已有笔记 (revision: 2)
+    await act(async () => {
+      resolveFacts(Response.json({
+        ok: true,
+        data: {
+          questions: [{
+            nodeId, questionNo: 1, stemMd: '解方程 $4x - 8 = 0$',
+            studentFlag: null, canFlag: false, canCorrect: true, correction: serverNote,
+          }],
+        },
+      }));
+    });
+    await waitFor(() => expect(screen.getByTestId('r4-facts-loaded')).toHaveTextContent('loaded'));
+
+    // 点击保存：必须以编辑基线 expectedRevision: 0 提交并触发 CAS 409 告警，绝不伪造 expectedRevision: 2 静默覆盖服务端 200 字复盘
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存订正笔记' }));
+    });
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]?.expectedRevision).toBe(0);
+    expect(await screen.findByRole('alert')).toHaveTextContent('笔记已在另一处更新，请刷新后再保存。');
+    expect(serverNote.note).toBe('原已保存的200字详细复盘步骤');
+    expect(serverNote.revision).toBe(2);
+    unmount();
+
+    // 对称分支：若服务端返回已清空的空 tombstone (revision: 3, text: '')，则安全推进 expectedRevision=3 无冲突保存
+    const meta = parseQuestionSlotMeta(choiceItem);
+    const tombstonePuts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input), 'http://kernel.test');
+      if (url.pathname === `/api/student/attempts/${attemptId}/review-facts/${nodeId}` && (init?.method ?? 'GET').toUpperCase() === 'PUT') {
+        tombstonePuts.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      }
+      return Response.json({ ok: true, data: null });
+    }));
+    const { rerender } = render(
+      <KernelCorrectionWorkspace
+        runId={RUN_ID} nodeId={nodeId} attemptId={attemptId} questionNo={1} stemMd="第 1 题"
+        meta={meta} releasedAnswers={{ kind: 'choice', index: 1 }} fallbackAnswerText="B"
+        studentOriginalDisplay="A" solutionMarkdowns={[]} canSaveCorrectionNote spoilerVisible={false}
+        onSpoilerVisibleChange={() => {}} initialFact={undefined}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('补充订正笔记'), { target: { value: '基于空墓碑继续写的新笔记' } });
+    rerender(
+      <KernelCorrectionWorkspace
+        runId={RUN_ID} nodeId={nodeId} attemptId={attemptId} questionNo={1} stemMd="第 1 题"
+        meta={meta} releasedAnswers={{ kind: 'choice', index: 1 }} fallbackAnswerText="B"
+        studentOriginalDisplay="A" solutionMarkdowns={[]} canSaveCorrectionNote spoilerVisible={false}
+        onSpoilerVisibleChange={() => {}}
+        initialFact={{
+          nodeId, questionNo: 1, stemMd: '第 1 题', studentFlag: null, canFlag: false, canCorrect: true,
+          correction: { text: '', stuckAt: '', errorCause: '', note: '', revision: 3, updatedAt: '2026-12-13T11:00:00.000Z' },
+        }}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存订正笔记' }));
+    });
+    await waitFor(() => expect(tombstonePuts).toHaveLength(1));
+    expect(tombstonePuts[0]?.expectedRevision).toBe(3);
   });
 });

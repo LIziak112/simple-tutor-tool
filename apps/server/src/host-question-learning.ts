@@ -381,13 +381,19 @@ export function saveQuestionCorrection(
     const normalized = normalizeCorrectionReflectionWrite(effectiveInput);
     const noteBody = isStructured ? normalized.note : null;
 
+    const curParts = current ? splitCorrectionReflectionText(current) : null;
     const sameContent =
-      (current?.text ?? '') === normalized.text &&
-      (current?.stuckAt ?? '') === normalized.stuckAt &&
-      (current?.errorCause ?? '') === normalized.errorCause &&
-      (current?.note ?? null) === noteBody;
+      current !== null &&
+      curParts !== null &&
+      current.text === normalized.text &&
+      curParts.stuckAt === normalized.stuckAt &&
+      curParts.errorCause === normalized.errorCause &&
+      curParts.note === normalized.note;
     if (currentRev !== expectedRevision) {
       return sameContent && currentRev > expectedRevision;
+    }
+    if (!hasExplicitStructuredFields && sameContent) {
+      return true;
     }
 
     studentCorrectionNoteSchema.parse({

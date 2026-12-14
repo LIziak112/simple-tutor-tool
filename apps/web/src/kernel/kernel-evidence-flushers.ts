@@ -164,7 +164,19 @@ export async function flushStoredScratchpadWithCircuitBreaker(
     }
 
     const saved = cloudScratchWriteSchema.safeParse(await response.json());
-    if (!saved.success || inkDraftVault.readSync(key) !== raw) {
+    if (!saved.success) return { ok: false };
+    const latestRaw = inkDraftVault.readSync(key);
+    if (latestRaw !== raw) {
+      const latestParsed = latestRaw !== undefined ? parseStoredScratchpadVersion(latestRaw) : null;
+      if (latestParsed?.version.mutationId && latestParsed.version.mutationId !== version.mutationId) {
+        await inkDraftVault.write(
+          key,
+          JSON.stringify({
+            ...latestParsed.version,
+            revision: Math.max(latestParsed.version.revision, saved.data.value.newRevision),
+          }),
+        );
+      }
       return { ok: false };
     }
     const wrote = await inkDraftVault.write(
