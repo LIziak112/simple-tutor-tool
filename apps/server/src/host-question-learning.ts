@@ -1,6 +1,11 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { studentCorrectionNoteSchema, studentFlagSchema, type StudentFlag } from '@tutor/contract';
+import {
+  normalizeCorrectionReflectionWrite,
+  studentCorrectionNoteSchema,
+  studentFlagSchema,
+  type StudentFlag,
+} from '@tutor/contract';
 import { hasCachedSqliteTable, registerInitializedSqliteTables } from './host-memo-store.js';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -66,7 +71,8 @@ export function ensureQuestionLearningSchema(db: Database.Database) {
     );
     CREATE TABLE IF NOT EXISTS host_question_corrections (
       namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL,
-      text TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
+      text TEXT NOT NULL, stuck_at TEXT NOT NULL DEFAULT '', error_cause TEXT NOT NULL DEFAULT '',
+      revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
       PRIMARY KEY(namespace_id, run_id, node_id)
     );
     CREATE TABLE IF NOT EXISTS host_legacy_response_metadata (
@@ -74,6 +80,18 @@ export function ensureQuestionLearningSchema(db: Database.Database) {
       PRIMARY KEY(namespace_id, run_id, node_id)
     );
   `);
+  const correctionCols = new Set(
+    z
+      .array(z.object({ name: z.string() }))
+      .parse(db.pragma('table_info(host_question_corrections)'))
+      .map((col) => col.name),
+  );
+  if (!correctionCols.has('stuck_at')) {
+    db.exec("ALTER TABLE host_question_corrections ADD COLUMN stuck_at TEXT NOT NULL DEFAULT ''");
+  }
+  if (!correctionCols.has('error_cause')) {
+    db.exec("ALTER TABLE host_question_corrections ADD COLUMN error_cause TEXT NOT NULL DEFAULT ''");
+  }
   registerInitializedSqliteTables(db, [
     'host_legacy_run_focus',
     'host_question_learning',
@@ -264,14 +282,36 @@ export function hasQuestionCorrection(db: Database.Database, scope: QuestionScop
   ).get(...key(scope)));
 }
 
+const rawCorrectionRowSchema = z.object({
+  text: z.string(),
+  stuckAt: z.string().optional(),
+  errorCause: z.string().optional(),
+  revision: z.number(),
+  updatedAt: z.string(),
+});
+
 export function readQuestionCorrection(db: Database.Database, scope: QuestionScope) {
   const raw = db
     .prepare(
-      'SELECT text,revision,updated_at AS updatedAt FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
+      'SELECT text, stuck_at AS stuckAt, error_cause AS errorCause, revision, updated_at AS updatedAt FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
     )
     .get(...key(scope));
   if (raw === undefined) return null;
-  const parsed = studentCorrectionNoteSchema.safeParse(raw);
+  const rowParsed = rawCorrectionRowSchema.safeParse(raw);
+  const candidate = rowParsed.success
+    ? {
+        text: rowParsed.data.text,
+        ...(rowParsed.data.stuckAt && rowParsed.data.stuckAt.trim().length > 0
+          ? { stuckAt: rowParsed.data.stuckAt }
+          : {}),
+        ...(rowParsed.data.errorCause && rowParsed.data.errorCause.trim().length > 0
+          ? { errorCause: rowParsed.data.errorCause }
+          : {}),
+        revision: rowParsed.data.revision,
+        updatedAt: rowParsed.data.updatedAt,
+      }
+    : raw;
+  const parsed = studentCorrectionNoteSchema.safeParse(candidate);
   if (!parsed.success) {
     warnInvalidQuestionLearning({
       table: 'host_question_corrections',
@@ -285,15 +325,36 @@ export function readQuestionCorrection(db: Database.Database, scope: QuestionSco
   return parsed.data;
 }
 
-export function saveQuestionCorrection(db: Database.Database, scope: QuestionScope, text: string, expectedRevision: number, updatedAt: string) {
+export interface SaveQuestionCorrectionInput {
+  readonly text: string;
+  readonly stuckAt?: string | undefined;
+  readonly errorCause?: string | undefined;
+}
+
+export function saveQuestionCorrection(
+  db: Database.Database,
+  scope: QuestionScope,
+  input: string | SaveQuestionCorrectionInput,
+  expectedRevision: number,
+  updatedAt: string,
+) {
+  const normalized = normalizeCorrectionReflectionWrite(
+    typeof input === 'string' ? { text: input } : input,
+  );
   return db.transaction(() => {
     const current = readQuestionCorrection(db, scope);
-    if ((current?.text ?? '') === text) return true;
-    if ((current?.revision ?? 0) !== expectedRevision) return false;
-    db.prepare(`INSERT INTO host_question_corrections(namespace_id,run_id,node_id,text,revision,updated_at)
-      VALUES (?,?,?,?,?,?) ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET
-      text=excluded.text,revision=excluded.revision,updated_at=excluded.updated_at`)
-      .run(...key(scope), text, expectedRevision + 1, updatedAt);
+    const currentRev = current?.revision ?? 0;
+    const sameContent =
+      (current?.text ?? '') === normalized.text &&
+      (current?.stuckAt ?? '') === normalized.stuckAt &&
+      (current?.errorCause ?? '') === normalized.errorCause;
+    if (currentRev !== expectedRevision) {
+      return sameContent && currentRev > expectedRevision;
+    }
+    db.prepare(`INSERT INTO host_question_corrections(namespace_id,run_id,node_id,text,stuck_at,error_cause,revision,updated_at)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET
+      text=excluded.text,stuck_at=excluded.stuck_at,error_cause=excluded.error_cause,revision=excluded.revision,updated_at=excluded.updated_at`)
+      .run(...key(scope), normalized.text, normalized.stuckAt, normalized.errorCause, expectedRevision + 1, updatedAt);
     return true;
   })();
 }

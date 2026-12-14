@@ -1,10 +1,10 @@
 /**
- * OwnClass v3 Real React TSX Registries (V2 Header Trigger, Single-Canvas Parity & Per-Block ErrorBoundary)
+ * OwnClass v3 Real React TSX Registries (题头工具栏触发器、正式手写与独立草稿协同 & 逐块容错边界)
  *
- * - `RichMarkdown` (`@/features/markdown/RichMarkdown`) -> BlockRendererRegistry (wrapped per-block in `KernelBlockErrorBoundary`)
- * - `KernelAnnotationPanel` -> ToolMountRegistry (`ownclass.annotation`, order 10, frameless `圈画`)
- * - Strictly mutually-exclusive `ownclass.scratchpad` (`草稿`, non-handwritten) OR `ownclass.ink` (`手写`, handwritten) at order 20
- * - `KernelAiCompanionPanel` -> ToolMountRegistry (`ownclass.ai_companion`, order 30, frameless `✨`)
+ * - `RichMarkdown` (`@/features/markdown/RichMarkdown`) -> BlockRendererRegistry（逐块包裹 `KernelBlockErrorBoundary`）
+ * - `KernelAnnotationPanel` -> ToolMountRegistry（`ownclass.annotation`，排序 10，无框 `圈画`）
+ * - `ownclass.ink`（`手写`，手写解答题）与 `ownclass.scratchpad`（`草稿`，含手写题在内的全部可写题目）并列于排序 20
+ * - `KernelAiCompanionPanel` -> ToolMountRegistry（`ownclass.ai_companion`，排序 30，无框 `✨`）
  */
 import type { RunId } from '@learning-kernel/core';
 import {
@@ -409,10 +409,10 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
 }
 
 /**
- * Real React ToolMountRegistry aligned 1:1 with V2 `AttemptQuestionMeta`:
- * - Order 10: `ownclass.annotation` (`圈画`)
- * - Order 20: Strictly mutually-exclusive `ownclass.scratchpad` (`草稿`) OR `ownclass.ink` (`手写`)
- * - Order 30: `ownclass.ai_companion` (`✨`, `aria-label="AI 伴学"`)
+ * 题目卡片头部工具挂载注册表：
+ * - 排序 10：`ownclass.annotation`（`圈画`）
+ * - 排序 20：`ownclass.ink`（`手写`，手写题）与 `ownclass.scratchpad`（`草稿`，全部可写题型，同题可与正式手写并存）
+ * - 排序 30：`ownclass.ai_companion`（`✨`，`aria-label="AI 伴学"`）
  */
 export function createReactToolMountRegistry(): ToolMountRegistry<
   ReactNode,
@@ -597,7 +597,6 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
     isAvailable: (ctx) =>
       (ctx.role === 'student' || ctx.role === 'personal') &&
       Boolean(ctx.nodeId) &&
-      !ctx.slotDriverIds?.includes('ownclass.ink') &&
       !ctx.readOnly,
     renderTrigger: (ctx) => {
       const strokeCount = ctx.extra?.scratchStrokeCount ?? 0;

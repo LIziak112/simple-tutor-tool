@@ -1,0 +1,357 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import Database from 'better-sqlite3';
+import {
+  studentNotebookDataSchema,
+  studentQuestionReviewFactsSchema,
+} from '@tutor/contract';
+import {
+  ensureQuestionLearningSchema,
+  hasQuestionCorrection,
+  readQuestionCorrection,
+  saveQuestionCorrection,
+} from '../dist/host-question-learning.js';
+import { createV3TestServer } from '../../../tests/harness/in-process-v3-server.mjs';
+
+const INITIAL_ISO = '2026-12-13T09:00:00.000Z';
+
+const SAMPLE_UNIT_MD = `---
+kind: practice
+unit: wave4_reflection_unit
+title: Wave 4 结构化订正反思契约测试卷
+---
+
+::::question{id=w4_q1 type=choice difficulty=2 knowledge="一元一次方程"}
+解方程 $2x - 4 = 0$，得 $x =$
+- [x] 2
+- [ ] -2
+
+:::solution
+移项得 $2x = 4$，两边同除以 $2$ 得 $x = 2$。
+:::
+::::
+`;
+
+test('B-D6 SQLite migration: upgrades pre-existing 6-column host_question_corrections idempotently and preserves legacy plain-text rows cleanly', (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+
+  // 模拟旧版 6 列快照表并写入历史纯文本订正笔记
+  db.exec(`
+    CREATE TABLE host_question_corrections (
+      namespace_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      text TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(namespace_id, run_id, node_id)
+    );
+  `);
+  db.prepare(
+    'INSERT INTO host_question_corrections(namespace_id, run_id, node_id, text, revision, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('ns_1', 'run_legacy', 'node_1', '旧版纯文本错因记录', 2, '2026-12-12T10:00:00.000Z');
+
+  // 连续执行两次 schema 初始化验证列迁移完全幂等
+  ensureQuestionLearningSchema(db);
+  ensureQuestionLearningSchema(db);
+
+  const cols = db.pragma('table_info(host_question_corrections)').map((c) => c.name);
+  assert.ok(cols.includes('stuck_at'), 'must migrate stuck_at column');
+  assert.ok(cols.includes('error_cause'), 'must migrate error_cause column');
+
+  const scope = { namespaceId: 'ns_1', runId: 'run_legacy', nodeId: 'node_1' };
+  assert.equal(hasQuestionCorrection(db, scope), true);
+  assert.deepEqual(readQuestionCorrection(db, scope), {
+    text: '旧版纯文本错因记录',
+    revision: 2,
+    updatedAt: '2026-12-12T10:00:00.000Z',
+  });
+
+  // 结构化写入 -> 连续原样重存不重复前缀 -> 清空后保留递增 revision 且 hasQuestionCorrection 为 false
+  assert.equal(
+    saveQuestionCorrection(
+      db,
+      scope,
+      { text: '下次先标符号', stuckAt: '移项变号', errorCause: '计算跳步出错' },
+      2,
+      '2026-12-13T09:05:00.000Z',
+    ),
+    true,
+  );
+  const afterStructured = readQuestionCorrection(db, scope);
+  assert.deepEqual(afterStructured, {
+    text: '【卡点】移项变号\n【错因】计算跳步出错\n【笔记】下次先标符号',
+    stuckAt: '移项变号',
+    errorCause: '计算跳步出错',
+    revision: 3,
+    updatedAt: '2026-12-13T09:05:00.000Z',
+  });
+
+  assert.equal(
+    saveQuestionCorrection(
+      db,
+      scope,
+      {
+        text: afterStructured.text,
+        stuckAt: afterStructured.stuckAt,
+        errorCause: afterStructured.errorCause,
+      },
+      3,
+      '2026-12-13T09:06:00.000Z',
+    ),
+    true,
+  );
+  const afterResave = readQuestionCorrection(db, scope);
+  assert.equal(afterResave?.revision, 4);
+  assert.equal(afterResave?.text, '【卡点】移项变号\n【错因】计算跳步出错\n【笔记】下次先标符号');
+
+  assert.equal(
+    saveQuestionCorrection(
+      db,
+      scope,
+      { text: '', stuckAt: '', errorCause: '' },
+      4,
+      '2026-12-13T09:07:00.000Z',
+    ),
+    true,
+  );
+  assert.equal(hasQuestionCorrection(db, scope), false);
+  assert.deepEqual(readQuestionCorrection(db, scope), {
+    text: '',
+    revision: 5,
+    updatedAt: '2026-12-13T09:07:00.000Z',
+  });
+});
+
+test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structured stuckAt/errorCause idempotently, enforce anti-leakage before release, and clear cleanly', async (t) => {
+  let nowMs = Date.parse(INITIAL_ISO);
+  const clock = {
+    nowIso: () => new Date(nowMs).toISOString(),
+    monotonicMs: () => nowMs,
+  };
+  const srv = createV3TestServer({ prefix: 'wave4-reflection-', clock });
+  await srv.restart();
+  t.after(() => srv.dispose());
+
+  async function rawFetch(cookie, url, { method = 'GET', body, portal } = {}) {
+    const inferredPortal = portal ?? (cookie.includes('student') ? 'student' : 'teacher');
+    return srv.fetch(url, {
+      method,
+      headers: {
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        'x-portal': inferredPortal,
+      },
+      ...(body !== undefined ? { body } : {}),
+    });
+  }
+
+  async function jsonReq(cookie, url, data, expectedStatus = 200, method) {
+    const res = await rawFetch(cookie, url, {
+      method: method ?? (data === undefined ? 'GET' : 'POST'),
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+    });
+    const text = await res.text();
+    const parsed = JSON.parse(text);
+    assert.equal(res.status, expectedStatus, `${url} -> ${res.status}: ${text}`);
+    return parsed.data ?? parsed.value;
+  }
+
+  const setupRes = await rawFetch('', '/api/public/teacher/setup', {
+    method: 'POST',
+    body: JSON.stringify({
+      loginName: 'teacher_w4',
+      password: 'Synthetic-Only-Password-123!',
+    }),
+  });
+  assert.equal(setupRes.status, 201);
+  const teacherCookie = setupRes.headers.get('set-cookie').split(';')[0];
+
+  const createdStu = await jsonReq(
+    teacherCookie,
+    '/api/teacher/students',
+    { displayName: '学生小周' },
+    201,
+  );
+  const stuLoginRes = await rawFetch('', `/api/public/s/${encodeURIComponent(createdStu.linkToken)}`, {
+    portal: 'student',
+  });
+  assert.equal(stuLoginRes.status, 200);
+  const studentCookie = stuLoginRes.headers.get('set-cookie').split(';')[0];
+
+  const imported = await jsonReq(teacherCookie, '/api/teacher/import/commit', {
+    markdown: SAMPLE_UNIT_MD,
+  });
+
+  // 创建截止后公布（after_due）作业，验证未到截止时间前防泄露与 canCorrect=false 门禁
+  const dueAtIso = '2026-12-13T12:00:00.000Z';
+  const createdAsgs = await jsonReq(
+    teacherCookie,
+    '/api/teacher/assignments',
+    {
+      operationId: randomUUID(),
+      title: 'Wave4 截止后公布作业',
+      unitIds: [imported.unitId],
+      studentIds: [createdStu.student.id],
+      unitGrouping: 'merged',
+      allowPerQuestionFeedback: false,
+      allowRedo: false,
+      answerRelease: 'after_due',
+      dueAt: dueAtIso,
+    },
+    201,
+  );
+  const assignment = createdAsgs.assignments[0];
+
+  const startedAttempt = await jsonReq(
+    studentCookie,
+    `/api/student/assignments/${assignment.id}/attempt`,
+    {},
+  );
+  const started = {
+    runId: startedAttempt.runId,
+    attemptId: startedAttempt.attempt?.id ?? (await jsonReq(studentCookie, '/api/student/records')).records[0].attemptId,
+  };
+  const boot = await jsonReq(studentCookie, `/api/kernel/runs/${started.runId}/bootstrap`);
+  const qNode = boot.spec.nodes[0];
+  const slotId = qNode.slots[0].slotId;
+
+  // 提交错误答案 'B' 并交卷（此时尚在 dueAt 之前）
+  await jsonReq(studentCookie, `/api/kernel/runs/${started.runId}/commands`, {
+    kind: 'submit_delivery',
+    runId: started.runId,
+    nodeId: qNode.nodeId,
+    operationId: 'op_w4_sub_1',
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId, payload: { kind: 'scalar', value: JSON.stringify({ kind: 'choice', index: 1 }) } }],
+  });
+  await jsonReq(studentCookie, `/api/student/assignments/${assignment.id}/submit`, {
+    runId: started.runId,
+  });
+
+  // 防泄露断言：截止前 GET /bootstrap、/review-facts 与 /notebook 均严禁泄露答案/详解，且拒绝订正写入
+  const unreleasedBoot = await jsonReq(studentCookie, `/api/kernel/runs/${started.runId}/bootstrap`);
+  assert.equal(unreleasedBoot.initialView.nodes[qNode.nodeId].feedback, undefined);
+  assert.equal(JSON.stringify(unreleasedBoot).includes('两边同除以'), false);
+
+  const unreleasedFacts = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  );
+  assert.equal(unreleasedFacts.questions[0]?.canCorrect, false);
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    { kind: 'correction', text: '提前试写', stuckAt: '移项', expectedRevision: 0 },
+    409,
+    'PUT',
+  );
+
+  // 推进时钟跨过 dueAt 公布成绩
+  nowMs = Date.parse('2026-12-13T12:05:00.000Z');
+  const releasedFacts0 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  );
+  assert.equal(releasedFacts0.questions[0]?.canCorrect, true);
+  const questionKey = releasedFacts0.questions[0]?.questionKey ?? 'w4_q1';
+
+  // 1) 结构化保存卡点 + 错因 + 补充笔记
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '移项时先圈出前面的负号',
+      stuckAt: '移项变号步骤',
+      errorCause: '审题漏条件、计算跳步出错',
+      expectedRevision: 0,
+    },
+    200,
+    'PUT',
+  );
+
+  // 2) 连续 3 次用已合成 text 编辑/重存，验证零重复前缀且 revision 严格递增 1 -> 2 -> 3 -> 4
+  for (let rev = 1; rev <= 3; rev += 1) {
+    const cur = studentQuestionReviewFactsSchema.parse(
+      await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+    ).questions[0]?.correction;
+    assert.ok(cur);
+    assert.equal(cur.revision, rev);
+    assert.equal(
+      cur.text,
+      '【卡点】移项变号步骤\n【错因】审题漏条件、计算跳步出错\n【笔记】移项时先圈出前面的负号',
+    );
+    await jsonReq(
+      studentCookie,
+      `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+      {
+        kind: 'correction',
+        text: cur.text,
+        stuckAt: cur.stuckAt,
+        errorCause: cur.errorCause,
+        expectedRevision: cur.revision,
+      },
+      200,
+      'PUT',
+    );
+  }
+
+  // 3) 校验题目笔记本跨卷接口原样携带合成 text 及结构化 stuckAt / errorCause
+  const notebook1 = studentNotebookDataSchema.parse(
+    await jsonReq(studentCookie, `/api/student/notebook/questions/${encodeURIComponent(questionKey)}`),
+  );
+  assert.equal(notebook1.rounds.length, 1);
+  assert.equal(
+    notebook1.rounds[0]?.correctionNote?.text,
+    '【卡点】移项变号步骤\n【错因】审题漏条件、计算跳步出错\n【笔记】移项时先圈出前面的负号',
+  );
+  assert.equal(notebook1.rounds[0]?.correctionNote?.stuckAt, '移项变号步骤');
+  assert.equal(notebook1.rounds[0]?.correctionNote?.errorCause, '审题漏条件、计算跳步出错');
+  assert.equal(notebook1.rounds[0]?.correctionNote?.revision, 4);
+
+  // 4) 旧版纯文本调用（不带 stuckAt/errorCause 键）自动清空旧结构化列并保存纯文本
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '旧方式纯文本覆盖',
+      expectedRevision: 4,
+    },
+    200,
+    'PUT',
+  );
+  const legacyFacts = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  );
+  assert.equal(legacyFacts.questions[0]?.correction?.text, '旧方式纯文本覆盖');
+  assert.equal(legacyFacts.questions[0]?.correction?.stuckAt, undefined);
+  assert.equal(legacyFacts.questions[0]?.correction?.errorCause, undefined);
+  assert.equal(legacyFacts.questions[0]?.correction?.revision, 5);
+
+  // 5) 三栏全清空：递增 revision 到 6，且题目笔记本回退为 correctionNote: null
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '',
+      stuckAt: '',
+      errorCause: '',
+      expectedRevision: 5,
+    },
+    200,
+    'PUT',
+  );
+  const clearedFacts = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  );
+  assert.equal(clearedFacts.questions[0]?.correction?.text, '');
+  assert.equal(clearedFacts.questions[0]?.correction?.revision, 6);
+
+  const notebookCleared = studentNotebookDataSchema.parse(
+    await jsonReq(studentCookie, `/api/student/notebook/questions/${encodeURIComponent(questionKey)}`),
+  );
+  assert.equal(notebookCleared.rounds[0]?.correctionNote, null);
+});

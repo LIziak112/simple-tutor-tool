@@ -8,7 +8,6 @@ import { useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
-import { AiQueueBatchCard } from "@/features/student-ai/AiQueueBatchCard";
 import {
   AiQueueItem,
   aiQueueTargetOf,
@@ -18,7 +17,6 @@ import {
   AiQueueReviewSection,
   useAttemptReviewQueue,
 } from "@/features/student-ai/AiQueueReviewSection";
-import { aiQueueEntriesOf } from "@/features/student-ai/ai-queue-groups";
 import {
   type AiQueueAction,
   aiQueueBadgeOf,
@@ -37,9 +35,8 @@ import { errorMessageOf } from "@/features/student-ai/error-text";
  * 字段——对话正文与材料只在授权详情接口读取（抽屉内不拉详情，点任务去
  * 原作答页由伴学栏按 SAI-20/21 语义打开）。
  *
- * 呈现：分两段——「整卷复盘」（每条整卷任务一张卡）与「逐题求助」（同一次
- * 批量复盘的任务合成一张批次卡，单题求助各自一行）；类型用图标 + 文字标签
- * 区分。浏览、展开、看进度只读，不取任何正文、不记已读。
+ * 呈现：分两段——「整卷复盘」（每条整卷任务一张卡）与「逐题求助」（单题求助
+ * 各自一行）；类型用图标 + 文字标签区分。浏览、看进度只读，不取任何正文、不记已读。
  *
  * 语义要点：
  * - 待处理与新回复两个角标含义分开（aiQueueBadgeOf 单源派生）；
@@ -86,13 +83,10 @@ export function AiQueuePanel({
   const inScope = (task: { attemptId: string }) =>
     scope === "all" || task.attemptId === currentAttemptId;
   const tasks = pages.flatMap((page) => page.tasks).filter(inScope);
-  const entries = aiQueueEntriesOf(
-    tasks,
-    (taskId) =>
-      pages.find((page) => page.origins?.[taskId] !== undefined)?.origins?.[
-        taskId
-      ],
-  );
+  const originOfTask = (taskId: string): AiTaskOriginSummary | undefined =>
+    pages.find((page) => page.origins?.[taskId] !== undefined)?.origins?.[
+      taskId
+    ];
   const reviewQuery = useAttemptReviewQueue(
     archived,
     scope === "current" ? currentAttemptId : undefined,
@@ -140,7 +134,6 @@ export function AiQueuePanel({
       }
       return;
     }
-    // 返回来源位置：携带当前完整位置（含筛选 query），目标页返回时回这里
     const from = sourceLocation();
     onNavigated?.();
     const targetParams = new URLSearchParams({
@@ -303,31 +296,21 @@ export function AiQueuePanel({
             <section className="flex flex-col gap-2">
               <h3 className="text-sm font-semibold">逐题求助</h3>
               <ul className="flex flex-col gap-2" aria-label="助教任务列表">
-                {entries.map((entry) =>
-                  entry.kind === "batch" ? (
-                    <AiQueueBatchCard
-                      key={entry.batch.id}
-                      entry={entry}
-                      onNavigate={handleNavigate}
-                      onAction={handleAction}
-                      actionPending={actionMutation.isPending}
-                    />
-                  ) : (
-                    <AiQueueItem
-                      key={entry.task.id}
-                      task={entry.task}
-                      origin={entry.origin}
-                      typeTag={
-                        <QueueTypeTag icon={MessageCircleQuestion}>
-                          单题求助
-                        </QueueTypeTag>
-                      }
-                      onNavigate={handleNavigate}
-                      onAction={handleAction}
-                      actionPending={actionMutation.isPending}
-                    />
-                  ),
-                )}
+                {tasks.map((task) => (
+                  <AiQueueItem
+                    key={task.id}
+                    task={task}
+                    origin={originOfTask(task.id)}
+                    typeTag={
+                      <QueueTypeTag icon={MessageCircleQuestion}>
+                        单题求助
+                      </QueueTypeTag>
+                    }
+                    onNavigate={handleNavigate}
+                    onAction={handleAction}
+                    actionPending={actionMutation.isPending}
+                  />
+                ))}
               </ul>
             </section>
           ) : (

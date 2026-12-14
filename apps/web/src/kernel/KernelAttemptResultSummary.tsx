@@ -15,7 +15,7 @@ import {
   type StudentAttemptContext,
   studentAssignmentListDataSchema,
   studentAttemptContextSchema,
-  type StudentQuestionReviewFact,
+  type StudentCorrectionNote, type StudentQuestionReviewFact,
   studentQuestionReviewFactsSchema,
 } from '@tutor/contract';
 import { BookX, RotateCcw } from 'lucide-react';
@@ -104,7 +104,7 @@ export interface AttemptReviewSupplementalState {
   readonly resolveQuestionKeys: () => Promise<ReadonlyMap<string, string>>;
   readonly updateCorrectionNote: (
     nodeId: string,
-    correction: { readonly text: string; readonly revision: number; readonly updatedAt: string } | null,
+    correction: StudentCorrectionNote | null,
   ) => void;
   readonly updateRubricReview: (nodeId: string, review: RubricReview) => void;
   readonly dueAt?: string | null | undefined;
@@ -324,7 +324,7 @@ export function useAttemptReviewSupplementalData({
   }, [attemptId, baseUrl, enabled]);
 
   const updateCorrectionNote = useCallback(
-    (nodeId: string, correction: { readonly text: string; readonly revision: number; readonly updatedAt: string } | null) => {
+    (nodeId: string, correction: StudentCorrectionNote | null) => {
       setReviewFactByNodeId((prev) => {
         const next = new Map(prev);
         const existing = next.get(nodeId);

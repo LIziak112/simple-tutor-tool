@@ -115,6 +115,7 @@ export const questionReviewDataSchema = z.object({
 
 /** 携带「错题与存疑」聚合结果的成功响应壳 */
 const questionReviewOkSchema = apiOkExtend(questionReviewDataSchema);
+void questionReviewOkSchema;
 
 // ---------- 推断类型导出 ----------
 
@@ -123,14 +124,160 @@ export type QuestionReviewQuery = z.infer<typeof questionReviewQuerySchema>;
 export type QuestionReviewRow = z.infer<typeof questionReviewRowSchema>;
 export type QuestionReviewData = z.infer<typeof questionReviewDataSchema>;
 
-// A cleared note retains its revision so stale editors cannot resurrect it.
-const correctionTextSchema = z.string().trim().max(8000);
+// 已清空的订正笔记保留递增后的 revision，防止过期编辑器复活旧内容。
+const correctionTextSchema = z.string().trim().max(8100);
+const correctionReflectionFieldSchema = z.string().trim().max(2000);
 
 export const studentCorrectionNoteSchema = z.object({
   text: correctionTextSchema,
+  stuckAt: correctionReflectionFieldSchema.optional(),
+  errorCause: correctionReflectionFieldSchema.optional(),
   revision: z.number().int().positive(),
   updatedAt: z.iso.datetime(),
 });
+
+export type StudentCorrectionNote = z.infer<typeof studentCorrectionNoteSchema>;
+
+const STUCK_LINE_PREFIX_RE = /^(?:【卡点】\s*)+/;
+const CAUSE_LINE_PREFIX_RE = /^(?:【错因】\s*)+/;
+const NOTE_LINE_PREFIX_RE = /^(?:【笔记】\s*)+/;
+const ANY_REFLECTION_HEADER_RE = /(?:^|\n)(?:【卡点】|【错因】|【笔记】)/;
+
+function cleanReflectionField(raw: string | null | undefined, leadingRe: RegExp): string {
+  if (!raw) return "";
+  return raw.replace(/\r\n?/g, "\n").trim().replace(leadingRe, "").trim();
+}
+
+function parseStructuredCorrectionText(rawText: string): {
+  readonly hasMarkers: boolean;
+  readonly stuckAt: string;
+  readonly errorCause: string;
+  readonly note: string;
+} {
+  const normalized = rawText.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) {
+    return { hasMarkers: false, stuckAt: "", errorCause: "", note: "" };
+  }
+  const lines = normalized.split("\n");
+  let activeSection: "stuckAt" | "errorCause" | "note" = "note";
+  let hasMarkers = false;
+  const buckets: Record<"stuckAt" | "errorCause" | "note", string[]> = {
+    stuckAt: [],
+    errorCause: [],
+    note: [],
+  };
+  for (const line of lines) {
+    if (STUCK_LINE_PREFIX_RE.test(line)) {
+      hasMarkers = true;
+      activeSection = "stuckAt";
+      buckets.stuckAt.push(line.replace(STUCK_LINE_PREFIX_RE, ""));
+    } else if (CAUSE_LINE_PREFIX_RE.test(line)) {
+      hasMarkers = true;
+      activeSection = "errorCause";
+      buckets.errorCause.push(line.replace(CAUSE_LINE_PREFIX_RE, ""));
+    } else if (NOTE_LINE_PREFIX_RE.test(line)) {
+      hasMarkers = true;
+      activeSection = "note";
+      buckets.note.push(line.replace(NOTE_LINE_PREFIX_RE, ""));
+    } else {
+      buckets[activeSection].push(line);
+    }
+  }
+  return {
+    hasMarkers,
+    stuckAt: cleanReflectionField(buckets.stuckAt.join("\n"), STUCK_LINE_PREFIX_RE),
+    errorCause: cleanReflectionField(buckets.errorCause.join("\n"), CAUSE_LINE_PREFIX_RE),
+    note: cleanReflectionField(buckets.note.join("\n"), NOTE_LINE_PREFIX_RE),
+  };
+}
+
+export interface CorrectionReflectionParts {
+  readonly stuckAt?: string | null | undefined;
+  readonly errorCause?: string | null | undefined;
+  readonly note?: string | null | undefined;
+}
+
+/**
+ * 幂等合成结构化订正反思文本：
+ * - 当 `stuckAt` 或 `errorCause` 非空时，按非空段落拼接 `【卡点】…` / `【错因】…` / `【笔记】…`；
+ * - 当仅 `note` 非空且不含结构化标签行首时，原样保留纯文本（兼容旧版纯文本笔记）；
+ * - 当三项均为空时返回 `""`。
+ */
+export function composeCorrectionReflectionText(parts: CorrectionReflectionParts): string {
+  const stuckAt = cleanReflectionField(parts.stuckAt, STUCK_LINE_PREFIX_RE);
+  const errorCause = cleanReflectionField(parts.errorCause, CAUSE_LINE_PREFIX_RE);
+  const note = cleanReflectionField(parts.note, NOTE_LINE_PREFIX_RE);
+
+  if (!stuckAt && !errorCause && !note) return "";
+  if (!stuckAt && !errorCause && !ANY_REFLECTION_HEADER_RE.test(note)) {
+    return note;
+  }
+
+  const lines: string[] = [];
+  if (stuckAt) lines.push(`【卡点】${stuckAt}`);
+  if (errorCause) lines.push(`【错因】${errorCause}`);
+  if (note) lines.push(`【笔记】${note}`);
+  return lines.join("\n");
+}
+
+/**
+ * 从已存订正记录无损拆解 `{ stuckAt, errorCause, note }`，用于编辑器回填且反复保存绝不叠加前缀。
+ */
+export function splitCorrectionReflectionText(record: {
+  readonly text: string;
+  readonly stuckAt?: string | null | undefined;
+  readonly errorCause?: string | null | undefined;
+}): {
+  readonly stuckAt: string;
+  readonly errorCause: string;
+  readonly note: string;
+} {
+  const fromText = parseStructuredCorrectionText(record.text);
+  const explicitStuck =
+    record.stuckAt !== undefined && record.stuckAt !== null
+      ? cleanReflectionField(record.stuckAt, STUCK_LINE_PREFIX_RE)
+      : undefined;
+  const explicitCause =
+    record.errorCause !== undefined && record.errorCause !== null
+      ? cleanReflectionField(record.errorCause, CAUSE_LINE_PREFIX_RE)
+      : undefined;
+  return {
+    stuckAt: explicitStuck && explicitStuck.length > 0 ? explicitStuck : fromText.stuckAt,
+    errorCause: explicitCause && explicitCause.length > 0 ? explicitCause : fromText.errorCause,
+    note: fromText.note,
+  };
+}
+
+/**
+ * 归一化服务端写入载荷：兼容旧版仅传 `text` 与新版同时传 `stuckAt` / `errorCause` / `text`。
+ */
+export function normalizeCorrectionReflectionWrite(input: {
+  readonly text: string;
+  readonly stuckAt?: string | null | undefined;
+  readonly errorCause?: string | null | undefined;
+}): {
+  readonly text: string;
+  readonly stuckAt: string;
+  readonly errorCause: string;
+  readonly note: string;
+} {
+  const fromText = parseStructuredCorrectionText(input.text);
+  const stuckAt =
+    input.stuckAt !== undefined && input.stuckAt !== null
+      ? cleanReflectionField(input.stuckAt, STUCK_LINE_PREFIX_RE)
+      : fromText.stuckAt;
+  const errorCause =
+    input.errorCause !== undefined && input.errorCause !== null
+      ? cleanReflectionField(input.errorCause, CAUSE_LINE_PREFIX_RE)
+      : fromText.errorCause;
+  const note = fromText.note;
+  return {
+    text: composeCorrectionReflectionText({ stuckAt, errorCause, note }),
+    stuckAt,
+    errorCause,
+    note,
+  };
+}
 
 const studentQuestionReviewFactSchema = z.object({
   nodeId: z.string().min(1),
@@ -152,6 +299,8 @@ export const studentQuestionReviewFactWriteSchema = z.discriminatedUnion("kind",
   z.strictObject({
     kind: z.literal("correction"),
     text: correctionTextSchema,
+    stuckAt: correctionReflectionFieldSchema.optional(),
+    errorCause: correctionReflectionFieldSchema.optional(),
     expectedRevision: z.number().int().nonnegative(),
   }),
 ]);

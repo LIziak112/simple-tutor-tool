@@ -626,59 +626,35 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     }
 
     const publicSpec = {
-      specId: spec.specId,
-      version: spec.version,
+      specId: spec.specId, version: spec.version,
       nodes: spec.nodes.map((n) => ({
-        nodeId: n.nodeId,
-        materialRefs: n.materialRefs,
+        nodeId: n.nodeId, materialRefs: n.materialRefs,
         slots: n.slots.map((s) => ({
-          slotId: s.slotId,
+          slotId: s.slotId, acceptKinds: s.acceptKinds,
           ...(s.itemRef !== undefined ? { itemRef: s.itemRef } : {}),
-          acceptKinds: s.acceptKinds,
           ...(s.artifactDriverId !== undefined ? { artifactDriverId: s.artifactDriverId } : {}),
         })),
       })),
     };
-
     const publicItems: Omit<PublicContentItem, 'ownerPrincipalId' | 'restrictedAssetKeys'>[] = rawPublicItems.map((ci) => {
       const basePayload = backfillLegacyPublicQuestionRubric(db, ci);
       const ordering = ci.kind === 'ownclass.question.ordering' ? questionPublicSchema.safeParse(basePayload) : undefined;
       return {
-        schemaVersion: ci.schemaVersion,
-        namespaceId: ci.namespaceId,
-        itemId: ci.itemId,
-        version: ci.version,
-        kind: ci.kind,
-        visibility: ci.visibility,
+        schemaVersion: ci.schemaVersion, namespaceId: ci.namespaceId, itemId: ci.itemId, version: ci.version,
+        kind: ci.kind, visibility: ci.visibility, createdAt: ci.createdAt,
         publicPayload: ordering?.success ? effectiveOrderingQuestion(ordering.data, anchor) : basePayload,
-        createdAt: ci.createdAt,
       };
     });
-
     return c.json({
       ok: true,
       value: {
-        runId: rawRunId,
-        namespaceId: auth.actor.namespaceId,
-        principalId: auth.actor.principalId,
-        learnerOpaqueId: anchor.learnerOpaqueId,
-        originErasureSeq,
-        spec: publicSpec,
-        publicItems,
-        initialView: view,
+        runId: rawRunId, namespaceId: auth.actor.namespaceId, principalId: auth.actor.principalId,
+        learnerOpaqueId: anchor.learnerOpaqueId, originErasureSeq, spec: publicSpec, publicItems, initialView: view,
         ...(anchor?.frozenPolicies.timing.mode === 'hard_deadline' && anchor.frozenPolicies.timing.fixedDeadlineAt
-          ? {
-              historicalDeadline: {
-                at: anchor.frozenPolicies.timing.fixedDeadlineAt,
-                graceSeconds: anchor.frozenPolicies.timing.gracePeriodSeconds ?? 0,
-              },
-            }
+          ? { historicalDeadline: { at: anchor.frozenPolicies.timing.fixedDeadlineAt, graceSeconds: anchor.frozenPolicies.timing.gracePeriodSeconds ?? 0 } }
           : {}),
         ...(review && (spec.specId.startsWith('v2_frozen_') || Object.keys(review.publicFeedback).length > 0)
-          ? {
-              historicalReview: review.publicFeedback,
-              ...(Object.keys(review.orderingReferences).length ? { orderingReferences: review.orderingReferences } : {}),
-            }
+          ? { historicalReview: review.publicFeedback, ...(Object.keys(review.orderingReferences).length ? { orderingReferences: review.orderingReferences } : {}) }
           : {}),
         ...(teacherReview ? { teacherReview } : {}),
       },
@@ -706,17 +682,13 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     const viewRes = await handle.app.kernel.engine.getView(auth.actor, rawRunId);
     if (!viewRes.ok) return c.json(viewRes, statusForKernelError(viewRes.error.code));
 
-    let driver;
-    for (const d of handle.app.artifactDrivers.values()) {
-      if (d.driverId === driverId) {
-        driver = d;
-        break;
-      }
-    }
+    const driver = [...handle.app.artifactDrivers.values()].find((d) => d.driverId === driverId);
     if (!driver) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: `ArtifactDriver "${driverId}" not registered.`, retryable: false } }, 404);
     }
 
+    // 架构边界：前端题干圈画走 Plane 2 `/api/v3/annotations` 存储；此分支专用于 Kernel v2.7
+    // `AnnotationArtifactDriver` SPI TCK 与 `OwnClassKernelClient.renderArtifact` 契约兼容校验。
     if (driverId === 'ownclass.annotation') {
       if (!rawNodeId || !KERNEL_ID_PATTERN.test(rawNodeId) || !viewRes.value.nodes?.[rawNodeId as keyof typeof viewRes.value.nodes]) {
         return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Annotation read requires valid nodeId belonging to run.', retryable: false } }, 400);

@@ -2,7 +2,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   AiAttemptOriginSummary,
   AiAttemptReviewTaskPublic,
-  AiTaskBatchOrigin,
   AiTaskOriginSummary,
   AiTaskPublic,
 } from "@tutor/contract";
@@ -31,15 +30,14 @@ import {
 } from "@/test/render-with-portal";
 import { attemptOriginLineOf } from "./AiQueueItem";
 import { AiQueuePanel } from "./AiQueuePanel";
-import { aiQueueEntriesOf, batchProgressTextOf } from "./ai-queue-groups";
+import { aiTaskStatusLabelOf } from "./ai-queue-groups";
 
 /**
- * 「求助记录」的任务呈现：整卷复盘 / 批量复盘错题 / 单题求助三类一眼分清；
- * 同一次批量复盘的逐题任务合成一张批次卡（来源 + 逐题进度）；整卷任务进
- * 列表并能打开报告。浏览与展开只读——不取报告正文、不记已读。
+ * 「求助记录」的任务呈现：整卷复盘与单题求助两段清晰分明；
+ * 单题求助逐条渲染并带来源与类型标签；整卷任务进列表并能打开报告。
+ * 浏览只读——不取报告正文、不记已读。
  */
 
-let mockedSummary: MockInstance<ApiServices["fetchStudentAiQueueSummaryApi"]>;
 let mockedList: MockInstance<ApiServices["listStudentAiQueueApi"]>;
 let mockedReviewQueue: MockInstance<
   ApiServices["listStudentAiAttemptReviewQueueApi"]
@@ -67,12 +65,6 @@ const ATTEMPT_ORIGIN: AiAttemptOriginSummary = {
   attemptStatus: "submitted",
 };
 
-const BATCH: AiTaskBatchOrigin = {
-  id: "batch-0001",
-  taskCount: 6,
-  createdAt: "2026-11-12T17:09:19.000Z",
-};
-
 function queueTask(over: Partial<AiTaskPublic> = {}): AiTaskPublic {
   return {
     id: "task-single",
@@ -82,7 +74,7 @@ function queueTask(over: Partial<AiTaskPublic> = {}): AiTaskPublic {
     channel: "mcp",
     status: "created",
     modeAtSend: "open_study",
-    question: "请帮我复盘这些错题",
+    question: "请帮我复盘这道题",
     beforeSubmit: false,
     contextVersion: "ctx-1",
     snapshotAt: "2026-11-12T17:09:19.000Z",
@@ -99,19 +91,11 @@ function queueTask(over: Partial<AiTaskPublic> = {}): AiTaskPublic {
   };
 }
 
-const originOf = (
-  questionNo: number,
-  batch: AiTaskBatchOrigin | null,
-): AiTaskOriginSummary => ({ ...ATTEMPT_ORIGIN, questionNo, batch });
-
-/** 线上案例：同一次批量复盘为第 1、8、11、14、19、23 题各建一条任务 */
-const BATCH_QUESTION_NOS = [1, 8, 11, 14, 19, 23];
-const batchTasks = BATCH_QUESTION_NOS.map((no) =>
-  queueTask({ id: `task-b${no}`, questionId: `q-${no}` }),
-);
-const batchOrigins = Object.fromEntries(
-  BATCH_QUESTION_NOS.map((no) => [`task-b${no}`, originOf(no, BATCH)] as const),
-);
+const originOf = (questionNo: number): AiTaskOriginSummary => ({
+  ...ATTEMPT_ORIGIN,
+  questionNo,
+  batch: null,
+});
 
 const reviewTask = (
   over: Partial<AiAttemptReviewTaskPublic> = {},
@@ -190,13 +174,11 @@ function renderPanel(
 }
 
 beforeEach(() => {
-  mockedSummary = vi
-    .spyOn(testClientServices, "fetchStudentAiQueueSummaryApi")
-    .mockResolvedValue({
-      pendingCount: 6,
-      processingCount: 0,
-      unreadReplyCount: 1,
-    });
+  vi.spyOn(testClientServices, "fetchStudentAiQueueSummaryApi").mockResolvedValue({
+    pendingCount: 2,
+    processingCount: 0,
+    unreadReplyCount: 1,
+  });
   mockedList = vi
     .spyOn(testClientServices, "listStudentAiQueueApi")
     .mockResolvedValue({ tasks: [], nextCursor: null });
@@ -211,47 +193,18 @@ beforeEach(() => {
     .mockImplementation(() => new Promise(() => undefined));
 });
 
-describe("求助记录分组模型", () => {
-  it("同批次任务合成一组并保留列表次序；单题求助各自成条", () => {
-    const single = queueTask({ id: "task-single", questionId: "q-single" });
-    const entries = aiQueueEntriesOf(
-      [batchTasks[0], single, ...batchTasks.slice(1)].filter(
-        (task): task is AiTaskPublic => task !== undefined,
-      ),
-      (taskId) =>
-        taskId === "task-single" ? originOf(5, null) : batchOrigins[taskId],
-    );
-    expect(entries.map((entry) => entry.kind)).toEqual(["batch", "single"]);
-    const [batch] = entries;
-    if (batch?.kind !== "batch") throw new Error("首项应为批次");
-    expect(batch.batch).toEqual(BATCH);
-    // 组内按题号排
-    expect(batch.items.map((item) => item.origin.questionNo)).toEqual(
-      BATCH_QUESTION_NOS,
-    );
+describe("任务状态文案与来源一行", () => {
+  it("状态短文案覆盖全部八态", () => {
+    expect(aiTaskStatusLabelOf("created")).toBe("待领取");
+    expect(aiTaskStatusLabelOf("dispatching")).toBe("发送中");
+    expect(aiTaskStatusLabelOf("uncertain")).toBe("待确认");
+    expect(aiTaskStatusLabelOf("claimed")).toBe("处理中");
+    expect(aiTaskStatusLabelOf("replied")).toBe("已回复");
+    expect(aiTaskStatusLabelOf("paused")).toBe("已暂停");
+    expect(aiTaskStatusLabelOf("failed")).toBe("失败");
+    expect(aiTaskStatusLabelOf("cancelled")).toBe("已取消");
   });
 
-  it("缺来源摘要的任务按单题呈现，不猜批次", () => {
-    const entries = aiQueueEntriesOf([queueTask()], () => undefined);
-    expect(entries).toEqual([
-      { kind: "single", task: queueTask(), origin: undefined },
-    ]);
-  });
-
-  it("批次进度按状态汇总，只列出现过的状态", () => {
-    expect(batchProgressTextOf(batchTasks)).toBe("待领取 6");
-    expect(
-      batchProgressTextOf([
-        queueTask({ status: "replied" }),
-        queueTask({ status: "replied" }),
-        queueTask({ status: "claimed" }),
-        queueTask({ status: "created" }),
-      ]),
-    ).toBe("已回复 2 · 处理中 1 · 待领取 1");
-  });
-});
-
-describe("来源一行", () => {
   it("讲练 / 作业：卷名 · 来源 · 第几次", () => {
     expect(attemptOriginLineOf(ATTEMPT_ORIGIN)).toBe(
       "二次函数讲练 · 讲练 · 第 2 次",
@@ -283,97 +236,52 @@ describe("来源一行", () => {
   });
 });
 
-describe("求助记录：批次卡", () => {
-  it("六条逐题任务呈现为一张批次卡：来源、不是整卷复盘的说明、进度与逐题状态", async () => {
+describe("求助记录：逐题单题求助", () => {
+  it("单题求助逐条渲染并带类型标签与题号", async () => {
     mockedList.mockResolvedValue({
-      tasks: batchTasks,
+      tasks: [
+        queueTask({ id: "task-1", questionId: "q-5", question: "这一步为什么？" }),
+        queueTask({ id: "task-2", questionId: "q-8", question: "求导符号怎么定？" }),
+      ],
       nextCursor: null,
-      origins: batchOrigins,
+      origins: {
+        "task-1": originOf(5),
+        "task-2": originOf(8),
+      },
     });
     renderPanel();
     const list = await screen.findByRole("list", { name: "助教任务列表" });
-    // 一张卡，不是六行
-    expect(within(list).getAllByTestId("ai-queue-batch")).toHaveLength(1);
-    const card = within(list).getByTestId("ai-queue-batch");
-    expect(within(card).getByText("批量复盘错题")).toBeInTheDocument();
-    expect(within(card).getByText(/6 题/)).toBeInTheDocument();
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(list).getAllByText("单题求助")).toHaveLength(2);
+    expect(within(list).getByText(/第 5 题/)).toBeInTheDocument();
+    expect(within(list).getByText(/第 8 题/)).toBeInTheDocument();
     expect(
-      within(card).getByText(/二次函数讲练 · 讲练 · 第 2 次/),
-    ).toBeInTheDocument();
-    expect(
-      within(card).getByText(
-        "同一次批量复盘创建，每题一条独立任务，不是整卷复盘。",
-      ),
-    ).toBeInTheDocument();
-    expect(within(card).getByText("待领取 6")).toBeInTheDocument();
-    for (const no of BATCH_QUESTION_NOS) {
-      expect(
-        within(card).getByRole("button", {
-          name: `第 ${no} 题：待领取，回到本题`,
-        }),
-      ).toBeInTheDocument();
-    }
-    // 逐题操作默认收起，展开后才出现每题的取消等动作
-    expect(within(card).queryByRole("button", { name: "取消" })).toBeNull();
-    fireEvent.click(within(card).getByRole("button", { name: "展开逐题操作" }));
-    expect(within(card).getAllByRole("button", { name: "取消" })).toHaveLength(
-      6,
-    );
+      within(list).getAllByRole("button", { name: "回到本题" }),
+    ).toHaveLength(2);
   });
 
-  it("点批次里的题号：回到那次作答的那道题，携带来源位置", async () => {
+  it("点单题求助回到那次作答的那道题，并携带来源位置", async () => {
     mockedList.mockResolvedValue({
-      tasks: batchTasks,
+      tasks: [queueTask({ id: "task-8", questionId: "q-8" })],
       nextCursor: null,
-      origins: batchOrigins,
+      origins: { "task-8": originOf(8) },
     });
     renderPanel("/s/records?tab=ai");
     fireEvent.click(
-      await screen.findByRole("button", {
-        name: "第 8 题：待领取，回到本题",
-      }),
+      await screen.findByRole("button", { name: "回到本题" }),
     );
     expect((await screen.findByTestId("location")).textContent).toBe(
       `/s/attempts/${ATTEMPT_ID}?aiFrom=${encodeURIComponent("/s/records?tab=ai")}&aiQuestion=q-8`,
     );
-  });
-
-  it("本页只载入了批次的一部分：如实写明本批总数与当前显示数", async () => {
-    mockedList.mockResolvedValue({
-      tasks: batchTasks.slice(0, 4),
-      nextCursor: null,
-      origins: batchOrigins,
-    });
-    renderPanel();
-    const card = await screen.findByTestId("ai-queue-batch");
-    expect(
-      within(card).getByText(/本批共 6 题，当前显示 4 题/),
-    ).toBeInTheDocument();
-  });
-
-  it("单题求助仍是单行卡并带类型标签", async () => {
-    mockedList.mockResolvedValue({
-      tasks: [queueTask({ question: "这一步为什么？" })],
-      nextCursor: null,
-      origins: { "task-single": originOf(5, null) },
-    });
-    renderPanel();
-    const list = await screen.findByRole("list", { name: "助教任务列表" });
-    expect(within(list).queryByTestId("ai-queue-batch")).toBeNull();
-    expect(within(list).getByText("单题求助")).toBeInTheDocument();
-    expect(within(list).getByText(/第 5 题/)).toBeInTheDocument();
-    expect(
-      within(list).getByRole("button", { name: "回到本题" }),
-    ).toBeInTheDocument();
   });
 });
 
 describe("求助记录：整卷复盘", () => {
   it("整卷任务出现在列表里：类型、状态、卷名与轮次、覆盖题数；浏览不取正文不记已读", async () => {
     mockedList.mockResolvedValue({
-      tasks: batchTasks,
+      tasks: [queueTask({ id: "task-single-1", questionId: "q-1" })],
       nextCursor: null,
-      origins: batchOrigins,
+      origins: { "task-single-1": originOf(1) },
     });
     mockedReviewQueue.mockResolvedValue({
       tasks: [reviewTask()],
@@ -390,10 +298,9 @@ describe("求助记录：整卷复盘", () => {
     expect(
       within(section).getByText(/二次函数讲练 · 讲练 · 第 2 次 · 覆盖 27 题/),
     ).toBeInTheDocument();
-    // 两类任务分段呈现，互不混在一个列表里
     expect(
-      within(screen.getByRole("list", { name: "助教任务列表" })).getAllByTestId(
-        "ai-queue-batch",
+      within(screen.getByRole("list", { name: "助教任务列表" })).getAllByRole(
+        "listitem",
       ),
     ).toHaveLength(1);
     expect(mockedReviewDetail).not.toHaveBeenCalled();

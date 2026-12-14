@@ -1,3 +1,10 @@
+import {
+  composeCorrectionReflectionText,
+  normalizeCorrectionReflectionWrite,
+  splitCorrectionReflectionText,
+  studentCorrectionNoteSchema,
+  studentQuestionReviewFactWriteSchema,
+} from "./question-review-api.ts";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { attemptContextGroupSchema, attemptContextMaterialSchema } from "./attempt-context.ts";
@@ -472,5 +479,129 @@ describe("notebookRoundContext：该轮来源材料/组投影（QM-15 细项 1/4
         groups: [],
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("B-D6 结构化订正反思契约与幂等编解码", () => {
+  it("向后兼容旧版不带 stuckAt/errorCause 的纯文本请求与响应，同时支持新版可选字段", () => {
+    const legacyWrite = studentQuestionReviewFactWriteSchema.parse({
+      kind: "correction",
+      text: "对称轴公式记反了",
+      expectedRevision: 0,
+    });
+    expect(legacyWrite).toEqual({
+      kind: "correction",
+      text: "对称轴公式记反了",
+      expectedRevision: 0,
+    });
+
+    const structuredWrite = studentQuestionReviewFactWriteSchema.parse({
+      kind: "correction",
+      text: "【卡点】移项变号\n【错因】计算跳步出错\n【笔记】下次先画括号",
+      stuckAt: "  移项变号  ",
+      errorCause: "  计算跳步出错  ",
+      expectedRevision: 2,
+    });
+    expect(structuredWrite.kind).toBe("correction");
+    if (structuredWrite.kind === "correction") {
+      expect(structuredWrite.stuckAt).toBe("移项变号");
+      expect(structuredWrite.errorCause).toBe("计算跳步出错");
+    }
+
+    const parsedNote = studentCorrectionNoteSchema.parse({
+      text: "【卡点】移项变号\n【错因】计算跳步出错",
+      stuckAt: "移项变号",
+      errorCause: "计算跳步出错",
+      revision: 3,
+      updatedAt: "2026-12-13T10:00:00.000Z",
+    });
+    expect(parsedNote.stuckAt).toBe("移项变号");
+    expect(parsedNote.errorCause).toBe("计算跳步出错");
+
+    // 拒绝超出 2000 字符上限的单栏输入
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction",
+        text: "笔记",
+        stuckAt: "卡".repeat(2001),
+        expectedRevision: 0,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("连续 5 次拆解与重合成完全幂等，绝不重复叠加【卡点】/【错因】/【笔记】前缀", () => {
+    let text = composeCorrectionReflectionText({
+      stuckAt: "【卡点】去分母漏乘常数项",
+      errorCause: "【错因】审题漏条件、计算跳步出错",
+      note: "【笔记】先把每一项都打上括号再乘最小公倍数",
+    });
+    expect(text).toBe(
+      "【卡点】去分母漏乘常数项\n【错因】审题漏条件、计算跳步出错\n【笔记】先把每一项都打上括号再乘最小公倍数",
+    );
+
+    for (let round = 0; round < 5; round += 1) {
+      const split = splitCorrectionReflectionText({
+        text,
+        stuckAt: "去分母漏乘常数项",
+        errorCause: "审题漏条件、计算跳步出错",
+      });
+      expect(split).toEqual({
+        stuckAt: "去分母漏乘常数项",
+        errorCause: "审题漏条件、计算跳步出错",
+        note: "先把每一项都打上括号再乘最小公倍数",
+      });
+      text = composeCorrectionReflectionText(split);
+      expect(text).toBe(
+        "【卡点】去分母漏乘常数项\n【错因】审题漏条件、计算跳步出错\n【笔记】先把每一项都打上括号再乘最小公倍数",
+      );
+    }
+  });
+
+  it("旧纯文本无损回填不强加【笔记】前缀；仅填单栏卡点/错因以及三栏全清空均精确往返", () => {
+    const legacy = splitCorrectionReflectionText({ text: "计算粗心\n第二行提醒" });
+    expect(legacy).toEqual({
+      stuckAt: "",
+      errorCause: "",
+      note: "计算粗心\n第二行提醒",
+    });
+    expect(composeCorrectionReflectionText(legacy)).toBe("计算粗心\n第二行提醒");
+
+    const stuckOnly = composeCorrectionReflectionText({
+      stuckAt: "辅助线不知道往哪作",
+      errorCause: "",
+      note: "",
+    });
+    expect(stuckOnly).toBe("【卡点】辅助线不知道往哪作");
+    expect(
+      splitCorrectionReflectionText({ text: stuckOnly, stuckAt: "辅助线不知道往哪作" }),
+    ).toEqual({
+      stuckAt: "辅助线不知道往哪作",
+      errorCause: "",
+      note: "",
+    });
+
+    const normalizedRawApi = normalizeCorrectionReflectionWrite({
+      text: "补充一句总结",
+      stuckAt: "配方系数减错",
+      errorCause: "概念公式记混",
+    });
+    expect(normalizedRawApi).toEqual({
+      text: "【卡点】配方系数减错\n【错因】概念公式记混\n【笔记】补充一句总结",
+      stuckAt: "配方系数减错",
+      errorCause: "概念公式记混",
+      note: "补充一句总结",
+    });
+
+    const cleared = normalizeCorrectionReflectionWrite({
+      text: "",
+      stuckAt: "   ",
+      errorCause: "",
+    });
+    expect(cleared).toEqual({
+      text: "",
+      stuckAt: "",
+      errorCause: "",
+      note: "",
+    });
   });
 });

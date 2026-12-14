@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { verifyAndCompileStatechart } from './engine.mjs';
 import { importRepoModule } from './live-ts-loader.mjs';
 import { scopedOutboxInvariants, scopedOutboxView } from './scoped-event-outbox.view.mjs';
@@ -156,11 +157,16 @@ export async function runScopedOutboxModelCheck(opts = {}) {
             if (scopedSentTypes.length === 1) await new Promise((r) => { releaseScoped = r; });
           });
           const pSc = hScDisp.queue.flush();
-          for (let i = 0; i < 6 && releaseScoped === null; i += 1) await Promise.resolve();
+          for (let i = 0; i < 128 && releaseScoped === null; i += 1) await Promise.resolve();
+          if (releaseScoped === null) await new Promise((r) => setImmediate(r));
+          for (let i = 0; i < 64 && releaseScoped === null; i += 1) await Promise.resolve();
+          assert.notEqual(releaseScoped, null, 'customSend must enter in-flight state before dispose');
           hScDisp.queue.dispose();
-          releaseScoped?.();
+          releaseScoped();
           await pSc;
-          for (let i = 0; i < 6; i += 1) await Promise.resolve();
+          for (let i = 0; i < 64; i += 1) await Promise.resolve();
+          await new Promise((r) => setImmediate(r));
+          for (let i = 0; i < 32; i += 1) await Promise.resolve();
           out.push({ action: 'scoped_inflight_dispose', next: { ...v, droppedDisposeTail: !scopedSentTypes.includes('lecture_hidden') && hScDisp.st.totalCount() === 0 } });
 
           setSyntheticDomEnv(true, 'visible');
@@ -173,10 +179,14 @@ export async function runScopedOutboxModelCheck(opts = {}) {
             { defaultSend: () => async () => {}, defaultBeacon: () => () => false, createScopedEventOutbox: () => { throw new Error('unused'); } },
           );
           const pUn = qUn.flush();
-          for (let i = 0; i < 6 && releaseUn === null; i += 1) await Promise.resolve();
+          for (let i = 0; i < 128 && releaseUn === null; i += 1) await Promise.resolve();
+          if (releaseUn === null) await new Promise((r) => setImmediate(r));
+          for (let i = 0; i < 64 && releaseUn === null; i += 1) await Promise.resolve();
+          assert.notEqual(releaseUn, null, 'unscoped send must enter in-flight state before dispose');
           qUn.dispose();
-          releaseUn?.();
+          releaseUn();
           await pUn;
+          for (let i = 0; i < 64; i += 1) await Promise.resolve();
           out.push({ action: 'unscoped_inflight_dispose', next: { ...v, droppedDisposeTail: !unSentTypes.includes('lecture_hidden') && stUn.totalCount() === 0 } });
         }
 

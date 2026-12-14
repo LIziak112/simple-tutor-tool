@@ -7,12 +7,11 @@
  */
 import type { RunId } from '@learning-kernel/core';
 import { optionIndexToLetter, type ParsedQuestionMeta } from '@ownclass/web-sdk';
-import { QueryClientContext } from '@tanstack/react-query';
 import {
   evaluateCorrectionRedo, INK_LOGICAL_WIDTH, type InkDeletedStroke, type InkDoc,
   NOTE_MAX_DELETED_POINTS, NOTE_PAPER_HEIGHT_MAX, type NoteBackground, type NoteDoc,
   noteDocSchema, type QuestionAnswers, resolveCorrectionRedoSpec, type RubricReview,
-  type StudentNotebookData, type StudentQuestionReviewFact, studentNotebookDataSchema,
+  type StudentCorrectionNote, type StudentNotebookData, type StudentQuestionReviewFact, studentNotebookDataSchema,
 } from '@tutor/contract';
 import { Eye, EyeOff, History } from 'lucide-react';
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
@@ -30,6 +29,7 @@ import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { currentLearnerSession } from '@/lib/learner-session-epoch';
 import { randomUuid } from '@/lib/uuid';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
+import { KernelCorrectionReflectionPanel, useCorrectionReflectionController } from './KernelCorrectionReflectionPanel.js';
 
 export interface KernelReviewWorkspaceContextValue {
   readonly runId: RunId;
@@ -45,7 +45,7 @@ export interface KernelReviewWorkspaceContextValue {
   readonly rubricByNodeId: ReadonlyMap<string, RubricReview>;
   readonly onCorrectionSaved: (
     nodeId: string,
-    correction: { readonly text: string; readonly revision: number; readonly updatedAt: string } | null,
+    correction: StudentCorrectionNote | null,
   ) => void;
   readonly onRubricUpdated: (nodeId: string, review: RubricReview) => void;
 }
@@ -289,7 +289,6 @@ export function KernelCorrectionWorkspace({
   stemMd, meta, releasedAnswers, fallbackAnswerText, studentOriginalDisplay, solutionMarkdowns,
   initialFact, canSaveCorrectionNote, spoilerVisible, onSpoilerVisibleChange, baseUrl = '', onCorrectionSaved,
 }: KernelCorrectionWorkspaceProps) {
-  const queryClient = useContext(QueryClientContext);
   const reviewCtx = useKernelReviewWorkspaceContext();
   const runtime = useOptionalPortalRuntime();
   const extendedPref = useExtendedPracticePreference();
@@ -314,11 +313,7 @@ export function KernelCorrectionWorkspace({
   const userEditedSinceMountRef = useRef(false);
   const [padStatus, setPadStatus] = useState<'loading' | 'ready' | 'saving' | 'saved' | 'local_only'>('loading');
 
-  const [noteText, setNoteText] = useState<string>(() => initialFact?.correction?.text ?? '');
-  const [noteRevision, setNoteRevision] = useState<number>(() => initialFact?.correction?.revision ?? 0);
-  const [noteBusy, setNoteBusy] = useState(false);
-  const [noteStatus, setNoteStatus] = useState<string | null>(null);
-  const [noteError, setNoteError] = useState<string | null>(null);
+
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyData, setHistoryData] = useState<StudentNotebookData | null>(null);
@@ -332,6 +327,10 @@ export function KernelCorrectionWorkspace({
 
   const activeHistoryData = historyKey === questionId ? historyData : null;
   const allowCloudCorrectionSave = Boolean(attemptId) && (canSaveCorrectionNote ?? initialFact?.canCorrect ?? true);
+  const reflection = useCorrectionReflectionController({
+    nodeId, attemptId, allowCloudSave: allowCloudCorrectionSave, baseUrl,
+    initialCorrection: initialFact?.correction, onCorrectionSaved,
+  });
   const correctionScratchUrl = `${baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}?phase=correction`;
   const effectiveLocalScope = localScope ?? reviewCtx?.localScope;
   const effectiveNamespaceId = namespaceId ?? reviewCtx?.namespaceId;
@@ -347,12 +346,6 @@ export function KernelCorrectionWorkspace({
     () => correctionPadStorageKey(runId, nodeId, padScope),
     [inkBoundAccountId, inkEpoch, inkProfileSel.profileId, nodeId, padScope, runId],
   );
-
-  useEffect(() => {
-    if (!initialFact?.correction) return;
-    setNoteText(initialFact.correction.text);
-    setNoteRevision(initialFact.correction.revision);
-  }, [initialFact?.correction?.revision, initialFact?.correction?.text]);
 
   async function flushCorrectionPadCloud(docToSave: NoteDoc) {
     setPadStatus('saving');
@@ -505,44 +498,6 @@ export function KernelCorrectionWorkspace({
       saveTimerRef.current = setTimeout(() => { void flushCorrectionPadCloud(parsed.data); }, 220);
       return parsed.data;
     });
-  }
-
-  async function saveCorrectionNote() {
-    if (!attemptId || !allowCloudCorrectionSave) return;
-    setNoteBusy(true);
-    setNoteError(null);
-    setNoteStatus(null);
-    const trimmed = noteText.trim();
-    try {
-      const res = await fetch(
-        `${baseUrl}/api/student/attempts/${encodeURIComponent(attemptId)}/review-facts/${encodeURIComponent(nodeId)}`,
-        {
-          method: 'PUT', credentials: 'include',
-          headers: { 'x-portal': 'student', 'content-type': 'application/json' },
-          body: JSON.stringify({ kind: 'correction', text: trimmed, expectedRevision: noteRevision }),
-        },
-      );
-      if (!res.ok) {
-        const errBody: unknown = await res.json().catch(() => null);
-        const msg =
-          typeof errBody === 'object' && errBody !== null && 'message' in errBody && typeof errBody.message === 'string'
-            ? errBody.message
-            : '保存订正笔记失败，请重试。';
-        throw new Error(msg);
-      }
-      const nextRev = noteRevision + 1;
-      setNoteRevision(nextRev);
-      setNoteStatus('错因订正笔记已保存');
-      onCorrectionSaved?.(
-        nodeId,
-        trimmed.length > 0 ? { text: trimmed, revision: nextRev, updatedAt: new Date().toISOString() } : null,
-      );
-      if (queryClient) void queryClient.invalidateQueries({ queryKey: ['student', 'attempt-review-facts', attemptId] });
-    } catch (err) {
-      setNoteError(err instanceof Error ? err.message : '保存订正笔记失败。');
-    } finally {
-      setNoteBusy(false);
-    }
   }
 
   useEffect(() => {
@@ -703,22 +658,18 @@ export function KernelCorrectionWorkspace({
       </div>
 
       {allowCloudCorrectionSave ? (
-        <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] p-3">
-          <label className="block space-y-1.5">
-            <span className="font-semibold text-foreground">错因反思与订正笔记</span>
-            <textarea value={noteText} maxLength={8000} disabled={noteBusy} placeholder="记录这道题卡住的原因、关键步骤或易错点…"
-              onChange={(e) => setNoteText(e.target.value)} className="block min-h-20 w-full rounded-lg border border-[var(--border-control)] bg-card p-2.5 text-sm text-foreground" />
-          </label>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs">
-              {noteError ? <span role="alert" className="text-destructive">{noteError}</span> : null}
-              {noteStatus ? <span role="status" className="text-[var(--status-success-fg)]">{noteStatus}</span> : null}
-            </div>
-            <Button type="button" size="sm" disabled={noteBusy} onClick={() => void saveCorrectionNote()} className="min-h-11 px-4 text-xs font-semibold">
-              {noteBusy ? '正在保存…' : '保存订正笔记'}
-            </Button>
-          </div>
-        </div>
+        <KernelCorrectionReflectionPanel
+          stuckAt={reflection.stuckAt}
+          errorCause={reflection.errorCause}
+          noteText={reflection.noteText}
+          busy={reflection.noteBusy}
+          statusText={reflection.noteStatus}
+          errorText={reflection.noteError}
+          onStuckAtChange={reflection.setStuckAt}
+          onErrorCauseChange={reflection.setErrorCause}
+          onNoteTextChange={reflection.setNoteText}
+          onSave={() => void reflection.saveCorrectionNote()}
+        />
       ) : null}
 
       {questionId ? (

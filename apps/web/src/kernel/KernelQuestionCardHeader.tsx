@@ -85,7 +85,7 @@ function buildFallbackMemoPrefill(idx: number, typeLabel: string, stemMd: string
  * 1:1 对齐 V2 `AttemptQuestionMeta`：
  * - 左侧：`第 N 题` + 彩色轻量题型徽章 + 完成度（做题态）/ 批改结果徽标 + 激活态小旗/琥珀问号；
  * - 未交卷做题态（`!readOnly`）默认完全隐藏难度星级与 `#考点` 标签防剧透（仅经 `··· -> 显示题目资料` 或复盘态展开）；
- * - 右侧：固定 4 枚无框 `variant="ghost"` 轻钮：`圈画`、`草稿` 或 `手写`（单画布互斥）、`✨`、`···`。
+ * - 右侧：无框 `variant="ghost"` 轻钮：`圈画`、`手写`（手写题）、`草稿`（全部可写题）、`✨`、`···`。
  */
 export function KernelQuestionCardHeader({
   idx,

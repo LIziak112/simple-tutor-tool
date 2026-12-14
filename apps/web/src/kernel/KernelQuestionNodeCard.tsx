@@ -1,8 +1,8 @@
 /**
- * Question node card (V2 AttemptQuestionCard parity: anti-spoiler header, single-canvas
- * scratchpad vs formal-ink division, inline DirectiveSessionProvider blanks, hints, and conditional per-question action bar).
+ * 题目节点卡片：防剧透题头、正式手写答题纸与独立演草纸同题并存协同、
+ * 行内填空会话注入、渐进提示与条件逐题提交栏。
  *
- * Protected handwriting ancestor container: zero transform / filter / backdrop-filter / contain.
+ * 受保护手写祖先容器：零 transform / filter / backdrop-filter / contain。
  */
 import type { NodeId, ProjectedNodeView, ProjectedView, RunId, VerdictTarget } from '@learning-kernel/core';
 import {
@@ -519,7 +519,7 @@ function KernelQuestionNodeCardImpl({
 
   const rawSlotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
   const isHandwritten = isHandwrittenQuestionNode(meta.questionType, rawSlotDriverIds);
-  const isScratchActive = !isHandwritten && shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
+  const isScratchActive = shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
   const [scratchKeepAlive, setScratchKeepAlive] = useState<boolean>(isScratchActive);
   const getHasPendingScratchUpload = useCallback(() => {
     const live = kernelEvidenceSyncLedger.getScratchpadLiveStatus(shared.runId, nodeSpec.nodeId);
@@ -628,7 +628,7 @@ function KernelQuestionNodeCardImpl({
   };
 
   const sideBySideScratch = isScratchActive && resolvedInlineScratchLayout === 'side';
-  const shouldRenderScratchMount = !isHandwritten && (isScratchActive || scratchKeepAlive || hasPendingScratchUpload);
+  const shouldRenderScratchMount = isScratchActive || scratchKeepAlive || hasPendingScratchUpload;
   const hasOpenFloatingPanel = SHARED_TOOL_REGISTRY.resolveSurfacesForMount(
     'floating-panel', toolCtx, shared.effectivePlacement,
   ).some(

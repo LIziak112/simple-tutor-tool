@@ -432,7 +432,7 @@ function RoundCard({ round }: { readonly round: NotebookRound }) {
                   <span className="rounded-full bg-muted px-2 py-0.5 font-medium text-foreground">第 {v3Correction.revision} 版</span>
                   <span>更新于 {safeCnTime(v3Correction.updatedAt)}</span>
                 </p>
-                <RichMarkdown source={v3Correction.text} className="min-w-0 text-sm" />
+                <RichMarkdown source={v3Correction.text} className="min-w-0 whitespace-pre-line text-sm" />
               </div>
             )}
             {v3CorrectionPad.preview !== null && (

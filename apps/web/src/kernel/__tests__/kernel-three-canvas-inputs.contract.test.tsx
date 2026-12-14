@@ -68,7 +68,7 @@ describe('Track 3 Contract — Single-Canvas Mutual Exclusion, Persistent Annota
     vi.unstubAllGlobals();
   });
 
-  it('① enforces single-canvas division (solve=手写 default-collapsed when empty & auto-expanded with strokes; fill=草稿 side-by-side), hides spoilers until menu toggle, keeps inactive stem ink pointer-events:none, and freezes dirty slotId__ink drafts', async () => {
+  it('① exposes both 手写 and 草稿 on handwritten solve cards (default-collapsed formal ink when empty & auto-expanded with strokes; fill=草稿 side-by-side), hides spoilers until menu toggle, keeps inactive stem ink pointer-events:none, and freezes dirty slotId__ink drafts', async () => {
     const qSolve = 'q_solve_1' as NodeId;
     const qFill = 'q_fill_scratch' as NodeId;
     const stemMd = '已知函数 $f(x) = x^2 - 2x$，求最小值并写出推导过程。';
@@ -150,9 +150,9 @@ describe('Track 3 Contract — Single-Canvas Mutual Exclusion, Persistent Annota
     expect(within(solveCard).queryByText('函数')).toBeNull();
     expect(within(solveCard).queryByLabelText(/难度 2 星/)).toBeNull();
 
-    // Single-canvas mutual exclusion: solve has 手写 and NO 草稿; fill has 草稿 and NO 手写
+    // B-D2: handwritten solve exposes both 手写 and independent 草稿; objective fill exposes 草稿 without 手写
     expect(within(solveCard).getByRole('button', { name: '手写' })).toBeVisible();
-    expect(within(solveCard).queryByRole('button', { name: '草稿' })).toBeNull();
+    expect(within(solveCard).getByRole('button', { name: '草稿' })).toBeVisible();
     expect(within(fillCard).getByRole('button', { name: '草稿' })).toBeVisible();
     expect(within(fillCard).queryByRole('button', { name: '手写' })).toBeNull();
 
