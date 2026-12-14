@@ -5,6 +5,7 @@
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  CORRECTION_TEXT_MAX_LENGTH,
   type StudentQuestionReviewFact,
   type StudentQuestionReviewFactWrite,
   studentQuestionReviewFactsSchema,
@@ -117,7 +118,7 @@ function QuestionReviewForm({
             第 {question.questionNo} 题订正笔记
             <textarea
               name="correction"
-              maxLength={8000}
+              maxLength={CORRECTION_TEXT_MAX_LENGTH}
               value={draftText}
               onChange={(event) => setDraftText(event.target.value)}
               className="mt-1 block min-h-20 w-full rounded-md border border-[var(--border-control)] bg-background p-2 text-sm"

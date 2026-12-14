@@ -623,7 +623,7 @@ function KernelQuestionNodeCardImpl({
     runId: shared.runId, client: shared.client, annotationTargetId, annotationDraftScope: shared.localScope,
     annotationVisible: !annotationHidden, annotationStrokeCount, onAnnotationStrokeCountChange: setAnnotationStrokeCount,
     onShowAnnotation: () => setAnnotationHidden(false), scratchScope: shared.localScope,
-    scratchBusy: isSubmitPending, scratchStrokeCount, onScratchStrokeCountChange: setScratchStrokeCount,
+    scratchBusy: !canWriteNode || isSubmitPending, scratchStrokeCount, onScratchStrokeCountChange: setScratchStrokeCount,
     scratchLayout,
     onScratchLayoutChange: (nextMode) => {
       if (nextMode === 'fullscreen') setScratchFullscreen(true);
@@ -645,6 +645,9 @@ function KernelQuestionNodeCardImpl({
 
   const sideBySideScratch = isScratchActive && resolvedInlineScratchLayout === 'side';
   const shouldRenderScratchMount = (canWriteNode && (isScratchActive || scratchKeepAlive)) || hasPendingScratchUpload;
+  const scratchSurfaceCtx = !canWriteNode && hasPendingScratchUpload
+    ? { ...toolCtx, slotDriverIds: [], readOnly: false }
+    : toolCtx;
   const hasOpenFloatingPanel = SHARED_TOOL_REGISTRY.resolveSurfacesForMount(
     'floating-panel', toolCtx, shared.effectivePlacement,
   ).some(
@@ -728,7 +731,7 @@ function KernelQuestionNodeCardImpl({
               <div hidden={!isScratchActive} data-scratchpad-keepalive="true" className="min-w-0 space-y-3">
                 <ToolSurfaceHost<KernelToolExtra>
                   mount="slot-inline" registry={SHARED_TOOL_REGISTRY} controller={shared.toolController}
-                  placement={shared.effectivePlacement} context={toolCtx} extra={toolExtra}
+                  placement={shared.effectivePlacement} context={scratchSurfaceCtx} extra={toolExtra}
                 />
               </div>
             ) : null}

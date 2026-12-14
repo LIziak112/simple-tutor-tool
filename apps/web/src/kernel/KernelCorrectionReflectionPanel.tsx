@@ -3,6 +3,8 @@
  * - 提供常见数学错因快捷点选胶囊（支持点选切换追加，亦可自由编辑文本，绝不覆盖自定义描述）；
  * - 经 `@tutor/contract` 结构化字段（`stuckAt` / `errorCause` / `note`）无损持久化并合成 `text`，
  *   清空后保留递增后的 tombstone `revision` 防止折叠重开触发 409 冲突；
+ * - 追踪 `prevNodeIdRef` / `hydratedRevisionRef` / `userEditedRef`，绝不在异步 `GET /review-facts`
+ *   由 `undefined -> null` 落定瞬间冲掉学生已输入的未保存内容；
  * - 全部交互控件满足粗指针设备 >= 44x44px（`min-h-11`）触控热区红线。
  */
 import { QueryClientContext } from '@tanstack/react-query';
@@ -13,7 +15,7 @@ import {
   type StudentCorrectionNote,
   splitCorrectionReflectionText,
 } from '@tutor/contract';
-import { useContext, useEffect, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 
 export const CORRECTION_ERROR_CAUSE_CHIPS = [
@@ -70,29 +72,70 @@ export function useCorrectionReflectionController({
   const queryClient = useContext(QueryClientContext);
   const initialParts = splitCorrectionReflectionText(initialCorrection ?? { text: '' });
 
-  const [stuckAt, setStuckAt] = useState<string>(initialParts.stuckAt);
-  const [errorCause, setErrorCause] = useState<string>(initialParts.errorCause);
-  const [noteText, setNoteText] = useState<string>(initialParts.note);
+  const prevNodeIdRef = useRef<string>(nodeId);
+  const hydratedRevisionRef = useRef<number>(initialCorrection?.revision ?? 0);
+  const userEditedRef = useRef<boolean>(false);
+
+  const [stuckAt, setStuckAtState] = useState<string>(initialParts.stuckAt);
+  const [errorCause, setErrorCauseState] = useState<string>(initialParts.errorCause);
+  const [noteText, setNoteTextState] = useState<string>(initialParts.note);
   const [noteRevision, setNoteRevision] = useState<number>(() => initialCorrection?.revision ?? 0);
   const [noteBusy, setNoteBusy] = useState(false);
   const [noteStatus, setNoteStatus] = useState<string | null>(null);
   const [noteError, setNoteError] = useState<string | null>(null);
 
+  const setStuckAt = useCallback((next: string) => {
+    userEditedRef.current = true;
+    setStuckAtState(next);
+  }, []);
+
+  const setErrorCause = useCallback((next: string) => {
+    userEditedRef.current = true;
+    setErrorCauseState(next);
+  }, []);
+
+  const setNoteText = useCallback((next: string) => {
+    userEditedRef.current = true;
+    setNoteTextState(next);
+  }, []);
+
   useEffect(() => {
-    if (!initialCorrection) {
-      setStuckAt('');
-      setErrorCause('');
-      setNoteText('');
-      setNoteRevision(0);
+    if (prevNodeIdRef.current !== nodeId) {
+      prevNodeIdRef.current = nodeId;
+      userEditedRef.current = false;
+      hydratedRevisionRef.current = initialCorrection?.revision ?? 0;
       setNoteStatus(null);
       setNoteError(null);
+      if (!initialCorrection) {
+        setStuckAtState('');
+        setErrorCauseState('');
+        setNoteTextState('');
+        setNoteRevision(0);
+        return;
+      }
+      const parts = splitCorrectionReflectionText(initialCorrection);
+      setStuckAtState(parts.stuckAt);
+      setErrorCauseState(parts.errorCause);
+      setNoteTextState(parts.note);
+      setNoteRevision(initialCorrection.revision);
       return;
     }
-    const parts = splitCorrectionReflectionText(initialCorrection);
-    setStuckAt(parts.stuckAt);
-    setErrorCause(parts.errorCause);
-    setNoteText(parts.note);
-    setNoteRevision(initialCorrection.revision);
+
+    if (!initialCorrection) {
+      return;
+    }
+
+    const incomingRev = initialCorrection.revision;
+    if (incomingRev > hydratedRevisionRef.current) {
+      hydratedRevisionRef.current = incomingRev;
+      setNoteRevision(incomingRev);
+      if (!userEditedRef.current) {
+        const parts = splitCorrectionReflectionText(initialCorrection);
+        setStuckAtState(parts.stuckAt);
+        setErrorCauseState(parts.errorCause);
+        setNoteTextState(parts.note);
+      }
+    }
   }, [nodeId, initialCorrection]);
 
   async function saveCorrectionNote(): Promise<void> {
@@ -139,9 +182,11 @@ export function useCorrectionReflectionController({
         throw new Error(msg);
       }
       const nextRev = noteRevision + 1;
-      setStuckAt(canonical.stuckAt);
-      setErrorCause(canonical.errorCause);
-      setNoteText(canonical.note);
+      hydratedRevisionRef.current = nextRev;
+      userEditedRef.current = false;
+      setStuckAtState(canonical.stuckAt);
+      setErrorCauseState(canonical.errorCause);
+      setNoteTextState(canonical.note);
       setNoteRevision(nextRev);
       setNoteStatus(composedText.length > 0 ? '错因订正笔记已保存' : '订正笔记已清空');
       onCorrectionSaved?.(nodeId, {

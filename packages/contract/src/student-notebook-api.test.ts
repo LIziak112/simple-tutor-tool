@@ -2,6 +2,7 @@ import {
   CORRECTION_TEXT_MAX_LENGTH,
   composeCorrectionReflectionText,
   normalizeCorrectionReflectionWrite,
+  parseComposedCorrectionText,
   splitCorrectionReflectionText,
   studentCorrectionNoteSchema,
   studentQuestionReviewFactWriteSchema,
@@ -130,10 +131,7 @@ const ROUND_BASE = {
 
 describe("studentNotebookData：轮次聚合形状", () => {
   it("questionId 无已交卷轮次 → rounds 空数组（契约不禁止空，200 口径由服务层）", () => {
-    const parsed = studentNotebookDataSchema.parse({
-      questionId: "p4-q7",
-      rounds: [],
-    });
+    const parsed = studentNotebookDataSchema.parse({ questionId: "p4-q7", rounds: [] });
     expect(parsed.rounds).toEqual([]);
   });
 
@@ -193,28 +191,13 @@ describe("studentNotebookData：轮次聚合形状", () => {
   });
 
   it("成功壳：studentNotebookOkSchema 携带 data；ok=false 拒", () => {
-    expect(
-      studentNotebookOkSchema.safeParse({
-        ok: true,
-        data: { questionId: "p4-q7", rounds: [] },
-      }).success,
-    ).toBe(true);
-    expect(
-      studentNotebookOkSchema.safeParse({
-        ok: false,
-        data: { questionId: "p4-q7", rounds: [] },
-      }).success,
-    ).toBe(false);
+    expect(studentNotebookOkSchema.safeParse({ ok: true, data: { questionId: "p4-q7", rounds: [] } }).success).toBe(true);
+    expect(studentNotebookOkSchema.safeParse({ ok: false, data: { questionId: "p4-q7", rounds: [] } }).success).toBe(false);
   });
 
   it("questionId 空串/缺 rounds 拒；rounds 内坏行（attemptId 非 uuid）拒", () => {
-    expect(
-      studentNotebookDataSchema.safeParse({ questionId: "", rounds: [] })
-        .success,
-    ).toBe(false);
-    expect(
-      studentNotebookDataSchema.safeParse({ questionId: "q" }).success,
-    ).toBe(false);
+    expect(studentNotebookDataSchema.safeParse({ questionId: "", rounds: [] }).success).toBe(false);
+    expect(studentNotebookDataSchema.safeParse({ questionId: "q" }).success).toBe(false);
     expect(
       studentNotebookDataSchema.safeParse({
         questionId: "q",
@@ -227,53 +210,24 @@ describe("studentNotebookData：轮次聚合形状", () => {
 describe("notebookRound：字段约束", () => {
   it("roundOrdinal 从 1 起（0/负数/非整数拒）；questionVersion 为 null 或 ≥1 整数（0/小数拒）", () => {
     expect(notebookRoundSchema.parse(ROUND_BASE).roundOrdinal).toBe(1);
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, roundOrdinal: 0 }).success,
-    ).toBe(false);
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, roundOrdinal: 1.5 })
-        .success,
-    ).toBe(false);
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, questionVersion: null })
-        .success,
-    ).toBe(true);
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, questionVersion: 0 })
-        .success,
-    ).toBe(false);
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, questionVersion: 2.5 })
-        .success,
-    ).toBe(false);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, roundOrdinal: 0 }).success).toBe(false);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, roundOrdinal: 1.5 }).success).toBe(false);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, questionVersion: null }).success).toBe(true);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, questionVersion: 0 }).success).toBe(false);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, questionVersion: 2.5 }).success).toBe(false);
   });
 
   it("evidence null 合法（无证据行——旧客户端兼容交卷）；sourceType 非法值/sourceLabel 空串拒", () => {
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, evidence: null }).success,
-    ).toBe(true);
-    expect(
-      notebookRoundSchema.safeParse({
-        ...ROUND_BASE,
-        sourceType: "practice",
-      }).success,
-    ).toBe(false);
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, sourceLabel: "" }).success,
-    ).toBe(false);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, evidence: null }).success).toBe(true);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, sourceType: "practice" }).success).toBe(false);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, sourceLabel: "" }).success).toBe(false);
   });
 
   it("corrections/supplements 内坏行整体拒（scratch 行带 sealedAt 混入数组）", () => {
     expect(
       notebookRoundSchema.safeParse({
         ...ROUND_BASE,
-        corrections: [
-          {
-            ...OPEN_CORRECTION,
-            phase: "scratch",
-            sealedAt: "2026-10-07T01:00:00.000Z",
-          },
-        ],
+        corrections: [{ ...OPEN_CORRECTION, phase: "scratch", sealedAt: "2026-10-07T01:00:00.000Z" }],
       }).success,
     ).toBe(false);
   });
@@ -288,10 +242,7 @@ describe("notebookRound：字段约束", () => {
 
 describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
   /** 深收集 schema 全部键名：对象进 shape、数组取 element、联合与判别联合遍历分支、可空/可选剥壳 */
-  function collectKeys(
-    schema: z.core.$ZodType,
-    acc: Set<string> = new Set(),
-  ): Set<string> {
+  function collectKeys(schema: z.core.$ZodType, acc: Set<string> = new Set()): Set<string> {
     if (schema instanceof z.ZodObject) {
       for (const [key, child] of Object.entries(schema.shape)) {
         acc.add(key);
@@ -299,15 +250,9 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
       }
     } else if (schema instanceof z.ZodArray) {
       collectKeys(schema.element, acc);
-    } else if (
-      schema instanceof z.ZodUnion ||
-      schema instanceof z.ZodDiscriminatedUnion
-    ) {
+    } else if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) {
       for (const option of schema.options) collectKeys(option, acc);
-    } else if (
-      schema instanceof z.ZodNullable ||
-      schema instanceof z.ZodOptional
-    ) {
+    } else if (schema instanceof z.ZodNullable || schema instanceof z.ZodOptional) {
       collectKeys(schema.unwrap(), acc);
     }
     return acc;
@@ -319,57 +264,21 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
     });
     const keys = [...collectKeys(unreleasedSchema)];
     const forbidden = [
-      "teacherComment",
-      "teacherMark",
-      "autoCorrect",
-      "finalCorrect",
-      "correct",
-      "sourceMd",
-      "questionSnapshotJson",
-      "answersJson",
-      "answerJson",
-      "answer",
-      "stem",
-      "answerText",
-      "hint",
-      "hints",
-      "hintsJson",
-      "optionsJson",
+      "teacherComment", "teacherMark", "autoCorrect", "finalCorrect", "correct",
+      "sourceMd", "questionSnapshotJson", "answersJson", "answerJson", "answer",
+      "stem", "answerText", "hint", "hints", "hintsJson", "optionsJson",
     ];
     for (const name of forbidden) {
       expect(keys, `契约不得包含字段 ${name}`).not.toContain(name);
     }
-    // 顶层字段集合精确锁定：增删字段即接口变化，须显式改契约与本断言
     expect(Object.keys(notebookRoundSchema.shape)).toEqual([
-      "attemptId",
-      "sourceType",
-      "sourceLabel",
-      "submittedAt",
-      "roundOrdinal",
-      "questionVersion",
-      "question",
-      "release",
-      "evidence",
-      "kernelEvidence",
-      "scratchEvidence",
-      "correctionNote",
-      "corrections",
-      "supplements",
-      "context",
+      "attemptId", "sourceType", "sourceLabel", "submittedAt", "roundOrdinal",
+      "questionVersion", "question", "release", "evidence", "kernelEvidence",
+      "scratchEvidence", "correctionNote", "corrections", "supplements", "context",
     ]);
-    expect(Object.keys(studentNotebookDataSchema.shape)).toEqual([
-      "questionId",
-      "rounds",
-    ]);
-    // release 形状精确锁定：答案/详解只允许在此白名单形态下受控出现
-    expect(Object.keys(notebookRoundReleaseSchema.shape)).toEqual([
-      "answers",
-      "solutionMd",
-    ]);
-    // question 复用 attemptQuestionPublicSchema 同一实例（白名单投影单一出处）
-    expect(notebookRoundSchema.shape.question.unwrap()).toBe(
-      attemptQuestionPublicSchema,
-    );
+    expect(Object.keys(studentNotebookDataSchema.shape)).toEqual(["questionId", "rounds"]);
+    expect(Object.keys(notebookRoundReleaseSchema.shape)).toEqual(["answers", "solutionMd"]);
+    expect(notebookRoundSchema.shape.question.unwrap()).toBe(attemptQuestionPublicSchema);
   });
 
   it("Kernel 证据仅接受学生提交载荷，拒绝各层的评分与私有资源字段", () => {
@@ -396,13 +305,7 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
   });
 
   it("question/release 形状：null 合法；教师侧多余键剥除；release 答案 kind 非法拒", () => {
-    expect(
-      notebookRoundSchema.safeParse({
-        ...ROUND_BASE,
-        question: null,
-        release: null,
-      }).success,
-    ).toBe(true);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, question: null, release: null }).success).toBe(true);
     const stripped = notebookRoundSchema.parse({
       ...ROUND_BASE,
       question: {
@@ -415,26 +318,14 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
     expect(stripped).not.toHaveProperty("teacherComment");
     expect(stripped).not.toHaveProperty("answers");
     expect(stripped).not.toHaveProperty("sourceMd");
-    expect(
-      notebookRoundSchema.safeParse({
-        ...ROUND_BASE,
-        release: { answers: { kind: "bogus" }, solutionMd: null },
-      }).success,
-    ).toBe(false);
-    expect(
-      notebookRoundSchema.safeParse({
-        ...ROUND_BASE,
-        release: { answers: null, solutionMd: null },
-      }).success,
-    ).toBe(true);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, release: { answers: { kind: "bogus" }, solutionMd: null } }).success).toBe(false);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, release: { answers: null, solutionMd: null } }).success).toBe(true);
   });
 });
 
 describe("notebookRoundContext：该轮来源材料/组投影（QM-15 细项 1/4）", () => {
   it("null 合法（legacy 卷未冻结依赖）；缺键拒（服务端恒写，fail-closed）", () => {
-    expect(
-      notebookRoundSchema.safeParse({ ...ROUND_BASE, context: null }).success,
-    ).toBe(true);
+    expect(notebookRoundSchema.safeParse({ ...ROUND_BASE, context: null }).success).toBe(true);
     const { context: _c, ...noContext } = ROUND_BASE;
     expect(notebookRoundSchema.safeParse(noContext).success).toBe(false);
   });
@@ -455,20 +346,8 @@ describe("notebookRoundContext：该轮来源材料/组投影（QM-15 细项 1/4
 
   it("教师侧键剥除：材料投影混入 sourceMd/answers 经 parse strip（fail closed）", () => {
     const stripped = notebookRoundContextSchema.parse({
-      materials: [
-        {
-          ...ROUND_CONTEXT.materials[0],
-          sourceMd: "教师侧原文",
-          answers: { kind: "fill", blanks: [["秘密"]] },
-        },
-      ],
-      groups: [
-        {
-          ...ROUND_CONTEXT.groups[0],
-          sourceMd: "组容器原文",
-          answers: { kind: "judge", value: true },
-        },
-      ],
+      materials: [{ ...ROUND_CONTEXT.materials[0], sourceMd: "教师侧原文", answers: { kind: "fill", blanks: [["秘密"]] } }],
+      groups: [{ ...ROUND_CONTEXT.groups[0], sourceMd: "组容器原文", answers: { kind: "judge", value: true } }],
     });
     expect(stripped.materials[0]).not.toHaveProperty("sourceMd");
     expect(stripped.materials[0]).not.toHaveProperty("answers");
@@ -519,7 +398,6 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
     expect(parsedNote.stuckAt).toBe("移项变号");
     expect(parsedNote.errorCause).toBe("计算跳步出错");
 
-    // 拒绝超出 2000 字符上限的单栏输入
     expect(
       studentQuestionReviewFactWriteSchema.safeParse({
         kind: "correction",
@@ -560,49 +438,26 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
 
   it("旧纯文本无损回填不强加【笔记】前缀；仅填单栏卡点/错因以及三栏全清空均精确往返", () => {
     const legacy = splitCorrectionReflectionText({ text: "计算粗心\n第二行提醒" });
-    expect(legacy).toEqual({
-      stuckAt: "",
-      errorCause: "",
-      note: "计算粗心\n第二行提醒",
-    });
+    expect(legacy).toEqual({ stuckAt: "", errorCause: "", note: "计算粗心\n第二行提醒" });
     expect(composeCorrectionReflectionText(legacy)).toBe("计算粗心\n第二行提醒");
 
-    const stuckOnly = composeCorrectionReflectionText({
-      stuckAt: "辅助线不知道往哪作",
-      errorCause: "",
-      note: "",
-    });
+    const stuckOnly = composeCorrectionReflectionText({ stuckAt: "辅助线不知道往哪作", errorCause: "", note: "" });
     expect(stuckOnly).toBe("【卡点】辅助线不知道往哪作");
-    expect(
-      splitCorrectionReflectionText({ text: stuckOnly, stuckAt: "辅助线不知道往哪作" }),
-    ).toEqual({
-      stuckAt: "辅助线不知道往哪作",
-      errorCause: "",
-      note: "",
+    expect(splitCorrectionReflectionText({ text: stuckOnly, stuckAt: "辅助线不知道往哪作" })).toEqual({
+      stuckAt: "辅助线不知道往哪作", errorCause: "", note: "",
     });
 
-    const normalizedRawApi = normalizeCorrectionReflectionWrite({
-      text: "补充一句总结",
-      stuckAt: "配方系数减错",
-      errorCause: "概念公式记混",
-    });
-    expect(normalizedRawApi).toEqual({
+    expect(
+      normalizeCorrectionReflectionWrite({ text: "补充一句总结", stuckAt: "配方系数减错", errorCause: "概念公式记混" }),
+    ).toEqual({
       text: "【卡点】配方系数减错\n【错因】概念公式记混\n【笔记】补充一句总结",
       stuckAt: "配方系数减错",
       errorCause: "概念公式记混",
       note: "补充一句总结",
     });
 
-    const cleared = normalizeCorrectionReflectionWrite({
-      text: "",
-      stuckAt: "   ",
-      errorCause: "",
-    });
-    expect(cleared).toEqual({
-      text: "",
-      stuckAt: "",
-      errorCause: "",
-      note: "",
+    expect(normalizeCorrectionReflectionWrite({ text: "", stuckAt: "   ", errorCause: "" })).toEqual({
+      text: "", stuckAt: "", errorCause: "", note: "",
     });
   });
 
@@ -630,17 +485,17 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
       }).success,
     ).toBe(true);
 
-    const maxStructured = {
-      kind: "correction" as const,
-      stuckAt: "卡".repeat(2000),
-      errorCause: "错".repeat(2000),
-      note: "笔".repeat(8000),
-      text: "",
-      expectedRevision: 1,
-    };
-    expect(studentQuestionReviewFactWriteSchema.safeParse(maxStructured).success).toBe(true);
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction",
+        stuckAt: "卡".repeat(2000),
+        errorCause: "错".repeat(2000),
+        note: "笔".repeat(8000),
+        text: "",
+        expectedRevision: 1,
+      }).success,
+    ).toBe(true);
 
-    // 未传 note 时若 text 作为补充笔记超过 8000 或合成总长超过 12200，写契约必须在边界直接拦截
     expect(
       studentQuestionReviewFactWriteSchema.safeParse({
         kind: "correction",
@@ -653,14 +508,9 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
   });
 
   it("[F2] 内嵌【笔记】/【卡点】/【错因】标签零指数复制、零串栏错位，且显式空串绝不复活旧字段", () => {
-    // Case 2.1: stuckAt 内含 \n【笔记】 多轮保存不复制进 note
     const stuckWithTag = "第一步去分母\n【笔记】常数项漏乘";
     let current = {
-      text: composeCorrectionReflectionText({
-        stuckAt: stuckWithTag,
-        errorCause: "",
-        note: "下次全打括号",
-      }),
+      text: composeCorrectionReflectionText({ stuckAt: stuckWithTag, errorCause: "", note: "下次全打括号" }),
       stuckAt: stuckWithTag,
       errorCause: "",
       note: "下次全打括号",
@@ -675,9 +525,7 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
       expect(normalizedWithNote.note).toBe("下次全打括号");
       expect(normalizedWithoutNote.note).toBe("下次全打括号");
       expect(splitCorrectionReflectionText(normalizedWithNote)).toEqual({
-        stuckAt: stuckWithTag,
-        errorCause: "",
-        note: "下次全打括号",
+        stuckAt: stuckWithTag, errorCause: "", note: "下次全打括号",
       });
       expect(
         splitCorrectionReflectionText({
@@ -685,85 +533,78 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
           stuckAt: normalizedWithoutNote.stuckAt,
           errorCause: normalizedWithoutNote.errorCause,
         }),
-      ).toEqual({
-        stuckAt: stuckWithTag,
-        errorCause: "",
-        note: "下次全打括号",
-      });
+      ).toEqual({ stuckAt: stuckWithTag, errorCause: "", note: "下次全打括号" });
       current = normalizedWithNote;
     }
 
-    // Case 2.2: 仅填 note 且内含 \n【卡点】 与 \n【错因】，绝不串栏至 stuckAt / errorCause
     const teacherNote = "老师讲评：\n【卡点】辅助线没画\n【错因】漏看直角条件";
-    const noteOnlyText = composeCorrectionReflectionText({
-      stuckAt: "",
-      errorCause: "",
-      note: teacherNote,
-    });
-    expect(
-      splitCorrectionReflectionText({ text: noteOnlyText, stuckAt: "", errorCause: "" }),
-    ).toEqual({
-      stuckAt: "",
-      errorCause: "",
-      note: teacherNote,
+    const noteOnlyText = composeCorrectionReflectionText({ stuckAt: "", errorCause: "", note: teacherNote });
+    expect(splitCorrectionReflectionText({ text: noteOnlyText, stuckAt: "", errorCause: "" })).toEqual({
+      stuckAt: "", errorCause: "", note: teacherNote,
     });
 
-    // Case 2.3: 显式传入 stuckAt: '' 清空卡点时，绝不从旧 text 中复活 '旧卡点'
     expect(
-      splitCorrectionReflectionText({
-        text: "【卡点】旧卡点\n【错因】旧错因",
-        stuckAt: "",
-        errorCause: "旧错因",
-      }),
+      splitCorrectionReflectionText({ text: "【卡点】旧卡点\n【错因】旧错因", stuckAt: "", errorCause: "旧错因" }),
     ).toEqual({ stuckAt: "", errorCause: "旧错因", note: "" });
   });
 
   it("[R2-F2/F3/F4] 3 栏省略 note 改卡点/错因零重复旧头部、非结构化 8001..12200 纯文本入库即拒、expectedRevision 安全整数上界封顶", () => {
-    // [R2-F2] 省略 note 的 3 字段调用更新 stuckAt/errorCause（含缩短多行卡点与无笔记摘要）绝不把旧【卡点】块卷入 note
     const rev1Text = "【卡点】旧卡点\n第二行\n【错因】旧错因\n【笔记】原补充笔记";
-    expect(
-      normalizeCorrectionReflectionWrite({ text: rev1Text, stuckAt: "新卡点", errorCause: "旧错因" }),
-    ).toEqual({
+    expect(normalizeCorrectionReflectionWrite({ text: rev1Text, stuckAt: "新卡点", errorCause: "旧错因" })).toEqual({
       text: "【卡点】新卡点\n【错因】旧错因\n【笔记】原补充笔记",
       stuckAt: "新卡点",
       errorCause: "旧错因",
       note: "原补充笔记",
     });
-    expect(
-      normalizeCorrectionReflectionWrite({ text: rev1Text, stuckAt: "旧卡点", errorCause: "旧错因" }).note,
-    ).toBe("原补充笔记");
+    expect(normalizeCorrectionReflectionWrite({ text: rev1Text, stuckAt: "旧卡点", errorCause: "旧错因" }).note).toBe("原补充笔记");
     expect(
       normalizeCorrectionReflectionWrite({ text: "【卡点】旧卡点\n【错因】旧错因", stuckAt: "新卡点", errorCause: "新错因" }),
     ).toEqual({ text: "【卡点】新卡点\n【错因】新错因", stuckAt: "新卡点", errorCause: "新错因", note: "" });
     const teacherRaw = "老师讲评：\n【卡点】辅助线没画\n【错因】漏看直角条件";
-    expect(
-      normalizeCorrectionReflectionWrite({ text: teacherRaw, stuckAt: "", errorCause: "" }).note,
-    ).toBe(teacherRaw);
+    expect(normalizeCorrectionReflectionWrite({ text: teacherRaw, stuckAt: "", errorCause: "" }).note).toBe(teacherRaw);
 
-    // [R2-F3] 未传结构化字段的 9000 字纯文本在首次 PUT 即被 8000 字 note 上限拦截；8000 字纯文本及 12014 字合法结构化合成文本正常通过
-    expect(
-      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "笔".repeat(9000), expectedRevision: 0 }).success,
-    ).toBe(false);
-    expect(
-      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "笔".repeat(8000), expectedRevision: 0 }).success,
-    ).toBe(true);
+    expect(studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "笔".repeat(9000), expectedRevision: 0 }).success).toBe(false);
+    expect(studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "笔".repeat(8000), expectedRevision: 0 }).success).toBe(true);
     const maxComposed = composeCorrectionReflectionText({
       stuckAt: "卡".repeat(2000), errorCause: "错".repeat(2000), note: "笔".repeat(8000),
     });
-    expect(
-      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: maxComposed, expectedRevision: 0 }).success,
-    ).toBe(true);
+    expect(studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: maxComposed, expectedRevision: 0 }).success).toBe(true);
 
-    // [R2-F4] expectedRevision 严禁达到 Number.MAX_SAFE_INTEGER 导致 +1 溢出
     expect(
-      studentQuestionReviewFactWriteSchema.safeParse({
-        kind: "correction", text: "测试", expectedRevision: Number.MAX_SAFE_INTEGER,
-      }).success,
+      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "测试", expectedRevision: Number.MAX_SAFE_INTEGER }).success,
     ).toBe(false);
     expect(
-      studentQuestionReviewFactWriteSchema.safeParse({
-        kind: "correction", text: "测试", expectedRevision: Number.MAX_SAFE_INTEGER - 1,
-      }).success,
+      studentQuestionReviewFactWriteSchema.safeParse({ kind: "correction", text: "测试", expectedRevision: Number.MAX_SAFE_INTEGER - 1 }).success,
     ).toBe(true);
+  });
+
+  it("[R3-F1] 第 0 列节头转义双射：1508+1500+6000 含内嵌 \\n【笔记】 无状态 3 栏改卡点与 1 栏保存均精确还原且笛卡尔积穷举双射", () => {
+    const stuckAt = `${"卡".repeat(1500)}\n【笔记】卡点注`;
+    const errorCause = "错".repeat(1500);
+    const note = "笔".repeat(6000);
+    expect(stuckAt.length).toBe(1508);
+    const rev1Text = composeCorrectionReflectionText({ stuckAt, errorCause, note });
+    expect(rev1Text).toContain("\n 【笔记】卡点注\n【错因】");
+    expect(parseComposedCorrectionText(rev1Text)).toEqual({ stuckAt, errorCause, note, hasStructuredHeaders: true });
+
+    const threeField = { kind: "correction" as const, text: rev1Text, stuckAt: "新卡点", errorCause, expectedRevision: 1 };
+    expect(studentQuestionReviewFactWriteSchema.safeParse(threeField).success).toBe(true);
+    expect(normalizeCorrectionReflectionWrite(threeField).note).toBe(note);
+
+    const editedText = rev1Text.replace("卡点注", "顶部复盘微调");
+    const oneField = { kind: "correction" as const, text: editedText, expectedRevision: 2 };
+    expect(studentQuestionReviewFactWriteSchema.safeParse(oneField).success).toBe(true);
+    expect(normalizeCorrectionReflectionWrite(oneField)).toEqual({
+      text: editedText, stuckAt: `${"卡".repeat(1500)}\n【笔记】顶部复盘微调`, errorCause, note,
+    });
+
+    for (const s of ["", "A\n【笔记】B", "A\n 【笔记】单空格\n  【错因】双空格", "【笔记】首行即标签"]) {
+      for (const e of ["", "错因\n【笔记】内嵌", "【卡点】首行即标签"]) {
+        for (const n of ["", "普通笔记", "讲评\n【卡点】没画", "【卡点】纯笔记首行带标签", "首行\n 【笔记】带空格"]) {
+          const composed = composeCorrectionReflectionText({ stuckAt: s, errorCause: e, note: n });
+          expect(splitCorrectionReflectionText({ text: composed })).toEqual({ stuckAt: s, errorCause: e, note: n });
+        }
+      }
+    }
   });
 });

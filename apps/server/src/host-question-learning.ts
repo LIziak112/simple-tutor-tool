@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
   normalizeCorrectionReflectionWrite,
+  parseComposedCorrectionText,
   splitCorrectionReflectionText,
   studentCorrectionNoteSchema,
   studentFlagSchema,
@@ -355,17 +356,20 @@ export function saveQuestionCorrection(
   updatedAt: string,
 ) {
   const rawInput: SaveQuestionCorrectionInput = typeof input === 'string' ? { text: input } : input;
-  const isStructured =
+  const hasExplicitStructuredFields =
     rawInput.note !== undefined ||
     rawInput.stuckAt !== undefined ||
     rawInput.errorCause !== undefined;
+  const isStructured =
+    hasExplicitStructuredFields ||
+    parseComposedCorrectionText(rawInput.text).hasStructuredHeaders;
 
   return db.transaction(() => {
     const current = readQuestionCorrection(db, scope);
     const currentRev = current?.revision ?? 0;
     const effectiveInput: SaveQuestionCorrectionInput =
       typeof input === 'object' &&
-      isStructured &&
+      hasExplicitStructuredFields &&
       rawInput.note === undefined &&
       current !== null &&
       rawInput.text.replace(/\r\n?/g, '\n').trim() === current.text.replace(/\r\n?/g, '\n').trim()
@@ -386,14 +390,11 @@ export function saveQuestionCorrection(
       return sameContent && currentRev > expectedRevision;
     }
 
-    const partsToValidate = isStructured
-      ? normalized
-      : splitCorrectionReflectionText({ text: normalized.text });
     studentCorrectionNoteSchema.parse({
       text: normalized.text,
-      stuckAt: partsToValidate.stuckAt,
-      errorCause: partsToValidate.errorCause,
-      note: partsToValidate.note,
+      stuckAt: normalized.stuckAt,
+      errorCause: normalized.errorCause,
+      note: normalized.note,
       revision: expectedRevision + 1,
       updatedAt,
     });

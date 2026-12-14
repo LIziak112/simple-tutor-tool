@@ -147,12 +147,25 @@ export type StudentCorrectionNote = z.infer<typeof studentCorrectionNoteSchema>;
 const STUCK_LINE_PREFIX_RE = /^(?:【卡点】\s*)+/;
 const CAUSE_LINE_PREFIX_RE = /^(?:【错因】\s*)+/;
 const NOTE_LINE_PREFIX_RE = /^(?:【笔记】\s*)+/;
-const ANY_REFLECTION_HEADER_RE = /(?:^|\n)(?:【卡点】|【错因】|【笔记】)/;
-const COMPOSED_SUMMARY_START_RE = /^(?:【卡点】|【错因】|【笔记】)/;
+const MARKER_AT_COL0_RE = /^( *【(?:卡点|错因|笔记)】)/;
+const ESCAPED_MARKER_LINE_RE = /^ ( *【(?:卡点|错因|笔记)】)/;
+const STRUCTURED_HEADER_AT_COL0_RE = /^【(?:卡点|错因|笔记)】/;
 
 function cleanReflectionField(raw: string | null | undefined, leadingRe: RegExp): string {
   if (!raw) return "";
   return raw.replace(/\r\n?/g, "\n").trim().replace(leadingRe, "").trim();
+}
+
+function escapeContinuationLines(fieldText: string): string {
+  if (!fieldText.includes("\n")) return fieldText;
+  return fieldText
+    .split("\n")
+    .map((line, idx) => (idx >= 1 && MARKER_AT_COL0_RE.test(line) ? ` ${line}` : line))
+    .join("\n");
+}
+
+function unescapeLine(line: string): string {
+  return ESCAPED_MARKER_LINE_RE.test(line) ? line.slice(1) : line;
 }
 
 export interface CorrectionReflectionParts {
@@ -161,34 +174,89 @@ export interface CorrectionReflectionParts {
   readonly note?: string | null | undefined;
 }
 
+export interface ParsedComposedCorrectionText {
+  readonly stuckAt: string;
+  readonly errorCause: string;
+  readonly note: string;
+  readonly hasStructuredHeaders: boolean;
+}
+
 /**
- * 幂等合成结构化订正反思文本：
- * - 当 `stuckAt` 或 `errorCause` 非空时，按非空段落拼接 `【卡点】…` / `【错因】…` / `【笔记】…`；
- * - 当仅 `note` 非空且不含结构化标签行首时，原样保留纯文本（兼容旧版纯文本笔记）；
- * - 当三项均为空时返回 `""`。
+ * 双射合成结构化订正反思文本（第 0 列 `^【卡点】`/`^【错因】`/`^【笔记】` 严格保留给顶层节头）：
+ * - 字段内部第 `i >= 1` 行若匹配 `/^( *【(?:卡点|错因|笔记)】)/`，前置单空格 `' '` 无损转义；
+ * - 当仅 `note` 非空且首行不以 `【卡点】`/`【错因】`/`【笔记】` 起始时，不强加 `【笔记】` 节头（仍转义续行）。
  */
 export function composeCorrectionReflectionText(parts: CorrectionReflectionParts): string {
-  const stuckAt = cleanReflectionField(parts.stuckAt, STUCK_LINE_PREFIX_RE);
-  const errorCause = cleanReflectionField(parts.errorCause, CAUSE_LINE_PREFIX_RE);
-  const note = cleanReflectionField(parts.note, NOTE_LINE_PREFIX_RE);
+  const s = cleanReflectionField(parts.stuckAt, STUCK_LINE_PREFIX_RE);
+  const e = cleanReflectionField(parts.errorCause, CAUSE_LINE_PREFIX_RE);
+  const n = cleanReflectionField(parts.note, NOTE_LINE_PREFIX_RE);
 
-  if (!stuckAt && !errorCause && !note) return "";
-  if (!stuckAt && !errorCause && !ANY_REFLECTION_HEADER_RE.test(note)) {
-    return note;
+  if (!s && !e && !n) return "";
+  if (!s && !e) {
+    return MARKER_AT_COL0_RE.test(n)
+      ? `【笔记】${escapeContinuationLines(n)}`
+      : escapeContinuationLines(n);
   }
 
-  const lines: string[] = [];
-  if (stuckAt) lines.push(`【卡点】${stuckAt}`);
-  if (errorCause) lines.push(`【错因】${errorCause}`);
-  if (note) lines.push(`【笔记】${note}`);
-  return lines.join("\n");
+  const sections: string[] = [];
+  if (s) sections.push(`【卡点】${escapeContinuationLines(s)}`);
+  if (e) sections.push(`【错因】${escapeContinuationLines(e)}`);
+  if (n) sections.push(`【笔记】${escapeContinuationLines(n)}`);
+  return sections.join("\n");
+}
+
+/**
+ * `composeCorrectionReflectionText` 的精确无状态逆映射：
+ * - 首行不以第 0 列 `【卡点】`/`【错因】`/`【笔记】`（零前导空格）起始时，整段还原为纯笔记（`hasStructuredHeaders: false`）；
+ * - 首行以第 0 列节头起始时，仅第 0 列零缩进节头切换分栏，转义行 `' 【...】'` 留在当前分栏并还原单层转义空格。
+ */
+export function parseComposedCorrectionText(rawText: string): ParsedComposedCorrectionText {
+  const trimmed = rawText.replace(/\r\n?/g, "\n").trim();
+  if (!trimmed) {
+    return { stuckAt: "", errorCause: "", note: "", hasStructuredHeaders: false };
+  }
+  const lines = trimmed.split("\n");
+  const firstLine = lines[0] ?? "";
+  if (!STRUCTURED_HEADER_AT_COL0_RE.test(firstLine)) {
+    const note = lines.map((line, idx) => (idx >= 1 ? unescapeLine(line) : line)).join("\n");
+    return { stuckAt: "", errorCause: "", note, hasStructuredHeaders: false };
+  }
+
+  const buckets: Record<"stuckAt" | "errorCause" | "note", string[]> = {
+    stuckAt: [],
+    errorCause: [],
+    note: [],
+  };
+  let active: "stuckAt" | "errorCause" | "note" = "note";
+
+  for (const line of lines) {
+    if (line.startsWith("【卡点】")) {
+      active = "stuckAt";
+      buckets.stuckAt.push(line.slice(4));
+    } else if (line.startsWith("【错因】")) {
+      active = "errorCause";
+      buckets.errorCause.push(line.slice(4));
+    } else if (line.startsWith("【笔记】")) {
+      active = "note";
+      buckets.note.push(line.slice(4));
+    } else {
+      buckets[active].push(unescapeLine(line));
+    }
+  }
+
+  return {
+    stuckAt: cleanReflectionField(buckets.stuckAt.join("\n"), STUCK_LINE_PREFIX_RE),
+    errorCause: cleanReflectionField(buckets.errorCause.join("\n"), CAUSE_LINE_PREFIX_RE),
+    note: cleanReflectionField(buckets.note.join("\n"), NOTE_LINE_PREFIX_RE),
+    hasStructuredHeaders: true,
+  };
 }
 
 /**
  * 从已存订正记录无损拆解 `{ stuckAt, errorCause, note }`：
- * - 当显式携带 `note` 字段时直接返回结构化字段，零正则重解析；
+ * - 显式携带 `note` 字段时直接读取结构化字段；
  * - 显式传入空串 `stuckAt: ""` / `errorCause: ""` 时严格视为空值，绝不从旧 `text` 复活；
- * - 缺失 `note` 时仅按已知头部前缀顺序剥离，绝不在用户正文内部按行二次切分 `【卡点】`/`【错因】`/`【笔记】`。
+ * - 缺失 `note` 时通过双射逆函数 `parseComposedCorrectionText` 无状态精确还原。
  */
 export function splitCorrectionReflectionText(record: {
   readonly text: string;
@@ -217,68 +285,19 @@ export function splitCorrectionReflectionText(record: {
     };
   }
 
-  let rest = record.text.replace(/\r\n?/g, "\n").trim();
-  if (!rest && !hasExplicitStuck && !hasExplicitCause) {
-    return { stuckAt: "", errorCause: "", note: "" };
-  }
-
-  let stuckAt = explicitStuck;
-  if (rest.startsWith("【卡点】")) {
-    const expected = hasExplicitStuck && explicitStuck.length > 0 ? `【卡点】${explicitStuck}` : null;
-    const afterExpected =
-      expected !== null && rest.startsWith(`${expected}\n`) ? rest.slice(expected.length + 1) : null;
-    if (expected !== null && rest === expected) {
-      rest = "";
-    } else if (
-      afterExpected !== null &&
-      (afterExpected.startsWith("【错因】") || afterExpected.startsWith("【笔记】"))
-    ) {
-      rest = afterExpected;
-    } else {
-      const causeIdx = rest.indexOf("\n【错因】");
-      const noteIdx = rest.indexOf("\n【笔记】");
-      const cutIdx =
-        causeIdx >= 0 && noteIdx >= 0 ? Math.min(causeIdx, noteIdx) : causeIdx >= 0 ? causeIdx : noteIdx;
-      const consumed = cutIdx >= 0 ? rest.slice(0, cutIdx) : rest;
-      rest = cutIdx >= 0 ? rest.slice(cutIdx + 1) : "";
-      if (!hasExplicitStuck) {
-        stuckAt = cleanReflectionField(consumed, STUCK_LINE_PREFIX_RE);
-      }
-    }
-  }
-
-  let errorCause = explicitCause;
-  if (rest.startsWith("【错因】")) {
-    const expected = hasExplicitCause && explicitCause.length > 0 ? `【错因】${explicitCause}` : null;
-    const afterExpected =
-      expected !== null && rest.startsWith(`${expected}\n`) ? rest.slice(expected.length + 1) : null;
-    if (expected !== null && rest === expected) {
-      rest = "";
-    } else if (afterExpected !== null && afterExpected.startsWith("【笔记】")) {
-      rest = afterExpected;
-    } else {
-      const noteIdx = rest.indexOf("\n【笔记】");
-      const consumed = noteIdx >= 0 ? rest.slice(0, noteIdx) : rest;
-      rest = noteIdx >= 0 ? rest.slice(noteIdx + 1) : "";
-      if (!hasExplicitCause) {
-        errorCause = cleanReflectionField(consumed, CAUSE_LINE_PREFIX_RE);
-      }
-    }
-  }
-
+  const parsed = parseComposedCorrectionText(record.text);
   return {
-    stuckAt,
-    errorCause,
-    note: cleanReflectionField(rest, NOTE_LINE_PREFIX_RE),
+    stuckAt: hasExplicitStuck ? explicitStuck : parsed.stuckAt,
+    errorCause: hasExplicitCause ? explicitCause : parsed.errorCause,
+    note: parsed.note,
   };
 }
 
 /**
- * 归一化服务端写入载荷：
- * - Case A（显式携带 `note`）：直接基于三栏结构化字段合成 `text`，零正则反解；
- * - Case B（携带 `stuckAt` / `errorCause` 但未传 `note`）：若 `text` 为既有合成摘要（以 `【卡点】`/`【错因】`/`【笔记】` 起始），
- *   即使 `stuckAt`/`errorCause` 已修改，也仅提取尾部 `【笔记】` 段（无笔记段则为空串），绝不把旧 `【卡点】`/`【错因】` 复制进 `note`；
- * - Case C（旧版纯文本写入，三项结构化键均缺省）：原样保留 `text`。
+ * 无状态双射归一化服务端写入载荷：
+ * - 4 字段写入（携带 `note`）：直接按 `{ stuckAt, errorCause, note }` 双射合成 `text`；
+ * - 3 字段写入（携带 `stuckAt` / `errorCause`、省略 `note`）：通过 `parseComposedCorrectionText(text)` 无状态提取 `note`；
+ * - 1 字段写入（仅携带 `text`，如 `AttemptReviewFacts.tsx`）：若含第 0 列结构化节头则无损保留三栏字段并重合成，否则按纯文本笔记保存。
  */
 export function normalizeCorrectionReflectionWrite(input: {
   readonly text: string;
@@ -310,17 +329,10 @@ export function normalizeCorrectionReflectionWrite(input: {
     const stuckAt = cleanReflectionField(input.stuckAt, STUCK_LINE_PREFIX_RE);
     const errorCause = cleanReflectionField(input.errorCause, CAUSE_LINE_PREFIX_RE);
     const rawTrimmed = input.text.replace(/\r\n?/g, "\n").trim();
-    const headerPrefix = composeCorrectionReflectionText({ stuckAt, errorCause, note: "" });
-    let note: string;
-    if (!rawTrimmed || rawTrimmed === headerPrefix) {
-      note = "";
-    } else if (headerPrefix.length > 0 && rawTrimmed.startsWith(`${headerPrefix}\n【笔记】`)) {
-      note = cleanReflectionField(rawTrimmed.slice(headerPrefix.length + 1), NOTE_LINE_PREFIX_RE);
-    } else if (COMPOSED_SUMMARY_START_RE.test(rawTrimmed)) {
-      note = splitCorrectionReflectionText({ text: rawTrimmed, stuckAt, errorCause }).note;
-    } else {
-      note = cleanReflectionField(rawTrimmed, NOTE_LINE_PREFIX_RE);
-    }
+    const note =
+      rawTrimmed === ""
+        ? ""
+        : cleanReflectionField(parseComposedCorrectionText(rawTrimmed).note, NOTE_LINE_PREFIX_RE);
     return {
       text: composeCorrectionReflectionText({ stuckAt, errorCause, note }),
       stuckAt,
@@ -329,12 +341,21 @@ export function normalizeCorrectionReflectionWrite(input: {
     };
   }
 
-  const text = input.text.replace(/\r\n?/g, "\n").trim();
+  const rawTrimmed = input.text.replace(/\r\n?/g, "\n").trim();
+  const parsed = parseComposedCorrectionText(rawTrimmed);
+  if (parsed.hasStructuredHeaders) {
+    return {
+      text: composeCorrectionReflectionText(parsed),
+      stuckAt: parsed.stuckAt,
+      errorCause: parsed.errorCause,
+      note: parsed.note,
+    };
+  }
   return {
-    text,
+    text: rawTrimmed,
     stuckAt: "",
     errorCause: "",
-    note: text,
+    note: parsed.note,
   };
 }
 
@@ -367,16 +388,11 @@ export const studentQuestionReviewFactWriteSchema = z.discriminatedUnion("kind",
     .refine(
       (val) => {
         const normalized = normalizeCorrectionReflectionWrite(val);
-        const isStructured =
-          val.note !== undefined || val.stuckAt !== undefined || val.errorCause !== undefined;
-        const parts = isStructured
-          ? normalized
-          : splitCorrectionReflectionText({ text: normalized.text });
         return (
           normalized.text.length <= CORRECTION_TEXT_MAX_LENGTH &&
-          parts.stuckAt.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH &&
-          parts.errorCause.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH &&
-          parts.note.length <= CORRECTION_REFLECTION_NOTE_MAX_LENGTH
+          normalized.stuckAt.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH &&
+          normalized.errorCause.length <= CORRECTION_REFLECTION_FIELD_MAX_LENGTH &&
+          normalized.note.length <= CORRECTION_REFLECTION_NOTE_MAX_LENGTH
         );
       },
       {

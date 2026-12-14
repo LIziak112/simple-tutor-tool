@@ -577,4 +577,69 @@ test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structur
     await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
   ).questions[0]?.correction;
   assert.equal(afterR2Checks?.revision, 13);
+
+  // 11) [R3-F1] 卡点内含 \n【笔记】 + 大载荷（1508 + 1500 + 6000）：
+  //     (a) 省略 note 的 3 字段改卡点请求在 DB 读取前先通过无状态契约校验（200 OK）；
+  //     (b) AttemptReviewFacts 1 字段请求修改结构化全文不会抹空 SQLite stuck_at / error_cause / note_body。
+  const r3Stuck = `${'卡'.repeat(1500)}\n【笔记】附注`;
+  const r3Cause = '错'.repeat(1500);
+  const r3Note = '笔'.repeat(6000);
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '',
+      stuckAt: r3Stuck,
+      errorCause: r3Cause,
+      note: r3Note,
+      expectedRevision: 13,
+    },
+    200,
+    'PUT',
+  );
+  const r3Rev14 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(r3Rev14?.revision, 14);
+
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: r3Rev14.text,
+      stuckAt: '新卡点\n【笔记】仍带附注',
+      errorCause: r3Rev14.errorCause,
+      expectedRevision: 14,
+    },
+    200,
+    'PUT',
+  );
+  const r3Rev15 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(r3Rev15?.revision, 15);
+  assert.equal(r3Rev15?.stuckAt, '新卡点\n【笔记】仍带附注');
+  assert.equal(r3Rev15?.errorCause, r3Cause);
+  assert.equal(r3Rev15?.note, r3Note);
+
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: r3Rev15.text.replace('新卡点', '顶部摘要栏改卡点'),
+      expectedRevision: 15,
+    },
+    200,
+    'PUT',
+  );
+  const r3Rev16 = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(r3Rev16?.revision, 16);
+  assert.equal(r3Rev16?.stuckAt, '顶部摘要栏改卡点\n【笔记】仍带附注');
+  assert.equal(r3Rev16?.errorCause, r3Cause);
+  assert.equal(r3Rev16?.note, r3Note);
 });
