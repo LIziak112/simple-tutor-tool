@@ -72,55 +72,29 @@ function mkDelivery(nodeId: NodeId, scalarVal: string, seq: number): NonNullable
 
 function makeValidPublicAiTask(req: ReturnType<typeof aiTaskCreateRequestSchema.parse>) {
   return aiTaskPublicSchema.parse({
-    id: AI_TASK_ID,
-    attemptId: req.attemptId,
-    questionId: req.questionId,
+    id: AI_TASK_ID, attemptId: req.attemptId, questionId: req.questionId,
     questionRevisionId: `${RUN_ID}:${req.questionId}:${req.questionId}@1.0.0`,
-    channel: req.channel,
-    status: 'created',
-    modeAtSend: 'open_study',
-    question: req.question,
-    beforeSubmit: false,
-    contextVersion: 'sha256:ctx-rubric-opinion',
-    snapshotAt: '2026-12-09T01:11:00.000Z',
-    hasReply: false,
-    replyDeliveredAt: null,
-    errorText: null,
-    retryCount: 0,
-    archivedAt: null,
-    allowedActions: ['dispatch', 'share', 'cancel'],
-    materials: [],
-    createdAt: '2026-12-09T01:11:00.000Z',
-    updatedAt: '2026-12-09T01:11:00.000Z',
+    channel: req.channel, status: 'created', modeAtSend: 'open_study', question: req.question,
+    beforeSubmit: false, contextVersion: 'sha256:ctx-rubric-opinion', snapshotAt: '2026-12-09T01:11:00.000Z',
+    hasReply: false, replyDeliveredAt: null, errorText: null, retryCount: 0, archivedAt: null,
+    allowedActions: ['dispatch', 'share', 'cancel'], materials: [],
+    createdAt: '2026-12-09T01:11:00.000Z', updatedAt: '2026-12-09T01:11:00.000Z',
   });
 }
 
 function strictWrongPracticeStub(init: RequestInit | undefined, sink?: unknown[]): Response {
   const parsed: unknown = JSON.parse(String(init?.body ?? '{}'));
   sink?.push(parsed);
-  const qIds =
-    typeof parsed === 'object' && parsed !== null && 'questionIds' in parsed && Array.isArray(parsed.questionIds)
-      ? parsed.questionIds
-      : [];
+  const qIds = typeof parsed === 'object' && parsed !== null && 'questionIds' in parsed && Array.isArray(parsed.questionIds) ? parsed.questionIds : [];
   if (qIds.length === 0 || qIds.some((id) => typeof id !== 'string' || !id.startsWith('source_'))) {
-    return Response.json(
-      { ok: false, error: 'WRONG_PRACTICE_EMPTY', message: '所选题目不属于当前学生可用的错题记录。' },
-      { status: 400 },
-    );
+    return Response.json({ ok: false, error: 'WRONG_PRACTICE_EMPTY', message: '所选题目不属于当前学生可用的错题记录。' }, { status: 400 });
   }
-  return Response.json(
-    { ok: true, data: { attemptId: WRONG_NEW_ATTEMPT_ID, runId: 'run_wrong_new' } },
-    { status: 201 },
-  );
+  return Response.json({ ok: true, data: { attemptId: WRONG_NEW_ATTEMPT_ID, runId: 'run_wrong_new' } }, { status: 201 });
 }
 
 function buildReviewBootstrap(options?: {
-  readonly releaseQ1?: boolean;
-  readonly releaseQ2?: boolean;
-  readonly q1NodeId?: NodeId;
-  readonly q2NodeId?: NodeId;
-  readonly q1ShortId?: string;
-  readonly q2ShortId?: string;
+  readonly releaseQ1?: boolean; readonly releaseQ2?: boolean; readonly q1NodeId?: NodeId;
+  readonly q2NodeId?: NodeId; readonly q1ShortId?: string; readonly q2ShortId?: string;
 }) {
   const releaseQ1 = options?.releaseQ1 ?? true;
   const releaseQ2 = options?.releaseQ2 ?? true;
@@ -496,7 +470,7 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     fireEvent.change(within(correctionSection).getByPlaceholderText(/记录这道题卡住的原因/), { target: { value: '对称轴公式 -b/(2a) 符号算反了' } });
     fireEvent.click(within(correctionSection).getByRole('button', { name: '保存订正笔记' }));
     await waitFor(() => expect(reviewFactPuts).toHaveLength(1));
-    expect(reviewFactPuts[0]).toEqual({ kind: 'correction', text: '对称轴公式 -b/(2a) 符号算反了', expectedRevision: 0 });
+    expect(reviewFactPuts[0]).toEqual({ kind: 'correction', text: '对称轴公式 -b/(2a) 符号算反了', stuckAt: '', errorCause: '', note: '对称轴公式 -b/(2a) 符号算反了', expectedRevision: 0 });
     expect(within(filterGroup).getByRole('button', { name: /已订正/ })).toHaveTextContent('(1)');
 
     fireEvent.click(within(correctionSection).getByRole('button', { name: '跨卷同题历史' }));

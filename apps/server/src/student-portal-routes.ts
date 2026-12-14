@@ -479,7 +479,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       setQuestionFlag(db, scope, input.data.flag);
     } else {
       if (!question.canCorrect) return c.json({ ok: false, error: 'CORRECTION_UNAVAILABLE', message: '作答公布后可以记录订正。' }, 409);
-      if (!saveQuestionCorrection(db, scope, { text: input.data.text, stuckAt: input.data.stuckAt, errorCause: input.data.errorCause }, input.data.expectedRevision, clock.nowIso())) {
+      if (!saveQuestionCorrection(db, scope, { text: input.data.text, stuckAt: input.data.stuckAt, errorCause: input.data.errorCause, note: input.data.note }, input.data.expectedRevision, clock.nowIso())) {
         return c.json({ ok: false, error: 'REVISION_CONFLICT', message: '笔记已在另一处更新，请刷新后再保存。' }, 409);
       }
     }

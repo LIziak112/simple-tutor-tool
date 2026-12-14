@@ -127,7 +127,7 @@ function QuestionReviewForm({
             保存订正
           </Button>
         </form>
-      ) : question.correction?.text ? (
+      ) : question.correction?.text.trim() ? (
         <p className="whitespace-pre-wrap text-sm">{question.correction.text}</p>
       ) : null}
     </li>

@@ -1,11 +1,14 @@
 /**
  * 订正工作台结构化「卡在哪一步 / 错因分析 / 补充订正笔记」反思输入面板与保存控制器（`B-D6`）：
  * - 提供常见数学错因快捷点选胶囊（支持点选切换追加，亦可自由编辑文本，绝不覆盖自定义描述）；
- * - 经 `@tutor/contract` 幂等编解码合成 `text` 并同步 `stuckAt` / `errorCause`，反复保存零重复前缀，清空三栏自动清除已订正徽标；
+ * - 经 `@tutor/contract` 结构化字段（`stuckAt` / `errorCause` / `note`）无损持久化并合成 `text`，
+ *   清空后保留递增后的 tombstone `revision` 防止折叠重开触发 409 冲突；
  * - 全部交互控件满足粗指针设备 >= 44x44px（`min-h-11`）触控热区红线。
  */
 import { QueryClientContext } from '@tanstack/react-query';
 import {
+  CORRECTION_REFLECTION_FIELD_MAX_LENGTH,
+  CORRECTION_REFLECTION_NOTE_MAX_LENGTH,
   composeCorrectionReflectionText,
   type StudentCorrectionNote,
   splitCorrectionReflectionText,
@@ -33,7 +36,11 @@ export function isErrorCauseChipSelected(rawErrorCause: string, chip: string): b
   return splitErrorCauseTokens(rawErrorCause).includes(chip);
 }
 
-export function toggleErrorCauseChip(rawErrorCause: string, chip: string, maxLength = 2000): string {
+export function toggleErrorCauseChip(
+  rawErrorCause: string,
+  chip: string,
+  maxLength = CORRECTION_REFLECTION_FIELD_MAX_LENGTH,
+): string {
   const tokens = splitErrorCauseTokens(rawErrorCause);
   if (tokens.includes(chip)) {
     return tokens.filter((item) => item !== chip).join('、');
@@ -67,27 +74,26 @@ export function useCorrectionReflectionController({
   const [errorCause, setErrorCause] = useState<string>(initialParts.errorCause);
   const [noteText, setNoteText] = useState<string>(initialParts.note);
   const [noteRevision, setNoteRevision] = useState<number>(() => initialCorrection?.revision ?? 0);
-  const [hadStructuredFields, setHadStructuredFields] = useState<boolean>(
-    () => Boolean(initialParts.stuckAt || initialParts.errorCause),
-  );
   const [noteBusy, setNoteBusy] = useState(false);
   const [noteStatus, setNoteStatus] = useState<string | null>(null);
   const [noteError, setNoteError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!initialCorrection) return;
+    if (!initialCorrection) {
+      setStuckAt('');
+      setErrorCause('');
+      setNoteText('');
+      setNoteRevision(0);
+      setNoteStatus(null);
+      setNoteError(null);
+      return;
+    }
     const parts = splitCorrectionReflectionText(initialCorrection);
     setStuckAt(parts.stuckAt);
     setErrorCause(parts.errorCause);
     setNoteText(parts.note);
     setNoteRevision(initialCorrection.revision);
-    setHadStructuredFields(Boolean(parts.stuckAt || parts.errorCause));
-  }, [
-    initialCorrection?.errorCause,
-    initialCorrection?.revision,
-    initialCorrection?.stuckAt,
-    initialCorrection?.text,
-  ]);
+  }, [nodeId, initialCorrection]);
 
   async function saveCorrectionNote(): Promise<void> {
     if (!attemptId || !allowCloudSave) return;
@@ -95,31 +101,21 @@ export function useCorrectionReflectionController({
     setNoteError(null);
     setNoteStatus(null);
 
-    const composedText = composeCorrectionReflectionText({
+    const canonical = splitCorrectionReflectionText({
+      text: '',
       stuckAt,
       errorCause,
       note: noteText,
     });
-    const canonical = splitCorrectionReflectionText({
+    const composedText = composeCorrectionReflectionText(canonical);
+    const payload = {
+      kind: 'correction' as const,
       text: composedText,
-      stuckAt,
-      errorCause,
-    });
-    const includeStructuredKeys =
-      canonical.stuckAt.length > 0 || canonical.errorCause.length > 0 || hadStructuredFields;
-    const payload = includeStructuredKeys
-      ? {
-          kind: 'correction' as const,
-          text: composedText,
-          stuckAt: canonical.stuckAt,
-          errorCause: canonical.errorCause,
-          expectedRevision: noteRevision,
-        }
-      : {
-          kind: 'correction' as const,
-          text: composedText,
-          expectedRevision: noteRevision,
-        };
+      stuckAt: canonical.stuckAt,
+      errorCause: canonical.errorCause,
+      note: canonical.note,
+      expectedRevision: noteRevision,
+    };
 
     try {
       const res = await fetch(
@@ -147,20 +143,15 @@ export function useCorrectionReflectionController({
       setErrorCause(canonical.errorCause);
       setNoteText(canonical.note);
       setNoteRevision(nextRev);
-      setHadStructuredFields(canonical.stuckAt.length > 0 || canonical.errorCause.length > 0);
       setNoteStatus(composedText.length > 0 ? '错因订正笔记已保存' : '订正笔记已清空');
-      onCorrectionSaved?.(
-        nodeId,
-        composedText.length > 0
-          ? {
-              text: composedText,
-              ...(canonical.stuckAt ? { stuckAt: canonical.stuckAt } : {}),
-              ...(canonical.errorCause ? { errorCause: canonical.errorCause } : {}),
-              revision: nextRev,
-              updatedAt: new Date().toISOString(),
-            }
-          : null,
-      );
+      onCorrectionSaved?.(nodeId, {
+        text: composedText,
+        stuckAt: canonical.stuckAt,
+        errorCause: canonical.errorCause,
+        note: canonical.note,
+        revision: nextRev,
+        updatedAt: new Date().toISOString(),
+      });
       if (queryClient) {
         void queryClient.invalidateQueries({ queryKey: ['student', 'attempt-review-facts', attemptId] });
       }
@@ -223,7 +214,7 @@ export function KernelCorrectionReflectionPanel({
           rows={2}
           aria-label="卡在哪一步"
           value={stuckAt}
-          maxLength={2000}
+          maxLength={CORRECTION_REFLECTION_FIELD_MAX_LENGTH}
           disabled={busy}
           placeholder="例如：去分母漏乘常数项、辅助线不知道往哪作…"
           onChange={(e) => onStuckAtChange(e.target.value)}
@@ -261,7 +252,7 @@ export function KernelCorrectionReflectionPanel({
           rows={2}
           aria-label="错因分析"
           value={errorCause}
-          maxLength={2000}
+          maxLength={CORRECTION_REFLECTION_FIELD_MAX_LENGTH}
           disabled={busy}
           placeholder="可点选上方常见错因，也可直接输入具体错因…"
           onChange={(e) => onErrorCauseChange(e.target.value)}
@@ -274,7 +265,7 @@ export function KernelCorrectionReflectionPanel({
         <textarea
           aria-label="补充订正笔记"
           value={noteText}
-          maxLength={4000}
+          maxLength={CORRECTION_REFLECTION_NOTE_MAX_LENGTH}
           disabled={busy}
           placeholder="记录这道题卡住的原因、关键步骤或易错点…"
           onChange={(e) => onNoteTextChange(e.target.value)}

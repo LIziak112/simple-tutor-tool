@@ -362,7 +362,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
       referenceAnswerText: fullRefText,
       solutionText: effectiveAnswersReleased ? combinedSolutionMd : null,
       teacherCommentText: effectiveAnswersReleased ? teacherComment : null,
-      correctionNoteText: reviewFact?.correction?.text ?? null,
+      correctionNoteText: reviewFact?.correction?.text.trim() ? reviewFact.correction.text : null,
       localScope: p.localScope ?? reviewCtx?.localScope, runId: reviewCtx?.runId,
       nodeId: p.nodeSpec.nodeId, slotIds: p.nodeSpec.slots.map((s) => s.slotId),
       sealedScratchDoc: p.sealedScratchDoc, submittedInkRef: p.submittedInk, client: p.client,

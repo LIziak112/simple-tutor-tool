@@ -688,7 +688,7 @@ export function KernelCorrectionWorkspace({
                       <span>第 {round.roundOrdinal} 轮 · {round.sourceLabel}</span>
                       <span className="text-[11px] text-muted-foreground">{round.submittedAt.slice(0, 10)}</span>
                     </div>
-                    {round.correctionNote?.text ? <p className="mt-1 whitespace-pre-wrap text-muted-foreground">历史订正：{round.correctionNote.text}</p> : null}
+                    {round.correctionNote?.text.trim() ? <p className="mt-1 whitespace-pre-wrap text-muted-foreground">历史订正：{round.correctionNote.text}</p> : null}
                   </li>
                 ))}
               </ol>

@@ -1,4 +1,5 @@
 import {
+  CORRECTION_TEXT_MAX_LENGTH,
   composeCorrectionReflectionText,
   normalizeCorrectionReflectionWrite,
   splitCorrectionReflectionText,
@@ -601,6 +602,122 @@ describe("B-D6 结构化订正反思契约与幂等编解码", () => {
       text: "",
       stuckAt: "",
       errorCause: "",
+      note: "",
+    });
+  });
+
+  it("[F1] 2000+2000+8000 满额结构化反思在写读两端对称通过 12200 上限，且拦截任何合成超限写入", () => {
+    expect(CORRECTION_TEXT_MAX_LENGTH).toBe(12200);
+    const f1ReproWrite = {
+      kind: "correction" as const,
+      stuckAt: "卡".repeat(2000),
+      errorCause: "错".repeat(2000),
+      text: "笔".repeat(4100),
+      expectedRevision: 0,
+    };
+    const parsedWrite = studentQuestionReviewFactWriteSchema.parse(f1ReproWrite);
+    expect(parsedWrite.kind).toBe("correction");
+    const normalized = normalizeCorrectionReflectionWrite(f1ReproWrite);
+    expect(normalized.text.length).toBe(8114);
+    expect(
+      studentCorrectionNoteSchema.safeParse({
+        text: normalized.text,
+        stuckAt: normalized.stuckAt,
+        errorCause: normalized.errorCause,
+        note: normalized.note,
+        revision: 1,
+        updatedAt: "2026-12-13T10:00:00.000Z",
+      }).success,
+    ).toBe(true);
+
+    const maxStructured = {
+      kind: "correction" as const,
+      stuckAt: "卡".repeat(2000),
+      errorCause: "错".repeat(2000),
+      note: "笔".repeat(8000),
+      text: "",
+      expectedRevision: 1,
+    };
+    expect(studentQuestionReviewFactWriteSchema.safeParse(maxStructured).success).toBe(true);
+
+    // 未传 note 时若 text 作为补充笔记超过 8000 或合成总长超过 12200，写契约必须在边界直接拦截
+    expect(
+      studentQuestionReviewFactWriteSchema.safeParse({
+        kind: "correction",
+        stuckAt: "卡".repeat(2000),
+        errorCause: "错".repeat(2000),
+        text: "笔".repeat(8500),
+        expectedRevision: 0,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("[F2] 内嵌【笔记】/【卡点】/【错因】标签零指数复制、零串栏错位，且显式空串绝不复活旧字段", () => {
+    // Case 2.1: stuckAt 内含 \n【笔记】 多轮保存不复制进 note
+    const stuckWithTag = "第一步去分母\n【笔记】常数项漏乘";
+    let current = {
+      text: composeCorrectionReflectionText({
+        stuckAt: stuckWithTag,
+        errorCause: "",
+        note: "下次全打括号",
+      }),
+      stuckAt: stuckWithTag,
+      errorCause: "",
+      note: "下次全打括号",
+    };
+    for (let i = 0; i < 4; i += 1) {
+      const normalizedWithNote = normalizeCorrectionReflectionWrite(current);
+      const normalizedWithoutNote = normalizeCorrectionReflectionWrite({
+        text: current.text,
+        stuckAt: current.stuckAt,
+        errorCause: current.errorCause,
+      });
+      expect(normalizedWithNote.note).toBe("下次全打括号");
+      expect(normalizedWithoutNote.note).toBe("下次全打括号");
+      expect(splitCorrectionReflectionText(normalizedWithNote)).toEqual({
+        stuckAt: stuckWithTag,
+        errorCause: "",
+        note: "下次全打括号",
+      });
+      expect(
+        splitCorrectionReflectionText({
+          text: normalizedWithoutNote.text,
+          stuckAt: normalizedWithoutNote.stuckAt,
+          errorCause: normalizedWithoutNote.errorCause,
+        }),
+      ).toEqual({
+        stuckAt: stuckWithTag,
+        errorCause: "",
+        note: "下次全打括号",
+      });
+      current = normalizedWithNote;
+    }
+
+    // Case 2.2: 仅填 note 且内含 \n【卡点】 与 \n【错因】，绝不串栏至 stuckAt / errorCause
+    const teacherNote = "老师讲评：\n【卡点】辅助线没画\n【错因】漏看直角条件";
+    const noteOnlyText = composeCorrectionReflectionText({
+      stuckAt: "",
+      errorCause: "",
+      note: teacherNote,
+    });
+    expect(
+      splitCorrectionReflectionText({ text: noteOnlyText, stuckAt: "", errorCause: "" }),
+    ).toEqual({
+      stuckAt: "",
+      errorCause: "",
+      note: teacherNote,
+    });
+
+    // Case 2.3: 显式传入 stuckAt: '' 清空卡点时，绝不从旧 text 中复活 '旧卡点'
+    expect(
+      splitCorrectionReflectionText({
+        text: "【卡点】旧卡点\n【错因】旧错因",
+        stuckAt: "",
+        errorCause: "旧错因",
+      }),
+    ).toEqual({
+      stuckAt: "",
+      errorCause: "旧错因",
       note: "",
     });
   });

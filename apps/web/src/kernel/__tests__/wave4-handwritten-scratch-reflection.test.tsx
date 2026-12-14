@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 import type {
+  ActorOpaqueId,
   ArtifactRef,
+  AttemptId,
+  DeliveryFact,
+  DeliveryId,
   NamespaceId,
   NodeId,
+  OperationId,
   PrincipalId,
   ProjectedNodeView,
   ProjectedView,
@@ -21,8 +26,9 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { captureAiQuestionMaterialItems } from '../capture-ai-question-materials.js';
 import { inkDraftVault, resetInkDraftVaultForTest } from '../ink-vault/ink-draft-vault.js';
+import { useAttemptReviewSupplementalData } from '../KernelAttemptResultSummary.js';
 import { KernelAttemptWorkspace, resolveValidatedLocalScope } from '../KernelAttemptWorkspace.js';
-import { KernelCorrectionWorkspace } from '../KernelCorrectionWorkspace.js';
+import { KernelCorrectionWorkspace, KernelReviewWorkspaceContext } from '../KernelCorrectionWorkspace.js';
 import { KernelFormalQuestionAiSection } from '../KernelFormalQuestionAiSection.js';
 import { KernelNodeFeedbackSection } from '../KernelNodeFeedbackSection.js';
 import { KernelSealedScratchpad } from '../KernelScratchpadPanel.js';
@@ -249,10 +255,30 @@ describe('Wave 4 — B-D2 手写题独立演草纸协同 & B-D6 结构化卡点/
     drawPenStroke(formalCanvas, 23, 90, 120, 240, 220);
     await waitFor(() => expect(formalCanvas.getAttribute('data-stroke-count')).toBe('2'));
 
-    // 3) 在另一道题 applyCard 上打开草稿：跨题 cross-scope-pointer 自动收起第 1 题草稿（进入 45s 保活），但第 1 题正式手写笔迹完整保留
+    // 3) [F4] 切入「全屏对照」后关闭草稿（进入 45s 保活）以及跨题抢占：必须同步释放 body.overflow 与同级 DOM inert，重开恢复常规内联布局
+    fireEvent.click(within(scratchSection).getByRole('button', { name: '全屏对照' }));
+    const solveStemHost = document.getElementById(`question-annotation-target-${qSolve}`)!.parentElement!;
+    expect(document.body.style.overflow).toBe('hidden');
+    expect(solveStemHost).toHaveAttribute('inert');
+    expect(applyCard.closest('[inert]')).not.toBeNull();
+
+    fireEvent.click(solveScratchBtn);
+    expect(solveScratchBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(solveCard.querySelector('[data-scratchpad-keepalive="true"]')).toHaveAttribute('hidden');
+    expect(document.body.style.overflow).toBe('');
+    expect(solveStemHost).not.toHaveAttribute('inert');
+    expect(applyCard.closest('[inert]')).toBeNull();
+
+    // 重新打开第 1 题草稿应回到常规内联态（非全屏），再次进入全屏后触发跨题抢占同样立即解锁
+    fireEvent.click(solveScratchBtn);
+    expect(solveCard.querySelector('[data-slot="paper-frame"]')).toHaveAttribute('data-state', 'closed');
+    fireEvent.click(within(scratchSection).getByRole('button', { name: '全屏对照' }));
+    expect(document.body.style.overflow).toBe('hidden');
     fireEvent.click(within(applyCard).getByRole('button', { name: '草稿' }));
     expect(solveScratchBtn).toHaveAttribute('aria-pressed', 'false');
     expect(solveCard.querySelector('[data-scratchpad-keepalive="true"]')).toHaveAttribute('hidden');
+    expect(document.body.style.overflow).toBe('');
+    expect(solveStemHost).not.toHaveAttribute('inert');
     expect(formalSection).toHaveAttribute('data-expanded', 'true');
     expect(formalCanvas.getAttribute('data-stroke-count')).toBe('2');
   });
@@ -493,7 +519,7 @@ describe('Wave 4 — B-D2 手写题独立演草纸协同 & B-D6 结构化卡点/
           ? Response.json({ ok: true, value: { status: 'saved', newRevision: 1 } })
           : Response.json({ ok: true, value: { revision: 0, document: null } });
       }
-      if (url.pathname === `/api/student/attempts/${attemptId}/review-facts/${nodeId}` && method === 'PUT') {
+      if (url.pathname.startsWith(`/api/student/attempts/${attemptId}/review-facts/`) && method === 'PUT') {
         putBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
         return Response.json({ ok: true, data: null });
       }
@@ -576,102 +602,143 @@ describe('Wave 4 — B-D2 手写题独立演草纸协同 & B-D6 结构化卡点/
         text: '【卡点】移项漏改号\n【错因】计算跳步出错、忘记验根\n【笔记】下次先把负号圈出来',
         stuckAt: '移项漏改号',
         errorCause: '计算跳步出错、忘记验根',
+        note: '下次先把负号圈出来',
         expectedRevision: expectedRev,
       });
     }
 
-    // 清空全部三栏并保存 -> 发送空串载荷，onCorrectionSaved 收到 null 以清除已订正徽标
+    // 清空全部三栏并保存 -> 发送空串载荷，onCorrectionSaved 收到带递增 revision 的空串 tombstone
     fireEvent.change(stuckInput, { target: { value: '   ' } });
     fireEvent.change(causeInput, { target: { value: '' } });
     fireEvent.change(noteInput, { target: { value: '' } });
-    await act(async () => {
-      fireEvent.click(saveBtn);
-    });
+    await act(async () => { fireEvent.click(saveBtn); });
     await waitFor(() => expect(putBodies).toHaveLength(4));
     expect(putBodies[3]).toEqual({
-      kind: 'correction',
-      text: '',
-      stuckAt: '',
-      errorCause: '',
-      expectedRevision: 5,
+      kind: 'correction', text: '', stuckAt: '', errorCause: '', note: '', expectedRevision: 5,
     });
-    expect(savedCallbacks.at(-1)).toBeNull();
+    expect(savedCallbacks.at(-1)).toMatchObject({ text: '', stuckAt: '', errorCause: '', note: '', revision: 6 });
     unmount();
 
-    // 2) 打开旧版纯文本笔记：无损回填至补充笔记栏，原样保存不强加【笔记】前缀
+    // 2) 打开旧版纯文本笔记：无损回填至补充笔记栏，原样保存不强加【笔记】前缀，切到无笔记节点自动归零 revision
     putBodies.length = 0;
-    const { unmount: unmountLegacy } = render(
+    const { rerender: rerenderLegacy, unmount: unmountLegacy } = render(
       <KernelCorrectionWorkspace
-        runId={RUN_ID}
-        nodeId={nodeId}
-        attemptId={attemptId}
-        questionNo={1}
-        stemMd="解方程 $3x - 6 = 0$"
-        meta={meta}
-        releasedAnswers={{ kind: 'choice', index: 1 }}
-        fallbackAnswerText="B"
-        studentOriginalDisplay="A"
-        solutionMarkdowns={[]}
-        initialFact={{
-          nodeId,
-          questionNo: 1,
-          stemMd: '解方程 $3x - 6 = 0$',
-          studentFlag: null,
-          canFlag: false,
-          canCorrect: true,
-          correction: {
-            text: '历史纯文本反思记录',
-            revision: 1,
-            updatedAt: '2026-12-12T08:00:00.000Z',
-          },
-        }}
-        canSaveCorrectionNote
-        spoilerVisible={false}
+        runId={RUN_ID} nodeId={nodeId} attemptId={attemptId} questionNo={1} stemMd="解方程 $3x - 6 = 0$"
+        meta={meta} releasedAnswers={{ kind: 'choice', index: 1 }} fallbackAnswerText="B"
+        studentOriginalDisplay="A" solutionMarkdowns={[]} canSaveCorrectionNote spoilerVisible={false}
         onSpoilerVisibleChange={() => {}}
+        initialFact={{
+          nodeId, questionNo: 1, stemMd: '解方程 $3x - 6 = 0$', studentFlag: null, canFlag: false, canCorrect: true,
+          correction: { text: '历史纯文本反思记录', revision: 1, updatedAt: '2026-12-12T08:00:00.000Z' },
+        }}
       />,
     );
     expect((screen.getByLabelText('卡在哪一步') as HTMLTextAreaElement).value).toBe('');
-    expect((screen.getByLabelText('错因分析') as HTMLTextAreaElement).value).toBe('');
-    expect((screen.getByLabelText('补充订正笔记') as HTMLTextAreaElement).value).toBe(
-      '历史纯文本反思记录',
-    );
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '保存订正笔记' }));
-    });
+    expect((screen.getByLabelText('补充订正笔记') as HTMLTextAreaElement).value).toBe('历史纯文本反思记录');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存订正笔记' })); });
     await waitFor(() => expect(putBodies).toHaveLength(1));
     expect(putBodies[0]).toEqual({
-      kind: 'correction',
-      text: '历史纯文本反思记录',
-      expectedRevision: 1,
+      kind: 'correction', text: '历史纯文本反思记录', stuckAt: '', errorCause: '', note: '历史纯文本反思记录', expectedRevision: 1,
     });
+    const nextNodeId = 'q_w4_corr_2';
+    rerenderLegacy(
+      <KernelCorrectionWorkspace
+        runId={RUN_ID} nodeId={nextNodeId} attemptId={attemptId} questionNo={2} stemMd="下一题"
+        meta={meta} releasedAnswers={{ kind: 'choice', index: 0 }} fallbackAnswerText="A"
+        studentOriginalDisplay="B" solutionMarkdowns={[]} canSaveCorrectionNote spoilerVisible={false}
+        onSpoilerVisibleChange={() => {}}
+        initialFact={{ nodeId: nextNodeId, questionNo: 2, stemMd: '下一题', studentFlag: null, canFlag: false, canCorrect: true, correction: null }}
+      />,
+    );
+    expect((screen.getByLabelText('补充订正笔记') as HTMLTextAreaElement).value).toBe('');
+    fireEvent.change(screen.getByLabelText('补充订正笔记'), { target: { value: '新题首条笔记' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存订正笔记' })); });
+    await waitFor(() => expect(putBodies).toHaveLength(2));
+    expect(putBodies[1]?.expectedRevision).toBe(0);
     unmountLegacy();
 
-    // 验证 KernelNodeFeedbackSection 复盘区对已公布节点渲染正常
-    const settledNode: ProjectedNodeView = {
-      ...makeOpenNode(nodeId as NodeId),
-      completed: true,
-      allowedCommands: [],
-      feedback: {
-        verdictFields: { outcome: 'incorrect' },
-        assets: { answer: { kind: 'choice', index: 1 }, solution: '移项得 2' },
-      },
-      attempts: [],
+    // 3) [F3] 接入真实 useAttemptReviewSupplementalData：清空(rev 2->3)消除已订正态 -> 折叠重开订正台 -> 再保存以 expectedRevision: 3 成功(200 OK，零 409)
+    let serverRev = 2;
+    const casPuts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input), 'http://kernel.test');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === `/api/student/attempts/${attemptId}/review-facts` && method === 'GET') {
+        return Response.json({
+          ok: true,
+          data: {
+            questions: [{
+              nodeId, questionNo: 1, stemMd: '解方程 $3x - 6 = 0$', studentFlag: null, canFlag: false, canCorrect: true,
+              correction: { text: '【卡点】旧卡点\n【笔记】旧笔记', stuckAt: '旧卡点', errorCause: '', note: '旧笔记', revision: serverRev, updatedAt: '2026-12-13T09:00:00.000Z' },
+            }],
+          },
+        });
+      }
+      if (url.pathname === `/api/student/attempts/${attemptId}/review-facts/${nodeId}` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        casPuts.push(body);
+        if (body.expectedRevision !== serverRev) {
+          return Response.json({ ok: false, error: 'REVISION_CONFLICT', message: '版本冲突 409' }, { status: 409 });
+        }
+        serverRev += 1;
+        return Response.json({ ok: true, data: null });
+      }
+      if (url.pathname.startsWith('/api/v3/scratch-drafts/')) {
+        return Response.json({ ok: true, value: { revision: 0, document: null } });
+      }
+      return Response.json({ ok: true, data: { questionFacts: [], rounds: [] } });
+    }));
+
+    const attId = 'att_w4_corr_1' as AttemptId;
+    const deliveryFact: DeliveryFact = {
+      envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: 'del_w4_1' as DeliveryId,
+      runSeq: 1, runId: RUN_ID, operationId: 'op_w4_1' as OperationId,
+      payloadHash: ('sha256:jcs-v1:' + 'd'.repeat(64)) as DeliveryFact['payloadHash'],
+      actorOpaqueId: 'opq_w4' as ActorOpaqueId, actorKind: 'human', recordedAt: '2026-12-13T08:00:00.000Z',
+      nodeId: nodeId as NodeId, attemptId: attId, isPostReveal: false,
+      entries: [{ slotId: SLOT_RESP, payload: { kind: 'scalar', value: JSON.stringify({ kind: 'choice', index: 0 }) } }],
     };
-    render(
-      <MemoryRouter>
-        <KernelNodeFeedbackSection
-          nodeSpec={{
-            nodeId: nodeId as NodeId,
-            materialRefs: [],
-            slots: [{ slotId: SLOT_RESP, acceptKinds: ['scalar'] }],
-          }}
-          nodeView={settledNode}
-          primarySlot={{ slotId: SLOT_RESP, acceptKinds: ['scalar'] }}
-          primaryItem={choiceItem}
-          publicItems={new Map()}
-        />
-      </MemoryRouter>,
-    );
-    expect(screen.getByText('导出复盘卡片')).toBeInTheDocument();
+    const settledNode: ProjectedNodeView = {
+      ...makeOpenNode(nodeId as NodeId), completed: true, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [],
+      feedback: { verdictFields: { outcome: 'incorrect' }, assets: { answer: { kind: 'choice', index: 1 }, solution: '移项得 2' } },
+      attempts: [{ attemptId: attId, sequence: 1, deliveries: [deliveryFact] }],
+    };
+    function F3Harness() {
+      const supp = useAttemptReviewSupplementalData({ enabled: true, attemptId, baseUrl: '', runId: RUN_ID, publicItems: new Map() });
+      return (
+        <KernelReviewWorkspaceContext.Provider value={{
+          runId: RUN_ID, reviewAttemptId: attemptId, baseUrl: '', readOnly: true, answersReleased: true,
+          questionNoByNodeId: new Map([[nodeId, 1]]), reviewFactByNodeId: supp.reviewFactByNodeId, rubricByNodeId: supp.rubricByNodeId,
+          onCorrectionSaved: supp.updateCorrectionNote, onRubricUpdated: supp.updateRubricReview,
+        }}>
+          <div data-testid="corrected-flag">{supp.correctedNodeIds.has(nodeId) ? 'corrected' : 'uncorrected'}</div>
+          <KernelNodeFeedbackSection
+            nodeSpec={{ nodeId: nodeId as NodeId, materialRefs: [], slots: [{ slotId: SLOT_RESP, acceptKinds: ['scalar'] }] }}
+            nodeView={settledNode} primarySlot={{ slotId: SLOT_RESP, acceptKinds: ['scalar'] }} primaryItem={choiceItem} publicItems={new Map()}
+          />
+        </KernelReviewWorkspaceContext.Provider>
+      );
+    }
+    render(<MemoryRouter><F3Harness /></MemoryRouter>);
+    await waitFor(() => expect(screen.getByTestId('corrected-flag')).toHaveTextContent('corrected'));
+
+    fireEvent.click(screen.getByRole('button', { name: '原题重做订正' }));
+    fireEvent.change(screen.getByLabelText('卡在哪一步'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('补充订正笔记'), { target: { value: '' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存订正笔记' })); });
+    await waitFor(() => expect(casPuts).toHaveLength(1));
+    expect(casPuts[0]?.expectedRevision).toBe(2);
+    expect(screen.getByTestId('corrected-flag')).toHaveTextContent('uncorrected');
+
+    // 折叠收起后再重新展开订正工作台：tombstone revision=3 不丢失，再次保存绝不触发 409
+    fireEvent.click(screen.getByRole('button', { name: '原题重做订正' }));
+    expect(screen.queryByLabelText('补充订正笔记')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '原题重做订正' }));
+    fireEvent.change(screen.getByLabelText('补充订正笔记'), { target: { value: '折叠重开后新写订正' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存订正笔记' })); });
+    await waitFor(() => expect(casPuts).toHaveLength(2));
+    expect(casPuts[1]?.expectedRevision).toBe(3);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByTestId('corrected-flag')).toHaveTextContent('corrected');
   });
 });

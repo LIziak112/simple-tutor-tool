@@ -125,13 +125,19 @@ export type QuestionReviewRow = z.infer<typeof questionReviewRowSchema>;
 export type QuestionReviewData = z.infer<typeof questionReviewDataSchema>;
 
 // 已清空的订正笔记保留递增后的 revision，防止过期编辑器复活旧内容。
-const correctionTextSchema = z.string().trim().max(8100);
-const correctionReflectionFieldSchema = z.string().trim().max(2000);
+export const CORRECTION_TEXT_MAX_LENGTH = 12200;
+export const CORRECTION_REFLECTION_FIELD_MAX_LENGTH = 2000;
+export const CORRECTION_REFLECTION_NOTE_MAX_LENGTH = 8000;
+
+const correctionTextSchema = z.string().trim().max(CORRECTION_TEXT_MAX_LENGTH);
+const correctionReflectionFieldSchema = z.string().trim().max(CORRECTION_REFLECTION_FIELD_MAX_LENGTH);
+const correctionReflectionNoteSchema = z.string().trim().max(CORRECTION_REFLECTION_NOTE_MAX_LENGTH);
 
 export const studentCorrectionNoteSchema = z.object({
   text: correctionTextSchema,
   stuckAt: correctionReflectionFieldSchema.optional(),
   errorCause: correctionReflectionFieldSchema.optional(),
+  note: correctionReflectionNoteSchema.optional(),
   revision: z.number().int().positive(),
   updatedAt: z.iso.datetime(),
 });
@@ -146,49 +152,6 @@ const ANY_REFLECTION_HEADER_RE = /(?:^|\n)(?:【卡点】|【错因】|【笔记
 function cleanReflectionField(raw: string | null | undefined, leadingRe: RegExp): string {
   if (!raw) return "";
   return raw.replace(/\r\n?/g, "\n").trim().replace(leadingRe, "").trim();
-}
-
-function parseStructuredCorrectionText(rawText: string): {
-  readonly hasMarkers: boolean;
-  readonly stuckAt: string;
-  readonly errorCause: string;
-  readonly note: string;
-} {
-  const normalized = rawText.replace(/\r\n?/g, "\n").trim();
-  if (!normalized) {
-    return { hasMarkers: false, stuckAt: "", errorCause: "", note: "" };
-  }
-  const lines = normalized.split("\n");
-  let activeSection: "stuckAt" | "errorCause" | "note" = "note";
-  let hasMarkers = false;
-  const buckets: Record<"stuckAt" | "errorCause" | "note", string[]> = {
-    stuckAt: [],
-    errorCause: [],
-    note: [],
-  };
-  for (const line of lines) {
-    if (STUCK_LINE_PREFIX_RE.test(line)) {
-      hasMarkers = true;
-      activeSection = "stuckAt";
-      buckets.stuckAt.push(line.replace(STUCK_LINE_PREFIX_RE, ""));
-    } else if (CAUSE_LINE_PREFIX_RE.test(line)) {
-      hasMarkers = true;
-      activeSection = "errorCause";
-      buckets.errorCause.push(line.replace(CAUSE_LINE_PREFIX_RE, ""));
-    } else if (NOTE_LINE_PREFIX_RE.test(line)) {
-      hasMarkers = true;
-      activeSection = "note";
-      buckets.note.push(line.replace(NOTE_LINE_PREFIX_RE, ""));
-    } else {
-      buckets[activeSection].push(line);
-    }
-  }
-  return {
-    hasMarkers,
-    stuckAt: cleanReflectionField(buckets.stuckAt.join("\n"), STUCK_LINE_PREFIX_RE),
-    errorCause: cleanReflectionField(buckets.errorCause.join("\n"), CAUSE_LINE_PREFIX_RE),
-    note: cleanReflectionField(buckets.note.join("\n"), NOTE_LINE_PREFIX_RE),
-  };
 }
 
 export interface CorrectionReflectionParts {
@@ -221,61 +184,146 @@ export function composeCorrectionReflectionText(parts: CorrectionReflectionParts
 }
 
 /**
- * 从已存订正记录无损拆解 `{ stuckAt, errorCause, note }`，用于编辑器回填且反复保存绝不叠加前缀。
+ * 从已存订正记录无损拆解 `{ stuckAt, errorCause, note }`：
+ * - 当显式携带 `note` 字段时直接返回结构化字段，零正则重解析；
+ * - 显式传入空串 `stuckAt: ""` / `errorCause: ""` 时严格视为空值，绝不从旧 `text` 复活；
+ * - 缺失 `note` 时仅按已知头部前缀顺序剥离，绝不在用户正文内部按行二次切分 `【卡点】`/`【错因】`/`【笔记】`。
  */
 export function splitCorrectionReflectionText(record: {
   readonly text: string;
   readonly stuckAt?: string | null | undefined;
   readonly errorCause?: string | null | undefined;
+  readonly note?: string | null | undefined;
 }): {
   readonly stuckAt: string;
   readonly errorCause: string;
   readonly note: string;
 } {
-  const fromText = parseStructuredCorrectionText(record.text);
-  const explicitStuck =
-    record.stuckAt !== undefined && record.stuckAt !== null
-      ? cleanReflectionField(record.stuckAt, STUCK_LINE_PREFIX_RE)
-      : undefined;
-  const explicitCause =
-    record.errorCause !== undefined && record.errorCause !== null
-      ? cleanReflectionField(record.errorCause, CAUSE_LINE_PREFIX_RE)
-      : undefined;
+  const hasExplicitStuck = record.stuckAt !== undefined && record.stuckAt !== null;
+  const hasExplicitCause = record.errorCause !== undefined && record.errorCause !== null;
+  const explicitStuck = hasExplicitStuck
+    ? cleanReflectionField(record.stuckAt, STUCK_LINE_PREFIX_RE)
+    : "";
+  const explicitCause = hasExplicitCause
+    ? cleanReflectionField(record.errorCause, CAUSE_LINE_PREFIX_RE)
+    : "";
+
+  if (record.note !== undefined && record.note !== null) {
+    return {
+      stuckAt: explicitStuck,
+      errorCause: explicitCause,
+      note: cleanReflectionField(record.note, NOTE_LINE_PREFIX_RE),
+    };
+  }
+
+  let rest = record.text.replace(/\r\n?/g, "\n").trim();
+  if (!rest && !hasExplicitStuck && !hasExplicitCause) {
+    return { stuckAt: "", errorCause: "", note: "" };
+  }
+
+  let stuckAt = explicitStuck;
+  if (rest.startsWith("【卡点】")) {
+    const expected = hasExplicitStuck && explicitStuck.length > 0 ? `【卡点】${explicitStuck}` : null;
+    if (expected !== null && rest === expected) {
+      rest = "";
+    } else if (expected !== null && rest.startsWith(`${expected}\n`)) {
+      rest = rest.slice(expected.length + 1);
+    } else {
+      const causeIdx = rest.indexOf("\n【错因】");
+      const noteIdx = rest.indexOf("\n【笔记】");
+      const cutIdx =
+        causeIdx >= 0 && noteIdx >= 0 ? Math.min(causeIdx, noteIdx) : causeIdx >= 0 ? causeIdx : noteIdx;
+      const consumed = cutIdx >= 0 ? rest.slice(0, cutIdx) : rest;
+      rest = cutIdx >= 0 ? rest.slice(cutIdx + 1) : "";
+      if (!hasExplicitStuck) {
+        stuckAt = cleanReflectionField(consumed, STUCK_LINE_PREFIX_RE);
+      }
+    }
+  }
+
+  let errorCause = explicitCause;
+  if (rest.startsWith("【错因】")) {
+    const expected = hasExplicitCause && explicitCause.length > 0 ? `【错因】${explicitCause}` : null;
+    if (expected !== null && rest === expected) {
+      rest = "";
+    } else if (expected !== null && rest.startsWith(`${expected}\n`)) {
+      rest = rest.slice(expected.length + 1);
+    } else {
+      const noteIdx = rest.indexOf("\n【笔记】");
+      const consumed = noteIdx >= 0 ? rest.slice(0, noteIdx) : rest;
+      rest = noteIdx >= 0 ? rest.slice(noteIdx + 1) : "";
+      if (!hasExplicitCause) {
+        errorCause = cleanReflectionField(consumed, CAUSE_LINE_PREFIX_RE);
+      }
+    }
+  }
+
   return {
-    stuckAt: explicitStuck && explicitStuck.length > 0 ? explicitStuck : fromText.stuckAt,
-    errorCause: explicitCause && explicitCause.length > 0 ? explicitCause : fromText.errorCause,
-    note: fromText.note,
+    stuckAt,
+    errorCause,
+    note: cleanReflectionField(rest, NOTE_LINE_PREFIX_RE),
   };
 }
 
 /**
- * 归一化服务端写入载荷：兼容旧版仅传 `text` 与新版同时传 `stuckAt` / `errorCause` / `text`。
+ * 归一化服务端写入载荷：
+ * - Case A（显式携带 `note`）：直接基于三栏结构化字段合成 `text`，零正则反解；
+ * - Case B（携带 `stuckAt` / `errorCause` 但未传 `note`）：仅剥离已知头部前缀恢复 `note`，绝不扫描 `stuckAt`/`errorCause` 内部行；
+ * - Case C（旧版纯文本写入，三项结构化键均缺省）：原样保留 `text`。
  */
 export function normalizeCorrectionReflectionWrite(input: {
   readonly text: string;
   readonly stuckAt?: string | null | undefined;
   readonly errorCause?: string | null | undefined;
+  readonly note?: string | null | undefined;
 }): {
   readonly text: string;
   readonly stuckAt: string;
   readonly errorCause: string;
   readonly note: string;
 } {
-  const fromText = parseStructuredCorrectionText(input.text);
-  const stuckAt =
-    input.stuckAt !== undefined && input.stuckAt !== null
-      ? cleanReflectionField(input.stuckAt, STUCK_LINE_PREFIX_RE)
-      : fromText.stuckAt;
-  const errorCause =
-    input.errorCause !== undefined && input.errorCause !== null
-      ? cleanReflectionField(input.errorCause, CAUSE_LINE_PREFIX_RE)
-      : fromText.errorCause;
-  const note = fromText.note;
+  if (input.note !== undefined && input.note !== null) {
+    const stuckAt = cleanReflectionField(input.stuckAt, STUCK_LINE_PREFIX_RE);
+    const errorCause = cleanReflectionField(input.errorCause, CAUSE_LINE_PREFIX_RE);
+    const note = cleanReflectionField(input.note, NOTE_LINE_PREFIX_RE);
+    return {
+      text: composeCorrectionReflectionText({ stuckAt, errorCause, note }),
+      stuckAt,
+      errorCause,
+      note,
+    };
+  }
+
+  if (
+    (input.stuckAt !== undefined && input.stuckAt !== null) ||
+    (input.errorCause !== undefined && input.errorCause !== null)
+  ) {
+    const stuckAt = cleanReflectionField(input.stuckAt, STUCK_LINE_PREFIX_RE);
+    const errorCause = cleanReflectionField(input.errorCause, CAUSE_LINE_PREFIX_RE);
+    const rawTrimmed = input.text.replace(/\r\n?/g, "\n").trim();
+    const headerPrefix = composeCorrectionReflectionText({ stuckAt, errorCause, note: "" });
+    let note: string;
+    if (!rawTrimmed || rawTrimmed === headerPrefix) {
+      note = "";
+    } else if (headerPrefix.length > 0 && rawTrimmed.startsWith(`${headerPrefix}\n`)) {
+      note = cleanReflectionField(rawTrimmed.slice(headerPrefix.length + 1), NOTE_LINE_PREFIX_RE);
+    } else {
+      note = cleanReflectionField(rawTrimmed, NOTE_LINE_PREFIX_RE);
+    }
+    return {
+      text: composeCorrectionReflectionText({ stuckAt, errorCause, note }),
+      stuckAt,
+      errorCause,
+      note,
+    };
+  }
+
+  const text = input.text.replace(/\r\n?/g, "\n").trim();
   return {
-    text: composeCorrectionReflectionText({ stuckAt, errorCause, note }),
-    stuckAt,
-    errorCause,
-    note,
+    text,
+    stuckAt: "",
+    errorCause: "",
+    note: text,
   };
 }
 
@@ -296,13 +344,30 @@ export const studentQuestionReviewFactsSchema = z.object({
 
 export const studentQuestionReviewFactWriteSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("flag"), flag: studentFlagSchema.nullable() }),
-  z.strictObject({
-    kind: z.literal("correction"),
-    text: correctionTextSchema,
-    stuckAt: correctionReflectionFieldSchema.optional(),
-    errorCause: correctionReflectionFieldSchema.optional(),
-    expectedRevision: z.number().int().nonnegative(),
-  }),
+  z
+    .strictObject({
+      kind: z.literal("correction"),
+      text: correctionTextSchema,
+      stuckAt: correctionReflectionFieldSchema.optional(),
+      errorCause: correctionReflectionFieldSchema.optional(),
+      note: correctionReflectionNoteSchema.optional(),
+      expectedRevision: z.number().int().nonnegative(),
+    })
+    .refine(
+      (val) => {
+        const normalized = normalizeCorrectionReflectionWrite(val);
+        const isStructured =
+          val.note !== undefined || val.stuckAt !== undefined || val.errorCause !== undefined;
+        return (
+          normalized.text.length <= CORRECTION_TEXT_MAX_LENGTH &&
+          (!isStructured || normalized.note.length <= CORRECTION_REFLECTION_NOTE_MAX_LENGTH)
+        );
+      },
+      {
+        message: `订正笔记合成长度不能超过 ${CORRECTION_TEXT_MAX_LENGTH} 字符`,
+        path: ["text"],
+      },
+    ),
 ]);
 
 export type StudentQuestionReviewFact = z.infer<typeof studentQuestionReviewFactSchema>;

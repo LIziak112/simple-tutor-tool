@@ -60,6 +60,7 @@ test('B-D6 SQLite migration: upgrades pre-existing 6-column host_question_correc
   const cols = db.pragma('table_info(host_question_corrections)').map((c) => c.name);
   assert.ok(cols.includes('stuck_at'), 'must migrate stuck_at column');
   assert.ok(cols.includes('error_cause'), 'must migrate error_cause column');
+  assert.ok(cols.includes('note_body'), 'must migrate note_body column');
 
   const scope = { namespaceId: 'ns_1', runId: 'run_legacy', nodeId: 'node_1' };
   assert.equal(hasQuestionCorrection(db, scope), true);
@@ -85,6 +86,7 @@ test('B-D6 SQLite migration: upgrades pre-existing 6-column host_question_correc
     text: '【卡点】移项变号\n【错因】计算跳步出错\n【笔记】下次先标符号',
     stuckAt: '移项变号',
     errorCause: '计算跳步出错',
+    note: '下次先标符号',
     revision: 3,
     updatedAt: '2026-12-13T09:05:00.000Z',
   });
@@ -120,9 +122,24 @@ test('B-D6 SQLite migration: upgrades pre-existing 6-column host_question_correc
   assert.equal(hasQuestionCorrection(db, scope), false);
   assert.deepEqual(readQuestionCorrection(db, scope), {
     text: '',
+    stuckAt: '',
+    errorCause: '',
+    note: '',
     revision: 5,
     updatedAt: '2026-12-13T09:07:00.000Z',
   });
+
+  // [F1] 直接调用 saveQuestionCorrection 若超出读契约上限必须在写库前抛错，严禁污染已有 revision=5 行
+  assert.throws(() =>
+    saveQuestionCorrection(
+      db,
+      scope,
+      { text: '笔'.repeat(8500), stuckAt: '卡'.repeat(2000), errorCause: '错'.repeat(2000) },
+      5,
+      '2026-12-13T09:08:00.000Z',
+    ),
+  );
+  assert.equal(readQuestionCorrection(db, scope)?.revision, 5);
 });
 
 test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structured stuckAt/errorCause idempotently, enforce anti-leakage before release, and clear cleanly', async (t) => {
@@ -354,4 +371,87 @@ test('B-D6 HTTP E2E: PUT/GET review-facts & student notebook round-trip structur
     await jsonReq(studentCookie, `/api/student/notebook/questions/${encodeURIComponent(questionKey)}`),
   );
   assert.equal(notebookCleared.rounds[0]?.correctionNote, null);
+
+  // 6) [F1] 2000 + 2000 + 4100（合成 8114 > 8100）正常写入、读回非 null 且后续 expectedRevision: 7 不锁死 409
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      stuckAt: '卡'.repeat(2000),
+      errorCause: '错'.repeat(2000),
+      text: '笔'.repeat(4100),
+      expectedRevision: 6,
+    },
+    200,
+    'PUT',
+  );
+  const f1Facts = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  );
+  assert.equal(f1Facts.questions[0]?.correction?.revision, 7);
+  assert.equal(f1Facts.questions[0]?.correction?.text.length, 8114);
+
+  // 超上限合成载荷在 HTTP 入口返回 400 VALIDATION_ERROR，绝不污染第 7 版记录
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      stuckAt: '卡'.repeat(2000),
+      errorCause: '错'.repeat(2000),
+      text: '笔'.repeat(8500),
+      expectedRevision: 7,
+    },
+    400,
+    'PUT',
+  );
+
+  // 7) [F2] 内含 \n【笔记】 / \n【卡点】 / \n【错因】 的结构化记录连续保存 + 清空单栏零复制、零串栏、零复活
+  const stuckWithMarker = '第一步去分母\n【笔记】常数项漏乘';
+  for (const rev of [7, 8]) {
+    await jsonReq(
+      studentCookie,
+      `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+      {
+        kind: 'correction',
+        text: '',
+        stuckAt: stuckWithMarker,
+        errorCause: '计算跳步出错',
+        note: '下次全打括号',
+        expectedRevision: rev,
+      },
+      200,
+      'PUT',
+    );
+  }
+  const f2AfterTwoSaves = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(f2AfterTwoSaves?.revision, 9);
+  assert.equal(f2AfterTwoSaves?.stuckAt, stuckWithMarker);
+  assert.equal(f2AfterTwoSaves?.note, '下次全打括号');
+
+  const noteWithHeaders = '老师讲评：\n【卡点】辅助线没画\n【错因】漏看直角条件';
+  await jsonReq(
+    studentCookie,
+    `/api/student/attempts/${started.attemptId}/review-facts/${qNode.nodeId}`,
+    {
+      kind: 'correction',
+      text: '',
+      stuckAt: '',
+      errorCause: '',
+      note: noteWithHeaders,
+      expectedRevision: 9,
+    },
+    200,
+    'PUT',
+  );
+  const f2NoteOnly = studentQuestionReviewFactsSchema.parse(
+    await jsonReq(studentCookie, `/api/student/attempts/${started.attemptId}/review-facts`),
+  ).questions[0]?.correction;
+  assert.equal(f2NoteOnly?.revision, 10);
+  assert.equal(f2NoteOnly?.stuckAt, '');
+  assert.equal(f2NoteOnly?.errorCause, '');
+  assert.equal(f2NoteOnly?.note, noteWithHeaders);
 });

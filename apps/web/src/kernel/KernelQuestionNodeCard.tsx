@@ -555,6 +555,10 @@ function KernelQuestionNodeCardImpl({
     };
   }, [isScratchActive, nodeSpec.nodeId, scratchKeepAlive]);
 
+  useEffect(() => {
+    if (!isScratchActive && scratchFullscreen) setScratchFullscreen(false);
+  }, [isScratchActive, scratchFullscreen]);
+
   if (!nodeView || !primarySlot) return null;
 
   const inkSlot = nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
@@ -597,7 +601,7 @@ function KernelQuestionNodeCardImpl({
   const hasFormalInkInline = !shared.readOnly && flags.canWrite && isHandwritten;
   const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
   const resolvedInlineScratchLayout = resolveEffectiveScratchpadLayout(preferredScratchLayout, cardWidth);
-  const scratchLayout: ScratchpadLayoutMode = scratchFullscreen ? 'fullscreen' : resolvedInlineScratchLayout;
+  const scratchLayout: ScratchpadLayoutMode = isScratchActive && scratchFullscreen ? 'fullscreen' : resolvedInlineScratchLayout;
 
   const toolCtx = {
     scopeKey: nodeSpec.nodeId, nodeId: nodeSpec.nodeId, slotDriverIds,

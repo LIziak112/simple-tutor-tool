@@ -72,6 +72,7 @@ export function ensureQuestionLearningSchema(db: Database.Database) {
     CREATE TABLE IF NOT EXISTS host_question_corrections (
       namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL,
       text TEXT NOT NULL, stuck_at TEXT NOT NULL DEFAULT '', error_cause TEXT NOT NULL DEFAULT '',
+      note_body TEXT DEFAULT NULL,
       revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
       PRIMARY KEY(namespace_id, run_id, node_id)
     );
@@ -91,6 +92,9 @@ export function ensureQuestionLearningSchema(db: Database.Database) {
   }
   if (!correctionCols.has('error_cause')) {
     db.exec("ALTER TABLE host_question_corrections ADD COLUMN error_cause TEXT NOT NULL DEFAULT ''");
+  }
+  if (!correctionCols.has('note_body')) {
+    db.exec('ALTER TABLE host_question_corrections ADD COLUMN note_body TEXT DEFAULT NULL');
   }
   registerInitializedSqliteTables(db, [
     'host_legacy_run_focus',
@@ -286,6 +290,7 @@ const rawCorrectionRowSchema = z.object({
   text: z.string(),
   stuckAt: z.string().optional(),
   errorCause: z.string().optional(),
+  noteBody: z.string().nullable().optional(),
   revision: z.number(),
   updatedAt: z.string(),
 });
@@ -293,23 +298,32 @@ const rawCorrectionRowSchema = z.object({
 export function readQuestionCorrection(db: Database.Database, scope: QuestionScope) {
   const raw = db
     .prepare(
-      'SELECT text, stuck_at AS stuckAt, error_cause AS errorCause, revision, updated_at AS updatedAt FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
+      'SELECT text, stuck_at AS stuckAt, error_cause AS errorCause, note_body AS noteBody, revision, updated_at AS updatedAt FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
     )
     .get(...key(scope));
   if (raw === undefined) return null;
   const rowParsed = rawCorrectionRowSchema.safeParse(raw);
   const candidate = rowParsed.success
-    ? {
-        text: rowParsed.data.text,
-        ...(rowParsed.data.stuckAt && rowParsed.data.stuckAt.trim().length > 0
-          ? { stuckAt: rowParsed.data.stuckAt }
-          : {}),
-        ...(rowParsed.data.errorCause && rowParsed.data.errorCause.trim().length > 0
-          ? { errorCause: rowParsed.data.errorCause }
-          : {}),
-        revision: rowParsed.data.revision,
-        updatedAt: rowParsed.data.updatedAt,
-      }
+    ? rowParsed.data.noteBody !== null && rowParsed.data.noteBody !== undefined
+      ? {
+          text: rowParsed.data.text,
+          stuckAt: rowParsed.data.stuckAt ?? '',
+          errorCause: rowParsed.data.errorCause ?? '',
+          note: rowParsed.data.noteBody,
+          revision: rowParsed.data.revision,
+          updatedAt: rowParsed.data.updatedAt,
+        }
+      : {
+          text: rowParsed.data.text,
+          ...(rowParsed.data.stuckAt && rowParsed.data.stuckAt.trim().length > 0
+            ? { stuckAt: rowParsed.data.stuckAt }
+            : {}),
+          ...(rowParsed.data.errorCause && rowParsed.data.errorCause.trim().length > 0
+            ? { errorCause: rowParsed.data.errorCause }
+            : {}),
+          revision: rowParsed.data.revision,
+          updatedAt: rowParsed.data.updatedAt,
+        }
     : raw;
   const parsed = studentCorrectionNoteSchema.safeParse(candidate);
   if (!parsed.success) {
@@ -329,6 +343,7 @@ export interface SaveQuestionCorrectionInput {
   readonly text: string;
   readonly stuckAt?: string | undefined;
   readonly errorCause?: string | undefined;
+  readonly note?: string | undefined;
 }
 
 export function saveQuestionCorrection(
@@ -338,23 +353,42 @@ export function saveQuestionCorrection(
   expectedRevision: number,
   updatedAt: string,
 ) {
-  const normalized = normalizeCorrectionReflectionWrite(
-    typeof input === 'string' ? { text: input } : input,
-  );
+  const rawInput: SaveQuestionCorrectionInput = typeof input === 'string' ? { text: input } : input;
+  const isStructured =
+    rawInput.note !== undefined ||
+    rawInput.stuckAt !== undefined ||
+    rawInput.errorCause !== undefined;
+  const normalized = normalizeCorrectionReflectionWrite(rawInput);
+  const noteBody = isStructured ? normalized.note : null;
+
+  studentCorrectionNoteSchema.parse({
+    text: normalized.text,
+    ...(isStructured
+      ? {
+          stuckAt: normalized.stuckAt,
+          errorCause: normalized.errorCause,
+          note: normalized.note,
+        }
+      : {}),
+    revision: expectedRevision + 1,
+    updatedAt,
+  });
+
   return db.transaction(() => {
     const current = readQuestionCorrection(db, scope);
     const currentRev = current?.revision ?? 0;
     const sameContent =
       (current?.text ?? '') === normalized.text &&
       (current?.stuckAt ?? '') === normalized.stuckAt &&
-      (current?.errorCause ?? '') === normalized.errorCause;
+      (current?.errorCause ?? '') === normalized.errorCause &&
+      (current?.note ?? null) === noteBody;
     if (currentRev !== expectedRevision) {
       return sameContent && currentRev > expectedRevision;
     }
-    db.prepare(`INSERT INTO host_question_corrections(namespace_id,run_id,node_id,text,stuck_at,error_cause,revision,updated_at)
-      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET
-      text=excluded.text,stuck_at=excluded.stuck_at,error_cause=excluded.error_cause,revision=excluded.revision,updated_at=excluded.updated_at`)
-      .run(...key(scope), normalized.text, normalized.stuckAt, normalized.errorCause, expectedRevision + 1, updatedAt);
+    db.prepare(`INSERT INTO host_question_corrections(namespace_id,run_id,node_id,text,stuck_at,error_cause,note_body,revision,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET
+      text=excluded.text,stuck_at=excluded.stuck_at,error_cause=excluded.error_cause,note_body=excluded.note_body,revision=excluded.revision,updated_at=excluded.updated_at`)
+      .run(...key(scope), normalized.text, normalized.stuckAt, normalized.errorCause, noteBody, expectedRevision + 1, updatedAt);
     return true;
   })();
 }
