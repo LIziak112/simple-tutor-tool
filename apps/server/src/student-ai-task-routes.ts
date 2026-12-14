@@ -37,7 +37,7 @@ import { extractMcpBearerToken, resolveAnyMcpIdentity } from './mcp-auth.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
-import { mountTeacherAttemptAiHelpRoutes, pngBytesResponse } from './teacher-attempt-ai-help-routes.js';
+import { pngBytesResponse } from './formal-ai-task-materials.js';
 
 const AI_MATERIAL_JSON_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -665,7 +665,6 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
 
   app.get('/api/student/ai/status', requireStudent, requireFormalTasks, (c) => getStatus(c, deps));
   mountStudentAiQueueRoutes(deps, requireStudent);
-  mountTeacherAttemptAiHelpRoutes(deps, studentActor);
   app.post('/api/student/ai/tasks', requireStudent, requireFormalTasks, (c) =>
     taskWithBody(
       c,

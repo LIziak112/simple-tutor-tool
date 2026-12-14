@@ -383,3 +383,19 @@ export async function readFormalAiMcpTaskMaterial(
   });
   return bytes ? { bytes, material: matched } : null;
 }
+
+export function pngBytesResponse(
+  pngBytes: Buffer,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(new Uint8Array(pngBytes), {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/png',
+      'Content-Length': String(pngBytes.byteLength),
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders,
+    },
+  });
+}

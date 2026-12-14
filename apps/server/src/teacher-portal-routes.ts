@@ -56,6 +56,8 @@ import { mountTeacherSharedRoutes } from './shared-content-routes.js';
 import { ContentImportService, SharedContentService } from './shared-content-service.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { mountTeacherLibraryRoutes } from './teacher-library-routes.js';
+import type { FormalAiTaskService } from './formal-ai-task-service.js';
+import { mountTeacherAttemptAiHelpRoutes } from './teacher-attempt-ai-help-routes.js';
 import { mountTeacherRosterRoutes } from './teacher-roster-routes.js';
 
 function sha256Hex(raw: string): string {
@@ -91,6 +93,8 @@ type MountTeacherPortalDeps = {
   readonly media: HostMediaService;
   readonly courseLearning: () => CourseLearningService;
   readonly cognitiveStore?: SqliteCognitiveStore;
+  readonly formalAiTasks?: FormalAiTaskService | (() => FormalAiTaskService | undefined);
+  readonly authorizeLearningRead?: (actor: ActorContext, runId: string) => Promise<boolean>;
   readonly ensurePrincipalsBound?: (
     bindings: readonly { readonly namespaceId: NamespaceId; readonly principalId: PrincipalId }[],
   ) => Promise<void>;
@@ -677,6 +681,18 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const detail = await buildTeacherAttemptDetail(handle, getDb(), auth.actor, c.req.param('id'), deps.cognitiveStore);
     if (!detail) return c.json({ ok: false, error: 'ATTEMPT_NOT_FOUND', message: '作答记录不存在。' }, 404);
     return c.json({ ok: true, data: detail });
+  });
+
+  mountTeacherAttemptAiHelpRoutes({
+    app,
+    getDb,
+    handle,
+    sessionStore,
+    clock,
+    blobDir,
+    requireTeacher,
+    formalAiTasks: deps.formalAiTasks,
+    authorizeLearningRead: deps.authorizeLearningRead,
   });
 
   app.get('/api/teacher/pending-marks', async (c) => {

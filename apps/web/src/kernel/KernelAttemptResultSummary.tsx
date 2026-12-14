@@ -507,7 +507,6 @@ function ResultSummaryBody({
         nodeView: nv,
         gradingPolicy,
         releasedReviews,
-        reviewFact,
       });
       const settledKind = classifySettledNodeOutcome({
         nodeView: nv,

@@ -385,12 +385,13 @@ test('Interrogate W3 Server: E-M4 cross-attempt/cross-tenant taskId IDOR, path t
     assert.equal(help.tasks[0].taskId, wrongTask.id);
   }
 
-  // S5: Cross-namespace attempt read & student/anon access -> strictly 403 / 401
+  // S5: Cross-namespace attempt read -> 404 ATTEMPT_NOT_FOUND (matching /api/teacher/attempts/:id); student -> 403; anon -> 401
   const crossTeacherRead = await rawFetch(
     teacherACookie,
     `/api/teacher/attempts/${encodeURIComponent(b1.attemptId)}/ai-help`,
   );
-  assert.equal(crossTeacherRead.status, 403);
+  assert.equal(crossTeacherRead.status, 404);
+  assert.equal((await crossTeacherRead.json()).error, 'ATTEMPT_NOT_FOUND');
   const studentRead = await rawFetch(
     studentACookie,
     `/api/teacher/attempts/${encodeURIComponent(a1.attemptId)}/ai-help`,

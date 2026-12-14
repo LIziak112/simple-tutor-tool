@@ -15,7 +15,8 @@ import {
 } from '@ownclass/web-sdk';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
-  deriveAiHelpCategoryLabel,
+  aiHelpCategoryLabelSchema,
+  teacherAttemptAiHelpDataSchema,
   type AiStatusData,
   type TeacherAttemptAiHelpData,
   type TeacherAttemptDetailData,
@@ -120,6 +121,7 @@ function makeTeacherAttemptMeta(
         hintsUsed: 1,
         changeCount: 2,
         hasAiHelp: true,
+        authoritativeScore: { earned: 0, max: 1, verdictLabel: '已判错' },
         ink: null,
         scratchEvidence: { state: 'none' },
       },
@@ -147,6 +149,7 @@ function makeTeacherAttemptMeta(
         hintsUsed: 0,
         changeCount: 1,
         hasAiHelp: false,
+        authoritativeScore: { earned: null, max: 1, verdictLabel: '待人工批改' },
         ink: null,
         scratchEvidence: { state: 'none' },
       },
@@ -228,19 +231,21 @@ describe('Wave 3A — E-M4: Interactive teacher AI help button, drawer details, 
     },
   };
 
-  it('derives plain-Chinese AI help category labels deterministically from student intent and phase', () => {
+  it('validates teacher attempt AI help category labels and wire schema cleanly from @tutor/contract', () => {
+    expect(aiHelpCategoryLabelSchema.options).toEqual([
+      '思路引导',
+      '概念追问',
+      '步骤核查',
+      '错因复盘',
+    ]);
     expect(
-      deriveAiHelpCategoryLabel({ prompt: '提示一下切入点，先别给答案', beforeSubmit: true }),
-    ).toBe('思路引导');
-    expect(
-      deriveAiHelpCategoryLabel({ prompt: '导数的几何意义概念和定义是什么？', beforeSubmit: true }),
-    ).toBe('概念追问');
-    expect(
-      deriveAiHelpCategoryLabel({ prompt: '检查我上面的手写推导对不对', beforeSubmit: true }),
-    ).toBe('步骤核查');
-    expect(
-      deriveAiHelpCategoryLabel({ prompt: '为什么我的解法不对？总结易错点', beforeSubmit: false }),
-    ).toBe('错因复盘');
+      teacherAttemptAiHelpDataSchema.parse({
+        attemptId: '55555555-5555-4555-8555-555555555555',
+        runId: RUN_ID,
+        questionId: NODE_ID,
+        tasks: [],
+      }).tasks,
+    ).toEqual([]);
   });
 
   it('opens KernelTeacherAiHelpDrawer from coarse-pointer-safe 曾向 AI 求助 button and renders turns, categories, RichMarkdown reply & attachment preview', async () => {

@@ -15,9 +15,16 @@ import {
   pendingMarkListDataSchema,
   questionAnswersSchema,
   questionReviewDataSchema,
+  rubricMaxOf,
+  rubricTotalOf,
   studentAnswerFromScalar,
   teacherAttemptDetailDataSchema,
   teacherAttemptListDataSchema,
+  type Rubric,
+  type RubricReview,
+  type SelfReviewRecord,
+  type TeacherMark,
+  type TeacherQuestionAuthoritativeScore,
   type AnalyticsAnomalyQuestion,
   type AnalyticsFocusPoint,
   type AnalyticsQuery,
@@ -31,6 +38,7 @@ import {
 import { loadStudentAiHelpKeys, loadStudentLectureReadingMaps } from './analytics-lecture-telemetry.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { hasQuestionCorrection } from './host-question-learning.js';
+import { readRunRubricReviews, reconcileRunRubricReviewsFromAiTasks } from './host-rubric-reviews.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion } from './kernel-read-projections.js';
 import { buildLearningMatrix, summarizeCourseAttempts } from './learning-analytics-matrix.js';
@@ -572,6 +580,66 @@ export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel
   return data;
 }
 
+function projectTeacherQuestionAuthoritativeScore(input: {
+  readonly submitted: boolean;
+  readonly answered: boolean;
+  readonly autoCorrect: boolean | null;
+  readonly finalCorrect: boolean | null;
+  readonly teacherMark: TeacherMark | null;
+  readonly selfReview: SelfReviewRecord | null;
+  readonly gradingPolicy: string | undefined;
+  readonly rubric: Rubric | undefined;
+  readonly rubricReview: RubricReview | undefined;
+}): TeacherQuestionAuthoritativeScore {
+  const effectiveRubric = input.rubric ?? input.rubricReview?.rubric;
+  const max = effectiveRubric ? rubricMaxOf(effectiveRubric) : 1;
+  if (!input.submitted) {
+    return { earned: null, max, verdictLabel: '未交卷' };
+  }
+  const settledRatings =
+    input.rubricReview?.final?.ratings && input.rubricReview.final.ratings.length > 0
+      ? input.rubricReview.final.ratings
+      : input.gradingPolicy === 'reference_self' &&
+          input.rubricReview?.self?.ratings &&
+          input.rubricReview.self.ratings.length > 0
+        ? input.rubricReview.self.ratings
+        : null;
+  const rubricEarned =
+    effectiveRubric !== undefined && settledRatings !== null
+      ? rubricTotalOf(settledRatings)
+      : null;
+
+  if (
+    !input.answered &&
+    input.teacherMark === null &&
+    input.selfReview === null &&
+    rubricEarned === null
+  ) {
+    return { earned: 0, max, verdictLabel: '未作答' };
+  }
+  const verdict = effectiveVerdictOf(
+    input.finalCorrect ?? input.autoCorrect,
+    input.teacherMark,
+    input.selfReview,
+  );
+  if (verdict?.value === true) {
+    return { earned: rubricEarned ?? max, max, verdictLabel: '已判对' };
+  }
+  if (verdict?.value === false) {
+    return { earned: rubricEarned ?? 0, max, verdictLabel: '已判错' };
+  }
+  if (effectiveRubric !== undefined && rubricEarned !== null) {
+    const verdictLabel =
+      rubricEarned >= max ? '已判对' : rubricEarned <= 0 ? '已判错' : '部分得分';
+    return { earned: rubricEarned, max, verdictLabel };
+  }
+  return {
+    earned: null,
+    max,
+    verdictLabel: input.gradingPolicy === 'reference_self' ? '待自评' : '待人工批改',
+  };
+}
+
 export async function buildTeacherAttemptDetail(
   handle: RestartableOwnClassKernel,
   db: Database.Database,
@@ -584,6 +652,31 @@ export async function buildTeacherAttemptDetail(
   if (!a) return null;
   const attemptId = runIdToUuid(a.runId);
   const aiHelpKeys = loadStudentAiHelpKeys(handle, cognitiveStore, actor.namespaceId, a.studentId);
+  const rubricByNodeId: Record<string, Rubric> = {};
+  for (const q of a.questions) {
+    if (q.question?.rubric) rubricByNodeId[q.nodeId] = q.question.rubric;
+  }
+  if (Object.keys(rubricByNodeId).length > 0 && cognitiveStore) {
+    const learnerOpaqueId = handle.app.kernel.engine.getPrincipalOpaqueId(
+      actor.namespaceId,
+      a.studentId as never,
+    );
+    reconcileRunRubricReviewsFromAiTasks({
+      db,
+      cognitiveStore,
+      namespaceId: actor.namespaceId,
+      learnerOpaqueId,
+      runId: a.runId,
+      attemptId,
+      rubricByNodeId,
+      nowIso: new Date().toISOString(),
+    });
+  }
+  const rubricReviewsByNode =
+    Object.keys(rubricByNodeId).length > 0
+      ? readRunRubricReviews(db, actor.namespaceId, a.runId, rubricByNodeId)
+      : {};
+
   const questions = await Promise.all(a.questions.map(async (q, index) => {
     const scope = { namespaceId: actor.namespaceId, runId: a.runId, nodeId: q.nodeId };
     const evidence = await readSubmittedEvidence(handle, db, scope, q.delivery);
@@ -591,8 +684,23 @@ export async function buildTeacherAttemptDetail(
     const { autoCorrect, teacherMark, teacherComment, selfReview } = q.review;
     const finalCorrect = !submitted ? null : teacherMark !== null ? teacherMark === 'correct'
       : q.question?.gradingPolicy === 'reference_self' ? autoCorrect : q.outcome === undefined ? null : q.outcome === 'correct';
+    const answered = isGradeableDelivery(q.delivery);
+    const rubricReview = submitted ? rubricReviewsByNode[q.nodeId] : undefined;
+    const authoritativeScore = projectTeacherQuestionAuthoritativeScore({
+      submitted,
+      answered,
+      autoCorrect: submitted ? autoCorrect : null,
+      finalCorrect,
+      teacherMark: submitted ? teacherMark : null,
+      selfReview: submitted ? selfReview : null,
+      gradingPolicy: q.question?.gradingPolicy,
+      rubric: q.question?.rubric,
+      rubricReview,
+    });
     return { questionId: q.nodeId,
       hasAiHelp: aiHelpKeys.has(`${attemptId}:${q.nodeId}`),
+      ...(rubricReview ? { rubricReview } : {}),
+      authoritativeScore,
       ...(a.specId.startsWith('v2_frozen_') && q.questionOrigin ? { frozenSourceRevision: q.questionOrigin.revision } : {}),
       responseId: submitted && q.delivery ? runIdToUuid(q.delivery.factId) : null,
       ...(q.question && q.questionRevisionId ? { publicQuestion: { ...q.question, questionRevisionId: q.questionRevisionId } } : {}),
@@ -601,7 +709,7 @@ export async function buildTeacherAttemptDetail(
       unitTitle: q.questionOrigin?.unitTitle ?? a.source.unitTitle ?? a.specId,
       ...questionMeta(q),
       answer: studentAnswer(q), autoCorrect: submitted ? autoCorrect : null, finalCorrect,
-      answered: isGradeableDelivery(q.delivery), studentFlag: q.learning.studentFlag,
+      answered, studentFlag: q.learning.studentFlag,
       teacherMark: submitted ? teacherMark : null, teacherComment: submitted ? teacherComment : null,
       ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: formatSubmittedInk(evidence, scope, runIdToUuid), inkState: evidence.inkState,
       scratchEvidence: evidence.scratchEvidence, hasScratch: evidence.scratchEvidence.state === 'frozen',

@@ -7,6 +7,12 @@ import {
   orderingPublicStructureOf,
   type TeacherAttemptDetailData,
 } from "@tutor/contract";
+import { escapeCsvCell } from "@tutor/contract/lite";
+
+export {
+  escapeCsvCell,
+  escapeCsvCell as escapeSingleAttemptCsvCell,
+} from "@tutor/contract/lite";
 
 const QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
   choice: "单选",
@@ -38,25 +44,6 @@ export const SINGLE_ATTEMPT_CSV_HEADERS = [
   "教师评语",
 ] as const;
 
-/**
- * 与服务端 `host-crypto-primitives.ts:escapeCsvCell` 100% 一致的单元格转义：
- * - 对以 `=` / `+` / `-` / `@`（含前置空白）或 `\t` / `\r` / `\n` 开头的值前置单引号 `'` 防表格公式注入；
- * - 含逗号、双引号或换行时按 RFC 4180 双引号包裹并将内部 `"` 翻倍为 `""`。
- */
-export function escapeSingleAttemptCsvCell(raw: string | number): string {
-  const s = String(raw);
-  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(s) ? `'${s}` : s;
-  if (
-    safe.includes(",") ||
-    safe.includes('"') ||
-    safe.includes("\n") ||
-    safe.includes("\r")
-  ) {
-    return `"${safe.replace(/"/g, '""')}"`;
-  }
-  return safe;
-}
-
 type QuestionRow = TeacherAttemptDetailData["questions"][number];
 type AnswerPublicStructure = typeof emptyPublicStructure;
 
@@ -76,86 +63,38 @@ function resolveVerdictAndScore(
   meta: TeacherAttemptDetailData,
   q: QuestionRow,
 ): { readonly verdictLabel: string; readonly scoreLabel: string } {
-  const isDraft = meta.status === "draft" && meta.submittedAt === null;
+  if (q.authoritativeScore) {
+    const { earned, max, verdictLabel } = q.authoritativeScore;
+    const scoreLabel =
+      verdictLabel === "未交卷"
+        ? `—/${max}`
+        : earned === null
+          ? `待评/${max}`
+          : `${earned}/${max}`;
+    return { verdictLabel, scoreLabel };
+  }
+
+  if (meta.status === "draft" && meta.submittedAt === null) {
+    return { verdictLabel: "未交卷", scoreLabel: "—/1" };
+  }
   const verdict = effectiveVerdictOf(
     q.finalCorrect ?? q.autoCorrect,
     q.teacherMark,
     q.selfReview ?? null,
   );
-
-  const rubricReview = q.rubricReview ?? null;
-  const rawMaxScore = rubricReview
-    ? rubricReview.rubric.items.length * rubricReview.rubric.levels
-    : 0;
-  const rubricMax = rawMaxScore > 0 ? rawMaxScore : null;
-  const settledRubricRatings =
-    rubricReview?.final?.ratings && rubricReview.final.ratings.length > 0
-      ? rubricReview.final.ratings
-      : q.gradingPolicy === "reference_self" &&
-          rubricReview?.self?.ratings &&
-          rubricReview.self.ratings.length > 0
-        ? rubricReview.self.ratings
-        : null;
-  const rubricEarned =
-    rubricMax !== null && settledRubricRatings !== null
-      ? settledRubricRatings.reduce((sum, item) => sum + item.level, 0)
-      : null;
-
-  if (isDraft) {
-    return {
-      verdictLabel: "未交卷",
-      scoreLabel: rubricMax !== null ? `—/${rubricMax}` : "—/1",
-    };
-  }
-  if (
-    !q.answered &&
-    q.teacherMark === null &&
-    !q.selfReview &&
-    rubricEarned === null
-  ) {
-    return {
-      verdictLabel: "未作答",
-      scoreLabel: rubricMax !== null ? `0/${rubricMax}` : "0/1",
-    };
+  if (!q.answered && q.teacherMark === null && !q.selfReview) {
+    return { verdictLabel: "未作答", scoreLabel: "0/1" };
   }
   if (verdict?.value === true) {
-    return {
-      verdictLabel: "已判对",
-      scoreLabel:
-        rubricMax !== null
-          ? `${rubricEarned ?? rubricMax}/${rubricMax}`
-          : "1/1",
-    };
+    return { verdictLabel: "已判对", scoreLabel: "1/1" };
   }
   if (verdict?.value === false) {
-    return {
-      verdictLabel: "已判错",
-      scoreLabel:
-        rubricMax !== null ? `${rubricEarned ?? 0}/${rubricMax}` : "0/1",
-    };
-  }
-  if (rubricMax !== null && rubricEarned !== null) {
-    const derivedVerdict =
-      rubricEarned >= rubricMax
-        ? "已判对"
-        : rubricEarned <= 0
-          ? "已判错"
-          : "部分得分";
-    return {
-      verdictLabel: derivedVerdict,
-      scoreLabel: `${rubricEarned}/${rubricMax}`,
-    };
-  }
-  const pendingScore = rubricMax !== null ? `待评/${rubricMax}` : "待评/1";
-  if (q.gradingPolicy === "reference_self") {
-    return {
-      verdictLabel: "待自评",
-      scoreLabel: pendingScore,
-    };
+    return { verdictLabel: "已判错", scoreLabel: "0/1" };
   }
   return {
-    verdictLabel: "待人工批改",
-    scoreLabel: pendingScore,
+    verdictLabel:
+      q.gradingPolicy === "reference_self" ? "待自评" : "待人工批改",
+    scoreLabel: "待评/1",
   };
 }
 
@@ -214,7 +153,7 @@ export function buildSingleAttemptDetailCsv(
   meta: TeacherAttemptDetailData,
 ): string {
   const headerLine = SINGLE_ATTEMPT_CSV_HEADERS.map((col) =>
-    escapeSingleAttemptCsvCell(col),
+    escapeCsvCell(col),
   ).join(",");
 
   const dataLines = meta.questions.map((q) => {
@@ -226,15 +165,15 @@ export function buildSingleAttemptDetailCsv(
     const comment = q.teacherComment ?? "";
 
     return [
-      escapeSingleAttemptCsvCell(q.no),
-      escapeSingleAttemptCsvCell(q.questionId),
-      escapeSingleAttemptCsvCell(typeLabel),
-      escapeSingleAttemptCsvCell(answerStatus),
-      escapeSingleAttemptCsvCell(verdictLabel),
-      escapeSingleAttemptCsvCell(scoreLabel),
-      escapeSingleAttemptCsvCell(answerSummary),
-      escapeSingleAttemptCsvCell(aiHelpLabel),
-      escapeSingleAttemptCsvCell(comment),
+      escapeCsvCell(q.no),
+      escapeCsvCell(q.questionId),
+      escapeCsvCell(typeLabel),
+      escapeCsvCell(answerStatus),
+      escapeCsvCell(verdictLabel),
+      escapeCsvCell(scoreLabel),
+      escapeCsvCell(answerSummary),
+      escapeCsvCell(aiHelpLabel),
+      escapeCsvCell(comment),
     ].join(",");
   });
 

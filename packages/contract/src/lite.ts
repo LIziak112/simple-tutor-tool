@@ -124,3 +124,22 @@ export function parseStrictPracticePreferenceV1(
     keyboardShortcuts: rec.keyboardShortcuts,
   };
 }
+
+/**
+ * 服务端与前端共享的零 Zod CSV 单元格转义单一真源：
+ * - 对以 `\t` / `\r` / `\n` 或含前置空白的 `=` / `+` / `-` / `@` 开头的值前置单引号 `'` 防表格公式注入；
+ * - 含逗号、双引号或换行时按 RFC 4180 双引号包裹并将内部 `"` 翻倍为 `""`。
+ */
+export function escapeCsvCell(raw: string | number): string {
+  const s = String(raw);
+  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(s) ? `'${s}` : s;
+  if (
+    safe.includes(",") ||
+    safe.includes('"') ||
+    safe.includes("\n") ||
+    safe.includes("\r")
+  ) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}

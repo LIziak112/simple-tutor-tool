@@ -19,7 +19,6 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -402,34 +401,15 @@ export interface KernelQuestionFeedbackMountProps {
 }
 
 export function KernelQuestionFeedbackMount(p: KernelQuestionFeedbackMountProps) {
-  const feedbackContainerRef = useRef<HTMLDivElement>(null);
-  const autoExpandedKeyRef = useRef<string | null>(null);
   const pendingNodeConfirm = usePendingNodeConfirmRequest();
-
-  useLayoutEffect(() => {
-    if (!p.isLesson || p.hideReviewSpoilers) return;
-    const assets = p.nodeView.feedback?.assets;
-    const hasSettledFeedback =
-      p.nodeView.feedback?.verdictFields !== undefined ||
-      Boolean(
-        assets &&
-          Object.keys(assets).some((k) => k !== 'hint' && !/^hint_\d+$/.test(k)),
-      );
-    if (!hasSettledFeedback) {
-      autoExpandedKeyRef.current = null;
-      return;
-    }
-    if (autoExpandedKeyRef.current === p.nodeSpec.nodeId) return;
-    const root = feedbackContainerRef.current;
-    if (!root) return;
-    const foldButton = Array.from(
-      root.querySelectorAll<HTMLButtonElement>('button[aria-expanded="false"]'),
-    ).find((btn) => btn.textContent?.includes('查看详解'));
-    if (foldButton) {
-      autoExpandedKeyRef.current = p.nodeSpec.nodeId;
-      foldButton.click();
-    }
-  }, [p.hideReviewSpoilers, p.isLesson, p.nodeSpec.nodeId, p.nodeView.feedback]);
+  const assets = p.nodeView.feedback?.assets;
+  const autoExpandLessonSolution = Boolean(
+    p.isLesson &&
+      !p.hideReviewSpoilers &&
+      (p.nodeView.feedback?.verdictFields !== undefined ||
+        (assets &&
+          Object.keys(assets).some((k) => k !== 'hint' && !/^hint_\d+$/.test(k)))),
+  );
 
   const shouldRenderFallbackConfirmPortal =
     !kernelEvidenceSyncLedger.hasBottomBarClaim() &&
@@ -477,26 +457,25 @@ export function KernelQuestionFeedbackMount(p: KernelQuestionFeedbackMountProps)
           onResetOrderingReview={p.onResetOrderingReview}
         />
       ) : null}
-      <div ref={feedbackContainerRef} className="contents">
-        <KernelNodeFeedbackSection
-          nodeSpec={p.nodeSpec}
-          nodeView={p.nodeView}
-          primarySlot={p.primarySlot}
-          primaryItem={p.primaryItem}
-          publicItems={p.publicItems}
-          outcomeBadge={p.outcomeBadge}
-          reviewEntry={p.effectiveReviewEntry}
-          view={p.view}
-          effectiveDeadline={p.view.effectiveDeadline}
-          deadlinePassed={p.view.deadlinePassed}
-          answerRelease={p.answerRelease}
-          localScope={p.localScope}
-          client={p.client}
-          sealedScratchDoc={sealedScratchDoc}
-          submittedInk={p.submittedInk}
-          onHideSpoilersChange={p.onHideSpoilersChange}
-        />
-      </div>
+      <KernelNodeFeedbackSection
+        nodeSpec={p.nodeSpec}
+        nodeView={p.nodeView}
+        primarySlot={p.primarySlot}
+        primaryItem={p.primaryItem}
+        publicItems={p.publicItems}
+        outcomeBadge={p.outcomeBadge}
+        reviewEntry={p.effectiveReviewEntry}
+        view={p.view}
+        effectiveDeadline={p.view.effectiveDeadline}
+        deadlinePassed={p.view.deadlinePassed}
+        answerRelease={p.answerRelease}
+        localScope={p.localScope}
+        client={p.client}
+        sealedScratchDoc={sealedScratchDoc}
+        submittedInk={p.submittedInk}
+        autoExpandSolution={autoExpandLessonSolution}
+        onHideSpoilersChange={p.onHideSpoilersChange}
+      />
       <QuestionActionBar
         readOnly={p.readOnly}
         showSubmitBar={p.showSubmitBar}

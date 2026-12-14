@@ -62,14 +62,7 @@ export function toUuidLike(id: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-export function escapeCsvCell(raw: string | number): string {
-  const s = String(raw);
-  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(s) ? `'${s}` : s;
-  if (safe.includes(',') || safe.includes('"') || safe.includes('\n') || safe.includes('\r')) {
-    return `"${safe.replace(/"/g, '""')}"`;
-  }
-  return safe;
-}
+export { escapeCsvCell } from '@tutor/contract';
 
 export function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;

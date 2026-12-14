@@ -24,7 +24,9 @@ import {
   aiTaskShareRequestSchema,
   aiTaskUpdatePendingRequestSchema,
 } from "./student-ai-api.ts";
-import { aiTeacherAttemptRecordsDataSchema } from "./teacher-ai-records-api.ts";
+import { escapeCsvCell } from "./lite.ts";
+import { aiHelpQuestionFactsSchema } from "./student-ai.ts";
+import { teacherAttemptAiHelpDataSchema } from "./teacher-ai-records-api.ts";
 
 /**
  * SAI-03 API 契约测试（B00 §4.2 API 表）：
@@ -477,10 +479,8 @@ it("连接写请求：inapp 明文 Key 只进写请求，mcp/link 无凭证入�
   ).toBe(false);
 });
 
-it("SAI-24 教师督学记录：每题摘要 + 任务行 strict，不内嵌结论标签", () => {
-  // 每题事实摘要：14 个事实分桶字段全量给出可解析；结论性字段（独立/盲区/
-  // 已获帮助）出现在载荷里即整体拒绝（SAI-14 完成条件②的契约面锁定）
-  const facts = {
+it("SAI-24 教师督学记录与单卷 AI 求助契约：事实摘要与对话轮次全部 strict，lite CSV 转义零 Zod", () => {
+  const facts = aiHelpQuestionFactsSchema.parse({
     attemptId: "1c2d3e4f-0000-4000-8000-000000000001",
     questionId: "q-alpha",
     taskCount: 2,
@@ -495,57 +495,56 @@ it("SAI-24 教师督学记录：每题摘要 + 任务行 strict，不内嵌结�
     platformOpenedBeforeSubmit: true,
     externalViewedUnknown: false,
     outboundStatusUnknown: false,
-  };
-  const data = aiTeacherAttemptRecordsDataSchema.parse({
+  });
+  expect(facts.taskCount).toBe(2);
+  const { taskCount: _dropped, ...partial } = facts;
+  expect(aiHelpQuestionFactsSchema.safeParse(partial).success).toBe(false);
+  expect(
+    aiHelpQuestionFactsSchema.safeParse({ ...facts, gotHelp: true }).success,
+  ).toBe(false);
+
+  const aiHelp = teacherAttemptAiHelpDataSchema.parse({
     attemptId: facts.attemptId,
-    questions: [{ questionId: "q-alpha", facts }],
-    records: [
+    runId: "run_w3a_1",
+    questionId: "q-alpha",
+    tasks: [
       {
         taskId: "2b3c4d5e-0000-4000-8000-000000000002",
+        attemptId: facts.attemptId,
         questionId: "q-alpha",
-        status: "replied",
         channel: "inapp",
+        status: "replied",
         modeAtSend: "guided_only",
         beforeSubmit: true,
-        question: "这道题的思路是什么？",
-        hasReply: true,
-        replyDeliveredAt: "2026-10-15T09:00:00.000Z",
+        categoryLabel: "思路引导",
+        studentPromptMd: "这道题的思路是什么？",
+        aiReplyMd: "先看定义域约束。",
         errorText: null,
-        retryCount: 0,
-        archivedAt: null,
-        cancelRequestedAt: null,
         createdAt: "2026-10-15T08:00:00.000Z",
-        facts: [
+        completedAt: "2026-10-15T09:00:00.000Z",
+        replyDeliveredAt: "2026-10-15T09:01:00.000Z",
+        materials: [],
+        turns: [
           {
-            id: "3c4d5e6f-0000-4000-8000-000000000003",
-            taskId: "2b3c4d5e-0000-4000-8000-000000000002",
-            type: "task_created",
-            beforeSubmit: true,
-            serverTs: "2026-10-15T08:00:00.000Z",
-            detail: { via: "inapp" },
+            turnIndex: 1,
+            categoryLabel: "思路引导",
+            studentPromptMd: "这道题的思路是什么？",
+            aiReplyMd: "先看定义域约束。",
+            createdAt: "2026-10-15T08:00:00.000Z",
+            completedAt: "2026-10-15T09:00:00.000Z",
           },
         ],
       },
     ],
   });
-  expect(data.questions[0]?.facts.taskCount).toBe(2);
-  expect(data.records[0]?.replyDeliveredAt).toBe("2026-10-15T09:00:00.000Z");
-  // 摘要缺一个事实分桶字段（strict）整体拒绝；结论标签字段同样拒绝
-  const { taskCount: _dropped, ...partial } = facts;
+  expect(aiHelp.tasks[0]?.categoryLabel).toBe("思路引导");
   expect(
-    aiTeacherAttemptRecordsDataSchema.safeParse({
-      attemptId: facts.attemptId,
-      questions: [{ questionId: "q-alpha", facts: partial }],
-      records: [],
+    teacherAttemptAiHelpDataSchema.safeParse({
+      ...aiHelp,
+      extraLeak: true,
     }).success,
   ).toBe(false);
-  expect(
-    aiTeacherAttemptRecordsDataSchema.safeParse({
-      attemptId: facts.attemptId,
-      questions: [
-        { questionId: "q-alpha", facts: { ...facts, gotHelp: true } },
-      ],
-      records: [],
-    }).success,
-  ).toBe(false);
+
+  expect(escapeCsvCell("=SUM(A1:A2)")).toBe("'=SUM(A1:A2)");
+  expect(escapeCsvCell('  -1, "quote"')).toBe('"\'  -1, ""quote"""');
 });

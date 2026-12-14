@@ -1,6 +1,6 @@
 import { cn } from "cn";
 import { ChevronDown } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 
@@ -12,6 +12,8 @@ export function SolutionFold({
   onToggle,
   renderLayout,
   enabled = true,
+  defaultOpen = false,
+  autoExpand = false,
 }: {
   solutionMd: string | null;
   onToggle?: ((action: "open" | "close") => void) | undefined;
@@ -19,8 +21,28 @@ export function SolutionFold({
   renderLayout?: (trigger: ReactNode, content: ReactNode) => ReactNode;
   /** 公布前隐藏详解，保持统一布局内的材料控制器挂载。 */
   enabled?: boolean;
+  /** 挂载时默认展开详解。 */
+  defaultOpen?: boolean;
+  /** 课节逐题揭晓后声明式自动展开一次（不覆盖用户手动收起）。 */
+  autoExpand?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const canInitialOpen = Boolean(
+    (defaultOpen || autoExpand) && enabled && solutionMd !== null,
+  );
+  const [open, setOpen] = useState(canInitialOpen);
+  const autoExpandedRef = useRef(canInitialOpen);
+
+  useEffect(() => {
+    if (!autoExpand) {
+      autoExpandedRef.current = false;
+      return;
+    }
+    if (enabled && solutionMd !== null && !autoExpandedRef.current) {
+      autoExpandedRef.current = true;
+      setOpen(true);
+    }
+  }, [autoExpand, enabled, solutionMd]);
+
   if (!enabled) return renderLayout?.(null, null) ?? null;
   if (solutionMd === null) {
     const absent = (

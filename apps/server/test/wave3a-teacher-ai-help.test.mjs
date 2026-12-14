@@ -10,7 +10,9 @@ import { crc32, deflateSync } from 'node:zlib';
 import {
   aiTaskDetailDataSchema,
   teacherAttemptAiHelpDataSchema,
+  teacherAttemptDetailDataSchema,
 } from '@tutor/contract';
+import { deriveAiHelpCategoryLabel } from '../dist/formal-ai-task-service.js';
 import { createV3TestServer } from '../../../tests/harness/in-process-v3-server.mjs';
 
 const INITIAL_ISO = '2026-12-13T08:00:00.000Z';
@@ -109,7 +111,26 @@ async function waitForTaskReplied(jsonReq, cookie, taskId) {
   assert.fail(`AI task ${taskId} did not reach replied status in time`);
 }
 
-test('E-M4: Teacher per-attempt AI help endpoint returns categorized turns, replies & authenticated PNG materials, and rejects anonymous/student/cross-teacher access with 401/403', async (t) => {
+test('deriveAiHelpCategoryLabel server heuristic classifies plain-Chinese student AI help intent and phase', () => {
+  assert.equal(
+    deriveAiHelpCategoryLabel({ prompt: '提示一下切入点，先别给答案', beforeSubmit: true }),
+    '思路引导',
+  );
+  assert.equal(
+    deriveAiHelpCategoryLabel({ prompt: '导数的几何意义概念和定义是什么？', beforeSubmit: true }),
+    '概念追问',
+  );
+  assert.equal(
+    deriveAiHelpCategoryLabel({ prompt: '检查我上面的手写推导对不对', beforeSubmit: true }),
+    '步骤核查',
+  );
+  assert.equal(
+    deriveAiHelpCategoryLabel({ prompt: '为什么我的解法不对？总结易错点', beforeSubmit: false }),
+    '错因复盘',
+  );
+});
+
+test('E-M4 & PR-2: Teacher per-attempt AI help endpoint returns categorized turns & PNG materials, enforces O(1) 404 cross-tenant firewall (0 cross-namespace rows scanned), and gates personal accounts on unsettled runs', async (t) => {
   let replyCallCount = 0;
   stubHttpsProvider(t, () => {
     replyCallCount += 1;
@@ -360,7 +381,19 @@ test('E-M4: Teacher per-attempt AI help endpoint returns categorized turns, repl
   const downloadedBytes = Buffer.from(await matRes.arrayBuffer());
   assert.deepEqual(downloadedBytes, pngBytes);
 
-  // 6. Strict ACL checks: anonymous -> 401; Student A / Student B -> 403; Teacher B -> 403
+  // Server-projected authoritativeScore is populated on GET /api/teacher/attempts/:id
+  const teacherDetail = teacherAttemptDetailDataSchema.parse(
+    await jsonReq(teacherACookie, `/api/teacher/attempts/${encodeURIComponent(attemptId)}`),
+  );
+  assert.deepEqual(teacherDetail.questions[0].authoritativeScore, {
+    earned: null,
+    max: 1,
+    verdictLabel: '未交卷',
+  });
+
+  // 6. Strict ACL & tenant firewall checks:
+  //    anonymous -> 401; Student A / Student B -> 403; cross-namespace Teacher B -> 404 ATTEMPT_NOT_FOUND
+  //    (matching GET /api/teacher/attempts/:id with 0 cross-namespace rows scanned!)
   const anonJsonRes = await rawFetch('', `/api/teacher/attempts/${attemptId}/ai-help`);
   assert.equal(anonJsonRes.status, 401);
   const anonPngRes = await rawFetch('', material.imageUrl);
@@ -380,20 +413,43 @@ test('E-M4: Teacher per-attempt AI help endpoint returns categorized turns, repl
     assert.equal(stuPngRes.status, 403);
   }
 
+  const engine = srv.instance().handle.app.kernel.engine;
+  const readRunAnchorsSpy = t.mock.method(engine, 'readRunAnchors');
+  const otherTeacherAttemptDetail = await rawFetch(
+    teacherBCookie,
+    `/api/teacher/attempts/${attemptId}`,
+  );
+  assert.equal(otherTeacherAttemptDetail.status, 404);
+
+  readRunAnchorsSpy.mock.resetCalls();
   const otherTeacherJsonByUuid = await rawFetch(
     teacherBCookie,
     `/api/teacher/attempts/${attemptId}/ai-help`,
   );
-  assert.equal(otherTeacherJsonByUuid.status, 403);
+  assert.equal(otherTeacherJsonByUuid.status, otherTeacherAttemptDetail.status);
+  assert.equal(otherTeacherJsonByUuid.status, 404);
+  assert.equal((await otherTeacherJsonByUuid.json()).error, 'ATTEMPT_NOT_FOUND');
+  for (const call of readRunAnchorsSpy.mock.calls) {
+    assert.notEqual(call.arguments[0], undefined, 'must never scan unscoped namespaces');
+  }
+  assert.ok(
+    readRunAnchorsSpy.mock.calls.length <= 1,
+    `expected <= 1 scoped readRunAnchors call, got ${readRunAnchorsSpy.mock.calls.length}`,
+  );
 
+  readRunAnchorsSpy.mock.resetCalls();
   const otherTeacherJsonByRunId = await rawFetch(
     teacherBCookie,
     `/api/teacher/attempts/${attempt.runId}/ai-help`,
   );
-  assert.equal(otherTeacherJsonByRunId.status, 403);
+  assert.equal(otherTeacherJsonByRunId.status, 404);
+  assert.equal((await otherTeacherJsonByRunId.json()).error, 'ATTEMPT_NOT_FOUND');
+  assert.equal(readRunAnchorsSpy.mock.calls.length, 0, 'run_<N> cross-tenant lookup must scan 0 rows');
 
   const otherTeacherPng = await rawFetch(teacherBCookie, material.imageUrl);
-  assert.equal(otherTeacherPng.status, 403);
+  assert.equal(otherTeacherPng.status, 404);
+  assert.equal((await otherTeacherPng.json()).error, 'ATTEMPT_NOT_FOUND');
+  readRunAnchorsSpy.mock.restore();
 
   // Non-existent attempt returns 404 for authenticated teacher
   const missingAttemptRes = await rawFetch(
@@ -401,4 +457,81 @@ test('E-M4: Teacher per-attempt AI help endpoint returns categorized turns, repl
     '/api/teacher/attempts/00000000-0000-4000-8000-000000000099/ai-help',
   );
   assert.equal(missingAttemptRes.status, 404);
+
+  // 7. Personal account holding tutor_session is blocked (403) on unsettled run, allowed (200) once settled
+  await jsonReq(
+    teacherACookie,
+    '/api/admin/settings',
+    { allowRegistration: true, personalInviteCode: 'PR2-PERSONAL-CODE' },
+    200,
+    'PATCH',
+  );
+  const personalRegRes = await rawFetch('', '/api/public/personal/register', {
+    method: 'POST',
+    body: JSON.stringify({
+      loginName: 'personal_pr2_user',
+      password: 'Synthetic-Only-Password-789!',
+      inviteCode: 'PR2-PERSONAL-CODE',
+    }),
+  });
+  assert.equal(personalRegRes.status, 201);
+  const personalCookies = personalRegRes.headers.getSetCookie().map((h) => h.split(';')[0]);
+  const personalTeacherCookie = personalCookies[0];
+  const personalStudentCookie = personalCookies[1];
+  const personalRegData = (await personalRegRes.json()).data;
+
+  const personalUnit = await jsonReq(personalTeacherCookie, '/api/teacher/import/commit', {
+    markdown: SAMPLE_MD,
+  });
+  const personalAssignResp = await jsonReq(
+    personalTeacherCookie,
+    '/api/teacher/assignments',
+    {
+      operationId: randomUUID(),
+      unitIds: [personalUnit.unitId],
+      studentIds: [personalRegData.student.id],
+      unitGrouping: 'merged',
+      allowPerQuestionFeedback: false,
+      allowRedo: false,
+    },
+    201,
+  );
+  const personalAssignment = personalAssignResp.assignments[0];
+  const personalAttempt = await jsonReq(
+    personalStudentCookie,
+    `/api/student/assignments/${personalAssignment.id}/attempt`,
+    {},
+  );
+  const unsettledPersonalAiHelp = await rawFetch(
+    personalTeacherCookie,
+    `/api/teacher/attempts/${encodeURIComponent(personalAttempt.runId)}/ai-help`,
+    { portal: 'teacher' },
+  );
+  assert.equal(unsettledPersonalAiHelp.status, 403);
+
+  const personalBoot = await jsonReq(
+    personalStudentCookie,
+    `/api/kernel/runs/${personalAttempt.runId}/bootstrap`,
+  );
+  for (const node of personalBoot.spec.nodes) {
+    await jsonReq(personalStudentCookie, `/api/kernel/runs/${personalAttempt.runId}/commands`, {
+      kind: 'submit_delivery',
+      operationId: `op_p_${randomUUID()}`,
+      runId: personalAttempt.runId,
+      nodeId: node.nodeId,
+      attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+      entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }],
+    });
+  }
+  await jsonReq(
+    personalStudentCookie,
+    `/api/student/assignments/${personalAssignment.id}/submit`,
+    { runId: personalAttempt.runId },
+  );
+  const settledPersonalAiHelp = await rawFetch(
+    personalTeacherCookie,
+    `/api/teacher/attempts/${encodeURIComponent(personalAttempt.runId)}/ai-help`,
+    { portal: 'teacher' },
+  );
+  assert.equal(settledPersonalAiHelp.status, 200);
 });

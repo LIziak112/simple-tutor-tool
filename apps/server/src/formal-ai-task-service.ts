@@ -1,15 +1,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import type { ActorContext, ActorOpaqueId } from '@learning-kernel/core';
+import type { ActorContext, ActorOpaqueId, NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
 import {
   AI_TASK_ALLOWED_ACTIONS, AI_TASK_QUEUE_BUCKETS, AI_TURNS_MAX, aiFactSchema,
   aiMaterialBatchUploadRequestSchema, aiMaterialUploadReceiptDataSchema, aiMessageSchema,
   aiStatusDataSchema, aiTaskCreateRequestSchema, aiTaskDetailDataSchema, aiTaskFollowupDataSchema,
   aiTaskFollowupRequestSchema, aiTaskPublicSchema, aiTaskUpdatePendingRequestSchema,
-  type AiConnectionPublic, type AiFact, type AiMaterialBatchUploadRequest, type AiMaterialUploadReceiptData,
-  type AiMessage, type AiStatusData, type AiTaskCreateRequest, type AiTaskDetailData,
-  type AiTaskFollowupData, type AiTaskFollowupRequest, type AiTaskPublic,
+  teacherAttemptAiHelpDataSchema,
+  type AiConnectionPublic, type AiFact, type AiHelpCategoryLabel, type AiMaterialBatchUploadRequest,
+  type AiMaterialUploadReceiptData, type AiMessage, type AiStatusData, type AiTaskCreateRequest,
+  type AiTaskDetailData, type AiTaskFollowupData, type AiTaskFollowupRequest, type AiTaskPublic,
+  type TeacherAiHelpTaskItem, type TeacherAiHelpTurn, type TeacherAttemptAiHelpData,
 } from '@tutor/contract';
 import {
   claimFormalAiMcpTaskUnlocked, consumeFormalAiInappTask, createFormalAiShareTicketUnlocked,
@@ -28,11 +30,12 @@ import {
 import {
   readFormalAiActorTaskMaterialPng,
   readFormalAiMcpTaskMaterial,
+  readFormalAiTaskMaterialBytes,
   storeFormalAiTaskMaterials,
 } from './formal-ai-task-materials.js';
 import {
   assertFormalAiChannelConfigured, assertFormalAiTaskCreationQuota, FormalAiLeaseCoordinator,
-  isFormalAiAwaitingMaterials, MATERIAL_WAIT_TIMEOUT_MS,
+  isFormalAiAwaitingMaterials, MATERIAL_WAIT_TIMEOUT_MS, projectExpiredMcpLease,
   renewFormalAiMcpLeaseUnlocked,
 } from './formal-ai-task-quota-lease.js';
 import type { McpIdentity } from './mcp-auth.js';
@@ -43,7 +46,90 @@ export {
   type FormalAiTaskErrorCode, type FormalAiTaskRecord, type FormalAiTaskServiceDeps,
   type FormalAiTaskUpdatePendingInput,
 } from './formal-ai-task-context.js';
-export { projectExpiredMcpLease } from './formal-ai-task-quota-lease.js';
+export { projectExpiredMcpLease };
+
+const REVIEW_INTENT_RE = /错因|易错|为什么.*(?:不对|错)|哪里错|怎么错|错在哪|标准解法|复盘/u;
+const CONCEPT_INTENT_RE = /概念|定义|定理|公式|什么意思|是什么意思|区别|性质|原理|含义/u;
+const STEP_CHECK_INTENT_RE = /检查|核查|核对|手写|推导|草稿|过程|算对|对不对|卡在哪一步/u;
+const GUIDANCE_INTENT_RE = /切入点|提示|思路|怎么下手|如何入手|先别给答案|引导|下一步/u;
+
+export function deriveAiHelpCategoryLabel(input: {
+  readonly prompt: string;
+  readonly beforeSubmit: boolean;
+  readonly purpose?: 'help' | 'rubric_opinion' | undefined;
+}): AiHelpCategoryLabel {
+  const normalized = input.prompt.trim();
+  if (REVIEW_INTENT_RE.test(normalized)) return '错因复盘';
+  if (CONCEPT_INTENT_RE.test(normalized)) return '概念追问';
+  if (input.purpose === 'rubric_opinion' || STEP_CHECK_INTENT_RE.test(normalized)) return '步骤核查';
+  if (GUIDANCE_INTENT_RE.test(normalized)) return '思路引导';
+  return input.beforeSubmit ? '思路引导' : '错因复盘';
+}
+
+function buildTeacherAiHelpTurns(record: FormalAiTaskRecord): TeacherAiHelpTurn[] {
+  const { task, contextSnapshot, messages, facts } = record;
+  const replyFactTs = facts.filter((f) => f.type === 'reply_received').at(-1)?.serverTs ?? null;
+  const rawTurns: Array<{ studentPromptMd: string; createdAt: string; replies: string[]; completedAt: string | null }> = [];
+  let current: { studentPromptMd: string; createdAt: string; replies: string[]; completedAt: string | null } | null = null;
+  for (const msg of messages) {
+    if (msg.role === 'student') {
+      if (current) rawTurns.push(current);
+      current = { studentPromptMd: msg.contentMd, createdAt: msg.createdAt, replies: [], completedAt: null };
+    } else {
+      if (!current) current = { studentPromptMd: task.question, createdAt: task.createdAt, replies: [], completedAt: null };
+      current.replies.push(msg.contentMd);
+      current.completedAt = msg.createdAt;
+    }
+  }
+  if (current) rawTurns.push(current);
+  if (rawTurns.length === 0) {
+    rawTurns.push({ studentPromptMd: task.question, createdAt: task.createdAt, replies: [], completedAt: null });
+  }
+  return rawTurns.map((turn, idx) => {
+    const aiReplyMd = turn.replies.length > 0 ? turn.replies.join('\n\n') : null;
+    const completedAt = turn.completedAt ?? (aiReplyMd !== null ? replyFactTs ?? task.updatedAt : null);
+    return {
+      turnIndex: idx + 1,
+      categoryLabel: deriveAiHelpCategoryLabel({ prompt: turn.studentPromptMd, beforeSubmit: task.beforeSubmit, purpose: contextSnapshot.purpose }),
+      studentPromptMd: turn.studentPromptMd,
+      aiReplyMd,
+      createdAt: turn.createdAt,
+      completedAt,
+    };
+  });
+}
+
+function buildTeacherAiHelpTaskItem(record: FormalAiTaskRecord, attemptUuid: string): TeacherAiHelpTaskItem {
+  const { task, facts } = record;
+  const turns = buildTeacherAiHelpTurns(record);
+  const firstTurn = turns[0]!;
+  const lastRepliedTurn = [...turns].reverse().find((t) => t.aiReplyMd !== null) ?? null;
+  const replyFactTs = facts.filter((f) => f.type === 'reply_received').at(-1)?.serverTs ?? null;
+  return {
+    taskId: task.id,
+    attemptId: task.attemptId,
+    questionId: task.questionId,
+    channel: task.channel,
+    status: task.status,
+    modeAtSend: task.modeAtSend,
+    beforeSubmit: task.beforeSubmit,
+    categoryLabel: firstTurn.categoryLabel,
+    studentPromptMd: task.question,
+    aiReplyMd: lastRepliedTurn?.aiReplyMd ?? null,
+    errorText: task.errorText,
+    createdAt: task.createdAt,
+    completedAt: lastRepliedTurn?.completedAt ?? (task.hasReply ? replyFactTs ?? task.updatedAt : null),
+    replyDeliveredAt: task.replyDeliveredAt,
+    materials: task.materials.map((mat) => ({
+      id: mat.id, kind: mat.kind, pageIndex: mat.pageIndex, pixelWidth: mat.pixelWidth, pixelHeight: mat.pixelHeight,
+      byteSize: mat.byteSize, state: mat.state, missingReason: mat.missingReason,
+      imageUrl: mat.state === 'ready'
+        ? `/api/teacher/attempts/${encodeURIComponent(attemptUuid)}/ai-help/tasks/${encodeURIComponent(task.id)}/materials/${encodeURIComponent(mat.id)}.png`
+        : null,
+    })),
+    turns,
+  };
+}
 
 const heldLockKeys = new AsyncLocalStorage<ReadonlySet<string>>();
 
@@ -824,6 +910,90 @@ export class FormalAiTaskService {
         this.leaseCoordinator.scheduleMaterialWaitTimer(id, MATERIAL_WAIT_TIMEOUT_MS);
       }
       return task;
+    });
+  }
+
+  listTeacherAttemptAiHelp(input: {
+    readonly namespaceId: NamespaceId;
+    readonly learnerId: PrincipalId;
+    readonly runId: RunId;
+    readonly attemptId: string;
+    readonly questionId: string | null;
+  }): TeacherAttemptAiHelpData {
+    const nowIso = this.deps.clock.nowIso();
+    const learnerOpaqueId = this.deps.handle.app.kernel.engine.getPrincipalOpaqueId(
+      input.namespaceId,
+      input.learnerId,
+    );
+    const tasks: TeacherAiHelpTaskItem[] = [];
+    if (learnerOpaqueId) {
+      const storedRecords = this.deps.cognitiveStore.listChatTranscriptRecords(
+        input.namespaceId,
+        learnerOpaqueId,
+        'ai_task_',
+      );
+      const matched: FormalAiTaskRecord[] = [];
+      for (const stored of storedRecords) {
+        const parsed = formalAiTaskRecordSchema.safeParse(stored.content);
+        if (!parsed.success) continue;
+        const projected = projectExpiredMcpLease(parsed.data, nowIso).record;
+        if (projected.task.attemptId !== input.attemptId) continue;
+        if (input.questionId !== null && projected.task.questionId !== input.questionId) continue;
+        matched.push(projected);
+      }
+      matched.sort(
+        (left, right) =>
+          left.task.createdAt.localeCompare(right.task.createdAt) ||
+          left.task.id.localeCompare(right.task.id),
+      );
+      for (const rec of matched) {
+        tasks.push(buildTeacherAiHelpTaskItem(rec, input.attemptId));
+      }
+    }
+    return teacherAttemptAiHelpDataSchema.parse({
+      attemptId: input.attemptId,
+      runId: input.runId,
+      questionId: input.questionId,
+      tasks,
+    });
+  }
+
+  readTeacherAttemptTaskMaterialPng(input: {
+    readonly namespaceId: NamespaceId;
+    readonly learnerId: PrincipalId;
+    readonly attemptId: string;
+    readonly taskId: string;
+    readonly materialIdOrFile: string;
+    readonly blobDir?: string | undefined;
+  }): Buffer | null {
+    const parsedTaskId = z.uuid().safeParse(input.taskId);
+    if (!parsedTaskId.success) return null;
+    const learnerOpaqueId = this.deps.handle.app.kernel.engine.getPrincipalOpaqueId(
+      input.namespaceId,
+      input.learnerId,
+    );
+    if (!learnerOpaqueId) return null;
+    const stored = this.deps.cognitiveStore.getChatTranscript(
+      input.namespaceId,
+      learnerOpaqueId,
+      transcriptId(parsedTaskId.data),
+    );
+    const parsedRecord = formalAiTaskRecordSchema.safeParse(stored?.content);
+    if (!parsedRecord.success || parsedRecord.data.task.attemptId !== input.attemptId) {
+      return null;
+    }
+    let resolvedBlobDir: string;
+    try {
+      resolvedBlobDir = resolveFormalAiBlobDir(this.deps, input.blobDir);
+    } catch {
+      return null;
+    }
+    return readFormalAiTaskMaterialBytes({
+      blobDir: resolvedBlobDir,
+      namespaceId: input.namespaceId,
+      taskId: parsedRecord.data.task.id,
+      materialIdOrFile: input.materialIdOrFile,
+      allowedMaterials: parsedRecord.data.task.materials,
     });
   }
 }

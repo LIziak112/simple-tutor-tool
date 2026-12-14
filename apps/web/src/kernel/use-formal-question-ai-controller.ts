@@ -479,6 +479,20 @@ export function useFormalQuestionAiController({
   const canFollowup =
     usable && followupChannelReady && !composeNew && activeTask !== null && activeTask.allowedActions.includes('followup');
 
+  const resolveSharedTaskState = async (
+    current: AiTaskPublic,
+    shared: AiTaskShareData,
+  ): Promise<AiTaskPublic> => {
+    const authoritative =
+      shared.task ??
+      (await fetchDetailApi(current.id)
+        .then((detail) => detail.task)
+        .catch(() => current));
+    return current.materials.length > 0 && authoritative.materials.length === 0
+      ? { ...authoritative, materials: current.materials }
+      : authoritative;
+  };
+
   const autoActivateLinkShare = async (task: AiTaskPublic): Promise<{
     readonly task: AiTaskPublic;
     readonly share: AiTaskShareData | null;
@@ -486,12 +500,9 @@ export function useFormalQuestionAiController({
     if (task.channel !== 'link') return { task, share: null };
     const shared = await shareTaskApi(task.id);
     cacheShareInfoForTask(task.id, shared);
+    const nextTask = await resolveSharedTaskState(task, shared);
     return {
-      task: {
-        ...task,
-        status: 'paused',
-        allowedActions: task.allowedActions.filter((act) => act === 'share' || act === 'cancel'),
-      },
+      task: nextTask,
       share: shared,
     };
   };
@@ -679,16 +690,16 @@ export function useFormalQuestionAiController({
     try {
       const shared = await shareTaskApi(activeTask.id);
       cacheShareInfoForTask(activeTask.id, shared);
+      const nextTask =
+        activeTask.channel === 'link' && activeTask.status === 'created'
+          ? await resolveSharedTaskState(activeTask, shared)
+          : null;
       if (mountedRef.current && activeScopeRef.current === capturedScope) {
         setShareInfo(shared);
         setShareStatus(null);
         setShareRevoked(false);
-        if (activeTask.channel === 'link' && activeTask.status === 'created') {
-          mergeTaskIntoList({
-            ...activeTask,
-            status: 'paused',
-            allowedActions: activeTask.allowedActions.filter((act) => act === 'share' || act === 'cancel'),
-          });
+        if (nextTask) {
+          mergeTaskIntoList(nextTask);
         }
       }
     } catch (err) {

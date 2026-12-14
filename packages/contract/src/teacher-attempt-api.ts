@@ -236,11 +236,37 @@ export const teacherAttemptInkSchema = z.object({
  * - answers / solutionMd：**仅已交卷 attempt 下发**（draft 详情整卷缺省不发，
  *   optional + nullable：题目本身无标准答案 / 未提供详解时为 null）。
  */
+/** 服务端权威计算的逐题批改结论标签与配分（消除前端算分与量表阈值裁决） */
+export const teacherQuestionVerdictLabelSchema = z.enum([
+  "未交卷",
+  "未作答",
+  "已判对",
+  "已判错",
+  "部分得分",
+  "待自评",
+  "待人工批改",
+]);
+export type TeacherQuestionVerdictLabel = z.infer<
+  typeof teacherQuestionVerdictLabelSchema
+>;
+
+export const teacherQuestionAuthoritativeScoreSchema = z
+  .object({
+    earned: z.number().int().min(0).nullable(),
+    max: z.number().int().positive(),
+    verdictLabel: teacherQuestionVerdictLabelSchema,
+  })
+  .strict();
+export type TeacherQuestionAuthoritativeScore = z.infer<
+  typeof teacherQuestionAuthoritativeScoreSchema
+>;
+
 export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
   .pick({ hasScratch: true, materialIds: true, memoSequences: true })
   .extend({
     hasAiHelp: z.boolean().optional(),
     rubricReview: rubricReviewSchema.nullable().optional(),
+    authoritativeScore: teacherQuestionAuthoritativeScoreSchema.optional(),
     settlementSeq: z.number().int().positive().nullable().optional(),
     /** 题目 id（来自 DSL） */
     questionId: z.string().min(1),

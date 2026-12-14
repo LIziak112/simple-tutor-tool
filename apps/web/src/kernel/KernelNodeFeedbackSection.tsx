@@ -228,6 +228,7 @@ export interface KernelNodeFeedbackSectionProps {
   readonly client?: OwnClassKernelClient | undefined;
   readonly sealedScratchDoc?: NoteDoc | null | undefined;
   readonly submittedInk?: { readonly driverId: string; readonly artifactId: string; readonly revision: number } | undefined;
+  readonly autoExpandSolution?: boolean | undefined;
   readonly onHideSpoilersChange?: ((hide: boolean) => void) | undefined;
 }
 
@@ -526,7 +527,10 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
         {feedbackReleased && hasVerdictOrReadOnly ? (
           !hideOuterSpoilers ? (
             <SolutionFold
+              key={p.nodeSpec.nodeId}
               enabled={feedbackReleased}
+              defaultOpen={Boolean(p.autoExpandSolution)}
+              autoExpand={Boolean(p.autoExpandSolution)}
               solutionMd={combinedSolutionMd}
               renderLayout={(solutionTrigger, solutionContent) => (
                 <div className="space-y-2.5 border-t border-border pt-3">

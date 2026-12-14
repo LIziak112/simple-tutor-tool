@@ -471,6 +471,7 @@ describe('Wave 3 Clean-Room Adversarial Interrogation Probes', () => {
           responseId: '77777777-7777-4777-8777-777777777781',
           answer: { kind: 'response', body: '学生草稿' },
           answered: true,
+          authoritativeScore: { earned: null, max: 12, verdictLabel: '待人工批改' },
           rubricReview: {
             rubric: rubricSpec,
             self: {
@@ -495,6 +496,7 @@ describe('Wave 3 Clean-Room Adversarial Interrogation Probes', () => {
           responseId: '77777777-7777-4777-8777-777777777782',
           answer: { kind: 'response', body: '完整证明过程' },
           answered: true,
+          authoritativeScore: { earned: 11, max: 12, verdictLabel: '部分得分' },
           rubricReview: {
             rubric: rubricSpec,
             self: null,
@@ -519,6 +521,7 @@ describe('Wave 3 Clean-Room Adversarial Interrogation Probes', () => {
           responseId: null,
           answer: null,
           answered: false,
+          authoritativeScore: { earned: 0, max: 12, verdictLabel: '未作答' },
           rubricReview: {
             rubric: rubricSpec,
             self: null,
@@ -571,6 +574,7 @@ describe('Wave 3 Clean-Room Adversarial Interrogation Probes', () => {
             changeCount: 1,
             hasScratch: false,
             hasAiHelp: false,
+            authoritativeScore: { earned: null, max: 1, verdictLabel: '未交卷' },
             ink: null,
             materialIds: [],
             memoSequences: [],

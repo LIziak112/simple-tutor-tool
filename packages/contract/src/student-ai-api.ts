@@ -125,6 +125,7 @@ export const aiTaskShareDataSchema = z
     ticketUrl: z.string().min(1),
     snapshotAt: z.string().min(1),
     expiresAt: z.string().min(1),
+    task: aiTaskPublicSchema.optional(),
   })
   .strict();
 export type AiTaskShareData = z.infer<typeof aiTaskShareDataSchema>;

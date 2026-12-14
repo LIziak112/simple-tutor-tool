@@ -74,6 +74,7 @@ const matchingRefsFallbackSchema = questionPublicSchema.pick({
 
 const settledReviewCandidateSchema = z.object({
   teacherMark: z.enum(['correct', 'wrong', 'incorrect', 'partial']).nullable().optional(),
+  selfReviewAllowed: z.boolean().optional(),
   selfReview: z
     .union([
       z.enum(['correct', 'wrong', 'incorrect']),
@@ -150,30 +151,38 @@ export function resolveNodeSettledReviewEntry(input: {
   readonly nodeView: ProjectedNodeView | undefined;
   readonly gradingPolicy?: string | undefined;
   readonly releasedReviews?: unknown;
-  readonly reviewFact?: unknown;
 }): SettledReviewOverrideInput | undefined {
+  if (isPlainRecord(input.releasedReviews) && Object.hasOwn(input.releasedReviews, input.nodeId)) {
+    const parsed = settledReviewCandidateSchema.safeParse(input.releasedReviews[input.nodeId]);
+    if (
+      parsed.success &&
+      (parsed.data.teacherMark !== undefined ||
+        parsed.data.selfReview !== undefined ||
+        parsed.data.selfReviewAllowed !== undefined)
+    ) {
+      return {
+        ...(parsed.data.teacherMark !== undefined ? { teacherMark: parsed.data.teacherMark } : {}),
+        ...(parsed.data.selfReviewAllowed !== undefined
+          ? { selfReviewAllowed: parsed.data.selfReviewAllowed }
+          : {}),
+        ...(parsed.data.selfReview !== undefined ? { selfReview: parsed.data.selfReview } : {}),
+      };
+    }
+  }
+
   let teacherMark: SettledReviewOverrideInput['teacherMark'];
   let selfReview: SettledReviewOverrideInput['selfReview'];
+  let selfReviewAllowed: SettledReviewOverrideInput['selfReviewAllowed'];
 
-  const applyCandidate = (raw: unknown): void => {
-    const parsed = settledReviewCandidateSchema.safeParse(raw);
-    if (!parsed.success) return;
-    if (teacherMark == null && parsed.data.teacherMark != null) {
-      teacherMark = parsed.data.teacherMark;
-    }
-    if (selfReview == null && parsed.data.selfReview != null) {
-      selfReview = parsed.data.selfReview;
-    }
-  };
-
-  if (typeof input.releasedReviews === 'object' && input.releasedReviews !== null) {
-    applyCandidate(Reflect.get(input.releasedReviews, input.nodeId));
-  }
   if (input.nodeView?.feedback) {
-    applyCandidate(Reflect.get(input.nodeView.feedback, 'review'));
-  }
-  if (input.reviewFact !== undefined) {
-    applyCandidate(input.reviewFact);
+    const parsed = settledReviewCandidateSchema.safeParse(
+      Reflect.get(input.nodeView.feedback, 'review'),
+    );
+    if (parsed.success) {
+      teacherMark = parsed.data.teacherMark;
+      selfReview = parsed.data.selfReview;
+      selfReviewAllowed = parsed.data.selfReviewAllowed;
+    }
   }
 
   if (teacherMark == null && selfReview == null) {
@@ -183,17 +192,20 @@ export function resolveNodeSettledReviewEntry(input: {
       else if (rawOutcome === 'incorrect' || rawOutcome === 'wrong' || rawOutcome === 'partial') {
         teacherMark = 'wrong';
       }
-    } else if (input.gradingPolicy === 'reference_self') {
+    } else if (input.gradingPolicy === 'reference_self' && selfReview === undefined) {
       if (rawOutcome === 'correct') selfReview = 'correct';
       else if (rawOutcome === 'incorrect' || rawOutcome === 'wrong') selfReview = 'wrong';
       else if (rawOutcome === 'partial') teacherMark = 'partial';
     }
   }
 
-  if (teacherMark == null && selfReview == null) return undefined;
+  if (teacherMark === undefined && selfReview === undefined && selfReviewAllowed === undefined) {
+    return undefined;
+  }
   return {
-    ...(teacherMark != null ? { teacherMark } : {}),
-    ...(selfReview != null ? { selfReview } : {}),
+    ...(teacherMark !== undefined ? { teacherMark } : {}),
+    ...(selfReviewAllowed !== undefined ? { selfReviewAllowed } : {}),
+    ...(selfReview !== undefined ? { selfReview } : {}),
   };
 }
 
@@ -471,7 +483,7 @@ export function buildQuestionStatusItems(
   layoutMode: 'single' | 'list',
   answersReleased?: boolean,
   releasedReviews?: unknown,
-  reviewFactByNodeId?: ReadonlyMap<string, unknown>,
+  _reviewFactByNodeId?: ReadonlyMap<string, unknown>,
   extra?: BuildQuestionStatusExtraOptions,
 ): { readonly pills: QuestionPillItem[]; readonly cards: AnswerCardQuestionItem[] } {
   const deliveredScalars = extractScalarDraftsFromView(view);
@@ -503,7 +515,6 @@ export function buildQuestionStatusItems(
         nodeView: nv,
         gradingPolicy,
         releasedReviews,
-        reviewFact: reviewFactByNodeId?.get(nodeSpec.nodeId),
       });
       const settledKind = classifySettledNodeOutcome({
         nodeView: nv,

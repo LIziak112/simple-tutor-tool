@@ -575,6 +575,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     imports,
     media,
     courseLearning: () => courseLearning,
+    formalAiTasks: () => formalAiTasks,
+    authorizeLearningRead: (actor, runId) => authorizeLearningRead(actor, runId),
     blobDir: options.blobDir,
     ...(options.sharedDir === undefined ? {} : { sharedDir: options.sharedDir }),
     app,

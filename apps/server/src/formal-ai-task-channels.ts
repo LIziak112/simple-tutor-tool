@@ -454,15 +454,16 @@ export async function createFormalAiShareTicketUnlocked(
     completed && mode === 'open_study',
     prompt,
   );
+  const updatedTask = aiTaskPublicSchema.parse({
+    ...record.task,
+    status: 'paused',
+    modeAtSend: mode,
+    allowedActions: allowedActionsForChannel(record.task.channel, ['share', 'cancel']),
+    updatedAt: now,
+  });
   repo.persistRecord(actor, {
     ...record,
-    task: {
-      ...record.task,
-      status: 'paused',
-      modeAtSend: mode,
-      allowedActions: allowedActionsForChannel(record.task.channel, ['share', 'cancel']),
-      updatedAt: now,
-    },
+    task: updatedTask,
     facts: [
       ...record.facts,
       aiFactSchema.parse({
@@ -488,6 +489,7 @@ export async function createFormalAiShareTicketUnlocked(
     ticketUrl: new URL(`/api/public/ai/share/${taskId}.${token}`, origin).href,
     snapshotAt: record.task.snapshotAt,
     expiresAt,
+    task: updatedTask,
   };
 }
 

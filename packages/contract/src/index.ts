@@ -44,6 +44,7 @@ export * from "./learning-pack-v2.ts";
 export * from "./learning-pack.ts";
 export * from "./lesson-attempt-api.ts";
 export * from "./library-api.ts";
+export { escapeCsvCell } from "./lite.ts";
 export * from "./material.ts";
 export * from "./mcp-api.ts";
 export * from "./media-api.ts";

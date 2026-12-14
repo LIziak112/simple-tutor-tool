@@ -1,96 +1,167 @@
-import type { ActorContext, NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
-import { TEACHER_SESSION_COOKIE } from '@ownclass/plugins';
-import {
-  deriveAiHelpCategoryLabel,
-  teacherAttemptAiHelpDataSchema,
-  type TeacherAiHelpTaskItem,
-  type TeacherAiHelpTurn,
-  type TeacherAttemptAiHelpData,
-} from '@tutor/contract';
-import type { Context } from 'hono';
+import type { ActorContext, Clock, NamespaceId, PrincipalId, RunAnchor, RunId } from '@learning-kernel/core';
+import { resolveActorFromCookies, type RestartableOwnClassKernel } from '@ownclass/plugins';
+import type Database from 'better-sqlite3';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
-import {
-  formalAiTaskRecordSchema,
-  resolveFormalAiBlobDir,
-  type FormalAiTaskRecord,
-} from './formal-ai-task-context.js';
-import { readFormalAiTaskMaterialBytes } from './formal-ai-task-materials.js';
-import { projectExpiredMcpLease } from './formal-ai-task-quota-lease.js';
-import { readCookieValue, runIdToUuid } from './host-crypto-primitives.js';
+import { pngBytesResponse } from './formal-ai-task-materials.js';
+import type { FormalAiTaskService } from './formal-ai-task-service.js';
+import { runIdToUuid } from './host-crypto-primitives.js';
 import { hasCachedSqliteTable } from './host-stagec-kv.js';
-import { projectNamespaceRuns, type ProjectedAttemptRow } from './kernel-read-projections.js';
-import type { MountStudentPortalDeps } from './student-portal-types.js';
+import { isRunSettled } from './learning-review-projection.js';
+import type { SqliteSessionStore } from './sqlite-session-store.js';
 
-export type TeacherAttemptAiHelpRouteDeps = Pick<
-  MountStudentPortalDeps,
-  'app' | 'getDb' | 'cognitiveStore'
-> &
-  Partial<
-    Pick<
-      MountStudentPortalDeps,
-      'handle' | 'authorizeLearningRead' | 'formalAiTasks' | 'clock' | 'sessionStore'
-    >
-  >;
+export { pngBytesResponse } from './formal-ai-task-materials.js';
 
-export function pngBytesResponse(
-  pngBytes: Buffer,
-  extraHeaders?: Record<string, string>,
-): Response {
-  return new Response(new Uint8Array(pngBytes), {
-    status: 200,
-    headers: {
-      'Content-Type': 'image/png',
-      'Content-Length': String(pngBytes.byteLength),
-      'Cache-Control': 'private, no-store',
-      'X-Content-Type-Options': 'nosniff',
-      ...extraHeaders,
-    },
-  });
+export type RequireTeacherFn = (c: {
+  req: { header: (name: string) => string | undefined };
+}) =>
+  | {
+      readonly ok: true;
+      readonly actor: ActorContext;
+      readonly namespaceId: NamespaceId;
+      readonly principalId: PrincipalId;
+      readonly isPersonalAccount: boolean;
+    }
+  | { readonly ok: false };
+
+export interface MountTeacherAttemptAiHelpRoutesDeps {
+  readonly app: Hono;
+  readonly getDb: () => Database.Database;
+  readonly handle: RestartableOwnClassKernel;
+  readonly sessionStore: SqliteSessionStore;
+  readonly clock: Clock;
+  readonly blobDir?: string | undefined;
+  readonly requireTeacher: RequireTeacherFn;
+  readonly formalAiTasks?:
+    | FormalAiTaskService
+    | (() => FormalAiTaskService | undefined)
+    | undefined;
+  readonly authorizeLearningRead?:
+    | ((actor: ActorContext, runId: string) => Promise<boolean>)
+    | undefined;
 }
 
-const otherNamespaceRunRowSchema = z.object({
-  run_id: z.string(),
-});
+interface NamespaceRunUuidCache {
+  readonly seenRunIds: Set<RunId>;
+  readonly uuidToRunId: Map<string, RunId>;
+}
 
-function existsAttemptInOtherNamespace(
-  deps: Required<Pick<TeacherAttemptAiHelpRouteDeps, 'handle' | 'getDb'>>,
+const uuidCacheByEngine = new WeakMap<object, Map<NamespaceId, NamespaceRunUuidCache>>();
+
+function getNamespaceUuidCache(
+  engine: RestartableOwnClassKernel['app']['kernel']['engine'],
+  namespaceId: NamespaceId,
+): NamespaceRunUuidCache {
+  let byNs = uuidCacheByEngine.get(engine);
+  if (!byNs) {
+    byNs = new Map();
+    uuidCacheByEngine.set(engine, byNs);
+  }
+  let cache = byNs.get(namespaceId);
+  if (!cache) {
+    cache = { seenRunIds: new Set(), uuidToRunId: new Map() };
+    byNs.set(namespaceId, cache);
+  }
+  return cache;
+}
+
+function isLiveInNamespace(
+  engine: RestartableOwnClassKernel['app']['kernel']['engine'],
+  namespaceId: NamespaceId,
+  anchor: RunAnchor | undefined,
+): anchor is RunAnchor {
+  if (!anchor || anchor.namespaceId !== namespaceId) return false;
+  for (const candidate of engine.readRunAnchors(namespaceId, anchor.learnerId)) {
+    if (candidate.runId === anchor.runId) return true;
+  }
+  return false;
+}
+
+function resolveSingleNamespaceRunAnchor(
+  handle: RestartableOwnClassKernel,
   namespaceId: NamespaceId,
   attemptOrRunId: string,
+): RunAnchor | undefined {
+  const engine = handle.app.kernel.engine;
+  const direct = engine.getRunAnchor(attemptOrRunId as RunId);
+  if (direct) {
+    return isLiveInNamespace(engine, namespaceId, direct) ? direct : undefined;
+  }
+  if (!z.uuid().safeParse(attemptOrRunId).success) {
+    return undefined;
+  }
+  const cache = getNamespaceUuidCache(engine, namespaceId);
+  const cachedRunId = cache.uuidToRunId.get(attemptOrRunId);
+  if (cachedRunId !== undefined) {
+    const cachedAnchor = engine.getRunAnchor(cachedRunId);
+    if (isLiveInNamespace(engine, namespaceId, cachedAnchor)) {
+      return cachedAnchor;
+    }
+    cache.uuidToRunId.delete(attemptOrRunId);
+    cache.seenRunIds.delete(cachedRunId);
+  }
+  for (const anchor of engine.readRunAnchors(namespaceId)) {
+    if (cache.seenRunIds.has(anchor.runId)) continue;
+    cache.seenRunIds.add(anchor.runId);
+    cache.uuidToRunId.set(runIdToUuid(anchor.runId), anchor.runId);
+  }
+  const matchedRunId = cache.uuidToRunId.get(attemptOrRunId);
+  if (matchedRunId === undefined) return undefined;
+  const matchedAnchor = engine.getRunAnchor(matchedRunId);
+  return isLiveInNamespace(engine, namespaceId, matchedAnchor) ? matchedAnchor : undefined;
+}
+
+const hostAttemptRowSchema = z.object({
+  student_id: z.string(),
+  submitted_at: z.string().nullable(),
+});
+
+function isOrphanHostDomainRunSingle(
+  db: Database.Database,
+  namespaceId: NamespaceId,
+  anchor: RunAnchor,
 ): boolean {
-  const directAnchor = deps.handle.app.kernel.engine.getRunAnchor(attemptOrRunId as RunId);
-  if (directAnchor && directAnchor.namespaceId !== namespaceId) {
+  const containerType = anchor.hostAnchor?.containerType;
+  if (containerType === 'assignment' || containerType === 'course' || containerType === 'wrong') {
     return true;
   }
-  const db = deps.getDb();
-  if (!hasCachedSqliteTable(db, 'host_learning_attempts')) {
-    return false;
+  const { specId } = anchor;
+  if (
+    specId.startsWith('assignment_') ||
+    specId.startsWith('course_') ||
+    specId.startsWith('wrong_') ||
+    specId.startsWith('v2_frozen_') ||
+    specId.startsWith('unit_')
+  ) {
+    return true;
   }
-  const directRow = db
-    .prepare('SELECT 1 FROM host_learning_attempts WHERE run_id = ? AND namespace_id != ? LIMIT 1')
-    .get(attemptOrRunId, namespaceId);
-  if (directRow) return true;
-
-  if (!z.uuid().safeParse(attemptOrRunId).success) {
-    return false;
+  if (
+    hasCachedSqliteTable(db, 'host_assignment_specs') &&
+    db
+      .prepare('SELECT 1 FROM host_assignment_specs WHERE namespace_id = ? AND spec_id = ? LIMIT 1')
+      .get(namespaceId, specId)
+  ) {
+    return true;
   }
-  const candidateRows = otherNamespaceRunRowSchema
-    .array()
-    .parse(
-      db
-        .prepare('SELECT run_id FROM host_learning_attempts WHERE namespace_id != ? LIMIT 5000')
-        .all(namespaceId),
-    );
-  return candidateRows.some((row) => runIdToUuid(row.run_id) === attemptOrRunId);
+  if (
+    hasCachedSqliteTable(db, 'host_library_units') &&
+    db
+      .prepare('SELECT 1 FROM host_library_units WHERE namespace_id = ? AND spec_id = ? LIMIT 1')
+      .get(namespaceId, specId)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 type TeacherAttemptAuthResult =
   | {
       readonly ok: true;
-      readonly nowIso: string;
       readonly namespaceId: NamespaceId;
       readonly teacherActor: ActorContext;
-      readonly attempt: ProjectedAttemptRow;
+      readonly anchor: RunAnchor;
       readonly attemptUuid: string;
+      readonly service: FormalAiTaskService;
     }
   | {
       readonly ok: false;
@@ -99,17 +170,29 @@ type TeacherAttemptAuthResult =
       readonly message: string;
     };
 
+function resolveFormalAiService(
+  source: MountTeacherAttemptAiHelpRoutesDeps['formalAiTasks'],
+): FormalAiTaskService | undefined {
+  return typeof source === 'function' ? source() : source;
+}
+
 async function authorizeTeacherAttemptRead(
   c: Context,
-  deps: TeacherAttemptAiHelpRouteDeps,
-  studentActor: (c: Context) => ActorContext | null,
+  deps: MountTeacherAttemptAiHelpRoutesDeps,
   attemptOrRunId: string,
 ): Promise<TeacherAttemptAuthResult> {
-  const nowIso = deps.clock?.nowIso?.() ?? new Date().toISOString();
-  const token = readCookieValue(c.req.header('cookie'), TEACHER_SESSION_COOKIE);
-  const sess = token && deps.sessionStore ? deps.sessionStore.findByToken(token, nowIso) : null;
-  if (!sess || sess.subjectType !== 'teacher') {
-    if (studentActor(c) !== null) {
+  const auth = deps.requireTeacher(c);
+  if (!auth.ok) {
+    const nowIso = deps.clock.nowIso();
+    const studentActor = resolveActorFromCookies({
+      cookieHeader: c.req.header('cookie'),
+      portal: 'student',
+      nowIso,
+      sessions: {
+        findByToken: (token) => deps.sessionStore.findByToken(token, nowIso),
+      },
+    });
+    if (studentActor !== null) {
       return {
         ok: false,
         status: 403,
@@ -125,43 +208,18 @@ async function authorizeTeacherAttemptRead(
     };
   }
 
-  if (!deps.handle) {
+  const service = resolveFormalAiService(deps.formalAiTasks);
+  if (!service) {
     return {
       ok: false,
       status: 503,
       error: 'CAPABILITY_UNAVAILABLE',
-      message: '教师端作答投影服务不可用。',
+      message: '正式 AI 任务存储不可用。',
     };
   }
 
-  const namespaceId = sess.namespaceId as NamespaceId;
-  const principalId = sess.subjectId as PrincipalId;
-  const teacherActor: ActorContext = {
-    namespaceId,
-    principalId,
-    principalKind: 'human',
-    auditPurpose: 'instruction',
-    hostMeta: {
-      role: 'teacher',
-      ...(sess.isPersonalAccount ? { accountKind: 'personal' } : {}),
-    },
-  };
-  const db = deps.getDb();
-  const proj = await projectNamespaceRuns(deps.handle, db, teacherActor, {
-    runIds: new Set([attemptOrRunId]),
-  });
-  const attempt = proj.attempts.find(
-    (row) => row.runId === attemptOrRunId || runIdToUuid(row.runId) === attemptOrRunId,
-  );
-  if (!attempt) {
-    if (existsAttemptInOtherNamespace({ handle: deps.handle, getDb: deps.getDb }, namespaceId, attemptOrRunId)) {
-      return {
-        ok: false,
-        status: 403,
-        error: 'FORBIDDEN',
-        message: '无权访问其他教师空间下的作答求助记录。',
-      };
-    }
+  const anchor = resolveSingleNamespaceRunAnchor(deps.handle, auth.namespaceId, attemptOrRunId);
+  if (!anchor) {
     return {
       ok: false,
       status: 404,
@@ -170,8 +228,63 @@ async function authorizeTeacherAttemptRead(
     };
   }
 
+  const db = deps.getDb();
+  const hostRow = hasCachedSqliteTable(db, 'host_learning_attempts')
+    ? hostAttemptRowSchema
+        .optional()
+        .parse(
+          db
+            .prepare(
+              'SELECT student_id, submitted_at FROM host_learning_attempts WHERE namespace_id = ? AND run_id = ?',
+            )
+            .get(auth.namespaceId, anchor.runId),
+        )
+    : undefined;
+
+  if (hostRow !== undefined) {
+    if (hostRow.student_id !== anchor.learnerId) {
+      return {
+        ok: false,
+        status: 404,
+        error: 'ATTEMPT_NOT_FOUND',
+        message: '作答记录不存在。',
+      };
+    }
+  } else if (isOrphanHostDomainRunSingle(db, auth.namespaceId, anchor)) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'ATTEMPT_NOT_FOUND',
+      message: '作答记录不存在。',
+    };
+  }
+
+  if (auth.actor.hostMeta?.['accountKind'] === 'personal') {
+    if (hostRow !== undefined && hostRow.submitted_at === null) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'FORBIDDEN',
+        message: '个人账号在交卷结算并公布前不可查看教师端 AI 求助记录。',
+      };
+    }
+    const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, anchor.runId);
+    if (
+      !viewRes.ok ||
+      viewRes.value.summary === undefined ||
+      !isRunSettled(db, auth.namespaceId, anchor.runId, viewRes.value)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'FORBIDDEN',
+        message: '个人账号在交卷结算并公布前不可查看教师端 AI 求助记录。',
+      };
+    }
+  }
+
   if (deps.authorizeLearningRead) {
-    const allowed = await deps.authorizeLearningRead(teacherActor, attempt.runId);
+    const allowed = await deps.authorizeLearningRead(auth.actor, anchor.runId);
     if (!allowed) {
       return {
         ok: false,
@@ -184,129 +297,16 @@ async function authorizeTeacherAttemptRead(
 
   return {
     ok: true,
-    nowIso,
-    namespaceId,
-    teacherActor,
-    attempt,
-    attemptUuid: runIdToUuid(attempt.runId),
-  };
-}
-
-function buildTeacherAiHelpTurns(record: FormalAiTaskRecord): TeacherAiHelpTurn[] {
-  const { task, contextSnapshot, messages, facts } = record;
-  const replyFactTs = facts.filter((f) => f.type === 'reply_received').at(-1)?.serverTs ?? null;
-  const rawTurns: Array<{
-    studentPromptMd: string;
-    createdAt: string;
-    replies: string[];
-    completedAt: string | null;
-  }> = [];
-
-  let current: {
-    studentPromptMd: string;
-    createdAt: string;
-    replies: string[];
-    completedAt: string | null;
-  } | null = null;
-
-  for (const msg of messages) {
-    if (msg.role === 'student') {
-      if (current) rawTurns.push(current);
-      current = {
-        studentPromptMd: msg.contentMd,
-        createdAt: msg.createdAt,
-        replies: [],
-        completedAt: null,
-      };
-    } else {
-      if (!current) {
-        current = {
-          studentPromptMd: task.question,
-          createdAt: task.createdAt,
-          replies: [],
-          completedAt: null,
-        };
-      }
-      current.replies.push(msg.contentMd);
-      current.completedAt = msg.createdAt;
-    }
-  }
-  if (current) rawTurns.push(current);
-  if (rawTurns.length === 0) {
-    rawTurns.push({
-      studentPromptMd: task.question,
-      createdAt: task.createdAt,
-      replies: [],
-      completedAt: null,
-    });
-  }
-
-  return rawTurns.map((turn, idx) => {
-    const aiReplyMd = turn.replies.length > 0 ? turn.replies.join('\n\n') : null;
-    const completedAt =
-      turn.completedAt ?? (aiReplyMd !== null ? replyFactTs ?? task.updatedAt : null);
-    return {
-      turnIndex: idx + 1,
-      categoryLabel: deriveAiHelpCategoryLabel({
-        prompt: turn.studentPromptMd,
-        beforeSubmit: task.beforeSubmit,
-        purpose: contextSnapshot.purpose,
-      }),
-      studentPromptMd: turn.studentPromptMd,
-      aiReplyMd,
-      createdAt: turn.createdAt,
-      completedAt,
-    };
-  });
-}
-
-function buildTeacherAiHelpTaskItem(
-  record: FormalAiTaskRecord,
-  attemptUuid: string,
-): TeacherAiHelpTaskItem {
-  const { task, facts } = record;
-  const turns = buildTeacherAiHelpTurns(record);
-  const firstTurn = turns[0]!;
-  const lastRepliedTurn = [...turns].reverse().find((t) => t.aiReplyMd !== null) ?? null;
-  const replyFactTs = facts.filter((f) => f.type === 'reply_received').at(-1)?.serverTs ?? null;
-
-  return {
-    taskId: task.id,
-    attemptId: task.attemptId,
-    questionId: task.questionId,
-    channel: task.channel,
-    status: task.status,
-    modeAtSend: task.modeAtSend,
-    beforeSubmit: task.beforeSubmit,
-    categoryLabel: firstTurn.categoryLabel,
-    studentPromptMd: task.question,
-    aiReplyMd: lastRepliedTurn?.aiReplyMd ?? null,
-    errorText: task.errorText,
-    createdAt: task.createdAt,
-    completedAt:
-      lastRepliedTurn?.completedAt ?? (task.hasReply ? replyFactTs ?? task.updatedAt : null),
-    replyDeliveredAt: task.replyDeliveredAt,
-    materials: task.materials.map((mat) => ({
-      id: mat.id,
-      kind: mat.kind,
-      pageIndex: mat.pageIndex,
-      pixelWidth: mat.pixelWidth,
-      pixelHeight: mat.pixelHeight,
-      byteSize: mat.byteSize,
-      state: mat.state,
-      missingReason: mat.missingReason,
-      imageUrl:
-        mat.state === 'ready'
-          ? `/api/teacher/attempts/${encodeURIComponent(attemptUuid)}/ai-help/tasks/${encodeURIComponent(task.id)}/materials/${encodeURIComponent(mat.id)}.png`
-          : null,
-    })),
-    turns,
+    namespaceId: auth.namespaceId,
+    teacherActor: auth.actor,
+    anchor,
+    attemptUuid: runIdToUuid(anchor.runId),
+    service,
   };
 }
 
 export function mountTeacherAttemptAiHelpRoutes(
-  deps: TeacherAttemptAiHelpRouteDeps,
-  studentActor: (c: Context) => ActorContext | null,
+  deps: MountTeacherAttemptAiHelpRoutesDeps,
 ): void {
   const { app } = deps;
 
@@ -315,7 +315,7 @@ export function mountTeacherAttemptAiHelpRoutes(
     if (!attemptParam) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '缺少作答记录标识。' }, 400);
     }
-    const auth = await authorizeTeacherAttemptRead(c, deps, studentActor, attemptParam);
+    const auth = await authorizeTeacherAttemptRead(c, deps, attemptParam);
     if (!auth.ok) {
       return c.json({ ok: false, error: auth.error, message: auth.message }, auth.status);
     }
@@ -325,43 +325,12 @@ export function mountTeacherAttemptAiHelpRoutes(
         ? rawQuestionId.trim()
         : null;
 
-    const tasks: TeacherAiHelpTaskItem[] = [];
-    if (deps.cognitiveStore && deps.handle) {
-      const learnerOpaqueId = deps.handle.app.kernel.engine.getPrincipalOpaqueId(
-        auth.namespaceId,
-        auth.attempt.studentId as PrincipalId,
-      );
-      if (learnerOpaqueId) {
-        const storedRecords = deps.cognitiveStore.listChatTranscriptRecords(
-          auth.namespaceId,
-          learnerOpaqueId,
-          'ai_task_',
-        );
-        const matchedRecords: FormalAiTaskRecord[] = [];
-        for (const stored of storedRecords) {
-          const parsed = formalAiTaskRecordSchema.safeParse(stored.content);
-          if (!parsed.success) continue;
-          const projected = projectExpiredMcpLease(parsed.data, auth.nowIso).record;
-          if (projected.task.attemptId !== auth.attemptUuid) continue;
-          if (questionIdFilter !== null && projected.task.questionId !== questionIdFilter) continue;
-          matchedRecords.push(projected);
-        }
-        matchedRecords.sort(
-          (left, right) =>
-            left.task.createdAt.localeCompare(right.task.createdAt) ||
-            left.task.id.localeCompare(right.task.id),
-        );
-        for (const rec of matchedRecords) {
-          tasks.push(buildTeacherAiHelpTaskItem(rec, auth.attemptUuid));
-        }
-      }
-    }
-
-    const payload: TeacherAttemptAiHelpData = teacherAttemptAiHelpDataSchema.parse({
+    const payload = auth.service.listTeacherAttemptAiHelp({
+      namespaceId: auth.namespaceId,
+      learnerId: auth.anchor.learnerId as PrincipalId,
+      runId: auth.anchor.runId,
       attemptId: auth.attemptUuid,
-      runId: auth.attempt.runId,
       questionId: questionIdFilter,
-      tasks,
     });
     c.header('Cache-Control', 'private, no-store');
     return c.json({ ok: true, data: payload });
@@ -373,41 +342,17 @@ export function mountTeacherAttemptAiHelpRoutes(
     if (!attemptParam || !parsedTaskId.success) {
       return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
     }
-    const auth = await authorizeTeacherAttemptRead(c, deps, studentActor, attemptParam);
+    const auth = await authorizeTeacherAttemptRead(c, deps, attemptParam);
     if (!auth.ok) {
       return c.json({ ok: false, error: auth.error, message: auth.message }, auth.status);
     }
-    if (!deps.cognitiveStore || !deps.handle) {
-      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
-    }
-    const learnerOpaqueId = deps.handle.app.kernel.engine.getPrincipalOpaqueId(
-      auth.namespaceId,
-      auth.attempt.studentId as PrincipalId,
-    );
-    if (!learnerOpaqueId) {
-      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
-    }
-    const stored = deps.cognitiveStore.getChatTranscript(
-      auth.namespaceId,
-      learnerOpaqueId,
-      `ai_task_${parsedTaskId.data}`,
-    );
-    const parsedRecord = formalAiTaskRecordSchema.safeParse(stored?.content);
-    if (!parsedRecord.success || parsedRecord.data.task.attemptId !== auth.attemptUuid) {
-      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
-    }
-    let blobDir: string;
-    try {
-      blobDir = resolveFormalAiBlobDir({ handle: deps.handle });
-    } catch {
-      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
-    }
-    const pngBytes = readFormalAiTaskMaterialBytes({
-      blobDir,
+    const pngBytes = auth.service.readTeacherAttemptTaskMaterialPng({
       namespaceId: auth.namespaceId,
-      taskId: parsedRecord.data.task.id,
+      learnerId: auth.anchor.learnerId as PrincipalId,
+      attemptId: auth.attemptUuid,
+      taskId: parsedTaskId.data,
       materialIdOrFile: c.req.param('file') ?? '',
-      allowedMaterials: parsedRecord.data.task.materials,
+      blobDir: deps.blobDir,
     });
     if (!pngBytes) {
       return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
