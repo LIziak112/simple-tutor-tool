@@ -240,7 +240,8 @@ test('stage #211 offline question ink survives both refresh timings, stays scope
   await f.restart();
   const [first, second] = await Promise.all(nodes.slice(0, 2).map(({ nodeId }) => f.student(`/api/v3/annotations/${runId}/${nodeId}`)));
   assert.equal(first.revision, 3);
-  assert.deepEqual(first.draft.strokes, []);
+  assert.equal(first.draft.strokes.length, 2);
+  assert.ok(first.draft.strokes.every((stroke) => stroke.deleted === true));
   assert.equal(second.revision, 2);
   assert.equal(second.draft.strokes.length, 2);
   const otherAnnotation = await f.http('other', `/api/v3/annotations/${other.runId}/${otherNodeId}`);

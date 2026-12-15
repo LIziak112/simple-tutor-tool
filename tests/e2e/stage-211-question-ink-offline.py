@@ -126,7 +126,7 @@ def check(browser, case):
         blocked.add(first)
         page.get_by_role("button", name="更多标画操作", exact=True).click()
         page.get_by_role("menuitem", name="清空标画", exact=True).click()
-        page.get_by_role("button", name="确认清空？", exact=True).click()
+        page.get_by_role("button", name="确认清空", exact=True).click()
         local_pending(q)
         page.reload()
         q, layer = open_ink(first)
@@ -137,8 +137,14 @@ def check(browser, case):
         q.get_by_role("button", name="重试保存圈画", exact=True).click()
         expect(q.get_by_text("题干圈画已保存", exact=True)).to_be_visible()
         expect(layer).to_have_attribute("data-stroke-count", "0")
-        assert get_saved(first)["revision"] == 3 and get_saved(first)["draft"]["strokes"] == []
-        print("Chromium: pending empty snapshot hid the old cloud strokes; explicit clear persisted at revision 3")
+        saved_after_clear = get_saved(first)
+        saved_strokes = saved_after_clear["draft"]["strokes"]
+        assert (
+            saved_after_clear["revision"] == 3
+            and len(saved_strokes) == 2
+            and all(stroke.get("deleted") is True for stroke in saved_strokes)
+        ), saved_after_clear
+        print("Chromium: pending empty snapshot hid the old cloud strokes; explicit tombstone clear persisted at revision 3")
 
         assert student.request.get(origin + "/api/public/s/wave3-synthetic-other").ok
         page.goto(origin + "/s/runs/" + case["otherRunId"])

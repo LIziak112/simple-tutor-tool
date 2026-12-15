@@ -28,7 +28,9 @@ import { useLgViewport } from './KernelAttemptShellParts.js';
 import { KernelSaveDetailsDrawer } from './KernelSaveDetailsDrawer.js';
 import { KernelSubmitConfirmDialog } from './KernelSubmitConfirmDialog.js';
 import {
+  checkSubmissionOfflineBeforeAction,
   flushAndRetryRunEvidence,
+  getSubmissionOfflineSyncVerdict,
   kernelEvidenceSyncLedger,
   OFFLINE_SUBMIT_GUARD_MSG,
   scanRunEvidenceRows,
@@ -36,6 +38,7 @@ import {
   useClaimBottomBarConfirmPortal,
   useEvidenceLedgerVersion,
   usePendingNodeConfirmRequest,
+  useSubmissionOffline,
 } from './kernel-evidence-sync-ledger.js';
 
 export type PostFlushInspectionResult = AttemptPostFlushInspection;
@@ -192,22 +195,7 @@ function useIsAnyAnnotationActive(
   return useSyncExternalStore(subscribe, getSnapshot, () => false);
 }
 
-function useNavigatorOffline(): boolean {
-  const [offline, setOffline] = useState<boolean>(
-    () => typeof navigator !== 'undefined' && navigator.onLine === false,
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const sync = () => setOffline(typeof navigator !== 'undefined' && navigator.onLine === false);
-    window.addEventListener('online', sync);
-    window.addEventListener('offline', sync);
-    return () => {
-      window.removeEventListener('online', sync);
-      window.removeEventListener('offline', sync);
-    };
-  }, []);
-  return offline;
-}
+
 
 interface WholeConfirmModalState {
   readonly inspection: PostFlushInspectionResult;
@@ -257,7 +245,7 @@ export function KernelAttemptBottomBar({
 }: KernelAttemptBottomBarProps) {
   const annotationActive = useIsAnyAnnotationActive(toolController, nodeIds);
   const isLgViewport = useLgViewport();
-  const isOffline = useNavigatorOffline();
+  const isOffline = useSubmissionOffline();
   const ledgerVersion = useEvidenceLedgerVersion();
   const pendingNodeConfirm = usePendingNodeConfirmRequest();
   useClaimBottomBarConfirmPortal(!readOnly);
@@ -291,12 +279,19 @@ export function KernelAttemptBottomBar({
   const executeConfirmedWholeSubmit = useCallback(
     async (bypassUnsynced: boolean, needsDirtyNodeFlush: boolean) => {
       if (busyLockRef.current) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const syncVerdict = getSubmissionOfflineSyncVerdict();
+      if (syncVerdict === 'offline') {
         setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
         kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
         return;
       }
       busyLockRef.current = true;
+      if (syncVerdict === 'needs_probe' && (await checkSubmissionOfflineBeforeAction())) {
+        busyLockRef.current = false;
+        setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
+        kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
+        return;
+      }
       setLocalSubmitBusy(true);
       if (bypassUnsynced && runId) {
         kernelEvidenceSyncLedger.setWholeSubmitBypass(true, runId);
@@ -327,10 +322,21 @@ export function KernelAttemptBottomBar({
 
   const startSubmitInspectionFlow = useCallback(async () => {
     if (readOnly || busyLockRef.current || hostSubmitting) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const syncVerdict = getSubmissionOfflineSyncVerdict();
+    if (syncVerdict === 'offline') {
       setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
       kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
       return;
+    }
+    if (syncVerdict === 'needs_probe') {
+      busyLockRef.current = true;
+      const offline = await checkSubmissionOfflineBeforeAction();
+      busyLockRef.current = false;
+      if (offline) {
+        setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
+        kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
+        return;
+      }
     }
     setOfflineAlert(null);
 
@@ -417,7 +423,11 @@ export function KernelAttemptBottomBar({
 
   const handleRetryAllEvidence = useCallback(async () => {
     if (retryingSync) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const syncVerdict = getSubmissionOfflineSyncVerdict();
+    if (
+      syncVerdict === 'offline' ||
+      (syncVerdict === 'needs_probe' && (await checkSubmissionOfflineBeforeAction()))
+    ) {
       setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
       return;
     }

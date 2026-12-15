@@ -798,4 +798,117 @@ describe('Wave 2B — Card Lesson Reveal, Scratchpad Layout/Keep-Alive/Repair/Ci
       globalThis.IntersectionObserver = OriginalIO;
     }
   });
+
+  it('F7: static navigator.onLine===false (Linux/LAN Chromium) probes /api/health so reachable same-origin submits succeed while genuine cold-boot offline blocks with OFFLINE_SUBMIT_GUARD_MSG', async () => {
+    const runId = 'run_f7_probe' as RunId;
+    const localScope = makeLocalScope(runId);
+    setOnlineStatus(false);
+
+    let healthReachable = false;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input), 'http://kernel.test');
+      if (url.pathname === '/api/health') {
+        if (!healthReachable) throw new TypeError('Failed to fetch');
+        return Response.json({ ok: true });
+      }
+      throw new Error(`Unexpected fetch in F7: ${url.pathname}`);
+    }));
+
+    const hostSubmit = vi.fn().mockResolvedValue(true);
+    const bar = render(
+      <KernelAttemptBottomBar
+        layoutMode="list" readOnly={false} totalCount={2} answeredCount={2} submittedCount={0}
+        unansweredCount={0} flaggedCount={0} showSubmittedProgress={false} activeIndex={0} answerCardOpen={false}
+        onToggleAnswerCard={() => {}} onPrevQuestion={() => {}} onNextQuestion={() => {}} onJumpNextUnanswered={() => {}}
+        showPerQuestionSubmit={false} canSubmitCurrentNode={false} isCurrentNodeSubmitting={false}
+        onSubmitCurrentNode={() => {}} onFlushDirtyNodes={async () => true}
+        onInspectPostFlushState={() => ({ unansweredQuestionNos: [], flaggedQuestionNos: [] })}
+        onHostRequestSubmit={hostSubmit} nodeIds={['q_1', 'q_2']} runId={runId} localScope={localScope}
+      />,
+    );
+
+    // Cold-boot truly offline (/api/health fails): must block submission with offline alert
+    fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+    expect(await screen.findByText(/当前处于离线状态，无法交卷或提交本题/)).toBeInTheDocument();
+    expect(hostSubmit).not.toHaveBeenCalled();
+
+    // Linux/Crostini/LAN Chromium where navigator.onLine stays false statically, but /api/health returns 200 OK
+    bar.unmount();
+    kernelEvidenceSyncLedger.resetForTest();
+    setOnlineStatus(false);
+    healthReachable = true;
+
+    render(
+      <KernelAttemptBottomBar
+        layoutMode="list" readOnly={false} totalCount={2} answeredCount={2} submittedCount={0}
+        unansweredCount={0} flaggedCount={0} showSubmittedProgress={false} activeIndex={0} answerCardOpen={false}
+        onToggleAnswerCard={() => {}} onPrevQuestion={() => {}} onNextQuestion={() => {}} onJumpNextUnanswered={() => {}}
+        showPerQuestionSubmit={false} canSubmitCurrentNode={false} isCurrentNodeSubmitting={false}
+        onSubmitCurrentNode={() => {}} onFlushDirtyNodes={async () => true}
+        onInspectPostFlushState={() => ({ unansweredQuestionNos: [], flaggedQuestionNos: [] })}
+        onHostRequestSubmit={hostSubmit} nodeIds={['q_1', 'q_2']} runId={runId} localScope={localScope}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+    await waitFor(() => expect(hostSubmit).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/当前处于离线状态，无法交卷或提交本题/)).toBeNull();
+  });
+
+  it('F8: focusing a neighboring question below a failed annotation does not auto-flush or collapse its retry row mid-click', async () => {
+    const nsId = 'ns_f8' as NamespaceId;
+    const stuId = 'stu_f8' as PrincipalId;
+    const runId = 'run_f8' as RunId;
+    const scope = resolveValidatedLocalScope({ namespaceId: nsId, principalId: stuId, runId })!;
+    const { spec, publicItems, view } = buildMultiChoiceFixture(nsId, runId, 2);
+
+    const sampleDraft = {
+      kind: 'native' as const, revision: 0, anchor: 'question-annotation-target-q_1',
+      strokes: [{ strokeId: 's_q1_1', tool: 'pen' as const, color: '#1d4ed8', width: 4, points: [{ x: 40, y: 50, pressure: 0.5, timestampMs: 1 }, { x: 80, y: 90, pressure: 0.5, timestampMs: 12 }] }],
+    };
+    await inkDraftVault.writeStrict(
+      questionAnnotationDraftKey(scope, runId, 'q_1'),
+      JSON.stringify({
+        confirmed: { kind: 'native', revision: 0, anchor: 'question-annotation-target-q_1', strokes: [] },
+        pending: { draft: sampleDraft, mutationId: '88888888-8888-4888-8888-888888888888' },
+        syncStatus: 'failed',
+      }),
+    );
+
+    let q1PostCalls = 0;
+    const fetchSpy = createAuxFetchStub((url, init) => {
+      if (url.pathname.includes('/annotations/') && url.pathname.endsWith('/q_1') && (init?.method === 'POST' || init?.method === 'PUT')) {
+        q1PostCalls += 1;
+        return Response.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: '圈画暂不可用', retryable: true } }, { status: 503 });
+      }
+      return null;
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    const client = new OwnClassKernelClient({ baseUrl: '', fetchImpl: fetchSpy });
+
+    render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace runId={runId} namespaceId={nsId} principalId={stuId} spec={spec} publicItems={publicItems} client={client} initialView={view} />
+      </MemoryRouter>,
+    );
+
+    const q1Card = await waitFor(() => document.getElementById('node-q_1') as HTMLElement);
+    const q1AnnTrigger = q1Card.querySelector('[data-tool-trigger="ownclass.annotation"] button') as HTMLButtonElement;
+    fireEvent.click(q1AnnTrigger);
+
+    await within(q1Card).findByRole('button', { name: '重试保存圈画' });
+    const baselineCalls = q1PostCalls;
+
+    // 1. Focusing q_2 on mousedown (before mouseup/click) must NOT flush q_1 or collapse q_1's retry row
+    const q2Card = document.getElementById('node-q_2') as HTMLElement;
+    const q2AnnTrigger = q2Card.querySelector('[data-tool-trigger="ownclass.annotation"] button') as HTMLButtonElement;
+    fireEvent.focus(q2AnnTrigger);
+    expect(q1PostCalls).toBe(baselineCalls);
+    expect(within(q1Card).getByRole('button', { name: '重试保存圈画' })).toBeInTheDocument();
+
+    // 2. Completing the click activates q_2's annotation tool cleanly without firing a redundant failed POST on q_1
+    fireEvent.click(q2AnnTrigger);
+    expect(q2AnnTrigger).toHaveAttribute('aria-pressed', 'true');
+    expect(q1PostCalls).toBe(baselineCalls);
+  });
 });

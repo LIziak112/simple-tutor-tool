@@ -276,7 +276,10 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     if (prev && !transitionRef.current.readOnly) {
       void transitionRef.current.drafts.cloudDrafts.flush(prev);
       void transitionRef.current.submission.scratchFlushers.current.get(prev)?.();
-      void getAnnotationSyncEntry(transitionRef.current.runId, prev, transitionRef.current.localScope)?.flush?.();
+      const prevAnn = getAnnotationSyncEntry(transitionRef.current.runId, prev, transitionRef.current.localScope);
+      if (prevAnn?.status === 'pending') {
+        void prevAnn.flush?.();
+      }
     }
     setActiveNodeId(nextNodeId);
   }, []);

@@ -30,6 +30,8 @@ import {
   collectSingleNodeUnsyncedIssues,
   flushNodeAnnotationEvidence,
   kernelEvidenceSyncLedger,
+  checkSubmissionOfflineBeforeAction,
+  getSubmissionOfflineSyncVerdict,
   OFFLINE_SUBMIT_GUARD_MSG,
   promptNodeUnsyncedConfirmModal,
   pruneSettledRunVaultEntries,
@@ -435,7 +437,11 @@ async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: Sub
 }
 
 async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecNode, nodeView: ProjectedNodeView, deadlinePassed: boolean, canAmend: boolean, publicItems: PublicItemMap): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+  const offlineVerdict = getSubmissionOfflineSyncVerdict();
+  if (
+    offlineVerdict === 'offline' ||
+    (offlineVerdict === 'needs_probe' && (await checkSubmissionOfflineBeforeAction()))
+  ) {
     throw new Error(OFFLINE_SUBMIT_GUARD_MSG);
   }
   const drafts = ctx.getDrafts();

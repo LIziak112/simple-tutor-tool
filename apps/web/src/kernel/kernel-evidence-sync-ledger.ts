@@ -39,6 +39,131 @@ export {
 export const OFFLINE_SUBMIT_GUARD_MSG =
   '当前处于离线状态，无法交卷或提交本题；本机草稿与笔迹已保留，请恢复网络连接后再试。';
 
+type SubmissionProbeState = 'unknown' | 'reachable' | 'unreachable';
+
+class SubmissionConnectivityMonitor {
+  private explicitOffline = false;
+  private probeState: SubmissionProbeState = 'unknown';
+  private inFlightProbe: Promise<boolean> | null = null;
+  private probeSeq = 0;
+  private readonly listeners = new Set<() => void>();
+  private boundWindow = false;
+
+  private ensureWindowListeners(): void {
+    if (this.boundWindow || typeof window === 'undefined') return;
+    this.boundWindow = true;
+    window.addEventListener('offline', () => {
+      this.explicitOffline = true;
+      this.probeState = 'unreachable';
+      this.notify();
+    });
+    window.addEventListener('online', () => {
+      this.explicitOffline = false;
+      this.probeState = 'unknown';
+      this.notify();
+    });
+  }
+
+  private notify(): void {
+    for (const cb of [...this.listeners]) cb();
+  }
+
+  subscribe = (cb: () => void): (() => void) => {
+    this.ensureWindowListeners();
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  };
+
+  getSyncVerdict(): 'online' | 'offline' | 'needs_probe' {
+    this.ensureWindowListeners();
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) return 'online';
+    if (this.explicitOffline) return 'offline';
+    return 'needs_probe';
+  }
+
+  getPassiveOfflineSnapshot = (): boolean => {
+    const verdict = this.getSyncVerdict();
+    if (verdict === 'online') return false;
+    if (verdict === 'offline') return true;
+    return this.probeState === 'unreachable';
+  };
+
+  probeSameOriginHealth(forceFresh = false): Promise<boolean> {
+    if (!forceFresh && this.inFlightProbe) return this.inFlightProbe;
+    if (typeof fetch !== 'function') {
+      this.probeState = 'unreachable';
+      this.notify();
+      return Promise.resolve(false);
+    }
+    const seq = ++this.probeSeq;
+    const work = (async () => {
+      try {
+        const res = await fetch('/api/health', {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: AbortSignal.timeout(1500),
+        });
+        const ok = Boolean(res && typeof res.status === 'number' && res.status >= 200 && res.status < 500);
+        const next: SubmissionProbeState = this.explicitOffline ? 'unreachable' : ok ? 'reachable' : 'unreachable';
+        if (this.probeSeq === seq && this.probeState !== next) {
+          this.probeState = next;
+          this.notify();
+        }
+        return next === 'reachable';
+      } catch {
+        if (this.probeSeq === seq && this.probeState !== 'unreachable') {
+          this.probeState = 'unreachable';
+          this.notify();
+        }
+        return false;
+      } finally {
+        if (this.probeSeq === seq) this.inFlightProbe = null;
+      }
+    })();
+    this.inFlightProbe = work;
+    return work;
+  }
+
+  resetForTest(): void {
+    this.probeSeq += 1;
+    this.explicitOffline = false;
+    this.probeState = 'unknown';
+    this.inFlightProbe = null;
+    this.notify();
+  }
+}
+
+const submissionConnectivity = new SubmissionConnectivityMonitor();
+
+export function getSubmissionOfflineSyncVerdict(): 'online' | 'offline' | 'needs_probe' {
+  return submissionConnectivity.getSyncVerdict();
+}
+
+export async function checkSubmissionOfflineBeforeAction(): Promise<boolean> {
+  const verdict = submissionConnectivity.getSyncVerdict();
+  if (verdict === 'online') return false;
+  if (verdict === 'offline') return true;
+  const reachable = await submissionConnectivity.probeSameOriginHealth(true);
+  return !reachable;
+}
+
+export function useSubmissionOffline(): boolean {
+  const isOffline = useSyncExternalStore(
+    submissionConnectivity.subscribe,
+    submissionConnectivity.getPassiveOfflineSnapshot,
+    () => false,
+  );
+  useEffect(() => {
+    if (submissionConnectivity.getSyncVerdict() === 'needs_probe') {
+      void submissionConnectivity.probeSameOriginHealth(false);
+    }
+  }, []);
+  return isOffline;
+}
+
 export type EvidenceLayerKind = 'answer' | 'formal_ink' | 'scratchpad' | 'annotation';
 export type EvidenceSyncState = 'empty' | 'synced' | 'local_only' | 'pending' | 'failed' | 'conflict' | 'denied';
 export type ScratchpadLiveSyncStatus = 'idle' | 'syncing' | 'offline' | 'failed' | 'conflict' | ScratchpadDeniedKind;
@@ -237,6 +362,7 @@ class KernelEvidenceSyncLedger {
     nodeEvidenceDigestStore.resetForTest();
     resetAnnotationSyncRegistryForTest();
     resetScratchpadInflightForTest();
+    submissionConnectivity.resetForTest();
     this.bump();
   }
 }
@@ -693,14 +819,25 @@ export async function promptNodeUnsyncedConfirmModal(input: {
         offlineError,
         onCancel: () => finish(false),
         onConfirmIgnore: () => {
-          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          const syncVerdict = getSubmissionOfflineSyncVerdict();
+          if (syncVerdict === 'offline') {
             publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
+            return;
+          }
+          if (syncVerdict === 'needs_probe') {
+            void checkSubmissionOfflineBeforeAction().then((offline) => {
+              if (offline) publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
+              else finish(true);
+            });
             return;
           }
           finish(true);
         },
         onRetrySync: async () => {
-          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          if (
+            getSubmissionOfflineSyncVerdict() === 'offline' ||
+            (getSubmissionOfflineSyncVerdict() === 'needs_probe' && (await checkSubmissionOfflineBeforeAction()))
+          ) {
             publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
             return;
           }
@@ -735,8 +872,15 @@ export async function promptNodeUnsyncedConfirmModal(input: {
         },
       });
     };
-    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isOffline = submissionConnectivity.getPassiveOfflineSnapshot();
     publish(input.initialIssues, false, isOffline ? OFFLINE_SUBMIT_GUARD_MSG : null);
+    if (getSubmissionOfflineSyncVerdict() === 'needs_probe') {
+      void checkSubmissionOfflineBeforeAction().then((offline) => {
+        if (offline && kernelEvidenceSyncLedger.getPendingConfirm()?.requestId === requestId) {
+          publish(input.initialIssues, false, OFFLINE_SUBMIT_GUARD_MSG);
+        }
+      });
+    }
   });
 }
 

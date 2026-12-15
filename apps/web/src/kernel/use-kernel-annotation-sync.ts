@@ -490,7 +490,9 @@ export function useKernelAnnotationSync({
     prevActiveRef.current = active;
 
     if (becameInactive && !readOnly) {
-      void flushRef.current();
+      if (debouncedSaveRef.current !== null || syncStatusRef.current === 'pending') {
+        void flushRef.current();
+      }
       return;
     }
     if (!active) return;
