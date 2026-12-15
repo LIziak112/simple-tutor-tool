@@ -260,13 +260,25 @@ export function readAnnotationDraft(raw: unknown, nodeId: string): AnnotationSta
   };
 }
 
-export function measureAnchors(target: HTMLElement): {
+export function canonicalAnnotationRootId(target: HTMLElement): string {
+  const explicit = target.dataset['questionInkRoot']?.trim();
+  if (explicit) return explicit;
+  if (target.id.startsWith('grade-annotation-target-')) {
+    return `question-annotation-target-${target.id.slice('grade-annotation-target-'.length)}`;
+  }
+  return target.id;
+}
+
+export interface MeasuredQuestionAnchors {
   anchors: InkPlacement[];
+  fallbackAnchors?: InkPlacement[];
   height: number;
-} {
+}
+
+export function measureAnchors(target: HTMLElement): MeasuredQuestionAnchors {
   const box = target.getBoundingClientRect();
   if (!(box.width > 0 && box.height > 0)) {
-    return { anchors: [], height: QUESTION_INK_SIZE };
+    return { anchors: [], fallbackAnchors: [], height: QUESTION_INK_SIZE };
   }
   const scale = QUESTION_INK_SIZE / box.width;
   const height = Math.ceil(box.height * scale);
@@ -294,14 +306,57 @@ export function measureAnchors(target: HTMLElement): {
       },
     ];
   });
+  const canonicalRootId = canonicalAnnotationRootId(target);
+  const rootKey = questionInkAnchor({ itemId: canonicalRootId }, 'root', '');
   anchors.push({
-    key: questionInkAnchor({ itemId: target.id }, 'root', ''),
+    key: rootKey,
     x: 0,
     y: 0,
     width: QUESTION_INK_SIZE,
     height,
   });
-  return { anchors, height };
+
+  const primaryKeys = new Set(anchors.map((a) => a.key));
+  const fallbackElements = Array.from(
+    target.querySelectorAll<HTMLElement>('[data-question-ink-fallback-anchor]'),
+  );
+  const fallbackCounts = new Map<string, number>();
+  for (const element of fallbackElements) {
+    const raw = element.dataset['questionInkFallbackAnchor'] ?? '';
+    for (const token of raw.split(/\s+/)) {
+      if (token) fallbackCounts.set(token, (fallbackCounts.get(token) ?? 0) + 1);
+    }
+  }
+  const fallbackAnchors: InkPlacement[] = [];
+  for (const element of fallbackElements) {
+    const raw = element.dataset['questionInkFallbackAnchor'] ?? '';
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    for (const token of raw.split(/\s+/)) {
+      if (!token || primaryKeys.has(token) || fallbackCounts.get(token) !== 1) continue;
+      fallbackAnchors.push({
+        key: token,
+        x: (rect.left - box.left) * scale,
+        y: (rect.top - box.top) * scale,
+        width: rect.width * scale,
+        height: rect.height * scale,
+      });
+    }
+  }
+  if (target.id && target.id !== canonicalRootId) {
+    const rawRootKey = questionInkAnchor({ itemId: target.id }, 'root', '');
+    if (!primaryKeys.has(rawRootKey)) {
+      fallbackAnchors.push({
+        key: rawRootKey,
+        x: 0,
+        y: 0,
+        width: QUESTION_INK_SIZE,
+        height,
+      });
+    }
+  }
+
+  return { anchors, fallbackAnchors, height };
 }
 
 function strokeBounds(points: readonly { x: number; y: number }[]) {
@@ -411,7 +466,7 @@ export function choosePlacement(
   const sMaxY = maxY + pad;
   const strokeArea = Math.max(1, (sMaxX - sMinX) * (sMaxY - sMinY));
 
-  const rootKey = questionInkAnchor({ itemId: target.id }, 'root', '');
+  const rootKey = questionInkAnchor({ itemId: canonicalAnnotationRootId(target) }, 'root', '');
   const specificAnchors = anchors.filter((a) => a.key !== rootKey);
   const rootAnchor = anchors.find((a) => a.key === rootKey);
 

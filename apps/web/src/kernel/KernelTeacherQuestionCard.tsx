@@ -16,14 +16,23 @@ import { mathifyAiReferenceAnswer, stripDuplicateChoiceOptionsFromStem } from '@
 import { Clock, HelpCircle, Lightbulb, PencilLine, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { DirectiveSessionProvider } from '@/features/markdown/directives/session-context';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { OptionComparisonList, optionCorrectOf } from '@/features/question-display/views/choice-comparison';
 import { KERNEL_QUESTION_TYPE_LABELS } from './kernel-attempt-formatters.js';
-import { KernelAnnotationPanel, optionInkAnchor } from './KernelAnnotationPanel.js';
+import { KernelAnnotationPanel, optionInkAnchor, questionInkAnchor } from './KernelAnnotationPanel.js';
 import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelTeacherAiHelpDrawer } from './KernelTeacherAiHelpDrawer.js';
+import {
+  isTeacherJudgeQuestion,
+  resolveTeacherInlineFillState,
+  TeacherJudgeComparisonFace,
+  TeacherMatchingComparisonFace,
+  TeacherOrderingComparisonFace,
+  TeacherScalarSlotFace,
+} from './KernelTeacherQuestionFace.js';
 import {
   KernelTeacherSlotGradingPanel, resolveInitialSlotLedger,
   type SlotManualLedgerState, type SlotReceiptMeta,
@@ -44,6 +53,13 @@ type PublicItem = RunBootstrapData['publicItems'][number];
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readRawStemMd(item: PublicItem | undefined, fallbackStemMd?: string | null): string {
+  if (item && isPlainRecord(item.publicPayload) && typeof item.publicPayload['stemMd'] === 'string') {
+    return item.publicPayload['stemMd'];
+  }
+  return fallbackStemMd ?? '';
 }
 
 function formatActiveDuration(sec: number): string {
@@ -147,7 +163,16 @@ function TeacherQuestionAnnotation({ runId, nodeId, client, targetId }: {
         {open ? '收起圈画' : '查看题干圈画'}
       </Button>
       {opened ? (
-        <KernelAnnotationPanel runId={runId} nodeId={nodeId} client={client} targetId={targetId} readOnly active={open} onClose={() => setOpen(false)} />
+        <KernelAnnotationPanel
+          runId={runId}
+          nodeId={nodeId}
+          client={client}
+          targetId={targetId}
+          readOnly
+          active={open}
+          visible={open}
+          onClose={() => setOpen(false)}
+        />
       ) : null}
     </div>
   );
@@ -351,6 +376,7 @@ export function KernelTeacherQuestionCard({
           const slotItem = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
           const anchorSourceItem = slotItem ?? primaryItem;
           const slotMeta = slotItem ? parseQuestionSlotMeta(slotItem) : meta;
+          const slotEffectiveType = slotIndex === 0 ? effectiveType : slotMeta.questionType;
           const choiceOptions = isChoiceQuestion && slotIndex === 0
             ? resolveChoiceOptions(questionMetaRow, anchorSourceItem, slotMeta.options) : [];
           const hasChoiceComparison = choiceOptions.length > 0;
@@ -373,27 +399,91 @@ export function KernelTeacherQuestionCard({
           const rawPayload = sub
             ? (sub.entry.payload.kind === 'reuse_delivery' ? sub.entry.payload.frozenPayload : sub.entry.payload)
             : undefined;
+          const rawScalarValue = rawPayload?.kind === 'scalar' ? rawPayload.value : undefined;
           const pickedChoiceIndexes = hasChoiceComparison
-            ? studentPickedOptionIndexes(
-                questionMetaRow?.answer,
-                effectiveType,
-                rawPayload?.kind === 'scalar' ? rawPayload.value : undefined,
-              )
+            ? studentPickedOptionIndexes(questionMetaRow?.answer, effectiveType, rawScalarValue)
             : [];
           const correctChoiceIndexes = hasChoiceComparison ? optionCorrectOf(questionMetaRow?.answers) : [];
           const companionChoiceInk = hasChoiceComparison && slotIndex === 0
             ? submittedInkLocator(questionMetaRow?.ink?.documentUrl, runId, nodeSpec.nodeId)
             : undefined;
 
+          const rawStemMd = readRawStemMd(anchorSourceItem, questionMetaRow?.stemMd);
+          const { inlineBlankCount, fillState } = resolveTeacherInlineFillState(
+            slotEffectiveType,
+            rawStemMd,
+            slotIndex === 0 ? questionMetaRow : undefined,
+            rawScalarValue,
+          );
+          const isJudgeFace =
+            slotIndex === 0 &&
+            !hasChoiceComparison &&
+            (isTeacherJudgeQuestion(slotMeta.questionType) || isTeacherJudgeQuestion(slotEffectiveType));
+          const slotMatching =
+            slotIndex === 0 && !hasChoiceComparison
+              ? (readMatchingInput(anchorSourceItem, nodeSpec.materialRefs, publicItems) ?? matching)
+              : undefined;
+          const slotOrdering =
+            slotIndex === 0 && !hasChoiceComparison
+              ? (readOrderingInput(anchorSourceItem) ?? ordering)
+              : undefined;
+          const showScalarSlotFace =
+            Boolean(anchorSourceItem) &&
+            (Array.isArray(slot.acceptKinds) ? slot.acceptKinds.includes('scalar') : slot.artifactDriverId !== 'ownclass.ink') &&
+            !hasChoiceComparison &&
+            !isJudgeFace &&
+            !slotMatching &&
+            !slotOrdering &&
+            !(slotEffectiveType === 'fill' && inlineBlankCount > 0);
+          const hasQuestionFace = Boolean(
+            stemRenderItem ||
+              fallbackRowStemMd ||
+              hasChoiceComparison ||
+              isJudgeFace ||
+              slotMatching ||
+              slotOrdering ||
+              showScalarSlotFace,
+          );
+
+          const renderedStem = stemRenderItem ? (
+            SHARED_BLOCK_REGISTRY.render({ item: stemRenderItem, mode: 'readonly' })
+          ) : fallbackRowStemMd ? (
+            <div
+              data-question-ink-anchor={
+                anchorSourceItem ? questionInkAnchor(anchorSourceItem, 'stem', rawStemMd) : undefined
+              }
+            >
+              <RichMarkdown source={fallbackRowStemMd} />
+            </div>
+          ) : null;
+
           return (
             <div key={slot.slotId} className="space-y-3.5">
-              {stemRenderItem || fallbackRowStemMd || hasChoiceComparison ? (
-                <div id={slotIndex === 0 ? annotationTargetId : undefined} className="relative space-y-2.5 text-sm leading-relaxed">
-                  {stemRenderItem
-                    ? SHARED_BLOCK_REGISTRY.render({ item: stemRenderItem, mode: 'readonly' })
-                    : fallbackRowStemMd
-                      ? <RichMarkdown source={fallbackRowStemMd} />
-                      : null}
+              {hasQuestionFace ? (
+                <div
+                  id={slotIndex === 0 ? annotationTargetId : undefined}
+                  data-question-ink-root={
+                    slotIndex === 0 ? `question-annotation-target-${nodeSpec.nodeId}` : undefined
+                  }
+                  className="relative space-y-2.5 text-sm leading-relaxed"
+                >
+                  {renderedStem ? (
+                    <div
+                      data-slot="teacher-question-stem"
+                      data-question-ink-fallback-anchor={
+                        slotEffectiveType === 'fill' && inlineBlankCount > 0 && anchorSourceItem
+                          ? questionInkAnchor(anchorSourceItem, 'slot', slot.slotId)
+                          : undefined
+                      }
+                    >
+                      {fillState ? (
+                        <DirectiveSessionProvider fill={fillState}>{renderedStem}</DirectiveSessionProvider>
+                      ) : (
+                        renderedStem
+                      )}
+                    </div>
+                  ) : null}
+
                   {hasChoiceComparison ? (
                     <OptionComparisonList
                       options={choiceOptions}
@@ -406,6 +496,37 @@ export function KernelTeacherQuestionCard({
                           ? (optIdx) => optionInkAnchor(anchorSourceItem, anchorOptionTexts, optIdx)
                           : undefined
                       }
+                    />
+                  ) : isJudgeFace ? (
+                    <TeacherJudgeComparisonFace
+                      anchorSourceItem={anchorSourceItem}
+                      questionMetaRow={questionMetaRow}
+                      rawScalarValue={rawScalarValue}
+                    />
+                  ) : slotMatching ? (
+                    <TeacherMatchingComparisonFace
+                      matching={slotMatching}
+                      anchorSourceItem={anchorSourceItem}
+                      questionMetaRow={questionMetaRow}
+                      rawScalarValue={rawScalarValue}
+                    />
+                  ) : slotOrdering ? (
+                    <TeacherOrderingComparisonFace
+                      ordering={slotOrdering}
+                      anchorSourceItem={anchorSourceItem}
+                      questionMetaRow={questionMetaRow}
+                      rawScalarValue={rawScalarValue}
+                    />
+                  ) : showScalarSlotFace && anchorSourceItem ? (
+                    <TeacherScalarSlotFace
+                      nodeId={nodeSpec.nodeId}
+                      slotId={slot.slotId}
+                      effectiveType={slotEffectiveType}
+                      anchorSourceItem={anchorSourceItem}
+                      wordMin={slotMeta.wordMin}
+                      wordMax={slotMeta.wordMax}
+                      questionMetaRow={slotIndex === 0 ? questionMetaRow : undefined}
+                      rawScalarValue={rawScalarValue}
                     />
                   ) : null}
                 </div>

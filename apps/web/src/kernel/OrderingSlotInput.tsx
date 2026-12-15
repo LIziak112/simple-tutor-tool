@@ -321,19 +321,13 @@ export function OrderingSlotInput({
     movableIdSet,
     limit,
   );
-  const parsedAssignment = parseOrderingSlotAssignment(
-    value,
-    movablePositions,
-    fixed,
-    movableIdSet,
-    limit,
-  );
   const scopedOverride = localOverride?.layoutKey === layoutKey ? localOverride : null;
   const targetSlotPos = targetState?.layoutKey === layoutKey ? targetState.pos : null;
   const selectedByPosition: ReadonlyMap<number, string> =
     scopedOverride && scopedOverride.seq === value
       ? scopedOverride.slots
-      : (persistedLayout?.slots ?? parsedAssignment);
+      : (persistedLayout?.slots ??
+          parseOrderingSlotAssignment(value, movablePositions, fixed, movableIdSet, limit));
 
   const selectedIds = new Set(selectedByPosition.values());
   const emptyMovablePositions = movablePositions.filter((pos) => !selectedByPosition.has(pos));
@@ -344,6 +338,9 @@ export function OrderingSlotInput({
       : (emptyMovablePositions[0] ?? null);
 
   const anchor = (id: string) => (item ? questionInkAnchor(item, 'option', id) : undefined);
+  const slotAnchor = (position: number) =>
+    item ? questionInkAnchor(item, 'slot', String(position)) : undefined;
+  const unplacedMovable = movable.filter((c) => !selectedIds.has(c.id));
 
   function setScopedTargetPos(pos: number | null) {
     setTargetState(pos === null ? null : { layoutKey, pos });
@@ -435,6 +432,7 @@ export function OrderingSlotInput({
                   key={fixedItem.id}
                   data-item-id={fixedItem.id}
                   data-question-ink-anchor={anchor(fixedItem.id)}
+                  data-question-ink-fallback-anchor={slotAnchor(position)}
                 >
                   <span className="text-sm font-semibold">固定项</span>
                   <RichMarkdown source={fixedItem.text} />
@@ -448,7 +446,7 @@ export function OrderingSlotInput({
               return (
                 <li
                   key={position}
-                  data-question-ink-anchor={item ? questionInkAnchor(item, 'slot', String(position)) : undefined}
+                  data-question-ink-anchor={slotAnchor(position)}
                   className="text-sm text-muted-foreground"
                 >
                   {!disabled && emptyMovablePositions.length > 1 ? (
@@ -477,6 +475,7 @@ export function OrderingSlotInput({
                 key={candidate.id}
                 data-item-id={candidate.id}
                 data-question-ink-anchor={anchor(candidate.id)}
+                data-question-ink-fallback-anchor={slotAnchor(position)}
               >
                 <RichMarkdown source={candidate.text} />
                 {!disabled ? (
@@ -534,6 +533,21 @@ export function OrderingSlotInput({
                   {selectedIds.has(candidate.id) ? '已选' : '加入'}
                 </button>
                 <RichMarkdown source={candidate.text} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : unplacedMovable.length > 0 ? (
+        <section aria-label="未选候选段落" className="space-y-1.5">
+          <p className="text-xs font-medium text-muted-foreground">未选候选项</p>
+          <ul className="space-y-1.5">
+            {unplacedMovable.map((candidate) => (
+              <li
+                key={candidate.id}
+                data-question-ink-anchor={anchor(candidate.id)}
+                className="rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2 text-sm text-muted-foreground"
+              >
+                <RichMarkdown source={candidate.text} className="[&_p]:my-0" />
               </li>
             ))}
           </ul>

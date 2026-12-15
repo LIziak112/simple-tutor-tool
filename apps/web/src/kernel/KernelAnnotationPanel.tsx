@@ -33,6 +33,7 @@ import {
   type InkPlacement,
   inkChange,
   measureAnchors,
+  type MeasuredQuestionAnchors,
   type NativeStroke,
   QUESTION_INK_SIZE,
   replayStroke,
@@ -66,30 +67,50 @@ const ANNOTATION_HIGHLIGHTER_WEIGHTS: Readonly<Record<InkPenSize, number>> = {
   thick: 20,
 };
 
+const OBSERVED_ANCHOR_SELECTOR =
+  '[data-question-ink-anchor], [data-question-ink-fallback-anchor]';
+
 type UndoSnapshot =
   | { readonly kind: 'native'; readonly strokes: NativeStroke[] }
   | { readonly kind: 'historical'; readonly strokes: AnnotationDoc['strokes'] };
 
+function buildReplayDestinations(
+  placements: MeasuredQuestionAnchors,
+): Map<string, InkPlacement> {
+  const destinations = new Map(placements.anchors.map((p) => [p.key, p]));
+  for (const fb of placements.fallbackAnchors ?? []) {
+    if (!destinations.has(fb.key)) {
+      destinations.set(fb.key, fb);
+    }
+  }
+  return destinations;
+}
+
 function useQuestionInkPlacements(target: HTMLElement | null) {
-  const [placements, setPlacements] = useState<{
-    anchors: InkPlacement[];
-    height: number;
-  }>({ anchors: [], height: QUESTION_INK_SIZE });
+  const [placements, setPlacements] = useState<MeasuredQuestionAnchors>({
+    anchors: [],
+    fallbackAnchors: [],
+    height: QUESTION_INK_SIZE,
+  });
   useEffect(() => {
     if (!target) return;
     const measure = () => setPlacements(measureAnchors(target));
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
     resize?.observe(target);
-    for (const anchor of target.querySelectorAll('[data-question-ink-anchor]')) resize?.observe(anchor);
+    for (const anchor of target.querySelectorAll(OBSERVED_ANCHOR_SELECTOR)) {
+      resize?.observe(anchor);
+    }
     const layout = new MutationObserver(() => {
-      for (const anchor of target.querySelectorAll('[data-question-ink-anchor]')) resize?.observe(anchor);
+      for (const anchor of target.querySelectorAll(OBSERVED_ANCHOR_SELECTOR)) {
+        resize?.observe(anchor);
+      }
       measure();
     });
     layout.observe(target, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-question-ink-anchor'],
+      attributeFilter: ['data-question-ink-anchor', 'data-question-ink-fallback-anchor'],
     });
     window.addEventListener('resize', measure);
     measure();
@@ -371,14 +392,16 @@ export function KernelAnnotationPanel({
   function handleNativeCanvasGesture(stroke: EvidenceStroke) {
     if (!workingNative || !editable) return;
     if (isEraserMode) {
-      const destinations = new Map(placements.anchors.map((p) => [p.key, p]));
+      const destinations = buildReplayDestinations(placements);
       let erasedAny = false;
       const updated = workingNative.strokes.map((existing) => {
         if (existing.deleted) return existing;
-        const dest = existing.placement && destinations.get(existing.placement.key);
+        const dest = existing.placement ? destinations.get(existing.placement.key) : undefined;
         const projected = dest
           ? replayStroke(existing, placements.height, dest)
-          : replayStroke(existing, QUESTION_INK_SIZE);
+          : target
+            ? replayStroke(existing, placements.height)
+            : replayStroke(existing, QUESTION_INK_SIZE);
         if (eraserHitsProjectedStroke(projected, stroke.points)) {
           erasedAny = true;
           return { ...existing, deleted: true };
@@ -453,12 +476,17 @@ export function KernelAnnotationPanel({
   const attached: EvidenceStroke[] = [];
   const unplaced: EvidenceStroke[] = [];
   if (shown.kind === 'native') {
-    const destinations = new Map(placements.anchors.map((p) => [p.key, p]));
+    const destinations = buildReplayDestinations(placements);
     for (const stroke of shown.strokes) {
       if (stroke.deleted) continue;
-      const destination = stroke.placement && destinations.get(stroke.placement.key);
-      if (destination) attached.push(replayStroke(stroke, placements.height, destination));
-      else unplaced.push(replayStroke(stroke, QUESTION_INK_SIZE));
+      const destination = stroke.placement ? destinations.get(stroke.placement.key) : undefined;
+      if (destination) {
+        attached.push(replayStroke(stroke, placements.height, destination));
+      } else if (target) {
+        attached.push(replayStroke(stroke, placements.height));
+      } else {
+        unplaced.push(replayStroke(stroke, QUESTION_INK_SIZE));
+      }
     }
   }
 
