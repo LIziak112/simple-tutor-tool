@@ -1,146 +1,174 @@
 /**
  * Read-only original-question face subcomponents for `KernelTeacherQuestionCard`.
- * Ensures 100% 1:1 `data-question-ink-anchor` parity across all 10 question types
- * (`judge`, `choice`, `multi`, `fill`, `solve`, `apply`, `find-error`, `matching`, `ordering`, `response`)
- * so every annotation stroke drawn by the student renders in-place on the original question face.
+ * Reuses single-source helpers from `@tutor/contract`, `@tutor/md-dsl`, `choice-comparison`,
+ * `OrderingSlotInput`, and `slot-input-renderers` to keep 1:1 `data-question-ink-anchor` parity
+ * across all 10 question types without parallel parsing or duplicated visual primitives.
  */
+import type { DeliveryPayload } from '@learning-kernel/core';
 import { optionIndexToLetter, type PublicItemDto } from '@ownclass/web-sdk';
 import {
+  type QuestionType,
+  questionTypeSchema,
+  type StudentAnswer,
   studentAnswerFromScalar,
   type TeacherAttemptDetailData,
 } from '@tutor/contract';
-import { processor, scanBlankMarkers } from '@tutor/md-dsl';
+import { countStemBlankMarkers, mathifyAiReferenceAnswer } from '@tutor/md-dsl';
 import { Check, X } from 'lucide-react';
 import type { DirectiveFillState } from '@/features/markdown/directives/session-context';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import {
-  extractStructuredFillBlanks,
-  parseFillDraftValues,
-  unwrapLegacyAnswerValue,
-} from './kernel-attempt-formatters.js';
+  TeacherComparisonVerdictTag,
+  teacherComparisonSurfaceClass,
+} from '@/features/question-display/views/choice-comparison';
+import { parseFillDraftValues } from './kernel-attempt-formatters.js';
 import { KernelFinalAnswerInput } from './KernelFinalAnswerInput.js';
 import type { MatchingInput } from './MatchingSlotInput.js';
 import {
-  parseOrderingSlotAssignment,
-  type readOrderingInput,
+  buildOrderingSlotModel,
+  type OrderingInputData,
 } from './OrderingSlotInput.js';
 import { questionInkAnchor } from './question-ink-anchors.js';
-import { formatResponseWordCountHint } from './slot-input-renderers.js';
+import { resolveScalarSlotInputProps } from './slot-input-renderers.js';
 
 type QuestionMetaRow = TeacherAttemptDetailData['questions'][number];
-type OrderingInput = NonNullable<ReturnType<typeof readOrderingInput>>;
-
-const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
-  'solve',
-  'apply',
-  'find-error',
-]);
 
 const JUDGE_TYPES = new Set(['judge', 'true-false']);
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+const QUESTION_TYPE_ALIASES: Readonly<Record<string, QuestionType>> = {
+  'single-choice': 'choice',
+  'multi-choice': 'multi',
+  'multiple-choice': 'multi',
+  'true-false': 'judge',
+  'short-answer': 'response',
+  short_answer: 'response',
+  essay: 'response',
+  open: 'response',
+};
+
+export function normalizeTeacherQuestionType(rawType: string): QuestionType | null {
+  const candidate = QUESTION_TYPE_ALIASES[rawType] ?? rawType;
+  const parsed = questionTypeSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
 }
 
 export function isTeacherJudgeQuestion(type: string): boolean {
   return JUDGE_TYPES.has(type);
 }
 
-export function countTeacherStemInlineBlanks(stemMd: string): number {
-  if (!stemMd.includes('[') && !stemMd.includes('&')) return 0;
-  return scanBlankMarkers([processor.parse(stemMd)], { source: stemMd }).length;
+export interface ResolvedTeacherSlotAnswer {
+  readonly status: 'unsubmitted' | 'explicit_blank' | 'answered';
+  readonly structured: StudentAnswer | null;
+  readonly rawScalar: string;
+}
+
+/**
+ * Single source of truth for a slot's effective student answer on the teacher card:
+ * strictly derives from the latest `DeliveryFact` via `@tutor/contract`'s `studentAnswerFromScalar`
+ * (covering all 10 `QuestionType`s), never leaking stale pre-amendment `questionMetaRow.answer`.
+ */
+export function resolveTeacherSlotAnswer(input: {
+  readonly hasDelivery: boolean;
+  readonly rawPayload: DeliveryPayload | undefined;
+  readonly effectiveType: string;
+}): ResolvedTeacherSlotAnswer {
+  if (!input.hasDelivery) {
+    return { status: 'unsubmitted', structured: null, rawScalar: '' };
+  }
+  const payload =
+    input.rawPayload?.kind === 'reuse_delivery'
+      ? input.rawPayload.frozenPayload
+      : input.rawPayload;
+  if (payload?.kind === 'explicit_blank') {
+    return { status: 'explicit_blank', structured: null, rawScalar: '' };
+  }
+  if (payload?.kind === 'scalar') {
+    const rawScalar =
+      typeof payload.value === 'string'
+        ? payload.value
+        : Array.isArray(payload.value)
+          ? payload.value.join(',')
+          : String(payload.value ?? '');
+    const canonicalType = normalizeTeacherQuestionType(input.effectiveType);
+    const scalarForParse =
+      canonicalType === 'multi' &&
+      typeof payload.value === 'string' &&
+      !payload.value.trim().startsWith('{')
+        ? payload.value.replace(/[，、]/g, ',')
+        : payload.value;
+    const structured = canonicalType
+      ? studentAnswerFromScalar(canonicalType, scalarForParse)
+      : null;
+    return {
+      status: 'answered',
+      structured,
+      rawScalar,
+    };
+  }
+  return {
+    status: 'answered',
+    structured: null,
+    rawScalar: '',
+  };
 }
 
 export function resolveTeacherInlineFillState(
   effectiveType: string,
   stemMd: string,
-  questionMetaRow: QuestionMetaRow | undefined,
-  rawScalarValue: unknown,
+  resolvedAnswer: ResolvedTeacherSlotAnswer,
 ): { readonly inlineBlankCount: number; readonly fillState: DirectiveFillState | undefined } {
-  const inlineBlankCount =
-    effectiveType === 'fill' ? countTeacherStemInlineBlanks(stemMd) : 0;
+  const inlineBlankCount = effectiveType === 'fill' ? countStemBlankMarkers(stemMd) : 0;
   if (inlineBlankCount <= 0) {
     return { inlineBlankCount: 0, fillState: undefined };
   }
 
   let values: readonly string[] = [];
-  if (questionMetaRow?.answer?.kind === 'fill') {
-    values = questionMetaRow.answer.values;
-  } else if (typeof rawScalarValue === 'string' && rawScalarValue.trim().length > 0) {
-    values = parseFillDraftValues(rawScalarValue, inlineBlankCount);
+  if (resolvedAnswer.status === 'answered') {
+    if (resolvedAnswer.structured?.kind === 'fill') {
+      values = resolvedAnswer.structured.values;
+    } else if (resolvedAnswer.rawScalar.trim().length > 0) {
+      values = parseFillDraftValues(resolvedAnswer.rawScalar, inlineBlankCount);
+    }
   }
-  const normalized = Array.from({ length: inlineBlankCount }, (_, idx) => values[idx] ?? '');
   return {
     inlineBlankCount,
     fillState: {
-      values: normalized,
+      values: Array.from({ length: inlineBlankCount }, (_, idx) => values[idx] ?? ''),
       disabled: true,
       onChange: () => {},
     },
   };
 }
 
-function normalizeJudgeBoolean(raw: unknown): boolean | null {
-  if (typeof raw === 'boolean') return raw;
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim().toLowerCase();
-    if (trimmed === 'true' || trimmed === '对' || trimmed === '正确') return true;
-    if (trimmed === 'false' || trimmed === '错' || trimmed === '错误') return false;
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (isPlainRecord(parsed)) {
-          return normalizeJudgeBoolean(parsed['value']);
-        }
-      } catch {
-        return null;
-      }
-    }
+function toJudgeBoolean(value: boolean | string | null | undefined): boolean | null {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase();
+    if (norm === 'true' || norm === '对' || norm === '正确') return true;
+    if (norm === 'false' || norm === '错' || norm === '错误') return false;
   }
   return null;
 }
 
-function resolveStudentJudgePick(
-  questionMetaRow: QuestionMetaRow | undefined,
-  rawScalarValue: unknown,
-): boolean | null {
-  if (questionMetaRow?.answer?.kind === 'judge') {
-    const fromAnswer = normalizeJudgeBoolean(questionMetaRow.answer.value);
-    if (fromAnswer !== null) return fromAnswer;
-  }
-  return normalizeJudgeBoolean(rawScalarValue);
-}
-
-function comparisonRowClass(state: {
-  readonly isCorrect: boolean;
-  readonly isPicked: boolean;
-  readonly hasCorrectRef: boolean;
-}): string {
-  if (state.isCorrect) {
-    return 'border-emerald-300 bg-emerald-50 dark:border-emerald-500/40 dark:bg-emerald-500/10';
-  }
-  if (state.isPicked) {
-    return state.hasCorrectRef
-      ? 'border-red-300 bg-red-50 dark:border-red-500/40 dark:bg-red-500/10'
-      : 'border-sky-300 bg-sky-50 dark:border-sky-500/40 dark:bg-sky-500/10';
-  }
-  return 'border-border bg-card';
-}
-
 export function TeacherJudgeComparisonFace({
   anchorSourceItem,
-  questionMetaRow,
-  rawScalarValue,
+  resolvedAnswer,
+  referenceAnswers,
 }: {
   readonly anchorSourceItem: PublicItemDto | undefined;
-  readonly questionMetaRow: QuestionMetaRow | undefined;
-  readonly rawScalarValue: unknown;
+  readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
+  readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
-  const picked = resolveStudentJudgePick(questionMetaRow, rawScalarValue);
-  const correct =
-    questionMetaRow?.answers?.kind === 'judge'
-      ? normalizeJudgeBoolean(questionMetaRow.answers.value)
+  const picked =
+    resolvedAnswer.status === 'answered'
+      ? toJudgeBoolean(
+          resolvedAnswer.structured?.kind === 'judge'
+            ? resolvedAnswer.structured.value
+            : resolvedAnswer.rawScalar,
+        )
       : null;
+  const correct =
+    referenceAnswers?.kind === 'judge' ? toJudgeBoolean(referenceAnswers.value) : null;
   const hasCorrectRef = correct !== null;
 
   const entries = [
@@ -151,42 +179,30 @@ export function TeacherJudgeComparisonFace({
   return (
     <div className="flex gap-3" role="group" aria-label="判断选项对照">
       {entries.map(({ value, token, label, Icon }) => {
-        const isPicked = picked === value;
-        const isCorrect = correct === value;
+        const state = {
+          isPicked: picked === value,
+          isCorrect: correct === value,
+          hasCorrectRef,
+        };
         return (
           <div
             key={token}
             data-question-ink-anchor={
               anchorSourceItem ? questionInkAnchor(anchorSourceItem, 'option', token) : undefined
             }
-            className={`flex min-h-12 flex-1 items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-sm font-medium ${comparisonRowClass({
-              isCorrect,
-              isPicked,
-              hasCorrectRef,
-            })}`}
+            className={`flex min-h-12 flex-1 items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-sm font-medium ${teacherComparisonSurfaceClass(
+              state,
+              'border-border bg-card',
+            )}`}
           >
             <span className="flex items-center gap-2 text-base">
               <Icon
                 aria-hidden
-                className={`size-4 shrink-0 ${isPicked || isCorrect ? '' : 'opacity-45'}`}
+                className={`size-4 shrink-0 ${state.isPicked || state.isCorrect ? '' : 'opacity-45'}`}
               />
               <span>{label}</span>
             </span>
-            {isCorrect ? (
-              <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                {isPicked ? '正确项 · 学生选择' : '正确项'}
-              </span>
-            ) : isPicked ? (
-              <span
-                className={`shrink-0 text-xs font-medium ${
-                  hasCorrectRef
-                    ? 'text-red-700 dark:text-red-300'
-                    : 'text-sky-700 dark:text-sky-300'
-                }`}
-              >
-                {hasCorrectRef ? '学生错选' : '学生选择'}
-              </span>
-            ) : null}
+            <TeacherComparisonVerdictTag state={state} />
           </div>
         );
       })}
@@ -194,34 +210,23 @@ export function TeacherJudgeComparisonFace({
   );
 }
 
-function resolveStudentMatchingPairs(
-  questionMetaRow: QuestionMetaRow | undefined,
-  rawScalarValue: unknown,
-): Readonly<Record<string, string>> {
-  if (questionMetaRow?.answer?.kind === 'matching') {
-    return questionMetaRow.answer.pairs;
-  }
-  if (typeof rawScalarValue === 'string' && rawScalarValue.trim().length > 0) {
-    const parsed = studentAnswerFromScalar('matching', rawScalarValue);
-    if (parsed) return parsed.pairs;
-  }
-  return {};
-}
-
 export function TeacherMatchingComparisonFace({
   matching,
   anchorSourceItem,
-  questionMetaRow,
-  rawScalarValue,
+  resolvedAnswer,
+  referenceAnswers,
 }: {
   readonly matching: MatchingInput;
   readonly anchorSourceItem: PublicItemDto | undefined;
-  readonly questionMetaRow: QuestionMetaRow | undefined;
-  readonly rawScalarValue: unknown;
+  readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
+  readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
-  const studentPairs = resolveStudentMatchingPairs(questionMetaRow, rawScalarValue);
+  const studentPairs =
+    resolvedAnswer.status === 'answered' && resolvedAnswer.structured?.kind === 'matching'
+      ? resolvedAnswer.structured.pairs
+      : {};
   const correctPairs =
-    questionMetaRow?.answers?.kind === 'matching' ? questionMetaRow.answers.pairs : null;
+    referenceAnswers?.kind === 'matching' ? referenceAnswers.pairs : null;
   const hasCorrectRef = correctPairs !== null;
 
   const optionById = new Map(
@@ -230,7 +235,6 @@ export function TeacherMatchingComparisonFace({
       { ...opt, letter: optionIndexToLetter(idx) },
     ]),
   );
-  const slotOrdinalById = new Map(matching.slots.map((s) => [s.id, s.ordinal]));
 
   const studentSlotsByOption = new Map<string, number[]>();
   for (const s of matching.slots) {
@@ -305,6 +309,7 @@ export function TeacherMatchingComparisonFace({
           const refOpt = refId ? optionById.get(refId) : undefined;
           const isPicked = Boolean(chosenOpt);
           const isCorrect = Boolean(hasCorrectRef && chosenId && refId && chosenId === refId);
+          const state = { isCorrect, isPicked, hasCorrectRef };
 
           return (
             <div
@@ -315,31 +320,36 @@ export function TeacherMatchingComparisonFace({
                   ? questionInkAnchor(anchorSourceItem, 'slot', mSlot.id)
                   : undefined
               }
-              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-sm ${comparisonRowClass({
-                isCorrect,
-                isPicked,
-                hasCorrectRef,
-              })}`}
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-sm ${teacherComparisonSurfaceClass(
+                state,
+                'border-border bg-card',
+              )}`}
             >
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <span className="inline-flex shrink-0 items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-0.5 text-xs font-semibold text-foreground tabular-nums">
-                  第 {slotOrdinalById.get(mSlot.id) ?? mSlot.ordinal} 空
-                </span>
-                <span className="text-foreground">
-                  {chosenOpt ? `学生配对：选项 ${chosenOpt.letter}` : '学生未选配对项'}
-                </span>
-              </div>
-              {hasCorrectRef ? (
-                isCorrect ? (
-                  <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                    配对正确
-                  </span>
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                {chosenOpt ? (
+                  <>
+                    <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded bg-[var(--surface-subtle)] text-xs font-semibold text-foreground">
+                      {chosenOpt.letter}
+                    </span>
+                    <RichMarkdown
+                      source={`第 ${mSlot.ordinal} 空 = ${chosenOpt.text}`}
+                      className="min-w-0 flex-1 text-foreground [&_p]:my-0"
+                    />
+                  </>
                 ) : (
-                  <span className="shrink-0 text-xs font-medium text-red-700 dark:text-red-300">
-                    {refOpt ? `标准配对：选项 ${refOpt.letter}` : '配对有误'}
+                  <span className="text-xs text-muted-foreground">
+                    第 {mSlot.ordinal} 空 · 未选择配对项
                   </span>
-                )
-              ) : null}
+                )}
+              </div>
+              <TeacherComparisonVerdictTag
+                state={state}
+                labels={{
+                  correctAndPicked: '配对正确',
+                  wrongPick: refOpt ? `标准：选项 ${refOpt.letter}` : '配对有误',
+                  neutralPick: '学生已配对',
+                }}
+              />
             </div>
           );
         })}
@@ -348,62 +358,32 @@ export function TeacherMatchingComparisonFace({
   );
 }
 
-function resolveOrderingScalarString(
-  questionMetaRow: QuestionMetaRow | undefined,
-  rawScalarValue: unknown,
-): string {
-  if (typeof rawScalarValue === 'string' && rawScalarValue.trim().length > 0) {
-    return rawScalarValue;
-  }
-  if (questionMetaRow?.answer?.kind === 'ordering') {
-    return JSON.stringify({
-      kind: 'ordering',
-      sequence: questionMetaRow.answer.sequence,
-    });
-  }
-  return '';
-}
-
 export function TeacherOrderingComparisonFace({
   ordering,
   anchorSourceItem,
-  questionMetaRow,
-  rawScalarValue,
+  resolvedAnswer,
+  referenceAnswers,
 }: {
-  readonly ordering: OrderingInput;
+  readonly ordering: OrderingInputData;
   readonly anchorSourceItem: PublicItemDto | undefined;
-  readonly questionMetaRow: QuestionMetaRow | undefined;
-  readonly rawScalarValue: unknown;
+  readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
+  readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
-  const candidates = ordering.orderingItems ?? [];
-  if (candidates.length === 0) return null;
+  const orderingScalar =
+    resolvedAnswer.status === 'answered'
+      ? resolvedAnswer.rawScalar ||
+        (resolvedAnswer.structured?.kind === 'ordering'
+          ? JSON.stringify(resolvedAnswer.structured)
+          : '')
+      : '';
+  const model = buildOrderingSlotModel(ordering, orderingScalar);
+  if (!model || model.invalidFixedPosition) return null;
 
-  const movable = candidates.filter((c) => c.fixedPosition === null);
-  const limit = Math.min(ordering.sortableCount ?? movable.length, movable.length);
-  const fixed = new Map(
-    candidates.flatMap((c) =>
-      c.fixedPosition === null ? [] : [[c.fixedPosition, c] as const],
-    ),
-  );
-  const positions = Array.from({ length: limit + fixed.size }, (_, i) => i + 1);
-  if ([...fixed.keys()].some((pos) => pos > positions.length)) return null;
-
-  const byId = new Map(movable.map((c) => [c.id, c]));
-  const movableIdSet = new Set(byId.keys());
-  const movablePositions = positions.filter((pos) => !fixed.has(pos));
-  const rawStr = resolveOrderingScalarString(questionMetaRow, rawScalarValue);
-  const assignedByPosition = parseOrderingSlotAssignment(
-    rawStr,
-    movablePositions,
-    fixed,
-    movableIdSet,
-    limit,
-  );
-  const placedMovableIds = new Set(assignedByPosition.values());
+  const { movable, fixed, positions, byId, parsedAssignment } = model;
+  const placedMovableIds = new Set(parsedAssignment.values());
   const unplacedCandidates = movable.filter((c) => !placedMovableIds.has(c.id));
-
   const primaryRefOrder =
-    questionMetaRow?.answers?.kind === 'ordering' ? questionMetaRow.answers.sequence : null;
+    referenceAnswers?.kind === 'ordering' ? referenceAnswers.sequence : null;
   const hasCorrectRef = Boolean(primaryRefOrder && primaryRefOrder.length > 0);
 
   const optionAnchor = (id: string) =>
@@ -427,17 +407,15 @@ export function TeacherOrderingComparisonFace({
                   data-question-ink-fallback-anchor={slotAnchor(position)}
                   className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/60 px-3 py-2 text-sm"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-muted-foreground">
-                      第 {position} 位 · 固定项
-                    </span>
-                  </div>
+                  <span className="text-xs font-semibold text-muted-foreground">
+                    第 {position} 位 · 固定项
+                  </span>
                   <RichMarkdown source={fixedItem.text} className="mt-1 [&_p]:my-0" />
                 </li>
               );
             }
 
-            const chosenId = assignedByPosition.get(position);
+            const chosenId = parsedAssignment.get(position);
             const candidate = chosenId ? byId.get(chosenId) : undefined;
             if (!candidate) {
               return (
@@ -452,33 +430,30 @@ export function TeacherOrderingComparisonFace({
             }
 
             const isCorrectPos = Boolean(hasCorrectRef && refIdAtPos === candidate.id);
+            const state = { isCorrect: isCorrectPos, isPicked: true, hasCorrectRef };
             return (
               <li
                 key={candidate.id}
                 data-item-id={candidate.id}
                 data-question-ink-anchor={optionAnchor(candidate.id)}
                 data-question-ink-fallback-anchor={slotAnchor(position)}
-                className={`rounded-lg border px-3 py-2 text-sm ${comparisonRowClass({
-                  isCorrect: isCorrectPos,
-                  isPicked: true,
-                  hasCorrectRef,
-                })}`}
+                className={`rounded-lg border px-3 py-2 text-sm ${teacherComparisonSurfaceClass(
+                  state,
+                  'border-border bg-card',
+                )}`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-muted-foreground">
                     第 {position} 位 · 学生排入
                   </span>
-                  {hasCorrectRef ? (
-                    isCorrectPos ? (
-                      <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                        位置正确
-                      </span>
-                    ) : (
-                      <span className="text-xs font-medium text-red-700 dark:text-red-300">
-                        {refIdAtPos ? '位置有误' : '超出序列'}
-                      </span>
-                    )
-                  ) : null}
+                  <TeacherComparisonVerdictTag
+                    state={state}
+                    labels={{
+                      correctAndPicked: '位置正确',
+                      wrongPick: refIdAtPos ? '位置有误' : '超出序列',
+                      neutralPick: '学生已排入',
+                    }}
+                  />
                 </div>
                 <RichMarkdown source={candidate.text} className="mt-1 [&_p]:my-0" />
               </li>
@@ -513,30 +488,6 @@ export function TeacherOrderingComparisonFace({
   );
 }
 
-function extractTeacherSlotRawInputValue(
-  effectiveType: string,
-  questionMetaRow: QuestionMetaRow | undefined,
-  rawScalarValue: unknown,
-): string {
-  const rawStr = typeof rawScalarValue === 'string' ? rawScalarValue : '';
-  if (effectiveType === 'fill') {
-    if (questionMetaRow?.answer?.kind === 'fill' && questionMetaRow.answer.values.length === 1) {
-      return questionMetaRow.answer.values[0] ?? '';
-    }
-    const blanks = extractStructuredFillBlanks(rawStr);
-    if (blanks && blanks.length === 1) return blanks[0] ?? '';
-    return rawStr;
-  }
-  if (FINAL_ANSWER_HANDWRITTEN_TYPES.has(effectiveType)) {
-    if (rawStr) return unwrapLegacyAnswerValue(rawStr);
-    if (questionMetaRow?.answer?.kind === 'response') return questionMetaRow.answer.body;
-    return '';
-  }
-  if (rawStr) return unwrapLegacyAnswerValue(rawStr);
-  if (questionMetaRow?.answer?.kind === 'response') return questionMetaRow.answer.body;
-  return '';
-}
-
 export function TeacherScalarSlotFace({
   nodeId,
   slotId,
@@ -544,8 +495,7 @@ export function TeacherScalarSlotFace({
   anchorSourceItem,
   wordMin,
   wordMax,
-  questionMetaRow,
-  rawScalarValue,
+  resolvedAnswer,
 }: {
   readonly nodeId: string;
   readonly slotId: string;
@@ -553,57 +503,57 @@ export function TeacherScalarSlotFace({
   readonly anchorSourceItem: PublicItemDto;
   readonly wordMin?: number | undefined;
   readonly wordMax?: number | undefined;
-  readonly questionMetaRow: QuestionMetaRow | undefined;
-  readonly rawScalarValue: unknown;
+  readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
 }) {
-  const inputId = `grade-slot-face-${nodeId}-${slotId}`;
-  const isFill = effectiveType === 'fill';
-  const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(effectiveType);
-  const isMultilineResponse =
-    !isFill &&
-    !isHandwrittenFinal &&
-    (effectiveType === 'response' ||
-      effectiveType === 'short-answer' ||
-      effectiveType === 'short_answer' ||
-      effectiveType === 'essay' ||
-      effectiveType === 'open');
-  const displayValue = extractTeacherSlotRawInputValue(
-    effectiveType,
-    questionMetaRow,
-    rawScalarValue,
-  );
-  const label = isFill
-    ? '填空答案'
-    : isMultilineResponse
-      ? '作答内容'
-      : slotId === 'response' || isHandwrittenFinal
-        ? '最终答案'
-        : `填写答案（${slotId}）`;
-  const hintText = isMultilineResponse
-    ? formatResponseWordCountHint(displayValue, wordMin, wordMax)
-    : undefined;
-  const hintId = hintText ? `${inputId}-hint` : undefined;
+  const rawValue =
+    resolvedAnswer.status === 'answered'
+      ? resolvedAnswer.rawScalar ||
+        (resolvedAnswer.structured?.kind === 'final'
+          ? resolvedAnswer.structured.finalAnswer
+          : resolvedAnswer.structured?.kind === 'response'
+            ? resolvedAnswer.structured.body
+            : resolvedAnswer.structured?.kind === 'fill'
+              ? (resolvedAnswer.structured.values[0] ?? '')
+              : '')
+      : '';
+  const spec = resolveScalarSlotInputProps({
+    idPrefix: 'grade-slot-face',
+    nodeId,
+    slotId,
+    questionType: effectiveType,
+    rawValue,
+    item: anchorSourceItem,
+    wordMin,
+    wordMax,
+    unwrapHandwrittenLegacy: true,
+  });
+  const showMathPreview =
+    !spec.multiline && spec.displayValue.trim().length > 0 && /[\\$^_]/.test(spec.displayValue);
 
   return (
-    <KernelFinalAnswerInput
-      id={inputId}
-      label={label}
-      value={displayValue}
-      disabled
-      onChange={() => {}}
-      hintId={hintId}
-      hintText={hintText}
-      multiline={isMultilineResponse}
-      rows={4}
-      allowMathKeyboard={false}
-      placeholder={
-        isFill
-          ? '填写填空答案（如计算结果）'
-          : isMultilineResponse
-            ? '输入作答内容…'
-            : '填写最终答案（如计算结果）'
-      }
-      inkAnchor={questionInkAnchor(anchorSourceItem, 'slot', slotId)}
-    />
+    <div className="space-y-1.5">
+      <KernelFinalAnswerInput
+        id={spec.id}
+        label={spec.label}
+        value={spec.displayValue}
+        disabled
+        onChange={() => {}}
+        hintId={spec.hintId}
+        hintText={spec.hintText}
+        multiline={spec.multiline}
+        rows={4}
+        allowMathKeyboard={false}
+        placeholder={spec.placeholder}
+        inkAnchor={spec.inkAnchor}
+      />
+      {showMathPreview ? (
+        <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 px-3 py-1.5 text-sm text-foreground">
+          <RichMarkdown
+            source={mathifyAiReferenceAnswer(spec.displayValue)}
+            className="min-w-0 [&_p]:my-0"
+          />
+        </div>
+      ) : null}
+    </div>
   );
 }

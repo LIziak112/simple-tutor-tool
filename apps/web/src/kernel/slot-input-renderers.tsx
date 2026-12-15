@@ -21,7 +21,7 @@ import {
   materialPublicSchema,
   questionPublicSchema,
 } from '@tutor/contract';
-import { expandSelectionIds, processor, scanBlankMarkers } from '@tutor/md-dsl';
+import { countStemBlankMarkers, expandSelectionIds } from '@tutor/md-dsl';
 import { Check, X } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
@@ -51,10 +51,18 @@ const LONG_TEXT_TYPES = new Set([
   'open',
 ]);
 
-const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
+export const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
   'solve',
   'apply',
   'find-error',
+]);
+
+const MULTILINE_RESPONSE_TYPES = new Set([
+  'response',
+  'short-answer',
+  'short_answer',
+  'essay',
+  'open',
 ]);
 
 const JUDGE_TAIL_BLANK_RE = /\s*(?:\[\[\]\]|:blank(?:\[[^\]]*\])?(?:\{[^}]*\})?)\s*$/;
@@ -69,19 +77,11 @@ function escapeChoiceOptionSource(text: string): string {
   return text.replace(PURE_NUMBER_DOT_OPTION_RE, '$1\\.$2');
 }
 
-function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val);
-}
-
-function countStemBlanksViaDsl(stemMd: string): number {
-  if (!stemMd.includes('[') && !stemMd.includes('&')) return 0;
-  return scanBlankMarkers([processor.parse(stemMd)], { source: stemMd }).length;
-}
-
 function readStemMdFromItem(item: PublicItemDto | undefined): string {
   const payload = item?.publicPayload;
-  if (!isPlainObject(payload)) return '';
-  return typeof payload['stemMd'] === 'string' ? payload['stemMd'] : '';
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return '';
+  const stem = (payload as Record<string, unknown>)['stemMd'];
+  return typeof stem === 'string' ? stem : '';
 }
 
 export interface FormalInkSlotMountProps {
@@ -175,6 +175,78 @@ export function formatResponseWordCountHint(
     return `当前 ${count} 字 · ${rangePart}（超出 ${count - wordMax} 字）`;
   }
   return `当前 ${count} 字 · ${rangePart}`;
+}
+
+export interface ResolvedScalarSlotInputSpec {
+  readonly id: string;
+  readonly label: string;
+  readonly displayValue: string;
+  readonly placeholder: string;
+  readonly multiline: boolean;
+  readonly allowMathKeyboard: boolean;
+  readonly hintId: string | undefined;
+  readonly hintText: string | undefined;
+  readonly inkAnchor: string | undefined;
+}
+
+/** Shared single-source field specification for student & teacher `<KernelFinalAnswerInput>` slots. */
+export function resolveScalarSlotInputProps(input: {
+  readonly idPrefix: string;
+  readonly nodeId: string;
+  readonly slotId: string;
+  readonly questionType: string;
+  readonly rawValue: string;
+  readonly item: PublicItemDto | undefined;
+  readonly wordMin?: number | undefined;
+  readonly wordMax?: number | undefined;
+  readonly unwrapHandwrittenLegacy?: boolean | undefined;
+}): ResolvedScalarSlotInputSpec {
+  const id = `${input.idPrefix}-${input.nodeId}-${input.slotId}`;
+  const isFill = input.questionType === 'fill';
+  const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(input.questionType);
+  const isMultilineResponse = !isFill && !isHandwrittenFinal && MULTILINE_RESPONSE_TYPES.has(input.questionType);
+
+  let displayValue = input.rawValue;
+  if (isFill) {
+    const structuredBlanks = extractStructuredFillBlanks(input.rawValue);
+    if (structuredBlanks && structuredBlanks.length === 1) {
+      displayValue = structuredBlanks[0] ?? '';
+    }
+  } else if (isMultilineResponse || input.unwrapHandwrittenLegacy) {
+    displayValue = unwrapLegacyAnswerValue(input.rawValue);
+  }
+
+  const label = isFill
+    ? '填空答案'
+    : isMultilineResponse
+      ? '作答内容'
+      : input.slotId === 'response' || isHandwrittenFinal
+        ? '最终答案'
+        : `填写答案（${input.slotId}）`;
+
+  const placeholder = isFill
+    ? '填写填空答案（如计算结果）'
+    : isMultilineResponse
+      ? '输入作答内容…'
+      : '填写最终答案（如计算结果）';
+
+  const hintText = isMultilineResponse
+    ? formatResponseWordCountHint(displayValue, input.wordMin, input.wordMax)
+    : undefined;
+  const hintId = hintText ? `${id}-hint` : undefined;
+  const allowMathKeyboard = isFill || isHandwrittenFinal || !LONG_TEXT_TYPES.has(input.questionType);
+
+  return {
+    id,
+    label,
+    displayValue,
+    placeholder,
+    multiline: isMultilineResponse,
+    allowMathKeyboard,
+    hintId,
+    hintText,
+    inkAnchor: input.item ? questionInkAnchor(input.item, 'slot', input.slotId) : undefined,
+  };
 }
 
 function ChoiceOptionBody({
@@ -446,25 +518,25 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     priority: 95,
     matches: (ctx) => ctx.meta.questionType === 'fill',
     render: (ctx: OwnClassSlotInputContext) => {
-      const inlineCount = ctx.meta.inlineBlankCount ?? countStemBlanksViaDsl(readStemMdFromItem(ctx.item));
-      if (inlineCount > 0) {
-        return null;
-      }
-      const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
-      const structuredBlanks = extractStructuredFillBlanks(ctx.value);
-      const displayVal =
-        structuredBlanks && structuredBlanks.length === 1
-          ? (structuredBlanks[0] ?? '')
-          : ctx.value;
+      const inlineCount = ctx.meta.inlineBlankCount ?? countStemBlankMarkers(readStemMdFromItem(ctx.item));
+      if (inlineCount > 0) return null;
+      const spec = resolveScalarSlotInputProps({
+        idPrefix: 'slot',
+        nodeId: ctx.nodeId,
+        slotId: ctx.slot.slotId,
+        questionType: 'fill',
+        rawValue: ctx.value,
+        item: ctx.item,
+      });
       return (
         <KernelFinalAnswerInput
-          id={inputId}
-          label="填空答案"
-          value={displayVal}
+          id={spec.id}
+          label={spec.label}
+          value={spec.displayValue}
           disabled={ctx.disabled}
           onChange={ctx.onChange}
-          placeholder="填写填空答案（如计算结果）"
-          inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
+          placeholder={spec.placeholder}
+          inkAnchor={spec.inkAnchor}
         />
       );
     },
@@ -476,36 +548,34 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     priority: 80,
     matches: (ctx) => LONG_TEXT_TYPES.has(ctx.meta.questionType),
     render: (ctx: OwnClassSlotInputContext) => {
-      const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
-      const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(ctx.meta.questionType);
-      const displayValue = isHandwrittenFinal ? ctx.value : unwrapLegacyAnswerValue(ctx.value);
-      const hintText = isHandwrittenFinal
-        ? undefined
-        : formatResponseWordCountHint(displayValue, ctx.meta.wordMin, ctx.meta.wordMax);
-      const hintId = hintText ? `${inputId}-hint` : undefined;
-
+      const spec = resolveScalarSlotInputProps({
+        idPrefix: 'slot',
+        nodeId: ctx.nodeId,
+        slotId: ctx.slot.slotId,
+        questionType: ctx.meta.questionType,
+        rawValue: ctx.value,
+        item: ctx.item,
+        wordMin: ctx.meta.wordMin,
+        wordMax: ctx.meta.wordMax,
+      });
       return (
         <div className="space-y-3">
           {ctx.meta.formalInk ? (
             <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
           ) : null}
           <KernelFinalAnswerInput
-            id={inputId}
-            label={isHandwrittenFinal ? '最终答案' : '作答内容'}
-            value={displayValue}
+            id={spec.id}
+            label={spec.label}
+            value={spec.displayValue}
             disabled={ctx.disabled}
             onChange={ctx.onChange}
-            hintId={hintId}
-            hintText={hintText}
-            multiline={!isHandwrittenFinal}
+            hintId={spec.hintId}
+            hintText={spec.hintText}
+            multiline={spec.multiline}
             rows={4}
-            allowMathKeyboard={isHandwrittenFinal}
-            placeholder={
-              isHandwrittenFinal
-                ? '填写最终答案（如计算结果）'
-                : '输入作答内容…'
-            }
-            inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
+            allowMathKeyboard={spec.allowMathKeyboard}
+            placeholder={spec.placeholder}
+            inkAnchor={spec.inkAnchor}
           />
         </div>
       );
@@ -518,24 +588,27 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     priority: 0,
     matches: () => true,
     render: (ctx: OwnClassSlotInputContext) => {
-      const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
-      const slotLabel =
-        ctx.slot.slotId === 'response'
-          ? '最终答案'
-          : `填写答案（${ctx.slot.slotId}）`;
+      const spec = resolveScalarSlotInputProps({
+        idPrefix: 'slot',
+        nodeId: ctx.nodeId,
+        slotId: ctx.slot.slotId,
+        questionType: ctx.meta.questionType,
+        rawValue: ctx.value,
+        item: ctx.item,
+      });
       return (
         <div className="space-y-3">
           {ctx.meta.formalInk ? (
             <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
           ) : null}
           <KernelFinalAnswerInput
-            id={inputId}
-            label={slotLabel}
-            value={ctx.value}
+            id={spec.id}
+            label={spec.label}
+            value={spec.displayValue}
             disabled={ctx.disabled}
             onChange={ctx.onChange}
-            placeholder="填写最终答案（如计算结果）"
-            inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
+            placeholder={spec.placeholder}
+            inkAnchor={spec.inkAnchor}
           />
         </div>
       );

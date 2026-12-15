@@ -30,7 +30,6 @@ import { KernelSubmitConfirmDialog } from './KernelSubmitConfirmDialog.js';
 import {
   checkSubmissionOfflineBeforeAction,
   flushAndRetryRunEvidence,
-  getSubmissionOfflineSyncVerdict,
   kernelEvidenceSyncLedger,
   OFFLINE_SUBMIT_GUARD_MSG,
   scanRunEvidenceRows,
@@ -279,14 +278,14 @@ export function KernelAttemptBottomBar({
   const executeConfirmedWholeSubmit = useCallback(
     async (bypassUnsynced: boolean, needsDirtyNodeFlush: boolean) => {
       if (busyLockRef.current) return;
-      const syncVerdict = getSubmissionOfflineSyncVerdict();
-      if (syncVerdict === 'offline') {
+      const offlineCheck = checkSubmissionOfflineBeforeAction();
+      if (offlineCheck === true) {
         setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
         kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
         return;
       }
       busyLockRef.current = true;
-      if (syncVerdict === 'needs_probe' && (await checkSubmissionOfflineBeforeAction())) {
+      if (offlineCheck !== false && (await offlineCheck)) {
         busyLockRef.current = false;
         setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
         kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
@@ -322,16 +321,16 @@ export function KernelAttemptBottomBar({
 
   const startSubmitInspectionFlow = useCallback(async () => {
     if (readOnly || busyLockRef.current || hostSubmitting) return;
-    const syncVerdict = getSubmissionOfflineSyncVerdict();
-    if (syncVerdict === 'offline') {
-      setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
-      kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
-      return;
-    }
-    if (syncVerdict === 'needs_probe') {
-      busyLockRef.current = true;
-      const offline = await checkSubmissionOfflineBeforeAction();
-      busyLockRef.current = false;
+    const offlineCheck = checkSubmissionOfflineBeforeAction();
+    if (offlineCheck !== false) {
+      let offline: boolean;
+      if (typeof offlineCheck === 'boolean') {
+        offline = offlineCheck;
+      } else {
+        busyLockRef.current = true;
+        offline = await offlineCheck;
+        busyLockRef.current = false;
+      }
       if (offline) {
         setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
         kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
@@ -423,11 +422,8 @@ export function KernelAttemptBottomBar({
 
   const handleRetryAllEvidence = useCallback(async () => {
     if (retryingSync) return;
-    const syncVerdict = getSubmissionOfflineSyncVerdict();
-    if (
-      syncVerdict === 'offline' ||
-      (syncVerdict === 'needs_probe' && (await checkSubmissionOfflineBeforeAction()))
-    ) {
+    const offlineCheck = checkSubmissionOfflineBeforeAction();
+    if (offlineCheck === true || (offlineCheck !== false && (await offlineCheck))) {
       setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
       return;
     }

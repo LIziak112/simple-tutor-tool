@@ -133,6 +133,7 @@ export function KernelAnnotationPanel({
   targetId,
   draftScope,
   visible = true,
+  showReadOnlyToggle = true,
   onStrokeCountChange,
 }: {
   readonly runId: RunId;
@@ -144,6 +145,7 @@ export function KernelAnnotationPanel({
   readonly targetId?: string | undefined;
   readonly draftScope?: string | undefined;
   readonly visible?: boolean | undefined;
+  readonly showReadOnlyToggle?: boolean | undefined;
   readonly onStrokeCountChange?: ((count: number) => void) | undefined;
 }) {
   const inkPrefs = useKernelInkPreferences();
@@ -397,11 +399,12 @@ export function KernelAnnotationPanel({
       const updated = workingNative.strokes.map((existing) => {
         if (existing.deleted) return existing;
         const dest = existing.placement ? destinations.get(existing.placement.key) : undefined;
+        if (!dest && (existing.placement || !target)) {
+          return existing;
+        }
         const projected = dest
           ? replayStroke(existing, placements.height, dest)
-          : target
-            ? replayStroke(existing, placements.height)
-            : replayStroke(existing, QUESTION_INK_SIZE);
+          : replayStroke(existing, placements.height);
         if (eraserHitsProjectedStroke(projected, stroke.points)) {
           erasedAny = true;
           return { ...existing, deleted: true };
@@ -482,7 +485,7 @@ export function KernelAnnotationPanel({
       const destination = stroke.placement ? destinations.get(stroke.placement.key) : undefined;
       if (destination) {
         attached.push(replayStroke(stroke, placements.height, destination));
-      } else if (target) {
+      } else if (!stroke.placement && target) {
         attached.push(replayStroke(stroke, placements.height));
       } else {
         unplaced.push(replayStroke(stroke, QUESTION_INK_SIZE));
@@ -545,6 +548,7 @@ export function KernelAnnotationPanel({
   const showPhaseSwitcher = readOnly && correctionState !== null;
   const showReadOnlyTogglePill =
     readOnly &&
+    showReadOnlyToggle &&
     hasAnyReadOnlyContent &&
     (hasActiveStrokes || shown.kind === 'historical');
   const showLoadingOrUnavailable =
@@ -557,7 +561,7 @@ export function KernelAnnotationPanel({
     (active || showPhaseSwitcher);
   const showLocalPendingStatus = localSaved !== undefined && Boolean(pending);
   const showPendingRetryActions = hasFailedUnsyncedPending;
-  const showInlineSection = active || (readOnly && hasAnyReadOnlyContent);
+  const showInlineSection = active || (readOnly && visible && hasAnyReadOnlyContent);
   const hasInlineNoticeContent =
     showPhaseSwitcher ||
     showReadOnlyTogglePill ||

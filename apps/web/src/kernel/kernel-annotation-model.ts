@@ -261,12 +261,7 @@ export function readAnnotationDraft(raw: unknown, nodeId: string): AnnotationSta
 }
 
 export function canonicalAnnotationRootId(target: HTMLElement): string {
-  const explicit = target.dataset['questionInkRoot']?.trim();
-  if (explicit) return explicit;
-  if (target.id.startsWith('grade-annotation-target-')) {
-    return `question-annotation-target-${target.id.slice('grade-annotation-target-'.length)}`;
-  }
-  return target.id;
+  return target.dataset['questionInkRoot']?.trim() || target.id;
 }
 
 export interface MeasuredQuestionAnchors {
@@ -343,19 +338,6 @@ export function measureAnchors(target: HTMLElement): MeasuredQuestionAnchors {
       });
     }
   }
-  if (target.id && target.id !== canonicalRootId) {
-    const rawRootKey = questionInkAnchor({ itemId: target.id }, 'root', '');
-    if (!primaryKeys.has(rawRootKey)) {
-      fallbackAnchors.push({
-        key: rawRootKey,
-        x: 0,
-        y: 0,
-        width: QUESTION_INK_SIZE,
-        height,
-      });
-    }
-  }
-
   return { anchors, fallbackAnchors, height };
 }
 

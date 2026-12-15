@@ -9,12 +9,13 @@ import {
   type OwnClassKernelClient, type PublicRunSpec, parseQuestionSlotMeta, type RunBootstrapData,
 } from '@ownclass/web-sdk';
 import {
-  formatQuestionAnswers, type PublicOption, studentPickedOptionIndexes,
-  structuredStudentAnswerFromScalar, type TeacherAttemptDetailData,
+  dispatchBehavior, emptyPublicStructure, formatQuestionAnswers, type PublicOption,
+  studentAnswerFromScalar, studentPickedOptionIndexes, structuredStudentAnswerFromScalar,
+  type TeacherAttemptDetailData,
 } from '@tutor/contract';
 import { mathifyAiReferenceAnswer, stripDuplicateChoiceOptionsFromStem } from '@tutor/md-dsl';
 import { Clock, HelpCircle, Lightbulb, PencilLine, Sparkles } from 'lucide-react';
-import { useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { DirectiveSessionProvider } from '@/features/markdown/directives/session-context';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
@@ -27,7 +28,9 @@ import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelTeacherAiHelpDrawer } from './KernelTeacherAiHelpDrawer.js';
 import {
   isTeacherJudgeQuestion,
+  normalizeTeacherQuestionType,
   resolveTeacherInlineFillState,
+  resolveTeacherSlotAnswer,
   TeacherJudgeComparisonFace,
   TeacherMatchingComparisonFace,
   TeacherOrderingComparisonFace,
@@ -74,36 +77,23 @@ function formatSubmittedScalarValue(
   questionType: string,
   labels?: NonNullable<Parameters<typeof formatQuestionAnswers>[1]>['labels'],
 ): string {
-  const answer = structuredStudentAnswerFromScalar(questionType, raw);
-  if (answer) return formatQuestionAnswers(answer, labels ? { labels } : undefined) || '（未填写）';
+  const structuredPairOrOrder = structuredStudentAnswerFromScalar(questionType, raw);
+  if (structuredPairOrOrder) {
+    return formatQuestionAnswers(structuredPairOrOrder, labels ? { labels } : undefined) || '（未填写）';
+  }
+  const canonicalType = normalizeTeacherQuestionType(questionType);
+  const parsed = canonicalType ? studentAnswerFromScalar(canonicalType, raw) : null;
+  if (parsed) {
+    if (parsed.kind === 'judge' && typeof parsed.value === 'boolean') {
+      return parsed.value ? '正确' : '错误';
+    }
+    return dispatchBehavior(parsed, 'teacher-queue', emptyPublicStructure) ?? '（未填写）';
+  }
   if (typeof raw === 'boolean') return raw ? '正确' : '错误';
   const str = String(raw ?? '').trim();
   if (!str) return '（未填写）';
   if (str === 'true') return '正确';
   if (str === 'false') return '错误';
-  if (str.startsWith('{') && str.endsWith('}')) {
-    try {
-      const parsed: unknown = JSON.parse(str);
-      if (isPlainRecord(parsed)) {
-        for (const key of ['finalAnswer', 'answer', 'text', 'content'] as const) {
-          if (typeof parsed[key] === 'string') return parsed[key] || '（未填写）';
-        }
-        if (typeof parsed['value'] === 'boolean') return parsed['value'] ? '正确' : '错误';
-        if (typeof parsed['index'] === 'number') return String.fromCharCode(65 + parsed['index']);
-        const idxArr = Array.isArray(parsed['indices']) ? parsed['indices'] : Array.isArray(parsed['indexes']) ? parsed['indexes'] : null;
-        if (idxArr) {
-          const letters = idxArr.filter((n): n is number => typeof n === 'number').map((n) => String.fromCharCode(65 + n));
-          return letters.length > 0 ? letters.join('、') : '（未选择）';
-        }
-        if (Array.isArray(parsed['values'])) {
-          const vals = parsed['values'].map((v, i) => `(${i + 1}) ${String(v ?? '') || '—'}`);
-          return vals.length > 0 ? vals.join('；') : '（未填写）';
-        }
-      }
-    } catch {
-      return str;
-    }
-  }
   return str;
 }
 
@@ -169,6 +159,7 @@ function TeacherQuestionAnnotation({ runId, nodeId, client, targetId }: {
           client={client}
           targetId={targetId}
           readOnly
+          showReadOnlyToggle={false}
           active={open}
           visible={open}
           onClose={() => setOpen(false)}
@@ -189,18 +180,24 @@ function QuestionTelemetryBadges({
 }) {
   if (!row) return null;
   const hasActiveSec = typeof row.activeSec === 'number' && row.activeSec > 0;
-  const hasChangeCount = typeof row.changeCount === 'number' && row.changeCount > 0;
+  const hasChanges = typeof row.changeCount === 'number' && row.changeCount > 0;
   const hasHints = typeof row.hintsUsed === 'number' && row.hintsUsed > 0;
   const isUnsure = row.studentFlag === 'unsure';
   const hasAiHelp = row.hasAiHelp === true;
-  if (!hasActiveSec && !hasChangeCount && !hasHints && !isUnsure && !hasAiHelp) return null;
-  const chipCls = 'inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2 py-0.5 text-muted-foreground';
+  if (!hasActiveSec && !hasChanges && !hasHints && !isUnsure && !hasAiHelp) return null;
 
+  const badgeCls = 'inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2 py-0.5 text-muted-foreground';
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums" aria-label="单题学情记录">
-      {hasActiveSec ? <span className={chipCls}><Clock aria-hidden className="size-3 shrink-0" />有效用时 {formatActiveDuration(row.activeSec!)}</span> : null}
-      {hasChangeCount ? <span className={chipCls}><PencilLine aria-hidden className="size-3 shrink-0" />修改 {row.changeCount} 次</span> : null}
-      {hasHints ? <span className={chipCls}><Lightbulb aria-hidden className="size-3 shrink-0" />查看提示 {row.hintsUsed} 次</span> : null}
+      {hasActiveSec ? (
+        <span className={badgeCls}><Clock aria-hidden className="size-3 shrink-0" />有效用时 {formatActiveDuration(row.activeSec!)}</span>
+      ) : null}
+      {hasChanges ? (
+        <span className={badgeCls}><PencilLine aria-hidden className="size-3 shrink-0" />修改 {row.changeCount} 次</span>
+      ) : null}
+      {hasHints ? (
+        <span className={badgeCls}><Lightbulb aria-hidden className="size-3 shrink-0" />查看提示 {row.hintsUsed} 次</span>
+      ) : null}
       {isUnsure ? (
         <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-300">
           <HelpCircle aria-hidden className="size-3 shrink-0" />标记「不会」
@@ -236,13 +233,13 @@ export interface KernelTeacherQuestionCardProps {
   readonly receiptMetaBySlot: Readonly<Record<string, SlotReceiptMeta>>;
   readonly pendingKeys: ReadonlySet<string>;
   readonly onManualGrade: (
-    currentLedger: SlotManualLedgerState,
-    target: Extract<VerdictTarget, { scope: 'slot' }>,
+    ledger: SlotManualLedgerState,
+    target: Extract<VerdictTarget, { readonly scope: 'slot' }>,
     outcome: 'correct' | 'incorrect',
-    rawComment: string,
+    comment: string,
   ) => void;
   readonly onRevokeManualGrade: (
-    nodeId: NodeId, slotId: SlotId, deliveryId: DeliveryId, currentLedger: SlotManualLedgerState,
+    nodeId: NodeId, slotId: SlotId, deliveryId: DeliveryId, ledger: SlotManualLedgerState,
   ) => void;
 }
 
@@ -290,7 +287,197 @@ export function KernelTeacherQuestionCard({
   }
 
   const effectiveType = questionMetaRow?.type ?? meta.questionType;
-  const isChoiceQuestion = CHOICE_TYPES.has(meta.questionType) || CHOICE_TYPES.has(effectiveType);
+  const primaryIsChoice = CHOICE_TYPES.has(meta.questionType) || CHOICE_TYPES.has(effectiveType);
+  const primaryChoiceOptions = primaryIsChoice
+    ? resolveChoiceOptions(questionMetaRow, primaryItem, meta.options)
+    : [];
+  const primaryHasChoiceComparison = primaryChoiceOptions.length > 0;
+  const primaryAnchorOptionTexts = meta.options.length > 0 ? meta.options : primaryChoiceOptions.map((o) => o.text);
+  const stemRenderItem = stripOptionsFromStemItem(primaryItem, primaryHasChoiceComparison, primaryAnchorOptionTexts);
+  const rawStemMd = readRawStemMd(primaryItem, questionMetaRow?.stemMd);
+  const fallbackRowStemMd = questionMetaRow?.stemMd
+    ? (primaryHasChoiceComparison && primaryAnchorOptionTexts.length >= 2
+        ? stripDuplicateChoiceOptionsFromStem(questionMetaRow.stemMd, primaryAnchorOptionTexts)
+        : questionMetaRow.stemMd)
+    : null;
+
+  const slotEntries = nodeSpec.slots.map((slot, slotIndex) => {
+    const slotItem = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
+    const anchorSourceItem = slotItem ?? (slotIndex === 0 ? primaryItem : undefined);
+    const slotMeta = slotItem ? parseQuestionSlotMeta(slotItem) : (slotIndex === 0 ? meta : parseQuestionSlotMeta(undefined));
+    const slotEffectiveType = slotIndex === 0 ? effectiveType : slotMeta.questionType;
+    const sub = latestBySlot.get(slot.slotId);
+    const rawPayload = sub
+      ? (sub.entry.payload.kind === 'reuse_delivery' ? sub.entry.payload.frozenPayload : sub.entry.payload)
+      : undefined;
+    const resolvedAnswer = resolveTeacherSlotAnswer({
+      hasDelivery: Boolean(sub),
+      rawPayload: sub?.entry.payload,
+      effectiveType: slotEffectiveType,
+    });
+    const acceptsScalar = Array.isArray(slot.acceptKinds)
+      ? slot.acceptKinds.includes('scalar')
+      : slot.artifactDriverId !== 'ownclass.ink';
+    const slotIsChoice = CHOICE_TYPES.has(slotMeta.questionType) || CHOICE_TYPES.has(slotEffectiveType);
+    const slotChoiceOptions = slotIsChoice
+      ? resolveChoiceOptions(slotIndex === 0 ? questionMetaRow : undefined, anchorSourceItem, slotMeta.options)
+      : [];
+    return {
+      slot,
+      slotIndex,
+      slotItem,
+      anchorSourceItem,
+      slotMeta,
+      slotEffectiveType,
+      sub,
+      rawPayload,
+      resolvedAnswer,
+      acceptsScalar,
+      slotChoiceOptions,
+    };
+  });
+
+  const primarySlotEntry = slotEntries[0];
+  const primaryResolvedAnswer = primarySlotEntry?.resolvedAnswer ?? {
+    status: 'unsubmitted' as const,
+    structured: null,
+    rawScalar: '',
+  };
+  const { inlineBlankCount, fillState } = resolveTeacherInlineFillState(
+    effectiveType,
+    rawStemMd,
+    primaryResolvedAnswer,
+  );
+
+  const renderedOnFaceSlotIds = new Set<string>();
+  if (primarySlotEntry && effectiveType === 'fill' && inlineBlankCount > 0 && (stemRenderItem || fallbackRowStemMd)) {
+    renderedOnFaceSlotIds.add(primarySlotEntry.slot.slotId);
+  }
+
+  const slotFaceWidgets: Array<{ readonly slotId: string; readonly node: ReactNode }> = [];
+  for (const entry of slotEntries) {
+    if (renderedOnFaceSlotIds.has(entry.slot.slotId)) continue;
+
+    const slotRefAnswers = entry.slotIndex === 0 ? questionMetaRow?.answers : undefined;
+    if (entry.slotChoiceOptions.length > 0) {
+      const anchorOptTexts =
+        entry.slotMeta.options.length > 0
+          ? entry.slotMeta.options
+          : entry.slotChoiceOptions.map((o) => o.text);
+      const pickedIndexes =
+        entry.resolvedAnswer.status === 'answered'
+          ? studentPickedOptionIndexes(
+              entry.resolvedAnswer.structured,
+              entry.slotEffectiveType,
+              entry.resolvedAnswer.rawScalar || undefined,
+            )
+          : [];
+      const correctIndexes = optionCorrectOf(slotRefAnswers);
+      renderedOnFaceSlotIds.add(entry.slot.slotId);
+      slotFaceWidgets.push({
+        slotId: entry.slot.slotId,
+        node: (
+          <OptionComparisonList
+            options={entry.slotChoiceOptions}
+            picked={pickedIndexes}
+            correct={correctIndexes}
+            variant="teacher"
+            released={slotRefAnswers !== undefined && slotRefAnswers !== null}
+            optionAnchorOf={
+              entry.anchorSourceItem
+                ? (optIdx) => optionInkAnchor(entry.anchorSourceItem!, anchorOptTexts, optIdx)
+                : undefined
+            }
+          />
+        ),
+      });
+      continue;
+    }
+
+    if (
+      isTeacherJudgeQuestion(entry.slotMeta.questionType) ||
+      isTeacherJudgeQuestion(entry.slotEffectiveType)
+    ) {
+      renderedOnFaceSlotIds.add(entry.slot.slotId);
+      slotFaceWidgets.push({
+        slotId: entry.slot.slotId,
+        node: (
+          <TeacherJudgeComparisonFace
+            anchorSourceItem={entry.anchorSourceItem}
+            resolvedAnswer={entry.resolvedAnswer}
+            referenceAnswers={slotRefAnswers}
+          />
+        ),
+      });
+      continue;
+    }
+
+    const slotMatching = readMatchingInput(entry.anchorSourceItem, nodeSpec.materialRefs, publicItems);
+    if (slotMatching) {
+      renderedOnFaceSlotIds.add(entry.slot.slotId);
+      slotFaceWidgets.push({
+        slotId: entry.slot.slotId,
+        node: (
+          <TeacherMatchingComparisonFace
+            matching={slotMatching}
+            anchorSourceItem={entry.anchorSourceItem}
+            resolvedAnswer={entry.resolvedAnswer}
+            referenceAnswers={slotRefAnswers}
+          />
+        ),
+      });
+      continue;
+    }
+
+    const slotOrdering = readOrderingInput(entry.anchorSourceItem);
+    if (slotOrdering) {
+      renderedOnFaceSlotIds.add(entry.slot.slotId);
+      slotFaceWidgets.push({
+        slotId: entry.slot.slotId,
+        node: (
+          <TeacherOrderingComparisonFace
+            ordering={slotOrdering}
+            anchorSourceItem={entry.anchorSourceItem}
+            resolvedAnswer={entry.resolvedAnswer}
+            referenceAnswers={slotRefAnswers}
+          />
+        ),
+      });
+      continue;
+    }
+
+    if (entry.acceptsScalar && entry.anchorSourceItem) {
+      renderedOnFaceSlotIds.add(entry.slot.slotId);
+      slotFaceWidgets.push({
+        slotId: entry.slot.slotId,
+        node: (
+          <TeacherScalarSlotFace
+            nodeId={nodeSpec.nodeId}
+            slotId={entry.slot.slotId}
+            effectiveType={entry.slotEffectiveType}
+            anchorSourceItem={entry.anchorSourceItem}
+            wordMin={entry.slotMeta.wordMin}
+            wordMax={entry.slotMeta.wordMax}
+            resolvedAnswer={entry.resolvedAnswer}
+          />
+        ),
+      });
+    }
+  }
+
+  const renderedStem = stemRenderItem ? (
+    SHARED_BLOCK_REGISTRY.render({ item: stemRenderItem, mode: 'readonly' })
+  ) : fallbackRowStemMd ? (
+    <div
+      data-question-ink-anchor={
+        primaryItem ? questionInkAnchor(primaryItem, 'stem', rawStemMd) : undefined
+      }
+    >
+      <RichMarkdown source={fallbackRowStemMd} />
+    </div>
+  ) : null;
+
+  const hasQuestionFace = Boolean(renderedStem || slotFaceWidgets.length > 0);
 
   return (
     <section
@@ -372,197 +559,86 @@ export function KernelTeacherQuestionCard({
 
       <div className="space-y-4">
         {scratchEvidence ? <KernelSealedScratchpad evidence={scratchEvidence} /> : null}
-        {nodeSpec.slots.map((slot, slotIndex) => {
-          const slotItem = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
-          const anchorSourceItem = slotItem ?? primaryItem;
-          const slotMeta = slotItem ? parseQuestionSlotMeta(slotItem) : meta;
-          const slotEffectiveType = slotIndex === 0 ? effectiveType : slotMeta.questionType;
-          const choiceOptions = isChoiceQuestion && slotIndex === 0
-            ? resolveChoiceOptions(questionMetaRow, anchorSourceItem, slotMeta.options) : [];
-          const hasChoiceComparison = choiceOptions.length > 0;
-          const anchorOptionTexts = slotMeta.options.length > 0 ? slotMeta.options : choiceOptions.map((o) => o.text);
-          const stemRenderItem = stripOptionsFromStemItem(slotItem, hasChoiceComparison, anchorOptionTexts);
-          const fallbackRowStemMd =
-            slotIndex === 0 && questionMetaRow?.stemMd
-              ? (hasChoiceComparison && anchorOptionTexts.length >= 2
-                  ? stripDuplicateChoiceOptionsFromStem(questionMetaRow.stemMd, anchorOptionTexts)
-                  : questionMetaRow.stemMd)
-              : null;
 
-          const sub = latestBySlot.get(slot.slotId);
+        {hasQuestionFace ? (
+          <div
+            id={annotationTargetId}
+            data-question-ink-root={`question-annotation-target-${nodeSpec.nodeId}`}
+            className="relative space-y-2.5 text-sm leading-relaxed"
+          >
+            {renderedStem ? (
+              <div data-slot="teacher-question-stem">
+                {fillState ? (
+                  <DirectiveSessionProvider fill={fillState}>{renderedStem}</DirectiveSessionProvider>
+                ) : (
+                  renderedStem
+                )}
+              </div>
+            ) : null}
+
+            {slotFaceWidgets.map((widget) => (
+              <div key={widget.slotId}>{widget.node}</div>
+            ))}
+          </div>
+        ) : null}
+
+        {nodeSpec.slots.length > 0 ? (
+          <TeacherQuestionAnnotation
+            runId={runId}
+            nodeId={nodeSpec.nodeId}
+            client={client}
+            targetId={annotationTargetId}
+          />
+        ) : null}
+
+        {slotEntries.map(({ slot, slotIndex, sub, rawPayload, slotEffectiveType, slotChoiceOptions }) => {
           const slotKey = sub ? `${sub.deliveryId}:${slot.slotId}` : '';
           const lockKey = sub ? `mark:${slotKey}` : '';
           const effectiveLedger = resolveInitialSlotLedger(
             slot.slotId, sub?.deliveryId, parsedTeacherReview, nodeView,
             questionMetaRow, slotKey ? receiptMetaBySlot[slotKey] : undefined,
           );
-          const rawPayload = sub
-            ? (sub.entry.payload.kind === 'reuse_delivery' ? sub.entry.payload.frozenPayload : sub.entry.payload)
-            : undefined;
-          const rawScalarValue = rawPayload?.kind === 'scalar' ? rawPayload.value : undefined;
-          const pickedChoiceIndexes = hasChoiceComparison
-            ? studentPickedOptionIndexes(questionMetaRow?.answer, effectiveType, rawScalarValue)
-            : [];
-          const correctChoiceIndexes = hasChoiceComparison ? optionCorrectOf(questionMetaRow?.answers) : [];
-          const companionChoiceInk = hasChoiceComparison && slotIndex === 0
-            ? submittedInkLocator(questionMetaRow?.ink?.documentUrl, runId, nodeSpec.nodeId)
-            : undefined;
-
-          const rawStemMd = readRawStemMd(anchorSourceItem, questionMetaRow?.stemMd);
-          const { inlineBlankCount, fillState } = resolveTeacherInlineFillState(
-            slotEffectiveType,
-            rawStemMd,
-            slotIndex === 0 ? questionMetaRow : undefined,
-            rawScalarValue,
-          );
-          const isJudgeFace =
-            slotIndex === 0 &&
-            !hasChoiceComparison &&
-            (isTeacherJudgeQuestion(slotMeta.questionType) || isTeacherJudgeQuestion(slotEffectiveType));
-          const slotMatching =
-            slotIndex === 0 && !hasChoiceComparison
-              ? (readMatchingInput(anchorSourceItem, nodeSpec.materialRefs, publicItems) ?? matching)
+          const companionInk =
+            slotIndex === 0
+              ? submittedInkLocator(questionMetaRow?.ink?.documentUrl, runId, nodeSpec.nodeId)
               : undefined;
-          const slotOrdering =
-            slotIndex === 0 && !hasChoiceComparison
-              ? (readOrderingInput(anchorSourceItem) ?? ordering)
-              : undefined;
-          const showScalarSlotFace =
-            Boolean(anchorSourceItem) &&
-            (Array.isArray(slot.acceptKinds) ? slot.acceptKinds.includes('scalar') : slot.artifactDriverId !== 'ownclass.ink') &&
-            !hasChoiceComparison &&
-            !isJudgeFace &&
-            !slotMatching &&
-            !slotOrdering &&
-            !(slotEffectiveType === 'fill' && inlineBlankCount > 0);
-          const hasQuestionFace = Boolean(
-            stemRenderItem ||
-              fallbackRowStemMd ||
-              hasChoiceComparison ||
-              isJudgeFace ||
-              slotMatching ||
-              slotOrdering ||
-              showScalarSlotFace,
-          );
-
-          const renderedStem = stemRenderItem ? (
-            SHARED_BLOCK_REGISTRY.render({ item: stemRenderItem, mode: 'readonly' })
-          ) : fallbackRowStemMd ? (
-            <div
-              data-question-ink-anchor={
-                anchorSourceItem ? questionInkAnchor(anchorSourceItem, 'stem', rawStemMd) : undefined
-              }
-            >
-              <RichMarkdown source={fallbackRowStemMd} />
-            </div>
-          ) : null;
+          const hasLegacyInkNotice =
+            slotIndex === 0 && questionMetaRow?.inkState === 'legacy_unverified' && !questionMetaRow.ink;
+          const isArtifactDelivery = rawPayload?.kind === 'artifact_ref';
+          const isUnsubmittedOrBlank = !sub || rawPayload?.kind === 'explicit_blank';
+          const hasFormalInkPane = isArtifactDelivery || Boolean(companionInk) || hasLegacyInkNotice;
+          const slotRenderedOnFace = renderedOnFaceSlotIds.has(slot.slotId);
+          const showLeftPaperPane = isUnsubmittedOrBlank || hasFormalInkPane || !slotRenderedOnFace;
 
           return (
-            <div key={slot.slotId} className="space-y-3.5">
-              {hasQuestionFace ? (
+            <div
+              key={slot.slotId}
+              className={showLeftPaperPane ? 'grid gap-4 lg:grid-cols-2 lg:items-start' : 'space-y-3'}
+            >
+              {showLeftPaperPane ? (
                 <div
-                  id={slotIndex === 0 ? annotationTargetId : undefined}
-                  data-question-ink-root={
-                    slotIndex === 0 ? `question-annotation-target-${nodeSpec.nodeId}` : undefined
-                  }
-                  className="relative space-y-2.5 text-sm leading-relaxed"
+                  data-slot="grading-paper-pane"
+                  className="min-w-0 space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4"
                 >
-                  {renderedStem ? (
-                    <div
-                      data-slot="teacher-question-stem"
-                      data-question-ink-fallback-anchor={
-                        slotEffectiveType === 'fill' && inlineBlankCount > 0 && anchorSourceItem
-                          ? questionInkAnchor(anchorSourceItem, 'slot', slot.slotId)
-                          : undefined
-                      }
-                    >
-                      {fillState ? (
-                        <DirectiveSessionProvider fill={fillState}>{renderedStem}</DirectiveSessionProvider>
-                      ) : (
-                        renderedStem
-                      )}
-                    </div>
-                  ) : null}
-
-                  {hasChoiceComparison ? (
-                    <OptionComparisonList
-                      options={choiceOptions}
-                      picked={pickedChoiceIndexes}
-                      correct={correctChoiceIndexes}
-                      variant="teacher"
-                      released={questionMetaRow?.answers !== undefined && questionMetaRow.answers !== null}
-                      optionAnchorOf={
-                        anchorSourceItem
-                          ? (optIdx) => optionInkAnchor(anchorSourceItem, anchorOptionTexts, optIdx)
-                          : undefined
-                      }
-                    />
-                  ) : isJudgeFace ? (
-                    <TeacherJudgeComparisonFace
-                      anchorSourceItem={anchorSourceItem}
-                      questionMetaRow={questionMetaRow}
-                      rawScalarValue={rawScalarValue}
-                    />
-                  ) : slotMatching ? (
-                    <TeacherMatchingComparisonFace
-                      matching={slotMatching}
-                      anchorSourceItem={anchorSourceItem}
-                      questionMetaRow={questionMetaRow}
-                      rawScalarValue={rawScalarValue}
-                    />
-                  ) : slotOrdering ? (
-                    <TeacherOrderingComparisonFace
-                      ordering={slotOrdering}
-                      anchorSourceItem={anchorSourceItem}
-                      questionMetaRow={questionMetaRow}
-                      rawScalarValue={rawScalarValue}
-                    />
-                  ) : showScalarSlotFace && anchorSourceItem ? (
-                    <TeacherScalarSlotFace
-                      nodeId={nodeSpec.nodeId}
-                      slotId={slot.slotId}
-                      effectiveType={slotEffectiveType}
-                      anchorSourceItem={anchorSourceItem}
-                      wordMin={slotMeta.wordMin}
-                      wordMax={slotMeta.wordMax}
-                      questionMetaRow={slotIndex === 0 ? questionMetaRow : undefined}
-                      rawScalarValue={rawScalarValue}
-                    />
-                  ) : null}
-                </div>
-              ) : null}
-              {slotIndex === 0 ? (
-                <TeacherQuestionAnnotation runId={runId} nodeId={nodeSpec.nodeId} client={client} targetId={annotationTargetId} />
-              ) : null}
-
-              <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
-                <div data-slot="grading-paper-pane" className="min-w-0 space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
                   <div className="flex items-center justify-between gap-2 text-xs font-semibold text-foreground">
-                    <span>{hasChoiceComparison ? '选项选择摘要与附带笔迹' : '学生正式手写快照与答案'}</span>
+                    <span>
+                      {hasFormalInkPane && slotRenderedOnFace
+                        ? '学生正式手写原稿'
+                        : isUnsubmittedOrBlank
+                          ? '学生作答状态'
+                          : '学生正式手写快照与答案'}
+                    </span>
                     {nodeSpec.slots.length > 1 ? (
                       <span className="font-mono text-[11px] font-normal text-muted-foreground">{slot.slotId}</span>
                     ) : null}
                   </div>
-                  {slotIndex === 0 && questionMetaRow?.inkState === 'legacy_unverified' && !questionMetaRow.ink ? (
+                  {hasLegacyInkNotice ? (
                     <p role="status" className="text-xs text-muted-foreground">正式手写作答 · 历史原稿待核验</p>
                   ) : null}
 
-                  {hasChoiceComparison ? (
-                    <>
-                      <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
-                        {pickedChoiceIndexes.length > 0
-                          ? `学生已选：${pickedChoiceIndexes.map((i) => String.fromCharCode(65 + i)).join('、')}`
-                          : rawPayload?.kind === 'explicit_blank'
-                            ? '未作答（交卷时留空）'
-                            : '学生尚未选择本题选项'}
-                      </div>
-                      {companionChoiceInk ? (
-                        <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} client={client} artifactRef={companionChoiceInk} portal="teacher" />
-                      ) : null}
-                    </>
-                  ) : !sub ? (
+                  {!sub ? (
                     <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-card px-3 py-3 text-xs text-muted-foreground">
-                      学生尚未提交本题作答
+                      {slotChoiceOptions.length > 0 ? '学生尚未选择本题选项' : '学生尚未提交本题作答'}
                     </div>
                   ) : rawPayload?.kind === 'explicit_blank' ? (
                     <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-card px-3 py-3 text-xs text-muted-foreground">
@@ -576,33 +652,37 @@ export function KernelTeacherQuestionCard({
                         作答附件 {rawPayload.ref.artifactId}（第 {rawPayload.ref.revision} 版）
                       </div>
                     )
-                  ) : rawPayload?.kind === 'scalar' ? (() => {
-                    const companion = slotIndex === 0 ? submittedInkLocator(questionMetaRow?.ink?.documentUrl, runId, nodeSpec.nodeId) : undefined;
-                    return (
-                      <>
+                  ) : rawPayload?.kind === 'scalar' ? (
+                    <>
+                      {!slotRenderedOnFace ? (
                         <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
-                          <RichMarkdown source={formatSubmittedScalarValue(rawPayload.value, effectiveType, answerLabels)} className="min-w-0 [&_p]:my-0" />
+                          <RichMarkdown
+                            source={formatSubmittedScalarValue(rawPayload.value, slotEffectiveType, answerLabels)}
+                            className="min-w-0 [&_p]:my-0"
+                          />
                         </div>
-                        {companion ? <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} client={client} artifactRef={companion} portal="teacher" /> : null}
-                      </>
-                    );
-                  })() : (
+                      ) : null}
+                      {companionInk ? (
+                        <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} client={client} artifactRef={companionInk} portal="teacher" />
+                      ) : null}
+                    </>
+                  ) : (
                     <pre className="overflow-x-auto rounded-lg border border-[var(--border-hairline)] bg-card p-3 font-mono text-xs">
                       {JSON.stringify(rawPayload, null, 2)}
                     </pre>
                   )}
                 </div>
+              ) : null}
 
-                <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
-                  <KernelTeacherSlotGradingPanel
-                    slotId={slot.slotId} deliveryId={sub?.deliveryId} nodeView={nodeView}
-                    canRecordVerdict={canRecordVerdict} isPending={Boolean(lockKey && pendingKeys.has(lockKey))}
-                    isBlankDelivery={rawPayload?.kind === 'explicit_blank'}
-                    refAnswerSummary={refAnswerSummary} questionMetaRow={questionMetaRow} ledger={effectiveLedger}
-                    onGrade={(target, outcome, comment) => onManualGrade(effectiveLedger, target, outcome, comment)}
-                    onRevoke={() => { if (sub) onRevokeManualGrade(nodeSpec.nodeId, slot.slotId, sub.deliveryId, effectiveLedger); }}
-                  />
-                </div>
+              <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
+                <KernelTeacherSlotGradingPanel
+                  slotId={slot.slotId} deliveryId={sub?.deliveryId} nodeView={nodeView}
+                  canRecordVerdict={canRecordVerdict} isPending={Boolean(lockKey && pendingKeys.has(lockKey))}
+                  isBlankDelivery={rawPayload?.kind === 'explicit_blank'}
+                  refAnswerSummary={refAnswerSummary} questionMetaRow={questionMetaRow} ledger={effectiveLedger}
+                  onGrade={(target, outcome, comment) => onManualGrade(effectiveLedger, target, outcome, comment)}
+                  onRevoke={() => { if (sub) onRevokeManualGrade(nodeSpec.nodeId, slot.slotId, sub.deliveryId, effectiveLedger); }}
+                />
               </div>
             </div>
           );

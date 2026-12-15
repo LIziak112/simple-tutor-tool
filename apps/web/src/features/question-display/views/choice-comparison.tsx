@@ -9,6 +9,73 @@ export type OptionComparisonVariant =
   | "teacher"
   | "wrong";
 
+export interface TeacherComparisonState {
+  readonly isCorrect: boolean;
+  readonly isPicked: boolean;
+  readonly hasCorrectRef: boolean;
+}
+
+export interface TeacherComparisonLabels {
+  readonly correctAndPicked?: string;
+  readonly correctOnly?: string;
+  readonly wrongPick?: string;
+  readonly neutralPick?: string;
+}
+
+/** 教师批改对照行单源配色（正确项绿底、已交错选红底、未下发答案蓝底、其余中性边框） */
+export function teacherComparisonSurfaceClass(
+  state: TeacherComparisonState,
+  idleClass = "border-border",
+): string {
+  if (state.isCorrect) {
+    return "border-emerald-300 bg-emerald-50 dark:border-emerald-500/40 dark:bg-emerald-500/10";
+  }
+  if (state.isPicked && state.hasCorrectRef) {
+    return "border-red-300 bg-red-50 dark:border-red-500/40 dark:bg-red-500/10";
+  }
+  return state.isPicked
+    ? "border-sky-300 bg-sky-50 dark:border-sky-500/40 dark:bg-sky-500/10"
+    : idleClass;
+}
+
+/** 教师批改对照行单源右侧判定标签 */
+export function TeacherComparisonVerdictTag({
+  state,
+  labels,
+}: {
+  readonly state: TeacherComparisonState;
+  readonly labels?: TeacherComparisonLabels | undefined;
+}) {
+  if (state.isCorrect) {
+    const text = state.isPicked
+      ? (labels?.correctAndPicked ?? "正确项 · 学生选择")
+      : (labels?.correctOnly ?? "正确项");
+    return (
+      <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+        {text}
+      </span>
+    );
+  }
+  if (state.isPicked) {
+    const text = state.hasCorrectRef
+      ? (labels?.wrongPick ?? "学生错选")
+      : (labels?.neutralPick ?? "学生选择");
+    return (
+      <span
+        className={cn(
+          "shrink-0 text-xs font-medium",
+          state.hasCorrectRef
+            ? "text-red-700 dark:text-red-300"
+            : "text-sky-700 dark:text-sky-300",
+        )}
+      >
+        {text}
+      </span>
+    );
+  }
+  return null;
+}
+
 /**
  * 选项对照行（choice/multi）：语义单源（字母、正确项集合、本人选择集合、公布门控与标签文案）。
  */
@@ -61,41 +128,32 @@ export function OptionComparisonList({
                 variant === "student" ? "text-base [&_p]:my-0" : "text-sm",
               )}
             />
-            {isCorrect && variant !== "teacher" && (
-              <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                {variant === "student" && isPicked
-                  ? "正确项 · 你的选择"
-                  : "正确项"}
-              </span>
-            )}
-            {isCorrect && variant === "teacher" && (
-              <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                {isPicked ? "正确项 · 学生选择" : "正确项"}
-              </span>
-            )}
-            {variant === "student" && isPicked && !isCorrect && (
-              <span
-                className={cn(
-                  "shrink-0 text-xs font-medium",
-                  released
-                    ? "text-red-700 dark:text-red-300"
-                    : "text-foreground",
+            {variant === "teacher" ? (
+              <TeacherComparisonVerdictTag
+                state={{ isCorrect, isPicked, hasCorrectRef }}
+              />
+            ) : (
+              <>
+                {isCorrect && (
+                  <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    {variant === "student" && isPicked
+                      ? "正确项 · 你的选择"
+                      : "正确项"}
+                  </span>
                 )}
-              >
-                你的选择
-              </span>
-            )}
-            {variant === "teacher" && isPicked && !isCorrect && (
-              <span
-                className={cn(
-                  "shrink-0 text-xs font-medium",
-                  hasCorrectRef
-                    ? "text-red-700 dark:text-red-300"
-                    : "text-sky-700 dark:text-sky-300",
+                {variant === "student" && isPicked && !isCorrect && (
+                  <span
+                    className={cn(
+                      "shrink-0 text-xs font-medium",
+                      released
+                        ? "text-red-700 dark:text-red-300"
+                        : "text-foreground",
+                    )}
+                  >
+                    你的选择
+                  </span>
                 )}
-              >
-                {hasCorrectRef ? "学生错选" : "学生选择"}
-              </span>
+              </>
             )}
           </li>
         );
@@ -104,7 +162,7 @@ export function OptionComparisonList({
   );
 }
 
-/** 选项行配色（student 未公布=本人选中中性；teacher 正确项绿底、已交错选红底、未下发答案蓝底） */
+/** 选项行配色（student 未公布=本人选中中性；teacher 复用 teacherComparisonSurfaceClass） */
 function optionRowClass(
   variant: OptionComparisonVariant,
   state: {
@@ -123,13 +181,7 @@ function optionRowClass(
     return "border-transparent";
   }
   if (variant === "teacher") {
-    if (state.isCorrect)
-      return "border-emerald-300 bg-emerald-50 dark:border-emerald-500/40 dark:bg-emerald-500/10";
-    if (state.isPicked && state.hasCorrectRef)
-      return "border-red-300 bg-red-50 dark:border-red-500/40 dark:bg-red-500/10";
-    return state.isPicked
-      ? "border-sky-300 bg-sky-50 dark:border-sky-500/40 dark:bg-sky-500/10"
-      : "border-border";
+    return teacherComparisonSurfaceClass(state);
   }
   return state.isCorrect
     ? "border-emerald-300 bg-emerald-50 dark:border-emerald-500/40 dark:bg-emerald-500/10"

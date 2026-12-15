@@ -14,6 +14,9 @@ import { questionInkAnchor } from './question-ink-anchors.js';
 const orderingSchema = questionPublicSchema.pick({ orderingItems: true, sortableCount: true });
 export const ORDERING_LAYOUT_STORAGE_PREFIX = 'ownclass:ordering-slot-layout:v1:';
 
+export type OrderingInputData = NonNullable<ReturnType<typeof readOrderingInput>>;
+export type OrderingCandidateItem = NonNullable<OrderingInputData['orderingItems']>[number];
+
 export interface PersistedOrderingLayout {
   readonly seq: string;
   readonly entries: readonly (readonly [number, string])[];
@@ -33,7 +36,7 @@ export interface OrderingSlotInputProps extends SlotInputRenderContext {
 }
 
 function parsePersistedLayoutCandidate(raw: unknown): PersistedOrderingLayout | null {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  if (typeof raw !== 'object' || raw === null || !('seq' in raw) || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   if (typeof rec['seq'] !== 'string' || !Array.isArray(rec['entries'])) return null;
   const entries: Array<readonly [number, string]> = [];
@@ -258,6 +261,58 @@ export function parseOrderingSlotAssignment(
   return assignment;
 }
 
+export interface OrderingSlotModel {
+  readonly candidates: readonly OrderingCandidateItem[];
+  readonly movable: readonly OrderingCandidateItem[];
+  readonly knownCount: number | undefined;
+  readonly limit: number;
+  readonly fixed: ReadonlyMap<number, OrderingCandidateItem>;
+  readonly positions: readonly number[];
+  readonly invalidFixedPosition: boolean;
+  readonly byId: ReadonlyMap<string, OrderingCandidateItem>;
+  readonly movableIdSet: ReadonlySet<string>;
+  readonly movablePositions: readonly number[];
+  readonly parsedAssignment: Map<number, string>;
+}
+
+/** Shared single-source layout & assignment model for student `OrderingSlotInput` and teacher `TeacherOrderingComparisonFace`. */
+export function buildOrderingSlotModel(
+  data: OrderingInputData,
+  rawValue: string,
+): OrderingSlotModel | null {
+  const candidates = data.orderingItems;
+  if (!candidates || candidates.length === 0) return null;
+  const movable = candidates.filter((candidate) => candidate.fixedPosition === null);
+  const knownCount = data.sortableCount;
+  const limit = Math.min(knownCount ?? movable.length, movable.length);
+  const fixed = new Map(
+    candidates.flatMap((candidate) =>
+      candidate.fixedPosition === null ? [] : [[candidate.fixedPosition, candidate] as const],
+    ),
+  );
+  const positions = Array.from({ length: limit + fixed.size }, (_, index) => index + 1);
+  const invalidFixedPosition = [...fixed.keys()].some((position) => position > positions.length);
+  const byId = new Map(movable.map((candidate) => [candidate.id, candidate]));
+  const movableIdSet = new Set(byId.keys());
+  const movablePositions = positions.filter((position) => !fixed.has(position));
+  const parsedAssignment = invalidFixedPosition
+    ? new Map<number, string>()
+    : parseOrderingSlotAssignment(rawValue, movablePositions, fixed, movableIdSet, limit);
+  return {
+    candidates,
+    movable,
+    knownCount,
+    limit,
+    fixed,
+    positions,
+    invalidFixedPosition,
+    byId,
+    movableIdSet,
+    movablePositions,
+    parsedAssignment,
+  };
+}
+
 const buttonClass =
   'min-h-11 rounded-lg border border-[var(--border-control)] px-3 text-sm focus-visible:outline-2 disabled:opacity-50';
 
@@ -292,25 +347,21 @@ export function OrderingSlotInput({
   } | null>(null);
 
   const data = readOrderingInput(item);
-  const candidates = data?.orderingItems;
-  if (!candidates) return <p role="status">当前题目的排序候选项不可用。</p>;
+  const model = data ? buildOrderingSlotModel(data, value) : null;
+  if (!model) return <p role="status">当前题目的排序候选项不可用。</p>;
+  if (model.invalidFixedPosition) return <p role="status">当前题目的固定位置不可用。</p>;
 
-  const movable = candidates.filter((candidate) => candidate.fixedPosition === null);
-  const knownCount = data.sortableCount;
-  const limit = Math.min(knownCount ?? movable.length, movable.length);
-  const fixed = new Map(
-    candidates.flatMap((candidate) =>
-      candidate.fixedPosition === null ? [] : [[candidate.fixedPosition, candidate] as const],
-    ),
-  );
-  const positions = Array.from({ length: limit + fixed.size }, (_, index) => index + 1);
-  if ([...fixed.keys()].some((position) => position > positions.length)) {
-    return <p role="status">当前题目的固定位置不可用。</p>;
-  }
-
-  const byId = new Map(movable.map((candidate) => [candidate.id, candidate]));
-  const movableIdSet = new Set(byId.keys());
-  const movablePositions = positions.filter((position) => !fixed.has(position));
+  const {
+    movable,
+    knownCount,
+    limit,
+    fixed,
+    positions,
+    byId,
+    movableIdSet,
+    movablePositions,
+    parsedAssignment,
+  } = model;
 
   const persistedLayout = readValidatedPersistedOrderingLayout(
     layoutKey,
@@ -326,8 +377,7 @@ export function OrderingSlotInput({
   const selectedByPosition: ReadonlyMap<number, string> =
     scopedOverride && scopedOverride.seq === value
       ? scopedOverride.slots
-      : (persistedLayout?.slots ??
-          parseOrderingSlotAssignment(value, movablePositions, fixed, movableIdSet, limit));
+      : (persistedLayout?.slots ?? parsedAssignment);
 
   const selectedIds = new Set(selectedByPosition.values());
   const emptyMovablePositions = movablePositions.filter((pos) => !selectedByPosition.has(pos));

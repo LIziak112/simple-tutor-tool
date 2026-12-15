@@ -106,7 +106,7 @@ class SubmissionConnectivityMonitor {
           credentials: 'same-origin',
           signal: AbortSignal.timeout(1500),
         });
-        const ok = Boolean(res && typeof res.status === 'number' && res.status >= 200 && res.status < 500);
+        const ok = Boolean(res && typeof res.status === 'number' && res.status > 0);
         const next: SubmissionProbeState = this.explicitOffline ? 'unreachable' : ok ? 'reachable' : 'unreachable';
         if (this.probeSeq === seq && this.probeState !== next) {
           this.probeState = next;
@@ -138,16 +138,11 @@ class SubmissionConnectivityMonitor {
 
 const submissionConnectivity = new SubmissionConnectivityMonitor();
 
-export function getSubmissionOfflineSyncVerdict(): 'online' | 'offline' | 'needs_probe' {
-  return submissionConnectivity.getSyncVerdict();
-}
-
-export async function checkSubmissionOfflineBeforeAction(): Promise<boolean> {
+export function checkSubmissionOfflineBeforeAction(): boolean | Promise<boolean> {
   const verdict = submissionConnectivity.getSyncVerdict();
   if (verdict === 'online') return false;
   if (verdict === 'offline') return true;
-  const reachable = await submissionConnectivity.probeSameOriginHealth(true);
-  return !reachable;
+  return submissionConnectivity.probeSameOriginHealth(true).then((reachable) => !reachable);
 }
 
 export function useSubmissionOffline(): boolean {
@@ -786,6 +781,8 @@ export function collectSingleNodeUnsyncedIssues(input: {
   return issues;
 }
 
+let confirmRequestSeq = 0;
+
 export async function promptNodeUnsyncedConfirmModal(input: {
   readonly runId: RunId;
   readonly nodeId: NodeId;
@@ -796,9 +793,11 @@ export async function promptNodeUnsyncedConfirmModal(input: {
   readonly hasJournal: boolean;
   readonly initialIssues: readonly UnsyncedEvidenceIssue[];
 }): Promise<boolean> {
-  const requestId = `confirm_${input.runId}_${input.nodeId}_${Date.now()}`;
+  confirmRequestSeq += 1;
+  const requestId = `confirm_${input.runId}_${input.nodeId}_${Date.now()}_${confirmRequestSeq}`;
   return new Promise<boolean>((resolve) => {
     let settled = false;
+    let actionEpoch = 0;
     const finish = (accepted: boolean) => {
       if (settled) return;
       settled = true;
@@ -807,7 +806,16 @@ export async function promptNodeUnsyncedConfirmModal(input: {
       }
       resolve(accepted);
     };
-    const publish = (issues: readonly UnsyncedEvidenceIssue[], busy: boolean, offlineError: string | null) => {
+    const publish = (
+      issues: readonly UnsyncedEvidenceIssue[],
+      busy: boolean,
+      offlineError: string | null,
+      isInitial = false,
+    ) => {
+      if (settled) return;
+      if (!isInitial && kernelEvidenceSyncLedger.getPendingConfirm()?.requestId !== requestId) {
+        return;
+      }
       kernelEvidenceSyncLedger.setPendingConfirm({
         requestId,
         runId: input.runId,
@@ -819,29 +827,41 @@ export async function promptNodeUnsyncedConfirmModal(input: {
         offlineError,
         onCancel: () => finish(false),
         onConfirmIgnore: () => {
-          const syncVerdict = getSubmissionOfflineSyncVerdict();
-          if (syncVerdict === 'offline') {
+          if (settled || busy) return;
+          const epoch = ++actionEpoch;
+          const offlineCheck = checkSubmissionOfflineBeforeAction();
+          if (offlineCheck === true) {
             publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
             return;
           }
-          if (syncVerdict === 'needs_probe') {
-            void checkSubmissionOfflineBeforeAction().then((offline) => {
-              if (offline) publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
-              else finish(true);
-            });
+          if (offlineCheck === false) {
+            finish(true);
             return;
           }
-          finish(true);
+          publish(issues, true, null);
+          void offlineCheck.then((offline) => {
+            if (epoch !== actionEpoch) return;
+            if (offline) publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
+            else finish(true);
+          });
         },
         onRetrySync: async () => {
-          if (
-            getSubmissionOfflineSyncVerdict() === 'offline' ||
-            (getSubmissionOfflineSyncVerdict() === 'needs_probe' && (await checkSubmissionOfflineBeforeAction()))
-          ) {
+          if (settled || busy) return;
+          const epoch = ++actionEpoch;
+          const offlineCheck = checkSubmissionOfflineBeforeAction();
+          if (offlineCheck === true) {
             publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
             return;
           }
           publish(issues, true, null);
+          if (offlineCheck !== false) {
+            const offline = await offlineCheck;
+            if (epoch !== actionEpoch) return;
+            if (offline) {
+              publish(issues, false, OFFLINE_SUBMIT_GUARD_MSG);
+              return;
+            }
+          }
           let cloudFlushUnsettled = false;
           if (!input.hasJournal) {
             const sync = await input.getDrafts().cloudDrafts.flush(input.nodeId);
@@ -852,6 +872,7 @@ export async function promptNodeUnsyncedConfirmModal(input: {
             targetNodeIds: [input.nodeId],
             skipCloudAnswerDrafts: true,
           });
+          if (epoch !== actionEpoch) return;
           if (!input.mounted.current) {
             finish(false);
             return;
@@ -872,11 +893,11 @@ export async function promptNodeUnsyncedConfirmModal(input: {
         },
       });
     };
-    const isOffline = submissionConnectivity.getPassiveOfflineSnapshot();
-    publish(input.initialIssues, false, isOffline ? OFFLINE_SUBMIT_GUARD_MSG : null);
-    if (getSubmissionOfflineSyncVerdict() === 'needs_probe') {
-      void checkSubmissionOfflineBeforeAction().then((offline) => {
-        if (offline && kernelEvidenceSyncLedger.getPendingConfirm()?.requestId === requestId) {
+    const offlineCheck = checkSubmissionOfflineBeforeAction();
+    publish(input.initialIssues, false, offlineCheck === true ? OFFLINE_SUBMIT_GUARD_MSG : null, true);
+    if (typeof offlineCheck !== 'boolean') {
+      void offlineCheck.then((offline) => {
+        if (offline && actionEpoch === 0) {
           publish(input.initialIssues, false, OFFLINE_SUBMIT_GUARD_MSG);
         }
       });
