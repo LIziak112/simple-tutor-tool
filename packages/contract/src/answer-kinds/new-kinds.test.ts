@@ -6,7 +6,23 @@ import type {
   StudentAnswer,
 } from "../grading.ts";
 import type { AnswerKindBehaviorTable, MatchingPublicStructure, OrderingPublicStructure, PublicStructureByKind } from "../answer-kinds/types.ts";
-import { answerKindBehaviors, countResponseWords, dispatchBehavior, dispatchIsAnswered, emptyPublicStructure, inspectShapeOfAnswer, matchingPublicStructureOf, orderingPublicStructureOf } from "../answer-kinds.ts";
+import {
+  answerKindBehaviors,
+  countResponseWords,
+  dispatchBehavior,
+  dispatchIsAnswered,
+  emptyPublicStructure,
+  inspectShapeOfAnswer,
+  isInlineFillQuestionType,
+  judgeComparisonOf,
+  matchingComparisonOf,
+  matchingPublicStructureOf,
+  orderingComparisonOf,
+  orderingPublicStructureOf,
+  scalarSlotValueOf,
+  studentAnswerFromScalar,
+  studentFillValuesOf,
+} from "../answer-kinds.ts";
 
 // ---------- 编译期负例（@ts-expect-error 带原因；tsc 消费，运行时零执行） ----------
 
@@ -491,5 +507,137 @@ describe("inspectShapeOfAnswer 调度器（QM-13：服务端保存路径结构�
       "FIXED_ITEM_OUT_OF_POSITION",
       "DISTRACTOR_IN_SEQUENCE",
     ]);
+  });
+});
+
+describe("I16 中央窄化投影与多选中式分隔符单源（answer-kinds 教师题面对照辅助）", () => {
+  it("studentAnswerFromScalar(multi) 支持中文逗号、顿号、英文逗号与空白混排分隔", () => {
+    expect(studentAnswerFromScalar("multi", "A，C")).toEqual({
+      kind: "multi",
+      indexes: [0, 2],
+    });
+    expect(studentAnswerFromScalar("multi", "B、D")).toEqual({
+      kind: "multi",
+      indexes: [1, 3],
+    });
+    expect(studentAnswerFromScalar("multi", "A, b，C、 d")).toEqual({
+      kind: "multi",
+      indexes: [0, 1, 2, 3],
+    });
+    expect(
+      studentAnswerFromScalar("multi", '{"kind":"multi","indexes":[1,2]}'),
+    ).toEqual({
+      kind: "multi",
+      indexes: [1, 2],
+    });
+    expect(studentAnswerFromScalar("multi", "A，无效")).toBeNull();
+  });
+
+  it("isInlineFillQuestionType 与 studentFillValuesOf 仅对 fill 题型/答案收窄", () => {
+    expect(isInlineFillQuestionType("fill")).toBe(true);
+    expect(isInlineFillQuestionType("solve")).toBe(false);
+    expect(isInlineFillQuestionType("response")).toBe(false);
+
+    expect(studentFillValuesOf({ kind: "fill", values: ["x=1", "y=2"] })).toEqual([
+      "x=1",
+      "y=2",
+    ]);
+    expect(studentFillValuesOf({ kind: "final", finalAnswer: "x=1" })).toBeNull();
+    expect(studentFillValuesOf(null)).toBeNull();
+    expect(studentFillValuesOf(undefined)).toBeNull();
+  });
+
+  it("judgeComparisonOf 统一结构化答案、标量回退与参考答案的布尔归一化", () => {
+    expect(
+      judgeComparisonOf(
+        { kind: "judge", value: true },
+        "false",
+        { kind: "judge", value: false },
+      ),
+    ).toEqual({ picked: true, correct: false });
+    expect(
+      judgeComparisonOf(
+        { kind: "judge", value: "错误" },
+        null,
+        { kind: "judge", value: true },
+      ),
+    ).toEqual({ picked: false, correct: true });
+    expect(
+      judgeComparisonOf(null, "对", { kind: "judge", value: true }),
+    ).toEqual({ picked: true, correct: true });
+    expect(
+      judgeComparisonOf(null, null, { kind: "choice", index: 0 }),
+    ).toEqual({ picked: null, correct: null });
+  });
+
+  it("matchingComparisonOf 与 orderingComparisonOf 提取配对映射和排序序列", () => {
+    expect(
+      matchingComparisonOf(
+        { kind: "matching", pairs: { s1: "o2" } },
+        { kind: "matching", pairs: { s1: "o1" } },
+      ),
+    ).toEqual({
+      studentPairs: { s1: "o2" },
+      correctPairs: { s1: "o1" },
+    });
+    expect(
+      matchingComparisonOf({ kind: "choice", index: 0 }, null),
+    ).toEqual({
+      studentPairs: {},
+      correctPairs: null,
+    });
+
+    const orderingAns: OrderingStudentAnswer = {
+      kind: "ordering",
+      sequence: ["it-2", "it-1"],
+    };
+    expect(
+      orderingComparisonOf(orderingAns, "", {
+        kind: "ordering",
+        sequence: ["it-1", "it-2"],
+      }),
+    ).toEqual({
+      orderingScalar: JSON.stringify(orderingAns),
+      primaryRefOrder: ["it-1", "it-2"],
+    });
+    expect(
+      orderingComparisonOf(orderingAns, "it-1,it-2", {
+        kind: "choice",
+        index: 1,
+      }),
+    ).toEqual({
+      orderingScalar: "it-1,it-2",
+      primaryRefOrder: null,
+    });
+    expect(orderingComparisonOf(null, "", undefined)).toEqual({
+      orderingScalar: "",
+      primaryRefOrder: null,
+    });
+  });
+
+  it("scalarSlotValueOf 优先消费非空标量回退，空回退时穷尽分发八种 StudentAnswer", () => {
+    expect(
+      scalarSlotValueOf({ kind: "final", finalAnswer: "42" }, "override"),
+    ).toBe("override");
+    expect(scalarSlotValueOf({ kind: "final", finalAnswer: "42" }, "")).toBe(
+      "42",
+    );
+    expect(
+      scalarSlotValueOf({ kind: "response", title: "T", body: "正文内容" }, ""),
+    ).toBe("正文内容");
+    expect(
+      scalarSlotValueOf({ kind: "fill", values: ["第一空", "第二空"] }, ""),
+    ).toBe("第一空");
+    expect(scalarSlotValueOf({ kind: "fill", values: [] }, "")).toBe("");
+    expect(scalarSlotValueOf({ kind: "judge", value: true }, "")).toBe("");
+    expect(scalarSlotValueOf({ kind: "choice", index: 1 }, "")).toBe("");
+    expect(scalarSlotValueOf({ kind: "multi", indexes: [0, 2] }, "")).toBe("");
+    expect(
+      scalarSlotValueOf({ kind: "matching", pairs: { s1: "o1" } }, ""),
+    ).toBe("");
+    expect(
+      scalarSlotValueOf({ kind: "ordering", sequence: ["it-1"] }, ""),
+    ).toBe("");
+    expect(scalarSlotValueOf(null, "")).toBe("");
   });
 });

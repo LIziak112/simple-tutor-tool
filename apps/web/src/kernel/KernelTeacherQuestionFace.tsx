@@ -7,10 +7,16 @@
 import type { DeliveryPayload } from '@learning-kernel/core';
 import { optionIndexToLetter, type PublicItemDto } from '@ownclass/web-sdk';
 import {
+  isInlineFillQuestionType,
+  judgeComparisonOf,
+  matchingComparisonOf,
+  orderingComparisonOf,
   type QuestionType,
   questionTypeSchema,
+  scalarSlotValueOf,
   type StudentAnswer,
   studentAnswerFromScalar,
+  studentFillValuesOf,
   type TeacherAttemptDetailData,
 } from '@tutor/contract';
 import { countStemBlankMarkers, mathifyAiReferenceAnswer } from '@tutor/md-dsl';
@@ -90,14 +96,8 @@ export function resolveTeacherSlotAnswer(input: {
           ? payload.value.join(',')
           : String(payload.value ?? '');
     const canonicalType = normalizeTeacherQuestionType(input.effectiveType);
-    const scalarForParse =
-      canonicalType === 'multi' &&
-      typeof payload.value === 'string' &&
-      !payload.value.trim().startsWith('{')
-        ? payload.value.replace(/[，、]/g, ',')
-        : payload.value;
     const structured = canonicalType
-      ? studentAnswerFromScalar(canonicalType, scalarForParse)
+      ? studentAnswerFromScalar(canonicalType, payload.value)
       : null;
     return {
       status: 'answered',
@@ -117,15 +117,18 @@ export function resolveTeacherInlineFillState(
   stemMd: string,
   resolvedAnswer: ResolvedTeacherSlotAnswer,
 ): { readonly inlineBlankCount: number; readonly fillState: DirectiveFillState | undefined } {
-  const inlineBlankCount = effectiveType === 'fill' ? countStemBlankMarkers(stemMd) : 0;
+  const inlineBlankCount = isInlineFillQuestionType(effectiveType)
+    ? countStemBlankMarkers(stemMd)
+    : 0;
   if (inlineBlankCount <= 0) {
     return { inlineBlankCount: 0, fillState: undefined };
   }
 
   let values: readonly string[] = [];
   if (resolvedAnswer.status === 'answered') {
-    if (resolvedAnswer.structured?.kind === 'fill') {
-      values = resolvedAnswer.structured.values;
+    const structuredFill = studentFillValuesOf(resolvedAnswer.structured);
+    if (structuredFill !== null) {
+      values = structuredFill;
     } else if (resolvedAnswer.rawScalar.trim().length > 0) {
       values = parseFillDraftValues(resolvedAnswer.rawScalar, inlineBlankCount);
     }
@@ -140,16 +143,6 @@ export function resolveTeacherInlineFillState(
   };
 }
 
-function toJudgeBoolean(value: boolean | string | null | undefined): boolean | null {
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'string') {
-    const norm = value.trim().toLowerCase();
-    if (norm === 'true' || norm === '对' || norm === '正确') return true;
-    if (norm === 'false' || norm === '错' || norm === '错误') return false;
-  }
-  return null;
-}
-
 export function TeacherJudgeComparisonFace({
   anchorSourceItem,
   resolvedAnswer,
@@ -159,16 +152,11 @@ export function TeacherJudgeComparisonFace({
   readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
   readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
-  const picked =
-    resolvedAnswer.status === 'answered'
-      ? toJudgeBoolean(
-          resolvedAnswer.structured?.kind === 'judge'
-            ? resolvedAnswer.structured.value
-            : resolvedAnswer.rawScalar,
-        )
-      : null;
-  const correct =
-    referenceAnswers?.kind === 'judge' ? toJudgeBoolean(referenceAnswers.value) : null;
+  const { picked, correct } = judgeComparisonOf(
+    resolvedAnswer.status === 'answered' ? resolvedAnswer.structured : null,
+    resolvedAnswer.status === 'answered' ? resolvedAnswer.rawScalar : null,
+    referenceAnswers,
+  );
   const hasCorrectRef = correct !== null;
 
   const entries = [
@@ -221,12 +209,10 @@ export function TeacherMatchingComparisonFace({
   readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
   readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
-  const studentPairs =
-    resolvedAnswer.status === 'answered' && resolvedAnswer.structured?.kind === 'matching'
-      ? resolvedAnswer.structured.pairs
-      : {};
-  const correctPairs =
-    referenceAnswers?.kind === 'matching' ? referenceAnswers.pairs : null;
+  const { studentPairs, correctPairs } = matchingComparisonOf(
+    resolvedAnswer.status === 'answered' ? resolvedAnswer.structured : null,
+    referenceAnswers,
+  );
   const hasCorrectRef = correctPairs !== null;
 
   const optionById = new Map(
@@ -369,21 +355,17 @@ export function TeacherOrderingComparisonFace({
   readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
   readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
-  const orderingScalar =
-    resolvedAnswer.status === 'answered'
-      ? resolvedAnswer.rawScalar ||
-        (resolvedAnswer.structured?.kind === 'ordering'
-          ? JSON.stringify(resolvedAnswer.structured)
-          : '')
-      : '';
+  const { orderingScalar, primaryRefOrder } = orderingComparisonOf(
+    resolvedAnswer.status === 'answered' ? resolvedAnswer.structured : null,
+    resolvedAnswer.status === 'answered' ? resolvedAnswer.rawScalar : '',
+    referenceAnswers,
+  );
   const model = buildOrderingSlotModel(ordering, orderingScalar);
   if (!model || model.invalidFixedPosition) return null;
 
   const { movable, fixed, positions, byId, parsedAssignment } = model;
   const placedMovableIds = new Set(parsedAssignment.values());
   const unplacedCandidates = movable.filter((c) => !placedMovableIds.has(c.id));
-  const primaryRefOrder =
-    referenceAnswers?.kind === 'ordering' ? referenceAnswers.sequence : null;
   const hasCorrectRef = Boolean(primaryRefOrder && primaryRefOrder.length > 0);
 
   const optionAnchor = (id: string) =>
@@ -507,14 +489,7 @@ export function TeacherScalarSlotFace({
 }) {
   const rawValue =
     resolvedAnswer.status === 'answered'
-      ? resolvedAnswer.rawScalar ||
-        (resolvedAnswer.structured?.kind === 'final'
-          ? resolvedAnswer.structured.finalAnswer
-          : resolvedAnswer.structured?.kind === 'response'
-            ? resolvedAnswer.structured.body
-            : resolvedAnswer.structured?.kind === 'fill'
-              ? (resolvedAnswer.structured.values[0] ?? '')
-              : '')
+      ? scalarSlotValueOf(resolvedAnswer.structured, resolvedAnswer.rawScalar)
       : '';
   const spec = resolveScalarSlotInputProps({
     idPrefix: 'grade-slot-face',

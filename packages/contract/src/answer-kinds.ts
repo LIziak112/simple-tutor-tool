@@ -333,7 +333,7 @@ export function studentAnswerFromScalar(type: QuestionType, raw: unknown): Stude
     case "multi": {
       const values: unknown[] = Array.isArray(raw)
         ? raw
-        : text.split(/[,\s]+/).filter(Boolean);
+        : text.split(/[,，、\s]+/).filter(Boolean);
       const indexes: number[] = [];
       for (const value of values) {
         const index = choiceIndex(value);
@@ -391,6 +391,97 @@ export function studentPickedOptionIndexes(
     return [...new Set(indexes)];
   }
   return [];
+}
+
+const EMPTY_MATCHING_PAIRS: Readonly<Record<string, string>> = {};
+
+function toJudgeBoolean(value: boolean | string | null | undefined): boolean | null {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const norm = value.trim().toLowerCase();
+    if (norm === "true" || norm === "对" || norm === "正确") return true;
+    if (norm === "false" || norm === "错" || norm === "错误") return false;
+  }
+  return null;
+}
+
+export function isInlineFillQuestionType(questionType: string): boolean {
+  return questionType === "fill";
+}
+
+export function studentFillValuesOf(
+  answer: StudentAnswer | null | undefined,
+): readonly string[] | null {
+  return answer?.kind === "fill" ? answer.values : null;
+}
+
+export function judgeComparisonOf(
+  answer: StudentAnswer | null | undefined,
+  rawScalarFallback: string | null | undefined,
+  referenceAnswers: QuestionAnswers | null | undefined,
+): { readonly picked: boolean | null; readonly correct: boolean | null } {
+  const picked = toJudgeBoolean(
+    answer?.kind === "judge" ? answer.value : rawScalarFallback,
+  );
+  const correct =
+    referenceAnswers?.kind === "judge"
+      ? toJudgeBoolean(referenceAnswers.value)
+      : null;
+  return { picked, correct };
+}
+
+export function matchingComparisonOf(
+  answer: StudentAnswer | null | undefined,
+  referenceAnswers: QuestionAnswers | null | undefined,
+): {
+  readonly studentPairs: Readonly<Record<string, string>>;
+  readonly correctPairs: Readonly<Record<string, string>> | null;
+} {
+  const studentPairs =
+    answer?.kind === "matching" ? answer.pairs : EMPTY_MATCHING_PAIRS;
+  const correctPairs =
+    referenceAnswers?.kind === "matching" ? referenceAnswers.pairs : null;
+  return { studentPairs, correctPairs };
+}
+
+export function orderingComparisonOf(
+  answer: StudentAnswer | null | undefined,
+  rawScalarFallback: string,
+  referenceAnswers: QuestionAnswers | null | undefined,
+): {
+  readonly orderingScalar: string;
+  readonly primaryRefOrder: readonly string[] | null;
+} {
+  const orderingScalar =
+    rawScalarFallback ||
+    (answer?.kind === "ordering" ? JSON.stringify(answer) : "");
+  const primaryRefOrder =
+    referenceAnswers?.kind === "ordering" ? referenceAnswers.sequence : null;
+  return { orderingScalar, primaryRefOrder };
+}
+
+export function scalarSlotValueOf(
+  answer: StudentAnswer | null | undefined,
+  rawScalarFallback: string,
+): string {
+  if (rawScalarFallback) return rawScalarFallback;
+  if (!answer) return "";
+  switch (answer.kind) {
+    case "final":
+      return answer.finalAnswer;
+    case "response":
+      return answer.body;
+    case "fill":
+      return answer.values[0] ?? "";
+    case "judge":
+    case "choice":
+    case "multi":
+    case "matching":
+    case "ordering":
+      return "";
+    default:
+      return assertNever(answer);
+  }
 }
 
 export type CorrectionRedoWidget =

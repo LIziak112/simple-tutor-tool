@@ -84,9 +84,6 @@ function formatSubmittedScalarValue(
   const canonicalType = normalizeTeacherQuestionType(questionType);
   const parsed = canonicalType ? studentAnswerFromScalar(canonicalType, raw) : null;
   if (parsed) {
-    if (parsed.kind === 'judge' && typeof parsed.value === 'boolean') {
-      return parsed.value ? '正确' : '错误';
-    }
     return dispatchBehavior(parsed, 'teacher-queue', emptyPublicStructure) ?? '（未填写）';
   }
   if (typeof raw === 'boolean') return raw ? '正确' : '错误';
@@ -350,7 +347,7 @@ export function KernelTeacherQuestionCard({
   );
 
   const renderedOnFaceSlotIds = new Set<string>();
-  if (primarySlotEntry && effectiveType === 'fill' && inlineBlankCount > 0 && (stemRenderItem || fallbackRowStemMd)) {
+  if (primarySlotEntry && inlineBlankCount > 0 && (stemRenderItem || fallbackRowStemMd)) {
     renderedOnFaceSlotIds.add(primarySlotEntry.slot.slotId);
   }
 
