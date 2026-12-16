@@ -120,7 +120,7 @@ describe('PR229 管理偏好、AI 策略诊断与 PR236 导入规范前端集成
     vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
       const url = new URL(String(input), 'http://localhost');
       const method = init?.method ?? 'GET';
-      if (url.pathname === '/api/student/me') return okJson({ id: studentId, displayName: '试写学生', loginName: 'ink_student', linkEnabled: true, passwordEnabled: true, accountKind: 'class' });
+      if (url.pathname === '/api/student/me') { await new Promise((r) => setTimeout(r, 10)); return okJson({ id: studentId, displayName: '试写学生', loginName: 'ink_student', linkEnabled: true, passwordEnabled: true, accountKind: 'class' }); }
       if (url.pathname === '/api/student/ink-profiles' && method === 'GET') return okJson({ profiles });
       if (url.pathname === '/api/student/ink-profiles' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as { name: string; config: InkProfile['config'] };
@@ -140,13 +140,17 @@ describe('PR229 管理偏好、AI 策略诊断与 PR236 导入规范前端集成
 
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
     const winNew = renderPortalNode('student', '/s/settings/ink-feel', <InkFeelPage />);
-    const newName = await within(winNew.container).findByLabelText('配置名称');
+    await within(winNew.container).findByRole('combobox', { name: '我的配置' });
+    const newName = within(winNew.container).getByLabelText('配置名称');
     fireEvent.change(newName, { target: { value: '浏览器起点笔' } });
-    fireEvent.click(within(winNew.container).getByRole('button', { name: '保存为新配置' }));
+    const createBtn = within(winNew.container).getByRole('button', { name: '保存为新配置' });
+    await waitFor(() => expect(createBtn).toBeEnabled());
+    fireEvent.click(createBtn);
     expect(await within(winNew.container).findByRole('button', { name: '保存修改' })).toBeVisible();
 
     const winOld = renderPortalNode('student', '/s/settings/ink-feel', <InkFeelPage />);
-    const oldName = await within(winOld.container).findByLabelText('配置名称');
+    await within(winOld.container).findByRole('combobox', { name: '我的配置' });
+    const oldName = within(winOld.container).getByLabelText('配置名称');
     await waitFor(() => expect(oldName).toHaveValue('浏览器起点笔'));
 
     fireEvent.change(oldName, { target: { value: '旧窗口笔' } });

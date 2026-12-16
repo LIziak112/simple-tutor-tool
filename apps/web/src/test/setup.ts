@@ -13,6 +13,79 @@ if (
   installJsdomCanvasPngStub();
 }
 
+// jsdom 未提供窗口级 BroadcastChannel，默认会落回 Node worker_threads.BroadcastChannel，
+// 导致 Vitest threads 并发 worker 间的登出清空 / tombstone 广播跨线程串扰。
+// 在 jsdom 窗口上安装当前窗口隔离的规范兼容 BroadcastChannel。
+const PATCHED_BROADCAST_CHANNEL = Symbol.for("ownclass.jsdomWindowBroadcastChannel");
+if (
+  typeof window !== "undefined" &&
+  typeof navigator !== "undefined" &&
+  /jsdom/i.test(navigator.userAgent) &&
+  !(PATCHED_BROADCAST_CHANNEL in window)
+) {
+  const channelsByName = new Map<string, Set<WindowScopedBroadcastChannel>>();
+
+  class WindowScopedBroadcastChannel extends EventTarget implements BroadcastChannel {
+    readonly name: string;
+    onmessage: ((this: BroadcastChannel, ev: MessageEvent) => unknown) | null = null;
+    onmessageerror: ((this: BroadcastChannel, ev: MessageEvent) => unknown) | null = null;
+    private closed = false;
+
+    constructor(name: string) {
+      super();
+      this.name = String(name);
+      let peers = channelsByName.get(this.name);
+      if (!peers) {
+        peers = new Set();
+        channelsByName.set(this.name, peers);
+      }
+      peers.add(this);
+    }
+
+    postMessage(message: unknown): void {
+      if (this.closed) {
+        throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
+      }
+      const cloned = typeof structuredClone === "function" ? structuredClone(message) : message;
+      const peers = channelsByName.get(this.name);
+      if (!peers) return;
+      const targets = [...peers].filter((peer) => peer !== this && !peer.closed);
+      queueMicrotask(() => {
+        for (const peer of targets) {
+          if (peer.closed) continue;
+          const event = new MessageEvent("message", { data: cloned });
+          peer.onmessage?.call(peer, event);
+          peer.dispatchEvent(event);
+        }
+      });
+    }
+
+    close(): void {
+      if (this.closed) return;
+      this.closed = true;
+      const peers = channelsByName.get(this.name);
+      if (peers) {
+        peers.delete(this);
+        if (peers.size === 0) {
+          channelsByName.delete(this.name);
+        }
+      }
+    }
+  }
+
+  Object.defineProperty(window, PATCHED_BROADCAST_CHANNEL, { value: true });
+  Object.defineProperty(globalThis, "BroadcastChannel", {
+    value: WindowScopedBroadcastChannel,
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(window, "BroadcastChannel", {
+    value: WindowScopedBroadcastChannel,
+    writable: true,
+    configurable: true,
+  });
+}
+
 // Vitest 的 globals 保持关闭时，Testing Library 无法自行发现全局 afterEach；
 // 显式注册清理，确保每个用例从空 DOM 开始，避免同文件内渲染相互污染。
 afterEach(cleanup);

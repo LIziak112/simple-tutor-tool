@@ -14,6 +14,7 @@ import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practic
 import { setGlobalTheme } from "@/features/theme/ThemeProvider";
 import { DEFAULT_THEME_ID } from "@/features/theme/theme-registry";
 import { resetInkDraftVaultForTest } from "@/kernel/ink-vault/ink-draft-vault";
+import { kernelEvidenceSyncLedger } from "@/kernel/kernel-evidence-sync-ledger";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
 import { bindLearnerSession } from "@/lib/learner-session-epoch";
 import { resetAllScopedWebStorageForTest } from "@/lib/scoped-web-storage";
@@ -57,6 +58,7 @@ afterEach(() => {
   resetSharedDryCanvasForTest();
   resetSessionInputPreference();
   resetAttachmentUploadStoreForTest();
+  kernelEvidenceSyncLedger.resetForTest();
   resetInkDraftVaultForTest();
   installEventStore(memoryEventStore());
   installMemoOutboxBackendForTest(null);

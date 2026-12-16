@@ -13,6 +13,7 @@ import {
   type StudentQuestionReviewFact,
 } from '@tutor/contract';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { BroadcastChannel as WorkerThreadsBroadcastChannel } from 'node:worker_threads';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AttemptReviewFacts } from '@/features/student/AttemptReviewFacts';
@@ -433,6 +434,12 @@ describe('Wave 4 R3 Regressions — R3-F1 / R3-F2 / R3-F3', () => {
     expect(keepAliveHost).toHaveAttribute('hidden');
     expect(keepAliveHost?.querySelector('[data-tool-surface="ownclass.scratchpad"]')).not.toBeNull();
     expect(inFlightPutSignal?.aborted).toBe(false);
+
+    // 模拟并行 Vitest worker 线程执行登出清空（Node worker_threads.BroadcastChannel 跨线程广播）
+    const foreignWorkerChannel = new WorkerThreadsBroadcastChannel('ownclass_ink_draft_vault_v1');
+    foreignWorkerChannel.postMessage({ type: 'clear', tabId: 'foreign_vitest_worker' });
+    await new Promise((r) => setTimeout(r, 15));
+    foreignWorkerChannel.close();
 
     // 完成在途 PUT：本机 vault 自动清除 mutationId、推进 revision=1，台账落定 synced，保活容器自动卸载
     await act(async () => {
