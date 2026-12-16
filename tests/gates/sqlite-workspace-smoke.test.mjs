@@ -13,6 +13,53 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
 
+function parseWorkflowJobSteps(workflowYaml, jobName) {
+  const lines = workflowYaml.split(/\r?\n/);
+  let inJobs = false;
+  let inTargetJob = false;
+  let inSteps = false;
+  const steps = [];
+  let currentStep = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = line.match(/^ */)[0].length;
+
+    if (indent === 0) {
+      inJobs = trimmed === 'jobs:';
+      inTargetJob = false;
+      inSteps = false;
+      continue;
+    }
+    if (!inJobs) continue;
+
+    if (indent === 2) {
+      if (inSteps) break;
+      inTargetJob = trimmed === `${jobName}:`;
+      inSteps = false;
+      continue;
+    }
+    if (!inTargetJob) continue;
+
+    if (indent === 4) {
+      if (inSteps) break;
+      inSteps = trimmed === 'steps:';
+      continue;
+    }
+    if (!inSteps) continue;
+
+    if (indent === 6 && line.startsWith('      - ')) {
+      currentStep = [line.slice(8)];
+      steps.push(currentStep);
+    } else if (indent > 6 && currentStep) {
+      currentStep.push(line.slice(8));
+    }
+  }
+
+  return steps.map((stepLines) => stepLines.join('\n'));
+}
+
 const checkDatabase = String.raw`
   import assert from 'node:assert/strict';
   import { realpathSync } from 'node:fs';
@@ -89,5 +136,29 @@ test('PR-10 Redline 3 runtime proof: createOwnClassV3Server maintains exactly 1 
     Database.countOpenConnections(authorityDbPath),
     0,
     'closing V3 server must release the single authority.db connection',
+  );
+});
+
+test('CI cold-build gate: kernel-phase0-gates.yml runs npm run build before sqlite-workspace-smoke.test.mjs in gates-and-unit', () => {
+  const workflowYaml = readFileSync(join(root, '.github/workflows/kernel-phase0-gates.yml'), 'utf8');
+  const steps = parseWorkflowJobSteps(workflowYaml, 'gates-and-unit');
+  assert.ok(steps.length > 0, 'gates-and-unit job must define steps');
+
+  const buildStepIndex = steps.findIndex((step) =>
+    /(?:^|\n)run:\s*npm run build(?:\s*#.*)?(?:\n|$)/.test(step),
+  );
+  const smokeStepIndex = steps.findIndex((step) =>
+    /(?:^|\n)run:[^\n]*tests\/gates\/sqlite-workspace-smoke\.test\.mjs(?:\s|$)/.test(step),
+  );
+
+  assert.notEqual(buildStepIndex, -1, 'gates-and-unit must include a `run: npm run build` step');
+  assert.notEqual(
+    smokeStepIndex,
+    -1,
+    'gates-and-unit must include a step running tests/gates/sqlite-workspace-smoke.test.mjs',
+  );
+  assert.ok(
+    buildStepIndex < smokeStepIndex,
+    `expected npm run build (step ${buildStepIndex}) to run before sqlite-workspace-smoke.test.mjs (step ${smokeStepIndex})`,
   );
 });

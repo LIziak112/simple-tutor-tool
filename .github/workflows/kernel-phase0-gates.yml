@@ -37,9 +37,9 @@ jobs:
           restore-keys: |
             ownclass-test-cache-${{ runner.os }}-gates-unit-${{ hashFiles('.nvmrc', 'package-lock.json', 'tsconfig.base.json') }}-
             ownclass-test-cache-${{ runner.os }}-${{ hashFiles('.nvmrc', 'package-lock.json', 'tsconfig.base.json') }}-
+      - run: npm run build
       - name: Verify SQLite workspace and disk persistence
         run: node --test tests/gates/sqlite-workspace-smoke.test.mjs
-      - run: npm run build
       - name: Complete V1 + V2 Verification Suite
         run: npm run gate:all
       - name: Gate Self-Tests
