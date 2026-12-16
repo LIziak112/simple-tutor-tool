@@ -47,7 +47,7 @@ function encodeFilteredRgbScanlinesToPng(
   ihdr[8] = 8;
   ihdr[9] = 2;
 
-  const compressed = deflateSync(filteredScanlines, { level: 6 });
+  const compressed = deflateSync(filteredScanlines, { level: 1 });
   const ihdrChunk = makePngChunk('IHDR', ihdr);
   const idatChunk = makePngChunk('IDAT', compressed);
   const iendChunk = makePngChunk('IEND', new Uint8Array(0));
@@ -70,16 +70,11 @@ export function encodeRgbPixelsToPng(rgb: Uint8Array, width: number, height: num
   const stride = rowBytes + 1;
   const filteredScanlines = Buffer.allocUnsafe(height * stride);
   if (height > 0 && rowBytes > 0) {
-    filteredScanlines[0] = 0;
-    filteredScanlines.set(rgb.subarray(0, rowBytes), 1);
-    for (let y = 1; y < height; y += 1) {
-      const dst = y * stride + 1;
-      const src = y * rowBytes;
-      const prev = src - rowBytes;
-      filteredScanlines[dst - 1] = 2;
-      for (let x = 0; x < rowBytes; x += 1) {
-        filteredScanlines[dst + x] = (rgb[src + x]! - rgb[prev + x]!) & 0xff;
-      }
+    for (let y = 0; y < height; y += 1) {
+      const dstBase = y * stride;
+      const srcOffset = y * rowBytes;
+      filteredScanlines[dstBase] = 0;
+      filteredScanlines.set(rgb.subarray(srcOffset, srcOffset + rowBytes), dstBase + 1);
     }
   }
   return encodeFilteredRgbScanlinesToPng(filteredScanlines, width, height);
@@ -882,46 +877,29 @@ class JsdomStub2dContext {
     }
 
     const filteredScanlines = Buffer.allocUnsafe(h * stride);
-    let prevRowRgb = Buffer.allocUnsafe(rowBytes);
-    let curRowRgb = Buffer.allocUnsafe(rowBytes);
     const src = this.rgba;
 
     for (let y = 0; y < h; y += 1) {
       let sp = y * w * 4;
       const dstBase = y * stride;
-      if (y === 0) {
-        filteredScanlines[0] = 0;
-        for (let dp = 0; dp < rowBytes; dp += 3, sp += 4) {
-          const a = src[sp + 3]!;
-          const r = a === 255 ? src[sp]! : a === 0 ? 255 : ((src[sp]! * a + 255 * (255 - a) + 127) / 255) | 0;
-          const g = a === 255 ? src[sp + 1]! : a === 0 ? 255 : ((src[sp + 1]! * a + 255 * (255 - a) + 127) / 255) | 0;
-          const b = a === 255 ? src[sp + 2]! : a === 0 ? 255 : ((src[sp + 2]! * a + 255 * (255 - a) + 127) / 255) | 0;
-          curRowRgb[dp] = r;
-          curRowRgb[dp + 1] = g;
-          curRowRgb[dp + 2] = b;
-          filteredScanlines[1 + dp] = r;
-          filteredScanlines[2 + dp] = g;
-          filteredScanlines[3 + dp] = b;
-        }
-      } else {
-        filteredScanlines[dstBase] = 2;
-        const dst = dstBase + 1;
-        for (let dp = 0; dp < rowBytes; dp += 3, sp += 4) {
-          const a = src[sp + 3]!;
-          const r = a === 255 ? src[sp]! : a === 0 ? 255 : ((src[sp]! * a + 255 * (255 - a) + 127) / 255) | 0;
-          const g = a === 255 ? src[sp + 1]! : a === 0 ? 255 : ((src[sp + 1]! * a + 255 * (255 - a) + 127) / 255) | 0;
-          const b = a === 255 ? src[sp + 2]! : a === 0 ? 255 : ((src[sp + 2]! * a + 255 * (255 - a) + 127) / 255) | 0;
-          curRowRgb[dp] = r;
-          curRowRgb[dp + 1] = g;
-          curRowRgb[dp + 2] = b;
-          filteredScanlines[dst + dp] = (r - prevRowRgb[dp]!) & 0xff;
-          filteredScanlines[dst + dp + 1] = (g - prevRowRgb[dp + 1]!) & 0xff;
-          filteredScanlines[dst + dp + 2] = (b - prevRowRgb[dp + 2]!) & 0xff;
+      filteredScanlines[dstBase] = 0;
+      for (let dp = dstBase + 1, dstEnd = dp + rowBytes; dp < dstEnd; dp += 3, sp += 4) {
+        const a = src[sp + 3]!;
+        if (a === 255) {
+          filteredScanlines[dp] = src[sp]!;
+          filteredScanlines[dp + 1] = src[sp + 1]!;
+          filteredScanlines[dp + 2] = src[sp + 2]!;
+        } else if (a === 0) {
+          filteredScanlines[dp] = 255;
+          filteredScanlines[dp + 1] = 255;
+          filteredScanlines[dp + 2] = 255;
+        } else {
+          const inv = 255 * (255 - a) + 127;
+          filteredScanlines[dp] = ((src[sp]! * a + inv) / 255) | 0;
+          filteredScanlines[dp + 1] = ((src[sp + 1]! * a + inv) / 255) | 0;
+          filteredScanlines[dp + 2] = ((src[sp + 2]! * a + inv) / 255) | 0;
         }
       }
-      const tmp = prevRowRgb;
-      prevRowRgb = curRowRgb;
-      curRowRgb = tmp;
     }
     return encodeFilteredRgbScanlinesToPng(filteredScanlines, w, h);
   }
