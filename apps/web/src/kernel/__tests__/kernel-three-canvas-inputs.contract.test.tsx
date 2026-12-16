@@ -384,6 +384,56 @@ describe('Track 3 Contract — Single-Canvas Mutual Exclusion, Persistent Annota
     expect((screen.getByLabelText('最终答案') as HTMLInputElement).value).toBe('x = \\sqrt{3}');
   });
 
+  it('④b auto-focuses <math-field> and opens mathVirtualKeyboard immediately on first click of 数学键盘', async () => {
+    const showSpy = vi.fn();
+    const hideSpy = vi.fn();
+    const focusSpy = vi.fn();
+
+    class MockMathfieldElement extends HTMLElement {
+      static fontsDirectory: string | null = 'https://cdn.example/fonts';
+      static soundsDirectory: string | null = 'https://cdn.example/sounds';
+      value = '';
+      readOnly = false;
+      override focus() {
+        focusSpy();
+      }
+    }
+
+    const prevVk = (window as unknown as { mathVirtualKeyboard?: unknown }).mathVirtualKeyboard;
+    (window as unknown as { mathVirtualKeyboard?: unknown }).mathVirtualKeyboard = {
+      show: showSpy,
+      hide: hideSpy,
+    };
+
+    try {
+      render(
+        <KernelFinalAnswerInput
+          id="final-ans-kb"
+          label="最终答案"
+          value=""
+          disabled={false}
+          onChange={vi.fn()}
+          loadMathLive={async () => ({ MathfieldElement: MockMathfieldElement })}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: '数学键盘' }));
+      await waitFor(() => {
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(showSpy).toHaveBeenCalledTimes(1);
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '数学键盘' }));
+      expect(focusSpy).toHaveBeenCalledTimes(2);
+      expect(showSpy).toHaveBeenCalledTimes(2);
+
+      fireEvent.click(screen.getByRole('button', { name: '普通输入' }));
+      expect(hideSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (window as unknown as { mathVirtualKeyboard?: unknown }).mathVirtualKeyboard = prevVk;
+    }
+  });
+
   it('⑤ clamps KernelMaterialSplitSection drag handle to 35%–65%, toggles split/stack arrangement, remembers scroll position, and supports flag/unsure via question more menu', async () => {
     expect([clampMaterialSplitRatio(12), clampMaterialSplitRatio(88), clampMaterialSplitRatio(50)]).toEqual([35, 65, 50]);
     const matId = 'mat_split_1' as never;

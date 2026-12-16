@@ -19,6 +19,33 @@ export function configureLocalMathfield(ctor: {
   ctor.soundsDirectory = null;
 }
 
+function getMathVirtualKeyboard():
+  | {
+      show?: (options?: { animate?: boolean }) => void;
+      hide?: (options?: { animate?: boolean }) => void;
+    }
+  | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (
+    window as Window & {
+      mathVirtualKeyboard?: {
+        show?: (options?: { animate?: boolean }) => void;
+        hide?: (options?: { animate?: boolean }) => void;
+      };
+    }
+  ).mathVirtualKeyboard;
+}
+
+function focusMathFieldAndOpenKeyboard(field: HTMLElement | null): void {
+  if (!field) return;
+  field.focus();
+  getMathVirtualKeyboard()?.show?.();
+}
+
+function hideMathVirtualKeyboard(): void {
+  getMathVirtualKeyboard()?.hide?.();
+}
+
 function isMathfieldConstructor(val: unknown): val is typeof MathfieldElementType {
   return typeof val === 'function' && 'prototype' in val;
 }
@@ -155,6 +182,9 @@ export function KernelFinalAnswerInput({
           setMathLoadError(false);
           setUseFallbackMathDom(false);
           setMathReady(true);
+          if (!latestDisabledRef.current) {
+            focusMathFieldAndOpenKeyboard(field);
+          }
           return;
         } catch {
           setMathLoadError(false);
@@ -172,6 +202,9 @@ export function KernelFinalAnswerInput({
 
     return () => {
       cancelled = true;
+      if (mathElementRef.current) {
+        hideMathVirtualKeyboard();
+      }
       if (host) host.replaceChildren();
       mathElementRef.current = null;
     };
@@ -221,7 +254,13 @@ export function KernelFinalAnswerInput({
               <button
                 type="button"
                 aria-pressed={effectiveMode === 'math'}
-                onClick={() => setMode('math')}
+                onClick={() => {
+                  if (effectiveMode === 'math') {
+                    focusMathFieldAndOpenKeyboard(mathElementRef.current);
+                    return;
+                  }
+                  setMode('math');
+                }}
                 className={`flex h-11 pointer-coarse:min-h-11 items-center gap-1.5 px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                   effectiveMode === 'math'
                     ? 'bg-primary text-primary-foreground'

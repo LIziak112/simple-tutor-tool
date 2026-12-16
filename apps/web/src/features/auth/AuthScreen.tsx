@@ -6,7 +6,7 @@ export function AuthScreenLoading({ text }: { text: string }) {
   return (
     <div
       aria-live="polite"
-      className="mx-auto flex w-full max-w-[420px] flex-col items-center justify-center gap-3 rounded-[14px] border border-[var(--border-hairline)] bg-card px-6 py-12 text-center shadow-[var(--card-shadow)]"
+      className="mx-auto flex min-h-[476px] w-full max-w-[420px] flex-col items-center justify-center gap-3 rounded-[14px] border border-[var(--border-hairline)] bg-card px-6 py-12 text-center shadow-[var(--card-shadow)] sm:min-h-[452px]"
     >
       <Loader2
         aria-hidden
