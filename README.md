@@ -1,6 +1,12 @@
-# OwnClass v3（`simple-tutor-tool`）
+# OwnClass（`simple-tutor-tool`）
 
-面向一对一数学教学场景的师生协同与手写批改平台（Node.js `24.x` / npm `11.x` Monorepo）。研发纪律、三平面架构分层与完成判据以根目录 [`AGENTS.md`](./AGENTS.md) 为唯一权威来源。
+面向教学评测与个人终身学习的认知协同与手写工作台平台（Node.js `24.x` / npm `11.x` Monorepo）。
+
+- **唯一目标终态架构宪章（`v2.2`）**：[`docs/architecture/ownclass_v2.2.md`](./docs/architecture/ownclass_v2.2.md)
+- **跨代架构去留与单向迁移裁决清单**：[`docs/architecture/v3_to_v2_2_triage_manifesto.md`](./docs/architecture/v3_to_v2_2_triage_manifesto.md)
+- **跨代迭代总方案与方案编制任务书**：[`docs/architecture/v2_2_iteration_plan_and_agent_brief.md`](./docs/architecture/v2_2_iteration_plan_and_agent_brief.md)
+- **研发协作纪律与现行验收红线**：[`AGENTS.md`](./AGENTS.md)
+- **线上站点拓扑**：主域名 `https://www.ownclass.top`（`443`）运行 V2 正式生产服；独立端口 `https://www.ownclass.top:8787` 运行本仓库测试版（`math.ownclass.top` 为独立静态数学探究实验室）。
 
 ## 核心入口
 
