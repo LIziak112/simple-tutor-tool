@@ -46,18 +46,18 @@
    - 在完成 `P1-3` 删光旧包袱之前，**严禁混入任何现网 V3 尚未上线的新功能**，严禁擅自引入未经授权的第三方运行时依赖；
    - 严格遵循 `ownclass_v2.2.md` §5.1 分期红线：**第一期绝不抢跑建设 `4.6` 全文/向量混合检索分片、`4.3` 六态认知扎根度、`4.2` 好奇心重力池、`4.4` 三通道调度器、`3.1` 通用命名席位令牌表、`2.1` 高频遥测缓冲池或外部文件仓双向桥接器**；
    - 唯一业务标尺：**用纯净 `v2.2` 底座 100% 等价承接现网 `/t`（教师）、`/s`（学生）、`/p`（个人）、`/a`（管理与热备恢复）及 MCP 的全部既有顶层功能，界面体感零退化、双端触控笔手写坐标零漂移**。
-3. **死规矩三｜净室新建 + 冻结旧 V3 作黄金对照 + 候选提交物理删光旧代码**
+3. **死规矩三｜净室新建 + 双入口共存冻结旧 V3 作黄金对照 + `P1-3` 物理删光旧代码**
    - `v2.2` 核心层在全新包/目录中净室构建，只读写 `workspace.db + authority.db` 与物理双产物池（`media_public/` + `artifacts_principal/<principal_id>/`），并用 `oc-guard` 锁死**新模块对旧 `host_*` 及旧三平面包的引用数为 `0`**；
-   - **`P0-1` 至 `P1-2` 期间冻结旧 V3 业务读写行为**（不魔改旧 V3 服务逻辑），保留真实旧 V3 作为 `P1-2` 洗库前后的黑盒黄金对照基准（Differential Golden Oracle）；
+   - **`P0-4` 至 `P1-2` 期间实行双入口隔离并冻结旧 V3 读写行为**：`v2.2` 启用独立的服务启动入口与测试 Harness（供 `P1-1` 前端换源与顶层业务测试切入），**严禁修改或破坏 `tests/harness/in-process-v3-server.mjs` 与旧 V3 后端路由**，确保 `P1-2` 拥有未改动的真实旧 V3 作为黑盒黄金对照基准；新旧共存期若需为静态门禁配置任何临时豁免项，须逐条登记并在 `P1-3` 100% 撤回清零；
    - 严格区分两类退役生命周期：**① 源码层在 `P1-3` 候选提交中整块 `git rm` 物理删除** 52 张 `host_*` 表服务、`portal-compat-routes.ts`、旧三平面 5 个包、`@ownclass/web-sdk`、全部 `runIdToUuid / publicStudentId` ID 伪装层及 **12 个 `scripts/migrate-v2-*.mjs` 脚本**（顶层业务/API/E2E 测试作为不变量严禁删除或弱化断言，仅强耦合旧内部包的单测允许随旧包退役并须由新核测试等价覆盖）；**② 数据载体层**在线上运行目录外独立冷备保全旧四库快照与回退包，待切流稳定过保留期后按合规擦除规则销毁。
-4. **死规矩四｜单向洗库器（`migrate-v3-to-v2_2`）工程防爆规范与 9 项源码级防丢数/防复活协议**
-   洗库器必须采用**非原地只读源库 -> 全新空目标目录写入**（目标目录非空硬报错拒写，支持 `--dry-run` 预检），并对历史脏数据执行分级策略（核心账本/分数/外键/墓碑不一致或文件缺失立即 Fail-fast 中止回滚；已删实体残留孤儿缓存输出结构化隔离审计报告，严禁静默吞数），逐条落实以下 9 项协议：
+4. **死规矩四｜单向洗库器（`migrate-v3-to-v2_2`）源目录只读防爆规范与 9 项源码级防丢数/防复活协议**
+   洗库器必须对**旧 4 库及旧附件/媒体源目录（`blobs/`、`shared/`）全程严格只读**——向全新空目标目录输出新库（目标目录非空硬报错拒写，支持 `--dry-run` 预检），附件与图片仅允许复制或校验后的硬链接进入新双池，**严禁原地 `rename / mv`、修改或删除源目录任何文件**（确保线上 1 分钟回滚至旧 V3 后全部历史图片与手写笔迹零 404）；同时对历史脏数据执行分级策略（核心账本/分数/外键/墓碑不一致或文件缺失立即 Fail-fast 中止回滚；已删实体残留孤儿缓存输出结构化隔离审计报告，严禁静默吞数），逐条落实以下 9 项协议：
    - **① 合规棘轮与随手记删除墓碑防复活**：原位保留 `authority.db` 绝不重置水位；迁移任何业务载荷前重放 `erasure_ledger` 及 `host_memo_client_keys` 中 `state IN ('deleted', 'erased')` 的单删随手记墓碑；在 `v2.2` 为迁移主体建立无明文**历史墓碑匹配键索引**（同时收录 `/p` 合并前双侧 `learner_opaque_id` 与 **NUL `\0` 分隔**的 `sha256(legacy_ns + '\0' + legacy_id)`），确保恢复旧备份重放旧墓碑 100% 命中合并后主体。
    - **② 身份主体与空间凭证分表（防跨班重名炸库与防串号）**：`principals` 以 UUID 为主键（兼容仅开免密链接无口令的班级学生），`principal_credentials` 分离“全局唯一登录凭证（教师/个人）”与“`(space_id, local_login_name)` / `login_token_hash` 班级空间凭证”，**严禁靠猜测同名自动合并不同班级的学生**；`/p` 个人双号先校验 `1:1` 基数再合并为单一 `Principal` 与 `Space(kind='personal')`，并将双侧 `ink_profiles`（对象 `{profiles}`）与 `student_ink_profiles`（裸数组 `profiles`）、`ai_prompts_slots`、`registered_devices` 归一化无损并集归并。
    - **③ `host_kv_prefs` 全部 16 个业务键逐键定向拆解**：消费 `course_item_parents` + `course_item_publish_at` + `course_meta` 完整还原课程章节父子树（`host_course_items` 表自身无父列）与定时发布规则写入 L1 课程容器 `Manifest` 槽；保留原 `secret.key` 不变，无损迁移 `api_token`（教师 MCP 令牌）与 `host_student_ai_connections`（个人/学生 MCP 与大模型密钥），确保外部 MCP 客户端零中断；迁移 `student_meta / login_name`、`ai_settings / ai_policy_override / practice_feedback / capability_profile` 及 `__system__/__admin__` `settings`。
    - **④ 元认知“存疑”旗标、首答状态位与旧卷提示/反思零丢失**：`host_question_learning` 中的 `student_flag = 'unsure'` 注入对应 L2 `Attempt` 现场信封第 6 维（未交卷草稿连同 **`answered_once`（`0 | 1` 首答落位标记）与可空 `change_count`** 一并迁入 L3 草稿元数据，确保续答首次落笔不误计修改次数、后续改动精确累加且采集前历史 `change_count = NULL` 保持 `null` 不强转 `0`），已交卷 `active_sec / change_count` 与旧内核 `first_attempt / first_pre_reveal` 首答定格聚合状态（含 `hadPostRevealOnly`）无损迁入事件指标与场次聚合策略；`host_legacy_response_metadata` 中的 `hints_used` 注入现场信封第 2 维「参考暴露水位」，`reflections[]` 与 `host_question_corrections` 洗入 L2 `Synthesize` / 红笔订正记录。
    - **⑤ 历史作业/错题重练向题库母题 `Entity` 溯源归一**：复用 `learning-question-origin.ts` 消解算法消费 `host_assignment_question_origins` + `host_wrong_practice_sources` + `host_assignment_units`，将合成节点（`an_<sha256>`、`wrong_*`）历史事件统一归并锚定回 L1 母题 `Entity` 及对应历史 `entity_revisions` 快照；将 `host_library_unit_companions(unit_id, lecture_id)` 转为 L1.2 `Explains` 知识图谱边。
-   - **⑥ 物理双产物池精确按权属分流**：`host_attachments`（`blobs/attachments/*` 教师课程资料）在班级下归入 **L1 资料 `Entity` + `media_public/`**（按 `teacher_only / students` 分入 `restricted / public` 槽），连同 `blobs/media/*` 题干配图入 `media_public/`（同步改写 Markdown `blobs/media/...` 引用或配网关只读路由防 404），`shared/` 共享讲义迁入 `Space(kind='shared_library')`；学生私有的 `blobs/*.r<rev>.*`、`blobs/memos/*`（已分享给班级的随手记媒体独立复制脱敏副本）及 **`blobs/ai-task-materials/*`（AI 伴学手写截图）** 全量归入 **`artifacts_principal/<principal_id>/`**。
+   - **⑥ 物理双产物池精确按权属分流**：`host_attachments`（`blobs/attachments/*` 教师课程资料）在班级下归入 **L1 资料 `Entity` + `media_public/`**（按 `teacher_only / students` 分入 `restricted / public` 槽），连同 `blobs/media/*` 题干配图入 `media_public/`（同步改写 Markdown `blobs/media/...` 引用或配网关只读路由防 404），`shared/` 共享讲义迁入 `Space(kind='shared_library')`；学生私有的 `blobs/*.r<rev>.*`、`blobs/memos/*`（已分享给班级的随手记媒体独立复制脱敏副本）及 **`blobs/ai-task-materials/*`（AI 伴学手写截图）** 全量归入 **`artifacts_principal/<principal_id>/`**（全程只读拷贝/硬链，严禁原地 `mv` 破坏源 `blobs/`）。
    - **⑦ `cognitive.db` 多态表四路分流与主体校准落账**：`chat_session_transcripts` 按前缀拆分为四路——`learning-report:*`（教师签发学情报告 $\rightarrow$ 空间报告资产，保教师署名权限）、`attempt_review_*`（整卷复盘）、`ai_task_*` 且 `purpose='rubric_opinion'`（教师主观题批阅 AI 提案归档，禁对未放榜学生泄露）、普通学生伴学 `ai_task_*` / `v2-history:*`（域三伴学对话 + L2 `Observe Aid`）；`memory_user_overrides` 与非空 `study_schedule_records`（如显式 `skipped`）洗为 L2 `Calibrate` 事件；死表 `experiment_assignments` 断言空表后废除。
    - **⑧ 客户端离线笔迹四表联动只读抢救与本地偏好无感承接**：随手记旧 `PaperEditor` 统一收口至 `@ownclass/ink-kit`；新前端内置只读探针**完整联动读取旧 IndexedDB `ownclass_plane3_offline_v2` 全部 4 张表（`tombstones`、`drafts`、`base_images`、`ink_vault_kv`）**——① **必先水合 `STORE_TOMBSTONES`（`run_erased` 与 `subject_erased` `originErasureSeq <= erasedThroughSeq`，缺元数据的旧结构化键命中主体墓碑时失败关闭）**防本地擦除草稿复活；② 扫描 `STORE_DRAFTS` 时**按 `sharedBaseImageId` 联查 `STORE_BASE_IMAGES` 还原共享底图**，并扫描 `STORE_VAULT_KV` 全部 5 类前缀（含 4 元组 `ownclass:correction-pad:v1:[ns, accountId, runId, nodeId]` 的 `local_only` 纯本地红笔订正）；仅对未命中墓碑、允许同步且已验归属的草稿支持幂等补传，纯本地项仅允许本人确认后本地导出 PNG/JSON；复用 `scoped-web-storage.ts` 的 `legacyFallbackKeys` 承接本机笔感与纸纹偏好。
    - **⑨ `causal_events` 单事务受控擦除门闩触发器**：`causal_events` 物理分列 `space_id`、执行者/归属主体列、`redactable_payload_json` 与零 PII 的 `skeleton_json`；通过单行门闩表 `_erasure_gate(active_erase_op_id)` 配合 SQLite 触发器——常规态（`IS NULL`）封死一切 `UPDATE / DELETE`；域五擦除事务态（`IS NOT NULL`）允许硬删私有独占空间行、假名化跨主体共享事件主体列并置空 `redactable_payload_json`；**任何状态下永久禁止修改 `skeleton_json`、`event_seq`、`occurred_at` 与 `recorded_at`**。
@@ -76,17 +76,20 @@
   落地 L1 `entities`、`entity_components`（`public` 与 `restricted` 物理分槽）、写时强制 `Derives | Assesses` 无环校验的 `knowledge_edges`、`entity_revisions` 与带 `errata_epoch` 及跨空间物化的 `snapshot_locks`；升级 `@tutor/md-dsl` 编译输出直接拆槽并加公开槽零答案残留门禁；同事务安装 L2 只追加 `causal_events` 与 `_erasure_gate` 触发器（首日起固化脱敏 `concept_ids` 与双时态时间戳），并将 `@tutor/grading` 10 种题型算法封装为 `0..10000` 基点无状态判分内核（承重墙 2、3）。
 - **P0-3｜域四 L3 写事务编排、6 规则双层状态机、受限读取视图与集合级仲裁**
   落地 `3.1` 单一写命令事务编排（服务端强制签章现场信封前 4 维 + 弱网重复提交幂等防重）、`Cohort Session + Participant Run` 6 规则同步状态机（含 `LOCKED_EXPIRED -> IN_PROGRESS` 延期电平重算、放榜后勘误 `Govern.RunUnpublished -> 二次 RunReleased`）与四图层私有交互工作区；落地写命令提交后单进程 `4A` 同步步进钩子与进程异常重启后的游标启动追平（严守 `L4` 读入口零写库）；落地 `3.2` 第一期防泄密裁剪视图与 `3.3` 四阶段集合级 DAG 确定性仲裁器（`2A` 放行旧纪元人工分并标 `stale_epoch -> needs_human_recheck`），配套有界 BFS 状态机穷举与乱序全排列属性测试（承重墙 4、5、6）。
-- **P0-4｜域二单一身份空间网关（反代协议识别 + 独立 Cookie）+ 域三 AI 提案隔离 + L4 既有业务最小视图集**
-  落地域二单一 `Principal` 会话（全局凭证 + 班级空间凭证分离）与 `Space`（个人书房 / 班级 / 共享题库）权限网关、统一 MCP 鉴权及 `artifacts_principal/` 严格主体鉴权（实测跨主体 IDOR 越权、未登录与 `../` 路径穿越一律 `401/403/404` 拒绝）；兼容 `TRUST_PROXY` + `X-Forwarded-Proto: https` 启用专属会话 Cookie（HTTPS 下 `__Host-ownclass_v22_sid`，本地 HTTP 下 `ownclass_v22_sid`，严禁读写或清除 V2 的 `tutor_session / tutor_student_session`）；将现有 AI 伴学与主观题批阅辅助接入 `3.2` 受限视图与 `staging_proposals` 提案隔离（`INV-AI-8`）；点亮承接现网顶层功能所需的三个投影——**`4.5` 实时场次交互视图**、**`4.1` 课程目录与班级教务花名册（含离线学习包 ZIP 导出）**、**`4.2` 收敛错题本（Gap 轨 + 共享无状态提取情境分类器 + `pending_release_keys` 放榜重折叠）**。
+- **P0-4｜域二单一身份空间网关（独立服务入口 + 反代协议识别 + 独立 Cookie）+ 域三 AI 提案隔离 + L4 既有业务最小视图集**
+  建立与旧 V3 入口隔离的 `v2.2` 独立服务端组装入口及同进程测试 Harness（保持 `tests/harness/in-process-v3-server.mjs` 原样不动供 `P1-2` 黄金对照）；落地域二单一 `Principal` 会话（全局凭证 + 班级空间凭证分离）与 `Space`（个人书房 / 班级 / 共享题库）权限网关、统一 MCP 鉴权及 `artifacts_principal/` 严格主体鉴权（实测跨主体 IDOR 越权、未登录与 `../` 路径穿越一律 `401/403/404` 拒绝）；兼容 `TRUST_PROXY` + `X-Forwarded-Proto: https` 启用专属会话 Cookie（HTTPS 下 `__Host-ownclass_v22_sid`，本地 HTTP 下 `ownclass_v22_sid`，严禁读写或清除 V2 的 `tutor_session / tutor_student_session`）；将现有 AI 伴学与主观题批阅辅助接入 `3.2` 受限视图与 `staging_proposals` 提案隔离（`INV-AI-8`）；点亮承接现网顶层功能所需的三个投影——**`4.5` 实时场次交互视图**、**`4.1` 课程目录与班级教务花名册（含离线学习包 ZIP 导出）**、**`4.2` 收敛错题本（Gap 轨 + 共享无状态提取情境分类器 + `pending_release_keys` 放榜重折叠）**。
 
-### 阶段二：既有顶层功能 1:1 等价接管、黑盒差分洗库对账与旧代码清零
+### 阶段二：既有顶层功能 1:1 等价接管、三档夹具洗库对账与旧代码清零
 
 - **P1-1｜前端四端（`/t` · `/s` · `/p` · `/a`）无感换源与手写底座收口**
-  保持现网 UI 视觉与手写手感不变，将随手记旧画布统一收口至 `@ownclass/ink-kit`；前端请求层全面切换至域二专属单会话 Cookie 与 `4.5 / 4.1 / 4.2` 标准 DTO；植入旧 IndexedDB 四表联动只读抢救探针（先水合 `STORE_TOMBSTONES` 过滤、联查 `STORE_BASE_IMAGES` 还原共享底图、扫描 `STORE_DRAFTS` 与 `STORE_VAULT_KV` 含 4 元组红笔订正）与 `localStorage` `legacyFallbackKeys`，双栈更新手写坐标门禁并跑通四端业务与手写套件。
-- **P1-2｜编写 `migrate-v3-to-v2_2` 单向洗库器并通过真实 V3 黄金对照（Differential Oracle）100% 对账**
-  完整实现死规矩四中的 9 条迁移规则、`--dry-run`、空目录保护与脏数据分级审计；在开发沙箱中通过 `tests/harness/in-process-v3-server.mjs` 驱动**未改动的真实旧 V3 业务写入接口**（结合 `samples/{qm,v2}`）生成覆盖全部业务截面的旧四库快照，先调旧 V3 读接口导出黄金基准快照（Golden Snapshot），执行单向洗库与备份恢复重放后，再调 `v2.2` 读接口逐项做黑盒差分对账（账号/空间合并数、章节树、母题归一、每份考卷总分与首答聚合/单题评语/笔迹回放、存疑旗标与 `answered_once` 首答状态位/提示水位、墓碑零复活差异全部必须为 `0`），并在 `10x` 放大合成压测集下验证峰值 RSS `< 512 MB` 且相对 `1x` 呈近常数内存占用。
-- **P1-3｜物理清零旧代码后的纯净新内核总验收 + 交付线上 `:8787` 切流运维脚本包**
-  在开发分支上按第三节死规矩三及裁决清单 §5.2 执行 `git rm`，彻底物理清零旧三平面 5 个包、`@ownclass/web-sdk`、52 张 `host_*` 表服务、`portal-compat-routes.ts`、ID 伪装胶水、12 个 `scripts/migrate-v2-*.mjs` 脚本及被替代的旧脚手架门禁，同步更新 `AGENTS.md` / `README.md` 与 `ops/*.mjs`；在**全仓彻底无旧代码兜底、零回读旧表**的纯净状态下冷启动通过全套构建、门禁、四端顶层业务 E2E 与备份恢复测试，并输出线上 `:8787` 停写冷备、洗库对账、切流与 1 分钟回滚命令清单。
+  保持现网 UI 视觉与手写手感不变，将随手记旧画布统一收口至 `@ownclass/ink-kit`；前端请求层全面切换至 `v2.2` 独立服务入口、域二专属单会话 Cookie 与 `4.5 / 4.1 / 4.2` 标准 DTO（顶层业务 E2E 同步接入 `v2.2` 测试 Harness，保持 `in-process-v3-server.mjs` 纯后端写入与读快照能力完好）；植入旧 IndexedDB 四表联动只读抢救探针（先水合 `STORE_TOMBSTONES` 过滤、联查 `STORE_BASE_IMAGES` 还原共享底图、扫描 `STORE_DRAFTS` 与 `STORE_VAULT_KV` 含 4 元组红笔订正）与 `localStorage` `legacyFallbackKeys`，双栈更新手写坐标门禁并跑通四端业务与手写套件。
+- **P1-2｜编写 `migrate-v3-to-v2_2` 单向洗库器并通过三档分层夹具（Tier A/B/C）100% 对账压测**
+  完整实现死规矩四中的 9 条迁移规则、源目录与源附件全程只读（禁 `mv`）、`--dry-run`、空目录保护与脏数据分级审计；按三档夹具分责实测：
+  1. **Tier A 保真黄金夹具（黑盒差分）**：100% 通过 `tests/harness/in-process-v3-server.mjs` 驱动未改动的真实旧 V3 业务写入接口（结合 `samples/{qm,v2}`）生成覆盖全部业务截面的旧四库与附件快照，先调旧 V3 读接口导出 Golden Snapshot，执行单向洗库与备份恢复重放后，再调 `v2.2` 读接口逐项黑盒差分对账（差异与复活数必须全为 `0`）；
+  2. **Tier B 脏数据与历史态注入夹具（容错与遗留兼容）**：基于 Tier A 真实旧库克隆副本做受控最小注入（置历史遗留 `change_count = NULL`、制造孤儿缓存、模拟外键损坏与缺失源文件），专门验证历史空值保持、孤儿隔离报告与核心损坏 Fail-fast 回滚；
+  3. **Tier C `10x` 规模克隆压测夹具（流式内存斜率）**：按真实旧库 Schema 将 Tier A 合法记录批量克隆放大至数万行事件/作答规模，实测洗库峰值 RSS `< 512 MB` 且相对 `1x` 呈近常数内存占用。
+- **P1-3｜物理清零旧代码（含撤回全部过渡豁免）后的纯净新内核总验收 + 交付线上 `:8787` 切流运维包**
+  在开发分支上按第三节死规矩三及裁决清单 §5.2 执行 `git rm`，彻底物理清零旧三平面 5 个包、`@ownclass/web-sdk`、52 张 `host_*` 表服务、`portal-compat-routes.ts`、`in-process-v3-server.mjs` 旧入口、ID 伪装胶水、12 个 `scripts/migrate-v2-*.mjs` 脚本及被替代的旧脚手架门禁，**100% 清零共存期临时门禁白名单/豁免**，同步更新 `AGENTS.md` / `README.md` 与 `ops/*.mjs`；在**全仓彻底无旧代码兜底、零回读旧表**的纯净状态下冷启动通过全套构建、门禁、四端顶层业务 E2E 与备份恢复测试，并输出线上 `:8787` 停写冷备、磁盘空间预检（`> 3×`）、洗库对账、切流与 1 分钟回滚命令清单。
 
 ### 逐关实测放行卡（缺证据即停，不得用回读旧表或弱化断言凑绿灯）
 
@@ -97,10 +100,10 @@
 | G1 · P0-1 | 先装触发器后建表依赖倒置；删旧包后门禁扫空目录假绿 | 先立接口、包图及双库双池（`WAL + busy_timeout + foreign_keys=ON`）。注入 L2 反向依赖、旧包引用、空扫描、`../` 路径穿越与跨池引用，均须失败；恢复后通过。 |
 | G2 · P0-2 | 保密答案残留公开槽；改母题污染历史考卷快照 | 建表和 `_erasure_gate` 触发器同事务交付；门闩关闭时改删均失败，打开也不能改骨架，异常回滚后仍关闭。公开槽查答案残留为零；改母题后旧卷快照不变，跨空间撤源仍可回放，细则合计 `10000` 基点。 |
 | G3 · P0-3 | 客户端伪造签章；弱网重发双记；撤榜后读接口漏旧分或崩溃失步 | 服务端拒绝伪造前四维；重复提交同一写命令幂等不双记；模拟写完事件未步进即重启，启动自动追平游标；六规则 BFS 覆盖过期延期、交卷与勘误竞态；同组裁决乱序重复输入结果相同；跑通下方撤榜事务试验。 |
-| G4 · P0-4 | 跨主体越权读私池；反代下 `__Host-` Cookie 失效；开写后缺四范围恢复闭环 | 真实网关跑撤榜全试验；跨班同名、学生 A 读学生 B `artifacts_principal/`、学生取教师附件、AI 提案直写事实均拒绝；验证 `TRUST_PROXY + X-Forwarded-Proto: https` 正确签发 `__Host-ownclass_v22_sid`；完成墙 7 四范围（`run / subject / entity / space`）落账、穷举反序列化（未知 `scope_kind` 失败关闭）与 `restoreWithAuthority` 恢复重放；七墙逐项有正反例。 |
-| G5 · P1-1 | UI 能开但业务细节退化；同域名双站 Cookie 互冲；手写坐标漂移 | 对齐下方旧卷全链路、个人单会话、同主机不同端口双站 Cookie 并存（携带 `Path=/` 的 `tutor_session / tutor_student_session` 与 `v2.2` 新会话交叉登录、刷新、退出双向零干扰）、管理备份恢复、MCP 权限及离线导出；真实浏览器对每个手写容器比较缩放、旋转、重载后的逻辑坐标，差异零。 |
-| G6 · P1-2 | 手写 SQL 自造夹具与洗库器共享误解（同源盲区）；小样本看不出全量驻留内存炸弹 | 用未改动的真实旧 V3 服务跑出的四库快照导出黄金读基准，洗库后用 `v2.2` 读接口黑盒差分比对下方九项，独立重建两次并做恢复演练；源目双向差集与业务差异均为 `0`；`10x` 压测集峰值 RSS `< 512 MB` 且相对 `1x` 近常数；`--dry-run` 与非空目录拒写生效。 |
-| G7 · P1-3 | 旧兼容代码未删净暗中兜底；线上切流开新写前污染 `authority.db` 阻断回退 | 代码仓候选分支完成旧代码 `git rm` 清零并在零旧表回读下全量门禁与四端核心测试全绿；线上 `:8787` 部署时严格按下方切换与回退顺序逐关执行。 |
+| G4 · P0-4 | 跨主体越权读私池；反代下 `__Host-` Cookie 失效；新旧入口混改破坏黄金基准 | `v2.2` 独立入口跑撤榜全试验（`in-process-v3-server.mjs` 零改动）；跨班同名、学生 A 读学生 B `artifacts_principal/`、学生取教师附件、AI 提案直写事实均拒绝；验证 `TRUST_PROXY + X-Forwarded-Proto: https` 正确签发 `__Host-ownclass_v22_sid`；完成墙 7 四范围（`run / subject / entity / space`）落账、穷举反序列化（未知 `scope_kind` 失败关闭）与 `restoreWithAuthority` 恢复重放；七墙逐项有正反例。 |
+| G5 · P1-1 | UI 能开但业务细节退化；同域名双站 Cookie 互冲；手写坐标漂移 | 在 `v2.2` Harness 上对齐下方旧卷全链路、个人单会话、同主机不同端口双站 Cookie 并存（携带 `Path=/` 的 `tutor_session / tutor_student_session` 与 `v2.2` 新会话交叉登录、刷新、退出双向零干扰）、管理备份恢复、MCP 权限及离线导出；真实浏览器对每个手写容器比较缩放、旋转、重载后的逻辑坐标，差异零。 |
+| G6 · P1-2 | 同源 SQL 盲区；原地 `mv` 附件毁掉回滚；小样本漏检全量内存驻留 | Tier A 真实旧 V3 黄金读快照 vs `v2.2` 黑盒差分比对下方九项（源目差集与业务差异均为 `0`），独立重建两次并做恢复演练，断言源四库与源 `blobs/` 文件零修改零丢失；Tier B 注入 `change_count=NULL` 与脏数据通过分级断言；Tier C `10x` 压测集峰值 RSS `< 512 MB` 且相对 `1x` 近常数；`--dry-run` 与非空目录拒写生效。 |
+| G7 · P1-3 | 旧兼容代码或过渡豁免未删净暗中兜底；线上开写前污染 `authority.db` 阻断回退 | 代码仓候选分支完成旧代码 `git rm` 清零与过渡门禁豁免 100% 撤回，在零旧表回读下全量门禁与四端核心测试全绿；线上 `:8787` 部署时严格按下方切换与回退顺序逐关执行。 |
 
 #### 撤榜：切断旧结果的时间是事务提交，不是后台任务完成
 
@@ -129,7 +132,7 @@
 | ③ | 逐键清单覆盖 16 类，比较树路径与发布时间；原客户端验证 MCP，报告只记通过与否。 |
 | ④ | 草稿与已交分别查存疑、`answered_once` 首答状态位、可空 `change_count`、提示、耗时、首答聚合结果、反思、订正，逐题与旧读取及续答行为相等。 |
 | ⑤ | 同母题多次作业与重练保留各自快照、尝试、讲义边；未解析来源零。 |
-| ⑥ | 按权属核文件摘要和引用；学生读受限材料或他人私池失败，删主体后私池无残留，公共课件仍可读。 |
+| ⑥ | 按权属核文件摘要和引用（源 `blobs/` 与 `shared/` 全程零修改零 `mv`）；学生读受限材料或他人私池失败，删主体后私池无残留，公共课件仍可读。 |
 | ⑦ | 四路对话逐条唯一归类，未放榜批阅不可见，核跳过记录；废表非空即停。 |
 | ⑧ | 用旧浏览器档案覆盖 `ownclass_plane3_offline_v2` 四表（预置 `STORE_TOMBSTONES` 的 `run / subject` 墓碑及带 `sharedBaseImageId` 的 `STORE_BASE_IMAGES` 底图 + `STORE_DRAFTS` + `STORE_VAULT_KV` 五前缀）、换号与重复启动：命中本地墓碑的草稿补传与导出均为零（零复活），存活草稿底图字节摘要完整无损，四元组 `local_only` 不出设备。 |
 | ⑨ | 擦除中断再启动，门闩关闭、骨架摘要不变、共享载荷已脱敏或保持封锁待继续；重放两次结果一致。 |
@@ -138,9 +141,9 @@
 
 依据 `apps/server/src/host-backup-service.ts` 的围栏外打包与 `restoreWithAuthority`，以及 `tests/recovery/partial-restore-rollback.test.mjs`。代码开发期仅须交付支撑下列步骤的洗库/对账/健康巡检 CLI 与隔离恢复测试，无需连接线上机器。
 
-1. 在第二节等额环境预演，脚本断言洗库与运行期 Node 峰值 RSS 均 `< 512 MB`，预演及切流前可用磁盘均 `> 3×` 数据目录体积，核对 `443` 主站健康基准与 Nginx 反代 `X-Forwarded-Proto: https` / `TRUST_PROXY` 配置。
-2. 仅围住 `:8787`，停 HTTP/MCP 写、队列、定时任务与离线回放，排空事务并执行 `PRAGMA wal_checkpoint(TRUNCATE)` 确认 `busy == 0` 且水位不再变化。在运行目录外独立冷备保全 `/opt/ownclass-v3/releases/` 下的旧发布归档包、配置、密钥引用、四库和文件的一致快照，核签名及实例身份。原位保留实时 `authority.db`（因旧版 `authority-store.ts` 建表 `CHECK` 仅允许 `('run', 'subject')` 且 `listAllErasures()` 会把非 `'run'` 行一律映射为 `'subject'`，**首次开新写前严禁改写实时 `erasure_ledger` 枚举或插入 `entity / space` 新枚举数据行**，旧随手记墓碑原位只读过滤）。以只读源快照向全新空目录执行 `migrate-v3-to-v2_2` 并跑 G6 对账与 `PRAGMA integrity_check / foreign_key_check`。
-3. 停旧进程，以单一发布指针绑定候选发布包和新数据路径，核 `tutor:tutor` 属主、权限、健康检查、四端只读抽测，并实测 `:8787` 响应头正确签发 `__Host-ownclass_v22_sid` 且零写入/零清除 `tutor_session` 与 `tutor_student_session`（`443` 同浏览器已登录会话零受影响）。写入冒烟只在隔离副本做。首次新写前任一检查失败：1 分钟内停候选进程，切回旧发布指针与只读冷备旧四库，按最新 `authority.db` 重放删除并验账健康后恢复旧站服务。
+1. 在第二节等额环境预演，脚本断言洗库与运行期 Node 峰值 RSS 均 `< 512 MB`，**强制预检目标磁盘剩余可用空间 `> 3×` 源数据目录（含 `blobs/` 与 `shared/`）总体积**，核对 `443` 主站健康基准与 Nginx 反代 `X-Forwarded-Proto: https` / `TRUST_PROXY` 配置。
+2. 仅围住 `:8787`，停 HTTP/MCP 写、队列、定时任务与离线回放，排空事务并执行 `PRAGMA wal_checkpoint(TRUNCATE)` 确认 `busy == 0` 且水位不再变化。在运行目录外独立冷备保全 `/opt/ownclass-v3/releases/` 下的旧发布归档包、配置、密钥引用、四库和文件的一致快照，核签名及实例身份。原位保留实时 `authority.db`（因旧版 `authority-store.ts` 建表 `CHECK` 仅允许 `('run', 'subject')` 且 `listAllErasures()` 会把非 `'run'` 行一律映射为 `'subject'`，**首次开新写前严禁改写实时 `erasure_ledger` 枚举或插入 `entity / space` 新枚举数据行**，旧随手记墓碑原位只读过滤）。以只读源快照（含只读 `blobs/ + shared/`，严禁原地 `mv`）向全新空目录执行 `migrate-v3-to-v2_2` 并跑 G6 对账与 `PRAGMA integrity_check / foreign_key_check`。
+3. 停旧进程，以单一发布指针绑定候选发布包和新数据路径，核 `tutor:tutor` 属主、权限、健康检查、四端只读抽测，并实测 `:8787` 响应头正确签发 `__Host-ownclass_v22_sid` 且零写入/零清除 `tutor_session` 与 `tutor_student_session`（`443` 同浏览器已登录会话零受影响）。写入冒烟只在隔离副本做。首次新写前任一检查失败：1 分钟内停候选进程，切回旧发布指针与原位未改动的旧四库及旧附件目录，按最新 `authority.db` 重放删除并验账健康后恢复旧站服务。
 4. 确认所有开写前检查退出 `0` 后，开放新写、启用四范围擦除账本扩展、记录首写序号，并同步将含物理删除提交的候选分支合入 `v3`。开放新写后若出现异常立即冻写前向修复，禁止覆盖实时 `authority.db`、回灌旧快照或启双写。运行目录外保全的旧四库快照与旧回退包在度过保留期后按合规擦除规则退役销毁。
 
 ### 阶段三：增量新能力扩展预留（切流收官后开启，本次换心冻结不实施）
