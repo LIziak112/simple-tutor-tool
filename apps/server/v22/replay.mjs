@@ -42,7 +42,7 @@ export function replay({authority,workspace:db,store}){
       run(`DELETE FROM event_links WHERE seq IN (${links})`,ns,id,s.erasedThroughSeq)
       run("DELETE FROM oc_commands WHERE json_extract(k,'$[0]')=? AND json_extract(k,'$[2]')=?",ns,id)
       for(const r of rows(`SELECT o.event_id AS e FROM submission_owner o JOIN causal_events USING(event_id)
-       JOIN snapshot_locks USING(lock_id) WHERE space_id=? AND principal=?`,ns,id)){
+       JOIN snapshot_locks USING(lock_id) WHERE snapshot_locks.space_id=? AND principal=?`,ns,id)){
        run("UPDATE causal_events SET payload=NULL WHERE event_id IN (?, 'review:'||?)",r.e,r.e)
        run('DELETE FROM submission_owner WHERE event_id=?',r.e)
       }
