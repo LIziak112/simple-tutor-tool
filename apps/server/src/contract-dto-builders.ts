@@ -140,6 +140,7 @@ export function questionStatistics(attempts: readonly ProjectedAttemptRow[]) {
       const actionable =
         isGradeableDelivery(question.delivery) ||
         question.review.teacherMark !== null ||
+        question.review.hasAuthoritativeManualVerdict ||
         question.review.selfReview !== null;
       row.submittedCount += 1;
       if (question.outcome === 'correct') row.correctCount += 1;
@@ -218,8 +219,9 @@ function analyticsOccurrences(attempts: readonly SubmittedAnalyticsAttempt[]): A
 }
 
 function analyticsVerdict({ question }: AnalyticsOccurrence): 'correct' | 'wrong' | 'unanswered' | null {
-  const { teacherMark, selfReview } = question.review;
+  const { teacherMark, selfReview, hasAuthoritativeManualVerdict } = question.review;
   if (teacherMark !== null) return teacherMark;
+  if (hasAuthoritativeManualVerdict) return 'wrong';
   if (selfReview !== null) return selfReview.verdict;
   if (question.outcome === 'correct') return 'correct';
   if (!isGradeableDelivery(question.delivery)) return 'unanswered';
@@ -236,7 +238,7 @@ function analyticsTotals(rows: readonly AnalyticsOccurrence[]) {
     if (verdict === 'correct') correctCount += 1;
     else if (verdict === 'wrong') wrongCount += 1;
     else if (verdict === null) pendingCount += 1;
-    if (row.question.review.teacherMark === null && row.question.review.selfReview !== null) selfJudgedCount += 1;
+    if (row.question.review.teacherMark === null && !row.question.review.hasAuthoritativeManualVerdict && row.question.review.selfReview !== null) selfJudgedCount += 1;
   }
   const judgedCount = correctCount + wrongCount;
   return { correctCount, wrongCount, pendingCount, judgedCount, selfJudgedCount,
@@ -586,6 +588,9 @@ function projectTeacherQuestionAuthoritativeScore(input: {
   readonly autoCorrect: boolean | null;
   readonly finalCorrect: boolean | null;
   readonly teacherMark: TeacherMark | null;
+  readonly hasAuthoritativeManualVerdict?: boolean | undefined;
+  readonly manualOutcome?: string | null | undefined;
+  readonly manualScore?: number | null | undefined;
   readonly selfReview: SelfReviewRecord | null;
   readonly gradingPolicy: string | undefined;
   readonly rubric: Rubric | undefined;
@@ -601,7 +606,8 @@ function projectTeacherQuestionAuthoritativeScore(input: {
   );
   const settledRatings = hasTeacherRubric
     ? input.rubricReview!.final!.ratings
-    : input.teacherMark === null &&
+    : !input.hasAuthoritativeManualVerdict &&
+        input.teacherMark === null &&
         input.gradingPolicy === 'reference_self' &&
         input.rubricReview?.self?.ratings &&
         input.rubricReview.self.ratings.length > 0
@@ -614,6 +620,7 @@ function projectTeacherQuestionAuthoritativeScore(input: {
 
   if (
     !input.answered &&
+    !input.hasAuthoritativeManualVerdict &&
     input.teacherMark === null &&
     input.selfReview === null &&
     rubricEarned === null
@@ -625,6 +632,13 @@ function projectTeacherQuestionAuthoritativeScore(input: {
       rubricEarned >= max ? '已判对' : rubricEarned <= 0 ? '已判错' : '部分得分';
     return { earned: rubricEarned, max, verdictLabel };
   }
+  if (input.hasAuthoritativeManualVerdict && input.manualOutcome === 'partial') {
+    const earned =
+      typeof input.manualScore === 'number' && Number.isFinite(input.manualScore) && max > 1
+        ? Math.max(0, Math.min(max, Math.round(input.manualScore * max)))
+        : null;
+    return { earned, max, verdictLabel: '部分得分' };
+  }
   const verdict = effectiveVerdictOf(
     input.finalCorrect ?? input.autoCorrect,
     input.teacherMark,
@@ -633,7 +647,7 @@ function projectTeacherQuestionAuthoritativeScore(input: {
   if (verdict?.value === true) {
     return { earned: max, max, verdictLabel: '已判对' };
   }
-  if (verdict?.value === false) {
+  if (verdict?.value === false || input.hasAuthoritativeManualVerdict) {
     return { earned: 0, max, verdictLabel: '已判错' };
   }
   return {
@@ -684,8 +698,17 @@ export async function buildTeacherAttemptDetail(
     const scope = { namespaceId: actor.namespaceId, runId: a.runId, nodeId: q.nodeId };
     const evidence = await readSubmittedEvidence(handle, db, scope, q.delivery);
     const submitted = a.submittedAt !== null;
-    const { autoCorrect, teacherMark, teacherComment, selfReview } = q.review;
+    const {
+      autoCorrect,
+      teacherMark,
+      teacherComment,
+      selfReview,
+      hasAuthoritativeManualVerdict,
+      manualOutcome,
+      manualScore,
+    } = q.review;
     const finalCorrect = !submitted ? null : teacherMark !== null ? teacherMark === 'correct'
+      : hasAuthoritativeManualVerdict ? false
       : q.question?.gradingPolicy === 'reference_self' ? autoCorrect : q.outcome === undefined ? null : q.outcome === 'correct';
     const answered = isGradeableDelivery(q.delivery);
     const rubricReview = submitted ? rubricReviewsByNode[q.nodeId] : undefined;
@@ -695,6 +718,9 @@ export async function buildTeacherAttemptDetail(
       autoCorrect: submitted ? autoCorrect : null,
       finalCorrect,
       teacherMark: submitted ? teacherMark : null,
+      hasAuthoritativeManualVerdict: submitted && hasAuthoritativeManualVerdict,
+      manualOutcome: submitted ? manualOutcome : null,
+      manualScore: submitted ? manualScore : null,
       selfReview: submitted ? selfReview : null,
       gradingPolicy: q.question?.gradingPolicy,
       rubric: q.question?.rubric,

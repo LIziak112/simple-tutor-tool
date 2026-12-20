@@ -166,7 +166,11 @@ export function projectLearningAttempt(
   const awaitsAuthority = answeredNodes.some((node) => {
     if (node.perNodeFeedbackBlind || node.question?.gradingPolicy !== 'reference_self') return false;
     if (node.review !== undefined) {
-      return node.review.teacherMark === null && node.review.autoCorrect === null;
+      return (
+        !node.review.hasAuthoritativeManualVerdict &&
+        node.review.teacherMark === null &&
+        node.review.autoCorrect === null
+      );
     }
     return (
       node.outcome === undefined ||

@@ -75,27 +75,196 @@ export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKe
   return { verdictsByRun, hintsByRun, unauthorizedRuns };
 }
 
-function correctness(fact: VerdictFact | undefined): boolean | null {
-  return fact?.outcome === 'correct' ? true : fact?.outcome === 'incorrect' ? false : null;
+type SlotScopedVerdictFact = VerdictFact & {
+  readonly target: Extract<VerdictFact['target'], { readonly scope: 'slot' }>;
+};
+
+const DEFINITIVE_NON_CORRECT_OUTCOMES = new Set<VerdictOutcome | undefined>([
+  'incorrect',
+  'partial',
+  'incomplete',
+  'unscorable',
+]);
+
+function collectLaneWinnersBySlot(
+  sortedActive: readonly SlotScopedVerdictFact[],
+  lane: string,
+  selfAuthored: boolean,
+): {
+  readonly bySlot: ReadonlyMap<SlotId, readonly SlotScopedVerdictFact[]>;
+  readonly orderedWinners: readonly SlotScopedVerdictFact[];
+} {
+  const seenUnits = new Set<string>();
+  const bySlot = new Map<SlotId, SlotScopedVerdictFact[]>();
+  const orderedWinners: SlotScopedVerdictFact[] = [];
+
+  for (const fact of sortedActive) {
+    if (fact.lane !== lane || fact.isSelfAuthored !== selfAuthored) continue;
+    const unitKey = `${fact.target.slotId}\u0000${fact.target.unitId}\u0000${fact.target.objectiveId ?? ''}`;
+    if (seenUnits.has(unitKey)) continue;
+    seenUnits.add(unitKey);
+    orderedWinners.push(fact);
+    const list = bySlot.get(fact.target.slotId);
+    if (list) list.push(fact);
+    else bySlot.set(fact.target.slotId, [fact]);
+  }
+  return { bySlot, orderedWinners };
 }
 
 export function reviewOfDelivery(facts: readonly VerdictFact[], delivery: DeliveryFact | undefined) {
-  const revoked = new Set(facts.flatMap(fact => fact.action === 'revoke' ? [fact.revokedFactId] : []));
-  const active = facts.filter(fact => fact.action === 'assert' && !revoked.has(fact.factId)
-    && fact.target.scope === 'slot' && fact.target.deliveryId === delivery?.factId).reverse();
-  const latest = (lane: string, selfAuthored: boolean) => active.find(fact => fact.lane === lane && fact.isSelfAuthored === selfAuthored);
-  const automatic = latest('auto', false);
-  const manual = latest('manual', false);
-  const self = latest('self', true);
-  const manualCorrect = correctness(manual);
-  const teacherMark: TeacherMark | null = manualCorrect === null ? null : manualCorrect ? 'correct' : 'wrong';
-  const selfCorrect = correctness(self);
-  const originalRevision = historicalSelfRevision(self?.grade);
-  const selfReview = self && selfCorrect !== null ? selfReviewRecordSchema.parse({
-    verdict: selfCorrect ? 'correct' : 'wrong', at: self.recordedAt,
-    revision: originalRevision ?? self.casRevision,
-  }) : null;
-  return { autoCorrect: correctness(automatic), teacherMark, teacherComment: teacherMark ? manual?.rationale ?? null : null, selfReview };
+  if (!delivery) {
+    return {
+      autoCorrect: null,
+      teacherMark: null,
+      teacherComment: null,
+      selfReview: null,
+      hasAuthoritativeManualVerdict: false,
+      manualOutcome: null as VerdictOutcome | null,
+      manualScore: null as number | null,
+    };
+  }
+
+  const revoked = new Set<FactId>();
+  for (const fact of facts) {
+    if (fact.action === 'revoke' && fact.revokedFactId) {
+      revoked.add(fact.revokedFactId);
+    }
+  }
+
+  // Sort deterministically by (casRevision DESC, runSeq DESC) rather than relying on input array order
+  const active = facts
+    .filter(
+      (fact): fact is SlotScopedVerdictFact =>
+        fact.action === 'assert' &&
+        !revoked.has(fact.factId) &&
+        fact.target.scope === 'slot' &&
+        fact.target.deliveryId === delivery.factId,
+    )
+    .sort((a, b) => b.casRevision - a.casRevision || b.runSeq - a.runSeq);
+
+  const gradeableSlotIds = [
+    ...new Set(
+      delivery.entries
+        .filter((e) => e.payload.kind !== 'explicit_blank')
+        .map((e) => e.slotId),
+    ),
+  ];
+  const allDeliverySlotIds = [...new Set(delivery.entries.map((e) => e.slotId))];
+  const activeSlotIds = [...new Set(active.map((f) => f.target.slotId))];
+  const targetSlotIds =
+    gradeableSlotIds.length > 0
+      ? gradeableSlotIds
+      : allDeliverySlotIds.length > 0
+        ? allDeliverySlotIds
+        : activeSlotIds;
+
+  const autoLane = collectLaneWinnersBySlot(active, 'auto', false);
+  const manualLane = collectLaneWinnersBySlot(active, 'manual', false);
+  const selfLane = collectLaneWinnersBySlot(active, 'self', true);
+
+  const effectiveSlotIds = (bySlot: ReadonlyMap<SlotId, readonly SlotScopedVerdictFact[]>) => {
+    const matched = targetSlotIds.filter((s) => bySlot.has(s));
+    return matched.length > 0 || bySlot.size === 0 ? targetSlotIds : [...bySlot.keys()];
+  };
+
+  // 1. Automatic lane reduction across all target slots
+  const autoTargetSlots = effectiveSlotIds(autoLane.bySlot);
+  const allAutoCovered =
+    autoTargetSlots.length > 0 && autoTargetSlots.every((s) => autoLane.bySlot.has(s));
+  const autoScopedWinners = autoTargetSlots.flatMap((s) => autoLane.bySlot.get(s) ?? []);
+  const autoCorrect: boolean | null =
+    autoScopedWinners.length === 0
+      ? null
+      : allAutoCovered && autoScopedWinners.every((f) => f.outcome === 'correct')
+        ? true
+        : autoScopedWinners.some((f) => DEFINITIVE_NON_CORRECT_OUTCOMES.has(f.outcome))
+          ? false
+          : null;
+
+  // 2. Teacher manual lane reduction (composing per-slot manual override over untouched auto slots)
+  const hasAnyManual = manualLane.orderedWinners.length > 0;
+  const authTargetSlots =
+    hasAnyManual && targetSlotIds.some((s) => manualLane.bySlot.has(s) || autoLane.bySlot.has(s))
+      ? targetSlotIds
+      : [...manualLane.bySlot.keys()];
+  const allAuthoritativeCovered =
+    hasAnyManual &&
+    authTargetSlots.length > 0 &&
+    authTargetSlots.every((s) => manualLane.bySlot.has(s) || autoLane.bySlot.has(s));
+  const composedAuthWinners = allAuthoritativeCovered
+    ? authTargetSlots.flatMap((s) => manualLane.bySlot.get(s) ?? autoLane.bySlot.get(s) ?? [])
+    : [];
+
+  let teacherMark: TeacherMark | null = null;
+  let manualOutcome: VerdictOutcome | null = null;
+  let manualScore: number | null = null;
+  if (allAuthoritativeCovered && composedAuthWinners.length > 0) {
+    if (composedAuthWinners.every((f) => f.outcome === 'correct')) {
+      teacherMark = 'correct';
+      manualOutcome = 'correct';
+      manualScore = 1;
+    } else if (composedAuthWinners.some((f) => f.outcome === 'incorrect')) {
+      teacherMark = 'wrong';
+      manualOutcome = 'incorrect';
+      manualScore = 0;
+    } else if (composedAuthWinners.some((f) => f.outcome === 'partial')) {
+      teacherMark = null;
+      manualOutcome = 'partial';
+      const scored = composedAuthWinners.filter((f) => typeof f.score === 'number');
+      manualScore =
+        scored.length === composedAuthWinners.length
+          ? scored.reduce((acc, f) => acc + (f.score ?? 0), 0) / scored.length
+          : null;
+    } else if (composedAuthWinners[0]?.outcome !== undefined) {
+      teacherMark = null;
+      manualOutcome = composedAuthWinners[0].outcome;
+    }
+  } else if (hasAnyManual && manualLane.orderedWinners.some((f) => f.outcome === 'incorrect')) {
+    teacherMark = 'wrong';
+    manualOutcome = 'incorrect';
+    manualScore = 0;
+  }
+
+  const hasAuthoritativeManualVerdict =
+    allAuthoritativeCovered && manualOutcome !== null && manualOutcome !== 'uncertain';
+  const teacherComment =
+    teacherMark !== null || hasAuthoritativeManualVerdict
+      ? (manualLane.orderedWinners.find((f) => Boolean(f.rationale))?.rationale ?? null)
+      : null;
+
+  // 3. Self-review lane reduction
+  const selfTargetSlots = effectiveSlotIds(selfLane.bySlot);
+  const allSelfCovered =
+    selfTargetSlots.length > 0 && selfTargetSlots.every((s) => selfLane.bySlot.has(s));
+  const selfScopedWinners = selfTargetSlots.flatMap((s) => selfLane.bySlot.get(s) ?? []);
+  const selfOutcome: boolean | null =
+    selfScopedWinners.length === 0
+      ? null
+      : allSelfCovered && selfScopedWinners.every((f) => f.outcome === 'correct')
+        ? true
+        : selfScopedWinners.some((f) => f.outcome === 'incorrect')
+          ? false
+          : null;
+  const primarySelf = selfLane.orderedWinners[0];
+  const originalRevision = historicalSelfRevision(primarySelf?.grade);
+  const selfReview =
+    primarySelf && selfOutcome !== null
+      ? selfReviewRecordSchema.parse({
+          verdict: selfOutcome ? 'correct' : 'wrong',
+          at: primarySelf.recordedAt,
+          revision: originalRevision ?? primarySelf.casRevision,
+        })
+      : null;
+
+  return {
+    autoCorrect,
+    teacherMark,
+    teacherComment,
+    selfReview,
+    hasAuthoritativeManualVerdict,
+    manualOutcome,
+    manualScore,
+  };
 }
 
 export function historicalSelfRevision(grade: unknown): number | undefined {
@@ -216,10 +385,10 @@ export async function readReleasedHistoricalReview(
     const ref = node.slots.find(s => s.slotId === entry.slotId)?.itemRef;
     const item = ref && boot.publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
     const question = questionPublicSchema.safeParse(item?.publicPayload);
-    if (!historical && !(question.success && isOrderingQuestion(question.data)) && review.teacherMark === null) return [];
+    if (!historical && !(question.success && isOrderingQuestion(question.data)) && review.teacherMark === null && !review.hasAuthoritativeManualVerdict) return [];
     const policy = question.success ? effectiveOrderingQuestion(question.data, anchor).gradingPolicy : undefined;
     const selfReviewAllowed = policy === 'reference_self'
-      && review.teacherMark === null && review.autoCorrect === null;
+      && !review.hasAuthoritativeManualVerdict && review.teacherMark === null && review.autoCorrect === null;
     const target = { scope: 'slot' as const, deliveryId: delivery.factId, slotId: entry.slotId, unitId: `auto_${entry.slotId}` };
     const related = verdicts.filter(v => v.target.scope === target.scope && v.target.deliveryId === target.deliveryId
       && v.target.slotId === target.slotId && v.target.unitId === target.unitId && v.target.objectiveId === undefined);

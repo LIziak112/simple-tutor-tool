@@ -42,6 +42,8 @@ const existingSubmitSchema = z.object({
 const hashHex = (input: string): string =>
   crypto.createHash('sha256').update(input, 'utf8').digest('hex');
 
+const MAX_RUNTIME_OVERRIDE_CAS_ATTEMPTS = 4;
+
 export function recordHostRunOrigin(
   db: Database.Database,
   run: Pick<RunAnchor, 'namespaceId' | 'runId' | 'learnerOpaqueId'>,
@@ -62,7 +64,9 @@ export function countViewDeliveryProgress(
 ): { readonly answeredCount: number; readonly requiredCount: number } {
   if (spec) {
     const activeRequired = spec.nodes.filter(
-      (node) => (node.completionRole === 'required' || node.completionRole === 'conditional_required') && Boolean(view.nodes?.[node.nodeId]?.active),
+      (node) =>
+        (node.completionRole === 'required' || node.completionRole === 'conditional_required') &&
+        Boolean(view.nodes?.[node.nodeId]?.active),
     );
     const answeredCount = activeRequired.filter((node) =>
       isGradeableDelivery(selectEffectiveNodeDelivery(view.nodes?.[node.nodeId])),
@@ -70,12 +74,19 @@ export function countViewDeliveryProgress(
     return { answeredCount, requiredCount: activeRequired.length };
   }
   const activeNodes = Object.values(view.nodes ?? {}).filter((node) => node.active);
-  const answeredCount = activeNodes.filter((node) =>
+  const activeGradeableCount = activeNodes.filter((node) =>
     isGradeableDelivery(selectEffectiveNodeDelivery(node)),
   ).length;
   const requiredCount = view.progress?.totalRequiredNodes ?? activeNodes.length;
+  // When `spec` is omitted, clamp by `view.progress.submittedNodes` (computed by RollupPolicy
+  // strictly over active required/conditional_required nodes) so answered `optional_scaffold`
+  // nodes cannot inflate `answeredCount`.
+  const boundedAnswered =
+    view.progress !== undefined
+      ? Math.min(activeGradeableCount, view.progress.submittedNodes)
+      : activeGradeableCount;
   return {
-    answeredCount: Math.min(requiredCount, answeredCount),
+    answeredCount: Math.min(requiredCount, boundedAnswered),
     requiredCount,
   };
 }
@@ -116,43 +127,69 @@ export class AttemptSettlementCoordinator {
     return `__settle_attempt__:${namespaceId}:${runId}`;
   }
 
-  private async syncWithinLock(input: SyncReviewReleaseInput): Promise<void> {
-    const engine = this.handle.app.kernel.engine;
-    const anchor = engine.getRunAnchor(input.runId);
-    if (!anchor || Boolean(anchor.runtimeOverrides.reviewReleased) === input.expectedRelease) {
-      return;
+  private async resolvePolicyRevision(input: SyncReviewReleaseInput): Promise<number> {
+    const anchor = this.handle.app.kernel.engine.getRunAnchor(input.runId);
+    if (anchor && typeof anchor.policyRevision === 'number') {
+      return anchor.policyRevision;
     }
-    const viewRes = await engine.getView(input.policyActor, input.runId);
+    const viewRes = await this.handle.app.kernel.engine.getView(input.policyActor, input.runId);
     if (!viewRes.ok) {
       throw new Error(viewRes.error.message);
     }
-    if (
-      Boolean(engine.getRunAnchor(input.runId)?.runtimeOverrides.reviewReleased) ===
-      input.expectedRelease
-    ) {
-      return;
-    }
-    const policyRevision = viewRes.value.policyRevision;
-    const targetFlag = input.expectedRelease ? '1' : '0';
-    const operationId = opIdSchema.parse(
-      `${input.operationPrefix}_${hashHex(`${input.runId}:${policyRevision}:${targetFlag}`).slice(0, 32)}`,
-    );
-    const updated = await this.handle.app.kernel.executeCommand(input.policyActor, {
-      kind: 'update_runtime_override',
-      operationId,
-      runId: input.runId,
-      expectedPolicyRevision: policyRevision,
-      patch: { reviewReleased: input.expectedRelease },
-    });
-    if (!updated.ok) {
+    return viewRes.value.policyRevision;
+  }
+
+  private async syncWithinLock(input: SyncReviewReleaseInput): Promise<void> {
+    const engine = this.handle.app.kernel.engine;
+    let lastError = 'Failed to synchronize runtime reviewReleased override.';
+
+    for (let attempt = 0; attempt < MAX_RUNTIME_OVERRIDE_CAS_ATTEMPTS; attempt += 1) {
+      const anchor = engine.getRunAnchor(input.runId);
+      if (!anchor || Boolean(anchor.runtimeOverrides.reviewReleased) === input.expectedRelease) {
+        return;
+      }
+      const policyRevision = await this.resolvePolicyRevision(input);
       if (
         Boolean(engine.getRunAnchor(input.runId)?.runtimeOverrides.reviewReleased) ===
         input.expectedRelease
       ) {
         return;
       }
-      throw new Error(updated.error.message);
+      const targetFlag = input.expectedRelease ? '1' : '0';
+      const operationId = opIdSchema.parse(
+        `${input.operationPrefix}_${hashHex(`${input.runId}:${policyRevision}:${targetFlag}`).slice(0, 32)}`,
+      );
+      const updated = await this.handle.app.kernel.executeCommand(input.policyActor, {
+        kind: 'update_runtime_override',
+        operationId,
+        runId: input.runId,
+        expectedPolicyRevision: policyRevision,
+        patch: { reviewReleased: input.expectedRelease },
+      });
+      if (updated.ok) {
+        return;
+      }
+      const postAnchor = engine.getRunAnchor(input.runId);
+      if (Boolean(postAnchor?.runtimeOverrides.reviewReleased) === input.expectedRelease) {
+        return;
+      }
+      lastError = updated.error.message;
+      const revisionAdvanced =
+        postAnchor !== undefined &&
+        typeof postAnchor.policyRevision === 'number' &&
+        postAnchor.policyRevision !== policyRevision;
+      if (!revisionAdvanced && updated.error.code !== 'CONCURRENCY_CONFLICT') {
+        throw new Error(lastError);
+      }
     }
+
+    if (
+      Boolean(engine.getRunAnchor(input.runId)?.runtimeOverrides.reviewReleased) ===
+      input.expectedRelease
+    ) {
+      return;
+    }
+    throw new Error(lastError);
   }
 
   async syncReviewRelease(input: SyncReviewReleaseInput): Promise<void> {
