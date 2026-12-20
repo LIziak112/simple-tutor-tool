@@ -11,12 +11,12 @@ import type { Node } from "unist";
 import { visit } from "unist-util-visit";
 import { isQuestionContainer } from "./question.ts";
 import {
+  appendQuestionFenceAttr,
   canonicalName,
   firstNonEmpty,
   lineRange,
   makeIssue,
   processor,
-  QUESTION_FENCE_RE,
   quoteDirectiveValue,
   sliceLines,
   sliceRangeExcluding,
@@ -182,7 +182,7 @@ function injectQuestionFenceIds(
     const quoted = quoteDirectiveValue(question.id);
     if (quoted === undefined) continue;
     const fenceRow = next[startLine - 1] ?? "";
-    const injectedRow = appendFenceAttr(fenceRow, "id", quoted);
+    const injectedRow = appendQuestionFenceAttr(fenceRow, "id", quoted);
     if (injectedRow === undefined) continue;
     next[startLine - 1] = injectedRow;
     updated[keptIndex - 1] = {
@@ -191,25 +191,6 @@ function injectQuestionFenceIds(
     };
   }
   return { lines: next, questions: updated };
-}
-
-function appendFenceAttr(
-  fence: string,
-  key: string,
-  quotedValue: string,
-): string | undefined {
-  const match = QUESTION_FENCE_RE.exec(fence);
-  if (match === null) return undefined;
-  const [, prefix, attrs, trailing] = match;
-  if (prefix === undefined) return undefined;
-  const attr = `${key}=${quotedValue}`;
-  if (attrs === undefined) {
-    return `${prefix}{${attr}}${trailing ?? ""}`;
-  }
-  const inner = attrs.slice(1, -1).trimEnd();
-  return `${prefix}{${inner.length > 0 ? `${inner} ` : ""}${attr}}${
-    trailing ?? ""
-  }`;
 }
 
 function collectHeadings(
@@ -251,37 +232,76 @@ function firstContentLine(
 const FOLD_DIRECTIVE_NAMES = new Set(["hint", "solution", "fold"]);
 
 export function analyzeLectureStructure(markdown: string): {
-  readonly sections: ReadonlyArray<{ readonly headingIndex: number; readonly level: 2 | 3; readonly text: string }>;
-  readonly folds: ReadonlyArray<{ readonly docIndex: number; readonly name: string; readonly hostHeadingIndex: number }>;
-  readonly steps: ReadonlyArray<{ readonly docIndex: number; readonly hostHeadingIndex: number; readonly totalSteps: number }>;
+  readonly sections: ReadonlyArray<{
+    readonly headingIndex: number;
+    readonly level: 2 | 3;
+    readonly text: string;
+  }>;
+  readonly folds: ReadonlyArray<{
+    readonly docIndex: number;
+    readonly name: string;
+    readonly hostHeadingIndex: number;
+  }>;
+  readonly steps: ReadonlyArray<{
+    readonly docIndex: number;
+    readonly hostHeadingIndex: number;
+    readonly totalSteps: number;
+  }>;
 } {
   const tree = processor.parse(markdown) as Root;
-  const sections: Array<{ headingIndex: number; level: 2 | 3; text: string }> = [];
-  const folds: Array<{ docIndex: number; name: string; hostHeadingIndex: number }> = [];
-  const steps: Array<{ docIndex: number; hostHeadingIndex: number; totalSteps: number }> = [];
+  const sections: Array<{
+    headingIndex: number;
+    level: 2 | 3;
+    text: string;
+  }> = [];
+  const folds: Array<{
+    docIndex: number;
+    name: string;
+    hostHeadingIndex: number;
+  }> = [];
+  const steps: Array<{
+    docIndex: number;
+    hostHeadingIndex: number;
+    totalSteps: number;
+  }> = [];
   let docIndex = 0;
   const walk = (node: Node): void => {
-    const children = (node as { readonly children?: readonly Node[] }).children ?? [];
+    const children =
+      (node as { readonly children?: readonly Node[] }).children ?? [];
     for (const child of children) {
       if (child.type === "heading") {
         const h = child as Heading;
         if (h.depth === 2 || h.depth === 3) {
           const text = headingText(h).trim();
-          if (text.length > 0) sections.push({ headingIndex: sections.length, level: h.depth, text });
+          if (text.length > 0)
+            sections.push({
+              headingIndex: sections.length,
+              level: h.depth,
+              text,
+            });
         }
         continue;
       }
-      if (child.type === "containerDirective" || child.type === "leafDirective") {
+      if (
+        child.type === "containerDirective" ||
+        child.type === "leafDirective"
+      ) {
         docIndex += 1;
         const dir = child as ContainerDirective | LeafDirective;
-        const name = dir.type === "containerDirective" ? canonicalName(dir) : (getDirective(dir.name)?.name ?? dir.name);
+        const name =
+          dir.type === "containerDirective"
+            ? canonicalName(dir)
+            : (getDirective(dir.name)?.name ?? dir.name);
         const hostHeadingIndex = Math.max(0, sections.length - 1);
         if (FOLD_DIRECTIVE_NAMES.has(name)) {
           folds.push({ docIndex, name, hostHeadingIndex });
         } else if (name === "steps") {
-          const inner = (dir as { readonly children?: readonly Node[] }).children ?? [];
+          const inner =
+            (dir as { readonly children?: readonly Node[] }).children ?? [];
           const totalSteps = inner.filter(
-            (c) => c.type === "containerDirective" && canonicalName(c as ContainerDirective) === "step",
+            (c) =>
+              c.type === "containerDirective" &&
+              canonicalName(c as ContainerDirective) === "step",
           ).length;
           steps.push({ docIndex, hostHeadingIndex, totalSteps });
         }

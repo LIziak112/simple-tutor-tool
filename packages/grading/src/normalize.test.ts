@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { judgeOf, normalize } from "./normalize";
+import { equivalent } from "./rational";
 
 /**
  * 行为基线：旧版契约 docs/01_任务安排与契约.md §5 与 LaTeX 控制序列安全归一化。
@@ -81,6 +82,26 @@ describe("normalize：归一化规则", () => {
       expect(normalize("\\(a\\) 和 \\(b\\)")).toBe("a和b");
       expect(normalize("\\(1+2")).toBe("\\(1+2");
       expect(normalize("\\(1+2\\]")).toBe("\\(1+2\\]");
+    });
+    it("任意嵌套 \\(\\[...\\]\\) 与同类嵌套 \\(\\(1/2\\)\\) 一次剥净且严格幂等", () => {
+      const nestedSamples: ReadonlyArray<readonly [string, string]> = [
+        ["\\(\\[1/2\\]\\)", "1/2"],
+        ["\\[\\(1/2\\)\\]", "1/2"],
+        ["\\(\\(1/2\\)\\)", "1/2"],
+        ["\\[\\[\\frac{1}{2}\\]\\]", "\\frac{1}{2}"],
+        ["\\(a + \\[b + \\(c\\)\\]\\)", "a+b+c"],
+        ["\\$($1/2\\$)$", "1/2"],
+        ["1\\$,000", "1000"],
+        ["a\\ ,b\\$;c\\$:d\\$!e", "abcde"],
+        ["\\\\(1/2\\\\)", "\\\\(1/2\\\\)"],
+      ];
+      for (const [raw, expected] of nestedSamples) {
+        const once = normalize(raw);
+        expect(once).toBe(expected);
+        expect(normalize(once)).toBe(once);
+      }
+      expect(equivalent("\\(\\[1/2\\]\\)", "0.5")).toBe(true);
+      expect(equivalent("\\(\\(\\frac{1}{2}\\)\\)", "0.5")).toBe(true);
     });
     it("\\left \\right 移除但括号保留", () => {
       expect(normalize("\\left(1+2\\right)\\times 3")).toBe("(1+2)\\times3");

@@ -12,7 +12,11 @@ import {
   countStemBlankMarkers,
   studentStemMd,
 } from "./public-stem.ts";
-import { stripDuplicateChoiceOptionsFromStem } from "./choice-stem-dedup.ts";
+import {
+  normalizeOptionTextForDedup,
+  stripDuplicateChoiceOptionsFromStem,
+} from "./choice-stem-dedup.ts";
+import { mathifyAnswerText } from "./math-delimiters.ts";
 import { processor } from "./shared.ts";
 
 /**
@@ -302,5 +306,48 @@ describe("stripDuplicateChoiceOptionsFromStem & countStemBlankMarkers（包层�
   it("countStemBlankMarkers 借助 scanBlankMarkers 精确识别区间答案 [[[1,2]]] 并跳过公式内 $[[1,2]]$", () => {
     const stem = "设集合 $A = [[1,2]]$，则解集区间为 [[[1,2]]]，左闭右开区间为 [[[1,2)]]，普通空 [[3]]。";
     expect(countStemBlankMarkers(stem)).toBe(3);
+  });
+});
+
+describe("TLA-ts 形式化审计回归：选项去重包裹符标点幂等与金额+裸 LaTeX 重入幂等", () => {
+  it("normalizeOptionTextForDedup 与 stripDuplicateChoiceOptionsFromStem 对外层包裹符后的句末标点严格幂等且不贪婪吞并多段粗体", () => {
+    expect(normalizeOptionTextForDedup("A. **$x + 1$**。", 0)).toBe("x + 1");
+    expect(normalizeOptionTextForDedup("B. `x + 1`；", 1)).toBe("x + 1");
+    expect(normalizeOptionTextForDedup("C. $$x + 1$$。", 2)).toBe("x + 1");
+    expect(normalizeOptionTextForDedup("**甲** 与 **乙**。")).toBe("**甲** 与 **乙**");
+
+    for (const raw of ["**$x + 1$**。", "`code`；", "$$2x$$。", "**甲** 与 **乙**。"]) {
+      const once = normalizeOptionTextForDedup(raw);
+      expect(normalizeOptionTextForDedup(once)).toBe(once);
+    }
+
+    const stemWithBoldPunct = [
+      "选择正确表达式（）",
+      "",
+      "A. **$2x + 1$**。",
+      "B. **$2x - 1$**；",
+    ].join("\n");
+    expect(
+      stripDuplicateChoiceOptionsFromStem(stemWithBoldPunct, [
+        "$2x + 1$",
+        "$2x - 1$",
+      ]),
+    ).toBe("选择正确表达式（）");
+  });
+
+  it("mathifyAnswerText 在独立金额紧跟裸 LaTeX 时重入严格幂等，且不破坏合法数字开头行内公式", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ["$10 \\frac{1}{2}", "$10 $\\frac{1}{2}$"],
+      ["$19.99, x^2 + y_1", "$19.99, $x^2 + y_1$"],
+      ["$10, $$x^2$$", "$10, $$x^2$$"],
+      ["$10 \\text{ cm}$", "$10 \\text{ cm}$"],
+      ["$2x$ = $y$", "$2x$ = $y$"],
+      ["$10 - x$ = $20 - y$", "$10 - x$ = $20 - y$"],
+    ];
+    for (const [raw, expected] of cases) {
+      const once = mathifyAnswerText(raw);
+      expect(once).toBe(expected);
+      expect(mathifyAnswerText(once)).toBe(expected);
+    }
   });
 });

@@ -442,3 +442,88 @@ describe("新容器不进题干（防泄露边界，任意题型）", () => {
     expect(issues.filter((i) => i.level === "error")).toEqual([]);
   });
 });
+
+describe("TLA-ts 形式化审计回归：matching 重复槽位/选项复用与 ordering 重复序列项拦截", () => {
+  it("matching 参考答案重复赋值同一槽位：报 INVALID_REFERENCE_ANSWER_FORMAT，答案不落字段", () => {
+    const { q, issues } = question(
+      [
+        ":::::question{id=q1 type=matching}",
+        "::ref{material=mat-1 slots=slot-1..slot-2}",
+        "::::options",
+        ":::option{id=opt-1}",
+        "甲",
+        ":::",
+        ":::option{id=opt-2}",
+        "乙",
+        ":::",
+        "::::",
+        ":::answer",
+        "slot-1 = opt-1",
+        "slot-1 = opt-2",
+        ":::",
+        ":::::",
+      ].join("\n"),
+    );
+    expect(
+      issues.some(
+        (i) =>
+          i.code === "INVALID_REFERENCE_ANSWER_FORMAT" && i.level === "error",
+      ),
+    ).toBe(true);
+    expect(q?.answers).toBeUndefined();
+  });
+
+  it("matching 在默认 allow-repeat=false 下多槽复用同一选项：报 INVALID_OPTION_REF，答案不落字段", () => {
+    const { q, issues } = question(
+      [
+        ":::::question{id=q1 type=matching}",
+        "::ref{material=mat-1 slots=slot-1..slot-2}",
+        "::::options",
+        ":::option{id=opt-1}",
+        "甲",
+        ":::",
+        ":::option{id=opt-2}",
+        "乙",
+        ":::",
+        "::::",
+        ":::answer",
+        "slot-1 = opt-1",
+        "slot-2 = opt-1",
+        ":::",
+        ":::::",
+      ].join("\n"),
+    );
+    expect(
+      issues.some(
+        (i) => i.code === "INVALID_OPTION_REF" && i.level === "error",
+      ),
+    ).toBe(true);
+    expect(q?.answers).toBeUndefined();
+  });
+
+  it("ordering 参考答案出现重复排序项 id：报 INVALID_REFERENCE_ANSWER_FORMAT，防止漏项被静默标为干扰项", () => {
+    const { q, issues } = question(
+      [
+        "::::question{id=px type=ordering}",
+        ":::item{id=it-1}",
+        "第一句。",
+        ":::",
+        ":::item{id=it-2}",
+        "第二句。",
+        ":::",
+        ":::answer",
+        "it-1",
+        "it-1",
+        ":::",
+        "::::",
+      ].join("\n"),
+    );
+    expect(
+      issues.some(
+        (i) =>
+          i.code === "INVALID_REFERENCE_ANSWER_FORMAT" && i.level === "error",
+      ),
+    ).toBe(true);
+    expect(q?.answers).toBeUndefined();
+  });
+});

@@ -64,8 +64,27 @@ function findUnescapedSameLineDollar(text: string, fromIndex: number): number {
   return -1;
 }
 
+function opensPairedMathAt(text: string, dollarIndex: number): boolean {
+  const afterOpen = text[dollarIndex + 1];
+  if (afterOpen === undefined) return false;
+  if (afterOpen === "$") {
+    const closeDisplay = text.indexOf("$$", dollarIndex + 2);
+    return closeDisplay > dollarIndex + 2;
+  }
+  if (/\s/.test(afterOpen)) return false;
+  const closeInline = findUnescapedSameLineDollar(text, dollarIndex + 1);
+  if (closeInline <= dollarIndex + 1) return false;
+  if (/\s/.test(text[closeInline - 1] ?? "")) return false;
+  const inner = text.slice(dollarIndex + 1, closeInline);
+  return (
+    INLINE_MATH_SYNTAX_RE.test(inner) ||
+    /[/-]/.test(inner) ||
+    /^[A-Za-z]$/.test(inner)
+  );
+}
+
 /**
- * 区分独立美元金额前缀（`$19.99`、`$19.99 to $49.99`）与以数字开头的成对行内公式（`$10 \text{ cm}$`、`$2x + 1$`）。
+ * 区分独立美元金额前缀（`$19.99`、`$19.99 to $49.99`、`$10 $\frac{1}{2}$`）与以数字开头的成对行内公式（`$10 \text{ cm}$`、`$2x + 1$`）。
  */
 export function isStandaloneCurrencyDollarAt(
   text: string,
@@ -87,7 +106,18 @@ export function isStandaloneCurrencyDollarAt(
     (afterNextDollar !== undefined && /\d/.test(afterNextDollar)) ||
     CJK_OR_FULLWIDTH_RE.test(between) ||
     /\b[a-zA-Z]{2,}\b/.test(between);
-  return looksLikeSecondCurrencyOrProse ? currMatch[0].length : 0;
+  if (looksLikeSecondCurrencyOrProse) return currMatch[0].length;
+
+  // 若金额后仅隔空白/标点紧跟一个自闭合的 $...$ 或 $$...$$ 公式（如 mathify 第一遍产出的 "$10 $\frac{1}{2}$"），
+  // 且金额与该开定界符之间既无紧贴变量名（排除 "$2x$"）也无算术减除号（排除 "$10 - x$" / "$10/3$"），则仍识别为独立金额以保证严格幂等。
+  if (
+    !/^[A-Za-z_(]/.test(between) &&
+    !/[/-]/.test(between) &&
+    opensPairedMathAt(text, nextDollar)
+  ) {
+    return currMatch[0].length;
+  }
+  return 0;
 }
 
 interface MathScanToken {

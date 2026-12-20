@@ -22,8 +22,8 @@ const TASK_LIST_PREFIX_RE = /^\s*[-*+]\s+\[[ xX]\]/;
 const TASK_LIST_LINE_RE = /^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$/;
 const LETTERED_LINE_RE =
   /^\s*(?:[-*+]\s+)?(?:[（(]([A-Za-z])[)）]|([A-Za-z])\s*[.、．:：)）])\s*(.+?)\s*$/;
-const INLINE_LETTER_SPLIT_RE =
-  /(?:^|\s{2,}|\t+)(?:[（(]([A-Za-z])[)）]|([A-Za-z])\s*[.、．:：)）])\s*/g;
+const INLINE_LETTER_SPLIT_PATTERN =
+  "(?:^|\\s{2,}|\\t+)(?:[（(]([A-Za-z])[)）]|([A-Za-z])\\s*[.、．:：)）])\\s*";
 
 export function extractChoiceOptionTexts(
   options: readonly unknown[] | undefined,
@@ -59,22 +59,39 @@ function stripOptionalLeadingLetter(text: string, expectedIdx: number): string {
   return text.trim();
 }
 
+/**
+ * 幂等剥除选项文本的外层句末标点、强调/行内代码/数学包裹符与内联数学定界符：
+ * 采用不动点剥皮循环，避免 `**$x + 1$**。` 因句末标点挡在包裹符外而残留 `**`，
+ * 同时采用非越界配对防止 `**a** and **b**` 或 `$$a$$ and $$b$$` 贪婪吞并内部包裹符。
+ */
 export function normalizeOptionTextForDedup(
   raw: string,
   expectedIdx?: number,
 ): string {
-  const maybeStripped =
+  let cur =
     expectedIdx !== undefined
       ? stripOptionalLeadingLetter(raw, expectedIdx)
       : raw.trim();
-  return maybeStripped
-    .replace(/^\$\$([\s\S]*)\$\$$/, "$1")
-    .replace(/^\$([^$\n]+)\$$/, "$1")
+
+  while (cur.length > 0) {
+    const prev = cur;
+    cur = cur
+      .trim()
+      .replace(/[；;。.,，]+\s*$/, "")
+      .trim()
+      .replace(/^\$\$((?:(?!\$\$)[\s\S])+)\$\$$/, "$1")
+      .replace(/^\$([^$\n]+)\$$/, "$1")
+      .replace(/^(\*\*|__)((?:(?!\1)[\s\S])+)\1$/, "$2")
+      .replace(/^`([^`]+)`$/, "$1")
+      .trim();
+    if (cur === prev) break;
+  }
+
+  return cur
+    .replace(/\$\$([^$\n]+)\$\$/g, "$1")
     .replace(/\$([^$\n]+)\$/g, "$1")
-    .replace(/^(\*\*|__)(.*)\1$/, "$2")
-    .replace(/^`([^`]+)`$/, "$1")
     .replace(/\s+/g, " ")
-    .replace(/[；;。.,，]\s*$/, "")
+    .replace(/[；;。.,，]+\s*$/, "")
     .trim();
 }
 
@@ -145,16 +162,15 @@ function parseInlineOptionRow(line: string): ParsedOptionCandidate[] | null {
     readonly start: number;
     readonly bodyStart: number;
   }[] = [];
-  INLINE_LETTER_SPLIT_RE.lastIndex = 0;
-  let m: RegExpExecArray | null = INLINE_LETTER_SPLIT_RE.exec(trimmed);
-  while (m !== null) {
+  const splitRe = new RegExp(INLINE_LETTER_SPLIT_PATTERN, "g");
+  for (const m of trimmed.matchAll(splitRe)) {
+    const idx = m.index ?? 0;
     const ch = (m[1] ?? m[2] ?? "").toUpperCase();
     matches.push({
       letterIndex: ch.charCodeAt(0) - 65,
-      start: m.index,
-      bodyStart: m.index + m[0].length,
+      start: idx,
+      bodyStart: idx + m[0].length,
     });
-    m = INLINE_LETTER_SPLIT_RE.exec(trimmed);
   }
 
   if (matches.length < 2 || matches[0]?.start !== 0) return null;

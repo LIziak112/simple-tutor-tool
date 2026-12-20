@@ -29,13 +29,6 @@ export const FALLBACK_UNIT_ID = "unit";
 export const FALLBACK_UNIT_TITLE = "未命名单元";
 
 /**
- * 围栏属性行内是否已声明 id=（键前是行首/空白/左花括号）。
- * question.ts 的题容器 id 注入/判定与 normalize-ids.ts 的通用围栏注入共用
- * 同一出处，不得各自复制。
- */
-export const FENCE_ATTR_ID_RE = /(^|[\s{])id\s*=/;
-
-/**
  * question 开围栏行的解析器宽口径（单一出处）：`::…:question` 任意冒号数 +
  * 可选 `[标签]` + 可选 `{属性}`（前后可有空白）。
  */
@@ -52,6 +45,119 @@ export function quoteDirectiveValue(value: string): string | undefined {
   if (!value.includes('"')) return `"${value}"`;
   if (!value.includes("'")) return `'${value}'`;
   return undefined;
+}
+
+/**
+ * 单遍 O(N) 词法判定指令属性块 `{...}` 是否显式声明了非空 `id`（对齐 remark-directive 语法）：
+ * - 严格跳过双引号 `"..."` 与单引号 `'...'` 字符串字面量（避免 `knowledge="函数 id=1 性质"` 误判为已声明 id）；
+ * - 识别任意顶层 `#<id>` 简写（如 `{#q1 type=choice}`、`{type=choice #q1}`）；
+ * - 识别顶层独立属性键 `id = <value>`，若存在未闭合引号则与 remark-directive 一致视为无效属性块。
+ */
+export function fenceAttrsHaveExplicitId(
+  attrsBlock: string | null | undefined,
+): boolean {
+  if (
+    !attrsBlock ||
+    !attrsBlock.startsWith("{") ||
+    !attrsBlock.endsWith("}")
+  ) {
+    return false;
+  }
+  const inner = attrsBlock.slice(1, -1);
+  const n = inner.length;
+  let resolvedId: string | undefined;
+  let i = 0;
+
+  while (i < n) {
+    while (i < n && /\s/.test(inner[i]!)) i += 1;
+    if (i >= n) break;
+
+    const ch = inner[i]!;
+    if (ch === "#") {
+      i += 1;
+      const start = i;
+      while (i < n && !/[\s}=#"'.]/.test(inner[i]!)) i += 1;
+      if (i > start) {
+        resolvedId = inner.slice(start, i);
+      }
+      continue;
+    }
+
+    if (ch === ".") {
+      i += 1;
+      while (i < n && !/[\s}=#"'.]/.test(inner[i]!)) i += 1;
+      continue;
+    }
+
+    const keyStart = i;
+    while (i < n && !/[\s="{}']/.test(inner[i]!)) i += 1;
+    const key = inner.slice(keyStart, i);
+
+    if (key.length === 0) {
+      if (ch === '"' || ch === "'") {
+        const close = inner.indexOf(ch, i + 1);
+        if (close === -1) return false;
+        i = close + 1;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    while (i < n && /\s/.test(inner[i]!)) i += 1;
+    if (inner[i] !== "=") {
+      continue;
+    }
+    i += 1;
+    while (i < n && /\s/.test(inner[i]!)) i += 1;
+
+    let val = "";
+    if (i < n && (inner[i] === '"' || inner[i] === "'")) {
+      const quote = inner[i]!;
+      const close = inner.indexOf(quote, i + 1);
+      if (close === -1) return false;
+      val = inner.slice(i + 1, close);
+      i = close + 1;
+    } else {
+      const valStart = i;
+      while (i < n && !/\s/.test(inner[i]!)) i += 1;
+      val = inner.slice(valStart, i);
+    }
+
+    if (key === "id") {
+      resolvedId = val;
+    }
+  }
+
+  return resolvedId !== undefined && resolvedId.trim().length > 0;
+}
+
+/** 判定单行 question 开围栏是否已显式携带非空 id 属性 */
+export function questionFenceHasExplicitId(fenceLine: string): boolean {
+  const match = QUESTION_FENCE_RE.exec(fenceLine);
+  return match !== null && fenceAttrsHaveExplicitId(match[2] ?? null);
+}
+
+/**
+ * 向单行 question 开围栏追加 `key=quotedValue` 属性（question.ts 与 lecture.ts 单源共用）。
+ */
+export function appendQuestionFenceAttr(
+  fenceLine: string,
+  key: string,
+  quotedValue: string,
+): string | undefined {
+  const match = QUESTION_FENCE_RE.exec(fenceLine);
+  if (match === null) return undefined;
+  const [, prefix, attrs, trailing] = match;
+  if (prefix === undefined) return undefined;
+  const attr = `${key}=${quotedValue}`;
+  if (attrs === undefined) {
+    return `${prefix}{${attr}}${trailing ?? ""}`;
+  }
+  const inner = attrs.slice(1, -1).trimEnd();
+  return `${prefix}{${inner.length > 0 ? `${inner} ` : ""}${attr}}${
+    trailing ?? ""
+  }`;
 }
 
 // ---------- 原文切分工具（「原文是真相」：按行号切原始文本，不重新序列化） ----------

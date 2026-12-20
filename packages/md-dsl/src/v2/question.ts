@@ -18,14 +18,14 @@ import { materialRefOf, parseRefAttrs } from "./materials.ts";
 import type { QmRefSite } from "./references.ts";
 import { parseRubricBlock } from "./rubric.ts";
 import {
+  appendQuestionFenceAttr,
   canonicalName,
-  FENCE_ATTR_ID_RE,
   innerEndLine,
   isContainer,
   isText,
   lineRange,
   makeIssue,
-  QUESTION_FENCE_RE,
+  questionFenceHasExplicitId,
   quoteDirectiveValue,
   sliceInnerLines,
   sliceLines,
@@ -60,57 +60,37 @@ export function defaultQuestionIdOf(unitId: string, ordinal: number): string {
 
 // ---------- 围栏 id 注入与判定 ----------
 
-interface QuestionFenceMatch {
-  readonly prefix: string;
-  readonly attrs: string | null;
-  readonly trailing: string;
-}
-
-function matchQuestionFence(sourceMd: string): QuestionFenceMatch | null {
+function splitFirstFenceLine(sourceMd: string): {
+  readonly firstLine: string;
+  readonly cr: string;
+  readonly rest: string;
+} {
   const newlineIndex = sourceMd.indexOf("\n");
-  const firstLine = (
-    newlineIndex === -1 ? sourceMd : sourceMd.slice(0, newlineIndex)
-  ).replace(/\r$/, "");
-  const match = QUESTION_FENCE_RE.exec(firstLine);
-  if (match === null) return null;
+  const rawFirst =
+    newlineIndex === -1 ? sourceMd : sourceMd.slice(0, newlineIndex);
+  const hasCr = rawFirst.endsWith("\r");
   return {
-    prefix: match[1] ?? "",
-    attrs: match[2] ?? null,
-    trailing: match[3] ?? "",
+    firstLine: hasCr ? rawFirst.slice(0, -1) : rawFirst,
+    cr: hasCr ? "\r" : "",
+    rest: newlineIndex === -1 ? "" : sourceMd.slice(newlineIndex),
   };
-}
-
-function fenceAttrsHaveExplicitId(attrs: string | null): boolean {
-  return (
-    attrs !== null && (FENCE_ATTR_ID_RE.test(attrs) || attrs.startsWith("{#"))
-  );
 }
 
 /**
  * 给题目 sourceMd 的容器开始行注入显式 id 属性（无 id 时）：
- * 复用与 lecture.ts 相同的 quoteDirectiveValue 安全引号策略（remark-directive 不对双引号内
- * `\\` 做反转义，不能使用 JSON.stringify，防止含反斜杠的 id 往返变成双反斜杠）。
+ * 复用与 lecture.ts 共用的引号感知属性扫描与 quoteDirectiveValue 安全引号策略。
  */
 export function withQuestionId(sourceMd: string, id: string): string {
-  const newlineIndex = sourceMd.indexOf("\n");
-  const rest = newlineIndex === -1 ? "" : sourceMd.slice(newlineIndex);
-  const fence = matchQuestionFence(sourceMd);
-  if (fence === null) return sourceMd;
-  if (fenceAttrsHaveExplicitId(fence.attrs)) return sourceMd;
+  const { firstLine, cr, rest } = splitFirstFenceLine(sourceMd);
+  if (questionFenceHasExplicitId(firstLine)) return sourceMd;
   const quoted = quoteDirectiveValue(id);
   if (quoted === undefined) return sourceMd;
-  const attr = `id=${quoted}`;
-  const inner = fence.attrs === null ? "" : fence.attrs.slice(1, -1).trimEnd();
-  const injected =
-    fence.attrs === null
-      ? `${fence.prefix}{${attr}}${fence.trailing}`
-      : `${fence.prefix}{${inner.length > 0 ? `${inner} ${attr}` : attr}}${fence.trailing}`;
-  return `${injected}${rest}`;
+  const injected = appendQuestionFenceAttr(firstLine, "id", quoted);
+  return injected === undefined ? sourceMd : `${injected}${cr}${rest}`;
 }
 
 export function hasExplicitQuestionId(sourceMd: string): boolean {
-  const fence = matchQuestionFence(sourceMd);
-  return fence !== null && fenceAttrsHaveExplicitId(fence.attrs);
+  return questionFenceHasExplicitId(splitFirstFenceLine(sourceMd).firstLine);
 }
 
 /** 从文档顶层子级中解析全部 question 容器（按出现顺序） */
@@ -276,17 +256,17 @@ function extractQuestion(
 
   let answers: QuestionAnswers | undefined;
   switch (attrs.type) {
-    case "fill":
-      if (scan.blanks.length > 0)
-        answers = { kind: "fill", blanks: scan.blanks };
-      break;
     case "judge":
       if (scan.judge !== undefined)
         answers = { kind: "judge", value: scan.judge };
       break;
+    case "fill":
+      if (scan.blanks.length > 0)
+        answers = { kind: "fill", blanks: scan.blanks };
+      break;
     case "choice": {
-      const index = scan.taskItems.findIndex((item) => item.checked);
-      if (index >= 0) answers = { kind: "choice", index };
+      const checked = scan.taskItems.findIndex((item) => item.checked);
+      if (checked >= 0) answers = { kind: "choice", index: checked };
       break;
     }
     case "multi": {
@@ -306,6 +286,7 @@ function extractQuestion(
       if (answerText !== undefined && matchingPool !== undefined) {
         answers = parseMatchingAnswer(answerText, {
           optionIds: new Set(matchingPool.options.map((option) => option.id)),
+          allowRepeat: matchingPool.allowRepeat,
           line: startLine,
           issues,
         });
@@ -515,7 +496,7 @@ function taskItemText(item: ListItem, lines: readonly string[]): string {
 
 // ---------- TT-06：题级 ::ref 行内式与 matching/ordering 结构抽取 ----------
 
-const INLINE_REF_RE = /::ref\{([^{}]*)\}/g;
+const INLINE_REF_PATTERN = "::ref\\{([^{}]*)\\}";
 
 function collectInlineRefs(
   nodes: readonly RootContent[],
@@ -534,7 +515,9 @@ function collectInlineRefs(
       if (!isText(current)) return;
       const baseLine = current.position?.start.line ?? 1;
       const baseColumn = current.position?.start.column ?? 1;
-      for (const match of current.value.matchAll(INLINE_REF_RE)) {
+      for (const match of current.value.matchAll(
+        new RegExp(INLINE_REF_PATTERN, "g"),
+      )) {
         const ref = materialRefOf(parseRefAttrs(match[1] ?? ""));
         if (ref === undefined) continue;
         const index = match.index ?? 0;
@@ -602,11 +585,14 @@ function parseMatchingAnswer(
   answerText: string,
   ctx: {
     readonly optionIds: ReadonlySet<string>;
+    readonly allowRepeat: boolean;
     readonly line: number;
     readonly issues: LintIssue[];
   },
 ): QuestionAnswers | undefined {
   const pairs: Record<string, string> = {};
+  const seenSlots = new Set<string>();
+  const optionFirstSlot = new Map<string, string>();
   let broken = false;
   for (const raw of answerText.split("\n")) {
     const line = raw.trim();
@@ -627,6 +613,20 @@ function parseMatchingAnswer(
     }
     const slot = match[1] ?? "";
     const option = match[2] ?? "";
+    if (seenSlots.has(slot)) {
+      ctx.issues.push(
+        makeIssue(
+          "error",
+          ctx.line,
+          1,
+          "INVALID_REFERENCE_ANSWER_FORMAT",
+          `matching 参考答案中槽位「${slot}」重复赋值：每个槽位只能绑定一个标准选项；该参考答案不落结构化字段，发布校验将拒绝`,
+        ),
+      );
+      broken = true;
+      continue;
+    }
+    seenSlots.add(slot);
     if (!ctx.optionIds.has(option)) {
       ctx.issues.push(
         makeIssue(
@@ -639,6 +639,23 @@ function parseMatchingAnswer(
       );
       broken = true;
       continue;
+    }
+    const priorSlot = optionFirstSlot.get(option);
+    if (!ctx.allowRepeat && priorSlot !== undefined) {
+      ctx.issues.push(
+        makeIssue(
+          "error",
+          ctx.line,
+          1,
+          "INVALID_OPTION_REF",
+          `matching 参考答案在 allow-repeat=false 下把选项「${option}」同时赋给了槽位「${priorSlot}」与「${slot}」：如需多槽复用同一选项请声明 ::::options{allow-repeat=true}；该参考答案不落结构化字段，发布校验将拒绝`,
+        ),
+      );
+      broken = true;
+      continue;
+    }
+    if (priorSlot === undefined) {
+      optionFirstSlot.set(option, slot);
     }
     pairs[slot] = option;
   }
@@ -665,6 +682,7 @@ function parseOrderingAnswer(
     );
   }
   const sequence: string[] = [];
+  const seenItems = new Set<string>();
   let broken = false;
   for (const raw of answerText.split("\n")) {
     const line = raw.trim();
@@ -682,6 +700,20 @@ function parseOrderingAnswer(
       broken = true;
       continue;
     }
+    if (seenItems.has(line)) {
+      ctx.issues.push(
+        makeIssue(
+          "error",
+          ctx.line,
+          1,
+          "INVALID_REFERENCE_ANSWER_FORMAT",
+          `ordering 参考答案中排序项「${line}」重复出现：标准排序序列中的每个排序项至多出现一次；该参考答案不落结构化字段，发布校验将拒绝`,
+        ),
+      );
+      broken = true;
+      continue;
+    }
+    seenItems.add(line);
     sequence.push(line);
   }
   if (broken || sequence.length === 0) return undefined;

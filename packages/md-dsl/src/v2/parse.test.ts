@@ -1,4 +1,4 @@
-import { withQuestionId } from "./question.ts";
+import { hasExplicitQuestionId, withQuestionId } from "./question.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
@@ -1161,5 +1161,56 @@ describe("解析与往返保真回归", () => {
       kind: "fill",
       blanks: [["[1,2]"], ["secret"], ["bold"]],
     });
+  });
+});
+
+describe("TLA-ts 形式化审计回归：引号感知围栏 id 词法判定与注入", () => {
+  it("属性值引号内包含 ' id=' 子串时不误判为已声明显式 id，且与 remark-directive 解析一致", () => {
+    const raw = [
+      '::::question{type=choice knowledge="函数 id=1 性质"}',
+      "判断下列函数（）",
+      "",
+      "- [x] 正确",
+      "- [ ] 错误",
+      "::::",
+    ].join("\n");
+    expect(hasExplicitQuestionId(raw)).toBe(false);
+
+    const injected = withQuestionId(raw, "u1-q1");
+    expect(hasExplicitQuestionId(injected)).toBe(true);
+    expect(injected).toContain('id="u1-q1"');
+
+    const parsedDoc = parseDocument(["---", "kind: practice", "unit: u1", "---", "", injected].join("\n"));
+    expect(parsedDoc.units[0]?.questions[0]?.id).toBe("u1-q1");
+    expect(parsedDoc.units[0]?.questions[0]?.idExplicit).toBe(true);
+  });
+
+  it('支持非首位的 #id 简写属性并忽略空串 id=""', () => {
+    const shorthand = [
+      "::::question{type=judge #custom-7}",
+      "题干 [[正确]]",
+      "::::",
+    ].join("\n");
+    expect(hasExplicitQuestionId(shorthand)).toBe(true);
+    expect(withQuestionId(shorthand, "u1-1")).toBe(shorthand);
+
+    const chainedClassId = [
+      "::::question{.highlight#custom-8 type=judge}",
+      "题干 [[正确]]",
+      "::::",
+    ].join("\n");
+    expect(hasExplicitQuestionId(chainedClassId)).toBe(true);
+    expect(withQuestionId(chainedClassId, "u1-8")).toBe(chainedClassId);
+    const parsedChained = parseDocument(["---", "kind: practice", "unit: u1", "---", "", chainedClassId].join("\n"));
+    expect(parsedChained.units[0]?.questions[0]?.id).toBe("custom-8");
+
+    const emptyId = [
+      '::::question{id="" type=judge}',
+      "题干 [[正确]]",
+      "::::",
+    ].join("\n");
+    expect(hasExplicitQuestionId(emptyId)).toBe(false);
+    const fixedEmpty = withQuestionId(emptyId, "u1-2");
+    expect(hasExplicitQuestionId(fixedEmpty)).toBe(true);
   });
 });
