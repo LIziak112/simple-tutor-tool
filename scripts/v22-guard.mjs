@@ -16,7 +16,7 @@ export function scan(root, { requireNonEmpty = true } = {}) {
     if (file.startsWith('ownclass-plugins/') || file.startsWith('ownclass-web-sdk/')) continue;
     if (
       !/^(ownclass-[^/]+|authority-store|workspace-shell)\//.test(file) ||
-      /(^|\/)(node_modules|tests|dist)\//.test(file) ||
+      /(^|\/(?:node_modules|tests|dist))\//.test(file) ||
       !/(?:\.[cm]?[jt]sx?|\/package\.json)$/.test(file)
     ) {
       continue;
@@ -24,21 +24,28 @@ export function scan(root, { requireNonEmpty = true } = {}) {
     const src = readFileSync(join(base, file), 'utf8');
     if (!file.endsWith('.json')) scanned += 1;
     if (
-      /['"][^'"\n]*(?:@learning-kernel\/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass\/(?:plugins|web-sdk|authority-store-legacy))/.test(
+      /['"`][^'"`\n]*(?:@learning-kernel\/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass\/(?:plugins|web-sdk|authority-store-legacy))/.test(
         src,
       )
     ) {
       return result('LEGACY');
     }
     const layer = file.match(/^ownclass-l([0-4])\//)?.[1];
-    if (layer && /['"][^'"\n]*(?:^|\/|\.\.\/)apps\//.test(src)) {
+    if (layer && !file.endsWith('.json')) {
+      for (const m of src.matchAll(/\bimport\s*\(([^)]*)\)/g)) {
+        if (!/^\s*(?:'[^'\n]+'|"[^"\n]+"|`[^`${}\n]+`)\s*$/.test(m[1])) {
+          return result('REVERSE');
+        }
+      }
+    }
+    if (layer && /['"`](?:apps\/|(?:[^'"`\n]*\/)?apps\/)/.test(src)) {
       return result('REVERSE');
     }
-    if (layer && layer <= '2' && /["'][^"'\n]*workspace-shell/.test(src)) {
+    if (layer && layer <= '2' && /['"`][^'"`\n]*workspace-shell/.test(src)) {
       return result('REVERSE');
     }
     if (layer) {
-      for (const [, target] of src.matchAll(/['"][^'"\n]*?(?:@ownclass\/l|ownclass-l)([0-4])/g)) {
+      for (const [, target] of src.matchAll(/['"`][^'"`\n]*?(?:@ownclass\/l|ownclass-l)([0-4])/g)) {
         if (target > layer) return result('REVERSE');
       }
     }

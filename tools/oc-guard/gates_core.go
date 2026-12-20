@@ -52,9 +52,10 @@ var (
 	outboxSeqRe   = regexp.MustCompile(`\b(outboxSeq|outbox_seq)\b`)
 	domGlobalsRe  = regexp.MustCompile(`\b(window|document|localStorage|sessionStorage|indexedDB)\b`)
 	fetchCallRe   = regexp.MustCompile(`\bfetch\s*\(`)
-	lineFromRe    = regexp.MustCompile(`\bfrom\s+['"]([^'"]+)['"]`)
-	lineImportRe  = regexp.MustCompile(`\bimport\s+['"]([^'"]+)['"]`)
-	lineRequireRe = regexp.MustCompile(`\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)`)
+	lineFromRe      = regexp.MustCompile(`\bfrom\s+[\x27"\x60]([^\x27"\x60]+)[\x27"\x60]`)
+	lineImportRe    = regexp.MustCompile(`\bimport\s+[\x27"\x60]([^\x27"\x60]+)[\x27"\x60]`)
+	lineDynImportRe = regexp.MustCompile(`\bimport\s*\(\s*[\x27"\x60]([^\x27"\x60]+)[\x27"\x60]\s*\)`)
+	lineRequireRe   = regexp.MustCompile(`\brequire\s*\(\s*[\x27"\x60]([^\x27"\x60]+)[\x27"\x60]\s*\)`)
 )
 
 func isForbiddenCoreImport(spec string) bool {
@@ -102,7 +103,7 @@ func containsBoundedTerm(lowerLine, term string) bool {
 }
 
 func extractLineImports(line string) []string {
-	if !strings.Contains(line, "'") && !strings.Contains(line, "\"") {
+	if !strings.Contains(line, "'") && !strings.Contains(line, "\"") && !strings.Contains(line, "`") {
 		return nil
 	}
 	hasFrom := strings.Contains(line, "from")
@@ -119,6 +120,9 @@ func extractLineImports(line string) []string {
 	}
 	if hasImport {
 		for _, m := range lineImportRe.FindAllStringSubmatch(line, -1) {
+			specs = append(specs, m[1])
+		}
+		for _, m := range lineDynImportRe.FindAllStringSubmatch(line, -1) {
 			specs = append(specs, m[1])
 		}
 	}

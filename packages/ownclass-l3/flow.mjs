@@ -444,14 +444,23 @@ export function connect(db) {
       const { state, events, dispatch } = step(prev, cmd);
       const release = state.phase === 'RELEASED';
       const weights = JSON.parse(row.weights);
-      const slotFlag =
-        i !== undefined
-          ? (get('SELECT student_flag FROM participant_draft_meta WHERE run=? AND slot=?', id, i)?.student_flag ?? null)
-          : null;
-      const hasProposalsTable = Boolean(get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='staging_proposals_v22'"));
-      const aiCount = hasProposalsTable
-        ? (get('SELECT count(*) AS n FROM staging_proposals_v22 WHERE run=? AND space=?', id, row.space)?.n ?? 0)
-        : 0;
+      let slotFlag = null;
+      if (i !== undefined) {
+        slotFlag = get('SELECT student_flag FROM participant_draft_meta WHERE run=? AND slot=?', id, i)?.student_flag ?? null;
+      } else {
+        const flags = db
+          .prepare('SELECT student_flag FROM participant_draft_meta WHERE run=? AND student_flag IS NOT NULL')
+          .all(id)
+          .map((r) => r.student_flag);
+        slotFlag = flags.includes('unsure') ? 'unsure' : flags.includes('confident') ? 'confident' : null;
+      }
+      if (prev.phase === 'IN_PROGRESS') {
+        const hasProposalsTable = Boolean(get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='staging_proposals_v22'"));
+        const liveAiCount = hasProposalsTable
+          ? (get('SELECT count(*) AS n FROM staging_proposals_v22 WHERE run=? AND space=?', id, row.space)?.n ?? 0)
+          : 0;
+        if (liveAiCount > 0) state.ai = Math.max(state.ai ?? 0, 1);
+      }
       const cohortRow = row.cohort_id
         ? get('SELECT policy_json FROM cohort_sessions WHERE cohort_id=? AND space_id=?', row.cohort_id, row.space)
         : null;
@@ -459,7 +468,7 @@ export function connect(db) {
       const envelope = {
         authority: actor.role,
         exposure: state.exposure ?? 0,
-        ai: aiCount > 0 ? 1 : 0,
+        ai: state.ai ?? 0,
         container: containerKind,
       };
       const record = (kindLabel, body, value = null, slotIdx = i ?? null, ep = epoch ?? 0, isHumanEval = false) => {

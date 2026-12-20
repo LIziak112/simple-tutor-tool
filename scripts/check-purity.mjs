@@ -105,9 +105,10 @@ function scanCommonNondeterminism(file, stripped) {
 
 function extractLineImports(text) {
   return [
-    ...text.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g),
-    ...text.matchAll(/\bimport\s+['"]([^'"]+)['"]/g),
-    ...text.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g),
+    ...text.matchAll(/\bfrom\s+['"`]([^'"`]+)['"`]/g),
+    ...text.matchAll(/\bimport\s+['"`]([^'"`]+)['"`]/g),
+    ...text.matchAll(/\bimport\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g),
+    ...text.matchAll(/\brequire\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g),
   ].map((m) => m[1]);
 }
 

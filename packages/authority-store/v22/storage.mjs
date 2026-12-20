@@ -14,7 +14,16 @@ function segment(s) {
 }
 
 export function computeLegacyOwnerKeyHash(legacyNamespaceId, legacySubjectId) {
-  if (typeof legacyNamespaceId !== 'string' || typeof legacySubjectId !== 'string') fail('INVALID_SCOPE');
+  if (
+    typeof legacyNamespaceId !== 'string' ||
+    typeof legacySubjectId !== 'string' ||
+    !legacyNamespaceId.length ||
+    !legacySubjectId.length ||
+    legacyNamespaceId.includes('\0') ||
+    legacySubjectId.includes('\0')
+  ) {
+    fail('INVALID_SCOPE');
+  }
   return createHash('sha256').update(`${legacyNamespaceId}\0${legacySubjectId}`, 'utf8').digest('hex');
 }
 
@@ -97,6 +106,13 @@ export function cutoverLegacyAuthority(authorityDbPath) {
       const hasLedger = db
         .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='erasure_ledger'")
         .get();
+      const prevSeqRow = db
+        .prepare("SELECT seq FROM sqlite_sequence WHERE name='erasure_ledger'")
+        .get();
+      const prevMaxIdRow = hasLedger
+        ? db.prepare('SELECT COALESCE(MAX(erasure_seq), 0) AS m FROM erasure_ledger').get()
+        : { m: 0 };
+      const highWaterSeq = Math.max(Number(prevSeqRow?.seq ?? 0), Number(prevMaxIdRow?.m ?? 0));
       if (hasLedger && !String(hasLedger.sql).includes("'entity'")) {
         db.exec(`
           CREATE TABLE erasure_ledger_v22_upgrade(
@@ -149,6 +165,14 @@ export function cutoverLegacyAuthority(authorityDbPath) {
         ) STRICT;
         PRAGMA application_id=22001;
       `);
+      if (highWaterSeq > 0) {
+        const curSeq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name='erasure_ledger'").get();
+        if (!curSeq) {
+          db.prepare("INSERT INTO sqlite_sequence(name, seq) VALUES('erasure_ledger', ?)").run(highWaterSeq);
+        } else if (Number(curSeq.seq) < highWaterSeq) {
+          db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'erasure_ledger'").run(highWaterSeq);
+        }
+      }
       const after = list(db);
       if (after.length !== existing.length) fail('WATERMARK_REGRESSION');
       db.exec('COMMIT');

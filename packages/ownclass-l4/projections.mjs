@@ -117,25 +117,36 @@ export function attachProjections(db, core) {
     for (const r of releasedRuns) {
       const { summary } = computeRunArbitration(db, r);
       if (summary.status !== 'EVALUATED' || summary.score === null) continue;
-      const latestEvent = get(
-        `SELECT e.seq, e.occurred_at, e.skeleton_json
-         FROM event_links el JOIN causal_events e USING(seq)
-         WHERE el.run = ?
-         ORDER BY e.seq DESC LIMIT 1`,
-        r.id,
-      );
-      const skel = latestEvent?.skeleton_json ? JSON.parse(latestEvent.skeleton_json) : {};
+      const attemptAnchor =
+        get(
+          `SELECT e.seq, e.occurred_at, e.skeleton_json
+           FROM oc_marks m JOIN causal_events e USING(seq)
+           WHERE m.run = ? AND m.attempt IS NULL
+           ORDER BY e.seq DESC LIMIT 1`,
+          r.id,
+        ) ??
+        get(
+          `SELECT e.seq, e.occurred_at, e.skeleton_json
+           FROM event_links el JOIN causal_events e USING(seq)
+           WHERE el.run = ?
+           ORDER BY e.seq ASC LIMIT 1`,
+          r.id,
+        );
+      const runEventSeqs = all('SELECT seq FROM event_links WHERE run=? ORDER BY seq', r.id).map((x) => x.seq);
+      const skel = attemptAnchor?.skeleton_json ? JSON.parse(attemptAnchor.skeleton_json) : {};
       const env = skel.envelope ?? {};
       timeline.push({
         kind: 'verdict',
-        occurredAt: latestEvent?.occurred_at ?? 0,
-        seq: latestEvent?.seq ?? 0,
+        occurredAt: attemptAnchor?.occurred_at ?? 0,
+        seq: attemptAnchor?.seq ?? 0,
+        runEventSeqs,
         runId: r.id,
         bp: summary.score,
         needsHumanRecheck: summary.needs_human_recheck,
         exposureWatermark: env.exposure ?? 0,
         aiLevel: env.ai ?? 0,
         containerKind: env.container ?? 'assignment',
+        studentFlag: env.studentFlag ?? null,
       });
     }
 
@@ -188,7 +199,7 @@ export function attachProjections(db, core) {
         continue;
       }
 
-      if (exemptedSeqs.has(item.seq)) {
+      if (exemptedSeqs.has(item.seq) || (item.runEventSeqs && item.runEventSeqs.some((s) => exemptedSeqs.has(s)))) {
         whyTrace.push({
           seq: item.seq,
           type: 'verdict_exempted',

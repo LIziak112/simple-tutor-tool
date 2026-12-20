@@ -51,21 +51,42 @@ WHEN NEW.slot='public' BEGIN
     ELSE json_type(o.value,'$.text') IS NOT 'text' OR (SELECT count(*) FROM json_each(o.value)) != 1 END
   );
   SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
+    SELECT 1 FROM json_each(NEW.body,'$.prompts') AS p
+    WHERE CASE WHEN p.type != 'object' THEN 1
+    ELSE json_type(p.value,'$.text') IS NOT 'text' OR (SELECT count(*) FROM json_each(p.value)) != 1 END
+  );
+  SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
+    SELECT 1 FROM json_each(NEW.body,'$.items') AS it
+    WHERE CASE WHEN it.type != 'object' THEN 1
+    ELSE json_type(it.value,'$.text') IS NOT 'text' OR (SELECT count(*) FROM json_each(it.value)) != 1 END
+  );
+  SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
+    SELECT 1 FROM json_each(NEW.body,'$.blocks') AS b
+    WHERE CASE WHEN b.type != 'object' THEN 1
+    ELSE json_type(b.value,'$.id') IS NOT 'text'
+      OR json_type(b.value,'$.kind') IS NOT 'text'
+      OR json_type(b.value,'$.md') IS NOT 'text'
+      OR EXISTS(SELECT 1 FROM json_each(b.value) WHERE key NOT IN ('id','kind','md'))
+    END
+  );
+  SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
     SELECT 1 FROM json_tree(NEW.body) AS t
-    WHERE lower(t.key) IN (
-      'answer','answers','analysis','analysismd','rubric','hint','hints',
-      'solution','correct','iscorrect','answerkey','secret','hiddentestcases'
+    WHERE t.key IS NOT NULL AND replace(replace(lower(CAST(t.key AS TEXT)),'_',''),'-','') IN (
+      'answer','answers','answerkey','analysis','analysismd','rubric','rubricmd',
+      'hint','hints','hintmd','solution','solutionmd','correct','iscorrect',
+      'secret','hiddentests','hiddentestcases'
     )
   );
   SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
     SELECT 1 FROM json_tree(NEW.body) AS t
     WHERE t.type = 'text' AND (
       (instr(t.value,'[[') > 0 AND instr(t.value,']]') > instr(t.value,'[[') AND trim(substr(t.value, instr(t.value,'[[')+2, instr(t.value,']]')-instr(t.value,'[[')-2)) != '')
-      OR lower(t.value) GLOB '*:::answer*'
-      OR lower(t.value) GLOB '*:::analysis*'
-      OR lower(t.value) GLOB '*:::rubric*'
-      OR lower(t.value) GLOB '*:::hint*'
-      OR lower(t.value) GLOB '*:::solution*'
+      OR instr(lower(t.value),'artifacts_principal/') > 0
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::answer*'
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::analysis*'
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::rubric*'
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::hint*'
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::solution*'
     )
   );
 END;`,
@@ -125,10 +146,7 @@ DROP TRIGGER IF EXISTS locked_replace;
 CREATE TRIGGER locked_replace BEFORE INSERT ON snapshot_locks
 WHEN EXISTS(SELECT 1 FROM snapshot_locks WHERE lock_id = NEW.lock_id) BEGIN SELECT RAISE(ABORT,'LOCKED');END;
 DROP TRIGGER IF EXISTS immutable_lock;
-CREATE TRIGGER immutable_lock BEFORE UPDATE ON snapshot_locks
-WHEN NEW.lock_id IS NOT OLD.lock_id OR NEW.space_id IS NOT OLD.space_id OR NEW.weights IS NOT OLD.weights
-  OR NEW.errata_epoch < OLD.errata_epoch OR (NEW.errata_epoch = OLD.errata_epoch AND (NEW.rev IS NOT OLD.rev OR NEW.public IS NOT OLD.public OR NEW.restricted IS NOT OLD.restricted))
-BEGIN SELECT RAISE(ABORT,'LOCKED');END;`;
+CREATE TRIGGER immutable_lock BEFORE UPDATE ON snapshot_locks BEGIN SELECT RAISE(ABORT,'LOCKED');END;`;
 
 export function ensureL1Columns(db) {
   const entCols = new Set(db.prepare('PRAGMA table_info(entities)').all().map((c) => c.name));
@@ -160,7 +178,13 @@ export function transaction(db, f) {
 }
 
 function assertCleanPublicString(text, label = 'ANSWER_LEAK') {
-  if (typeof text !== 'string' || stemMdLeaksAnswers(text) || SEMANTIC_LEAK_MARKER_RE.test(text)) {
+  if (
+    typeof text !== 'string' ||
+    /artifacts_principal\//i.test(text) ||
+    stemMdLeaksAnswers(text) ||
+    SEMANTIC_LEAK_MARKER_RE.test(text) ||
+    /:::[\s\u00a0]*(?:answer|analysis|rubric|hint|solution)\b/i.test(text)
+  ) {
     throw new Error(label);
   }
 }
@@ -338,6 +362,14 @@ export function lock(db, from, id, to, key, weights, pool) {
       throw new Error('REVISION_MISMATCH');
     }
     checkRubric(JSON.parse(body).rubric);
+    const assertNoPrivatePoolRef = (value) => {
+      if (typeof value === 'string') {
+        if (/artifacts_principal\//i.test(value)) throw new Error('INVALID_MEDIA');
+      } else if (value && typeof value === 'object') {
+        Object.values(value).forEach(assertNoPrivatePoolRef);
+      }
+    };
+    assertNoPrivatePoolRef(JSON.parse(body));
     if (from !== to) {
       const inspect = (value) => {
         if (typeof value === 'string') {

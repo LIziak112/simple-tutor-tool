@@ -19,11 +19,36 @@ const AUTHORITY_WEIGHT_BY_ROLE = Object.freeze({
   system: 5,
 });
 
-const SKELETON_FORBIDDEN_PII_KEYS = new Set([
+const ALLOWED_SKELETON_TOP_KEYS = new Set([
+  'schemaVersion',
+  'kind',
+  'spaceId',
+  'slot',
+  'errataEpoch',
+  'graderId',
+  'ruleVersion',
+  'parentSeqs',
+  'envelope',
+]);
+
+const ALLOWED_SKELETON_ENVELOPE_KEYS = new Set([
+  'authority',
+  'authorityWeight',
+  'exposure',
+  'ai',
+  'container',
+  'outputForm',
+  'studentFlag',
+]);
+
+const SKELETON_FORBIDDEN_PII_NORMALIZED = new Set([
   'answer',
   'answers',
-  'stemMd',
-  'analysisMd',
+  'answerkey',
+  'stem',
+  'stemmd',
+  'analysis',
+  'analysismd',
   'suggestion',
   'text',
   'remark',
@@ -32,19 +57,38 @@ const SKELETON_FORBIDDEN_PII_KEYS = new Set([
   'credential',
   'ink',
   'snapshot',
+  'student',
+  'studentid',
+  'teacher',
+  'teacherid',
+  'actor',
+  'actorid',
+  'principal',
+  'principalid',
+  'learneropaqueid',
+  'email',
+  'name',
 ]);
 
-function assertZeroPiiSkeleton(obj) {
-  if (!obj || typeof obj !== 'object') return;
+function assertZeroPiiSkeleton(obj, depth = 'top') {
+  if (obj === null || obj === undefined) return;
+  if (typeof obj !== 'object') return;
   if (Array.isArray(obj)) {
-    for (const item of obj) assertZeroPiiSkeleton(item);
+    for (const item of obj) assertZeroPiiSkeleton(item, 'array');
     return;
   }
   for (const [key, val] of Object.entries(obj)) {
-    if (SKELETON_FORBIDDEN_PII_KEYS.has(key)) {
+    const norm = key.toLowerCase().replace(/[_-]/g, '');
+    if (SKELETON_FORBIDDEN_PII_NORMALIZED.has(norm)) {
       throw new Error(`SKELETON_PII_FORBIDDEN:${key}`);
     }
-    assertZeroPiiSkeleton(val);
+    if (depth === 'top' && !ALLOWED_SKELETON_TOP_KEYS.has(key)) {
+      throw new Error(`SKELETON_PII_FORBIDDEN:${key}`);
+    }
+    if (depth === 'envelope' && !ALLOWED_SKELETON_ENVELOPE_KEYS.has(key)) {
+      throw new Error(`SKELETON_PII_FORBIDDEN:${key}`);
+    }
+    assertZeroPiiSkeleton(val, key === 'envelope' ? 'envelope' : 'nested');
   }
 }
 
@@ -195,7 +239,7 @@ export function buildSkeleton({
   parentSeqs = [],
   envelope = null,
 } = {}) {
-  assertZeroPiiSkeleton(envelope);
+  assertZeroPiiSkeleton(envelope, 'envelope');
   const normalizedEnvelope = envelope
     ? {
         authority: String(envelope.authority ?? 'system'),

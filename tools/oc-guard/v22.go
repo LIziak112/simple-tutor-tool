@@ -34,11 +34,13 @@ func checkV22(root string, only bool) {
 	n := 0
 	allowed := regexp.MustCompile(`^(ownclass-[^/]+|authority-store|workspace-shell)/`)
 	ext := regexp.MustCompile(`(\.[cm]?[jt]sx?|/package\.json)$`)
-	legacy := regexp.MustCompile(`['"][^'"\n]*(@learning-kernel/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass/(plugins|web-sdk|authority-store-legacy))`)
-	appsReverse := regexp.MustCompile(`['"][^'"\n]*(^|/|\.\./)apps/`)
-	shell := regexp.MustCompile(`["\x27][^"\x27\n]*workspace-shell`)
+	legacy := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*(@learning-kernel/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass/(plugins|web-sdk|authority-store-legacy))`)
+	appsReverse := regexp.MustCompile(`[\x27"\x60](apps/|([^\x27"\x60\n]*/)?apps/)`)
+	shell := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*workspace-shell`)
 	layer := regexp.MustCompile(`^ownclass-l([0-4])/`)
-	ref := regexp.MustCompile(`['"][^'"\n]*?(@ownclass/l|ownclass-l)([0-4])`)
+	ref := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*?(@ownclass/l|ownclass-l)([0-4])`)
+	dynImport := regexp.MustCompile(`\bimport\s*\(([^)]*)\)`)
+	cleanDynArg := regexp.MustCompile(`^\s*(\x27[^\x27\n]+\x27|"[^"\n]+"|\x60[^\x60${}\n]+\x60)\s*$`)
 
 	err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -75,6 +77,13 @@ func checkV22(root string, only bool) {
 			return errors.New("LEGACY")
 		}
 		if m := layer.FindStringSubmatch(name); m != nil {
+			if !strings.HasSuffix(name, ".json") {
+				for _, dm := range dynImport.FindAllSubmatch(b, -1) {
+					if !cleanDynArg.Match(dm[1]) {
+						return errors.New("REVERSE")
+					}
+				}
+			}
 			if appsReverse.Match(b) {
 				return errors.New("REVERSE")
 			}

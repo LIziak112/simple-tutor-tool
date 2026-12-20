@@ -47,30 +47,43 @@ export function replay({ authority, workspace: db, store, legacyReadOnly = false
 
       function resolveSubjectAliases(ns, learnerOpaqueId) {
         const matched = new Set([learnerOpaqueId]);
-        const hasAliasTable = authority
-          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alias_history'")
-          .get();
-        if (hasAliasTable) {
-          const aliasRows = authority
-            .prepare(
-              `WITH RECURSIVE ids(id) AS (
-                SELECT ?
-                UNION SELECT current_id FROM alias_history JOIN ids ON old_id=id WHERE ns=?
-                UNION SELECT old_id FROM alias_history JOIN ids ON current_id=id WHERE ns=?
-              ) SELECT id FROM ids`,
-            )
-            .all(learnerOpaqueId, ns, ns);
-          for (const r of aliasRows) matched.add(r.id);
-        }
-        const hasTombstoneIdx = authority
-          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstone_key_index'")
-          .get();
-        if (hasTombstoneIdx) {
-          const keyHash = computeLegacyOwnerKeyHash(ns, learnerOpaqueId);
-          for (const r of authority
-            .prepare('SELECT principal_id FROM tombstone_key_index WHERE ns=? AND key_hash=?')
-            .all(ns, keyHash)) {
-            matched.add(r.principal_id);
+        const hasAliasTable = Boolean(
+          authority.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alias_history'").get(),
+        );
+        const hasTombstoneIdx = Boolean(
+          authority.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstone_key_index'").get(),
+        );
+        let grew = true;
+        while (grew) {
+          grew = false;
+          for (const candidate of [...matched]) {
+            if (hasTombstoneIdx && !candidate.includes('\0') && !ns.includes('\0')) {
+              const keyHash = computeLegacyOwnerKeyHash(ns, candidate);
+              for (const r of authority
+                .prepare('SELECT principal_id FROM tombstone_key_index WHERE ns=? AND key_hash=?')
+                .all(ns, keyHash)) {
+                if (!matched.has(r.principal_id)) {
+                  matched.add(r.principal_id);
+                  grew = true;
+                }
+              }
+            }
+            if (hasAliasTable) {
+              for (const r of authority
+                .prepare(
+                  `WITH RECURSIVE ids(id) AS (
+                    SELECT ?
+                    UNION SELECT current_id FROM alias_history JOIN ids ON old_id=id WHERE ns=?
+                    UNION SELECT old_id FROM alias_history JOIN ids ON current_id=id WHERE ns=?
+                  ) SELECT id FROM ids`,
+                )
+                .all(candidate, ns, ns)) {
+                if (!matched.has(r.id)) {
+                  matched.add(r.id);
+                  grew = true;
+                }
+              }
+            }
           }
         }
         return [...matched];
@@ -132,6 +145,22 @@ export function replay({ authority, workspace: db, store, legacyReadOnly = false
         } else if (s.kind === 'space') {
           if (ns !== s.spaceId) throw new Error('SPACE_MISMATCH');
           for (const r of rows('SELECT id FROM oc_runs WHERE space=?', ns)) wipeRun(r.id);
+          if (hasTable('submission_owner') && hasTable('snapshot_locks')) {
+            for (const r of rows(
+              `SELECT o.event_id AS e FROM submission_owner o JOIN causal_events USING(event_id)
+               JOIN snapshot_locks USING(lock_id) WHERE snapshot_locks.space_id=?`,
+              ns,
+            )) {
+              run("UPDATE causal_events SET payload=NULL WHERE event_id IN (?, 'review:'||?)", r.e, r.e);
+              run('DELETE FROM submission_owner WHERE event_id=?', r.e);
+            }
+          }
+          if (hasTable('snapshot_locks')) {
+            run('UPDATE causal_events SET payload=NULL WHERE lock_id IN (SELECT lock_id FROM snapshot_locks WHERE space_id=?)', ns);
+          }
+          if (db.prepare("SELECT 1 FROM pragma_table_info('causal_events') WHERE name='event_space'").get()) {
+            run('UPDATE causal_events SET payload=NULL WHERE event_space=?', ns);
+          }
           if (hasTable('cohort_sessions')) run('DELETE FROM cohort_sessions WHERE space_id=?', ns);
           if (hasTable('private_files')) {
             for (const f of rows('SELECT id,key FROM private_files WHERE space=?', ns)) store.unlink(f.id, f.key);
@@ -145,10 +174,14 @@ export function replay({ authority, workspace: db, store, legacyReadOnly = false
           if (hasTable('pending_release_keys')) run('DELETE FROM pending_release_keys WHERE space_id=?', ns);
           if (hasTable('principal_credentials')) run('DELETE FROM principal_credentials WHERE space_id=?', ns);
           if (hasTable('principals') && hasTable('memberships')) {
+            const orphanedPrincipals = rows('SELECT id FROM principals WHERE id NOT IN (SELECT id FROM memberships)');
             if (hasTable('principal_credentials')) {
               db.exec('DELETE FROM principal_credentials WHERE principal_id NOT IN (SELECT id FROM memberships)');
             }
-            db.exec('DELETE FROM principals WHERE id NOT IN (SELECT id FROM memberships)');
+            for (const p of orphanedPrincipals) {
+              run('DELETE FROM principals WHERE id=?', p.id);
+              store.purgePool(p.id);
+            }
           }
           for (const t of ['entities', 'entity_revisions']) {
             if (hasTable(t)) run(`DELETE FROM ${t} WHERE space_id=?`, ns);
