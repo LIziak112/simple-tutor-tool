@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId, VersionedDigest } from '@learning-kernel/core';
+import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId, VersionedDigest } from '@ownclass/l0';
 
 export type ErasureScope =
   | { readonly scope: 'run'; readonly runId: RunId }
@@ -635,6 +635,7 @@ export class SqliteAuthorityStore {
       required_participants_json: string;
       accepted_at_ms: number;
     }[];
+    for (const r of rows) if (r.scope_kind !== "run" && r.scope_kind !== "subject") throw new Error("INVALID_SCOPE");
     return rows.map((r) => ({
       erasureSeq: r.erasure_seq,
       eraseOpId: r.erase_op_id,

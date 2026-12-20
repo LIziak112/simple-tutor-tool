@@ -1,4 +1,4 @@
-import type { NamespaceId, PrincipalId, RunId, ServerProjectionVersion } from '@learning-kernel/core';
+import type { NamespaceId, PrincipalId, RunId, ServerProjectionVersion } from '@ownclass/l0';
 import { nextLeaseEpoch, type LeaseEpoch, type ScopeKey } from './brands.js';
 
 export interface ProjectionContextKey {

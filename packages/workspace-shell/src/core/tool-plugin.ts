@@ -1,4 +1,4 @@
-import type { ActorOpaqueId, ArtifactRef, NodeId, PublicContentItem, RunId, SlotId } from '@learning-kernel/core';
+import type { ActorOpaqueId, ArtifactRef, NodeId, PublicContentItem, RunId, SlotId } from '@ownclass/l0';
 import type { BlockHostSurface } from './host-surface.js';
 import type { HostApprovedCodecId, LeaseEpoch, MutationId, PluginSemVer, ScopeKey } from './brands.js';
 

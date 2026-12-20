@@ -22,6 +22,9 @@ function resolveRoot() {
 }
 
 const ROOT = resolveRoot();
+import {scan} from "./v22-guard.mjs";
+const layerCheck=scan(ROOT);
+if(layerCheck.reason){console.error(JSON.stringify(layerCheck));process.exit(1)}
 const COMMENT_OR_STR_RE =
   /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g;
 const SIDE_EFFECT_IMPORT_RE = /(?:^|[;\s])import\s*['"]([^'"]+)['"]/g;

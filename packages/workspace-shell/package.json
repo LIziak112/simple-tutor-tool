@@ -16,7 +16,7 @@
     }
   },
   "dependencies": {
-    "@learning-kernel/core": "2.7.0",
-    "zod": "^4.6.5"
+    "zod": "^4.6.5",
+    "@ownclass/l0": "1.0.0"
   }
 }

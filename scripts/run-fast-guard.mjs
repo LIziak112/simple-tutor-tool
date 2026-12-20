@@ -188,7 +188,9 @@ async function runNodeGatesInProcess(targetRoot) {
   }
 }
 
+import {scan} from "./v22-guard.mjs"
 const { root, prewarmOnly, forwardArgs } = parseArgs(process.argv.slice(2));
+if (!prewarmOnly) { const r=scan(root); if(r.reason) throw Error(JSON.stringify(r)) }
 const goBin = ensureCompiledGoBinary();
 
 if (prewarmOnly) {

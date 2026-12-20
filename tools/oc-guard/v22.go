@@ -1,0 +1,80 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+func checkV22(root string, only bool) {
+	base := filepath.Join(root, "packages")
+	n := 0
+	allowed := regexp.MustCompile(`^(ownclass-[^/]+|authority-store|workspace-shell)/`)
+	ext := regexp.MustCompile(`(\.[cm]?[jt]sx?|/package\.json)$`)
+	legacy := regexp.MustCompile(`['"][^'"\n]*(@learning-kernel/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass/(plugins|web-sdk|authority-store-legacy))`)
+	shell := regexp.MustCompile(`["\x27][^"\x27\n]*workspace-shell`)
+	layer := regexp.MustCompile(`^ownclass-l([0-4])/`)
+	ref := regexp.MustCompile(`['"][^'"\n]*?(@ownclass/l|ownclass-l)([0-4])`)
+	err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == base {
+			return nil
+		}
+		name := filepath.ToSlash(strings.TrimPrefix(path, base+string(os.PathSeparator)))
+		if d.IsDir() {
+			if name == "ownclass-plugins" || name == "ownclass-web-sdk" {
+				return filepath.SkipDir
+			}
+			switch d.Name() {
+			case "node_modules", "tests", "dist":
+				return filepath.SkipDir
+			}
+			if !allowed.MatchString(name + "/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !allowed.MatchString(name) || !ext.MatchString(name) {
+			return nil
+		}
+		b, e := os.ReadFile(path)
+		if e != nil {
+			return e
+		}
+		if !strings.HasSuffix(name, ".json") {
+			n++
+		}
+		if legacy.Match(b) {
+			return errors.New("LEGACY")
+		}
+		if m := layer.FindStringSubmatch(name); m != nil {
+			if m[1] <= "2" && shell.Match(b) {
+				return errors.New("REVERSE")
+			}
+			for _, t := range ref.FindAllSubmatch(b, -1) {
+				if string(t[2]) > m[1] {
+					return errors.New("REVERSE")
+				}
+			}
+		}
+		return nil
+	})
+	reason := ""
+	if err != nil {
+		reason = err.Error()
+	} else if n == 0 {
+		reason = "EMPTY"
+	}
+	if only || reason != "" {
+		fmt.Printf("{\"reason\":%q,\"scanned\":%d}\n", reason, n)
+	}
+	if reason != "" {
+		os.Exit(1)
+	}
+}
