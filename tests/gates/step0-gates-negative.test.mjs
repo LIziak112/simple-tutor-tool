@@ -897,6 +897,7 @@ test('PR-10 dual-stack 10 structural redlines positive & negative parity: Go 1.1
       "  sessionStorage['setItem']('k', 'v');",
       '}',
     ].join('\n'),
+    'apps/server/src/bad-v22-copy.ts': "import fs from 'node:fs';\nexport const badCopy = (workspacePath: string, dst: string) => fs.copyFileSync(workspacePath, dst);\n",
     'apps/web/src/kernel/LeakyCanvas.tsx': "export const Leaky = () => <canvas data-slot='leak' />;\n",
     'apps/web/src/kernel/HollowAttempt.test.tsx': [
       "import { vi } from 'vitest';",
@@ -912,6 +913,7 @@ test('PR-10 dual-stack 10 structural redlines positive & negative parity: Go 1.1
       /apps\/server\/src\/bad-auth-service\.ts:3:7 \[READ_PATH_SYNC_MUTATION\].*withSynchronousPersistence\(\)/,
       /apps\/server\/src\/bad-routes\.ts:5:110 \[RAW_BODY_PARSE_BYPASS\].*\.json\(\)/,
       /apps\/server\/src\/bad-routes\.ts:5:61 \[RAW_DB_COPYFILESYNC\]/,
+      /apps\/server\/src\/bad-v22-copy\.ts:2:67 \[RAW_DB_COPYFILESYNC\]/,
       /apps\/server\/src\/bad-routes\.ts:3:32 \[HOT_PATH_SCHEMA_INIT\].*ensureBadSchema\(\)/,
       /apps\/server\/src\/bad-routes\.ts:5:39 \[HOT_PATH_SCHEMA_INIT\].*ensureBadSchema\(\)/,
       /apps\/server\/src\/bad-routes\.ts:6:33 \[READ_PATH_SYNC_MUTATION\].*resolveActorOpaqueId\(\)/,

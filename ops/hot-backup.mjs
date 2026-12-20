@@ -55,9 +55,83 @@ async function snapshotOnline(dataDir, target, config, key) {
   return result.fileCount;
 }
 
+async function runV22DualPoolBackup(projectRoot, dataDir, key, options = {}, keepCount = 14) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { pathToFileURL } = await import('node:url');
+  const backupId = 'backup-' + crypto.randomUUID();
+  const root = getBackupsRoot(projectRoot);
+  const staging = fs.mkdtempSync(path.join(root, '.staging-v22-'));
+  try {
+    const files = [];
+    for (const dbName of ['workspace.db', 'authority.db']) {
+      const srcDbPath = path.join(dataDir, dbName);
+      if (!fs.existsSync(srcDbPath)) throw new Error(`找不到 v2.2 核心库: ${dbName}`);
+      const dstDbPath = path.join(staging, dbName);
+      const hasWal = fs.existsSync(`${srcDbPath}-wal`);
+      const uri = `${pathToFileURL(srcDbPath).href}?mode=ro${hasWal ? '' : '&immutable=1'}`;
+      const ro = new DatabaseSync(uri, { readOnly: true });
+      try {
+        ro.prepare('VACUUM INTO ?').run(dstDbPath);
+      } finally {
+        ro.close();
+      }
+      files.push({ path: dbName, sha256: sha256File(dstDbPath), bytes: fs.statSync(dstDbPath).size });
+    }
+    const secretFile = path.join(dataDir, 'secret.key');
+    if (fs.existsSync(secretFile)) {
+      const dstSecret = path.join(staging, 'secret.key');
+      fs.copyFileSync(secretFile, dstSecret, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(dstSecret, 0o600);
+      files.push({ path: 'secret.key', sha256: sha256File(dstSecret), bytes: fs.statSync(dstSecret).size });
+    }
+    for (const poolName of ['media_public', 'artifacts_principal']) {
+      const poolSrc = path.join(dataDir, poolName);
+      if (!fs.existsSync(poolSrc)) continue;
+      const walk = (cur, relBase) => {
+        for (const ent of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+          const full = path.join(cur, ent.name);
+          const rel = `${relBase}/${ent.name}`;
+          if (ent.isDirectory()) walk(full, rel);
+          else if (ent.isFile()) {
+            const dst = path.join(staging, rel);
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.copyFileSync(full, dst, fs.constants.COPYFILE_EXCL);
+            files.push({ path: rel, sha256: sha256File(dst), bytes: fs.statSync(dst).size });
+          }
+        }
+      };
+      walk(poolSrc, poolName);
+    }
+    const sig = crypto.createHmac('sha256', key).update(JSON.stringify(files)).digest('hex');
+    const totalBytes = files.reduce((acc, f) => acc + f.bytes, 0);
+    const manifest = {
+      format: 'ownclass-v2.2',
+      backupId,
+      createdAt: new Date().toISOString(),
+      trigger: options.trigger || 'manual',
+      note: options.note || '',
+      sourceDataDir: dataDir,
+      sqliteSnapshotMethod: 'vacuum_into',
+      fileCount: files.length,
+      totalBytes,
+      hmacSha256: sig,
+      files,
+    };
+    fs.writeFileSync(path.join(staging, 'backup-manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(staging, path.join(root, backupId));
+    pruneOldBackups(projectRoot, Math.max(2, Number(keepCount ?? 14)));
+    return manifest;
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 export async function runHotBackup(projectRoot, config, options = {}) {
   const dataDir = path.resolve(projectRoot, config.dataDir || './data-v3');
   const key = readInstanceKey(dataDir, process.env.OWNCLASS_SECRET_KEY);
+  if (fs.existsSync(path.join(dataDir, 'workspace.db')) && fs.existsSync(path.join(dataDir, 'authority.db'))) {
+    return runV22DualPoolBackup(projectRoot, dataDir, key, options, config.autoBackup?.keepCount);
+  }
   const kernelFile = path.join(dataDir, 'ownclass.db');
   if (!fs.lstatSync(kernelFile).isFile()) throw new Error('找不到实例主库。');
   const { StartupExclusiveLock } = await import('@learning-kernel/runtime');
@@ -163,7 +237,7 @@ export function verifyBackupIntegrity(projectRoot, backupId) {
     const valid = fs.existsSync(archive) && fs.lstatSync(archive).isFile() && sha256File(archive) === mf.archiveSha256;
     return { ok: valid, manifest: mf, dir, mismatches: valid ? [] : ['签名备份文件已损坏'] };
   }
-  if (mf.format !== 'ownclass-ops-hotbackup-v1' || !Array.isArray(mf.files)) throw new Error('无法识别的备份清单。');
+  if (!['ownclass-ops-hotbackup-v1', 'ownclass-v2.2'].includes(mf.format) || !Array.isArray(mf.files)) throw new Error('无法识别的备份清单。');
   const mismatches = [];
   for (const f of mf.files || []) {
     if (typeof f.path !== 'string' || !f.path || /[\\:\x00]/.test(f.path) ||
@@ -177,6 +251,22 @@ export function verifyBackupIntegrity(projectRoot, backupId) {
     const actualHash = sha256File(abs);
     if (actualHash !== f.sha256) {
       mismatches.push(`SHA-256 不匹配: ${f.path}`);
+    }
+  }
+  if (mf.format === 'ownclass-v2.2') {
+    if (typeof mf.hmacSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(mf.hmacSha256)) {
+      mismatches.push('备份清单缺少有效的 HMAC-SHA256 签名');
+    } else {
+      try {
+        const keyDir = mf.sourceDataDir && fs.existsSync(path.join(mf.sourceDataDir, 'secret.key')) ? mf.sourceDataDir : dir;
+        const verifyKey = readInstanceKey(keyDir, process.env.OWNCLASS_SECRET_KEY);
+        const expectedSig = crypto.createHmac('sha256', verifyKey).update(JSON.stringify(mf.files)).digest('hex');
+        if (expectedSig !== mf.hmacSha256) {
+          mismatches.push('备份清单 HMAC-SHA256 签名不匹配');
+        }
+      } catch {
+        mismatches.push('无法读取密钥校验备份清单 HMAC-SHA256 签名');
+      }
     }
   }
   return { ok: mismatches.length === 0, manifest: mf, dir, mismatches };

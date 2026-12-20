@@ -188,6 +188,11 @@ export function mountPortalV22Routes({
   }
 
   function handleGet(req, res) {
+    if (req.url === '/api/health') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ ok: true, data: { status: 'ok', storageLayout: 'v2.2-dual-db-dual-pool' } }));
+      return true;
+    }
     if (req.url === '/v22/ink-bench') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(renderInkBenchHtml());

@@ -12,6 +12,7 @@ import { readMigratedAdminIds } from './healthcheck.mjs';
 import { runHotBackup } from './hot-backup.mjs';
 
 function defaultDataDir(projectRoot) {
+  if (fs.existsSync(path.join(projectRoot, 'data-v22', 'workspace.db'))) return './data-v22';
   if (fs.existsSync(path.join(projectRoot, 'data-v3'))) return './data-v3';
   if (fs.existsSync(path.join(projectRoot, 'data', 'ownclass.db'))) return './data';
   return './data-v3';
@@ -288,8 +289,8 @@ export class OpsServiceSupervisor {
       const intervalMs = Math.max(0.5, Number(this.config.autoBackup.intervalHours || 6)) * 3600_000;
       const lastMs = this.config.autoBackup.lastRunAt ? Date.parse(this.config.autoBackup.lastRunAt) : 0;
       if (Date.now() - lastMs < intervalMs) return;
-      const absDb = path.resolve(this.projectRoot, this.config.dataDir || './data-v3', 'ownclass.db');
-      if (!fs.existsSync(absDb)) return;
+      const baseDataDir = path.resolve(this.projectRoot, this.config.dataDir || './data-v3');
+      if (!fs.existsSync(path.join(baseDataDir, 'workspace.db')) && !fs.existsSync(path.join(baseDataDir, 'ownclass.db'))) return;
       try {
         const mf = await runHotBackup(this.projectRoot, this.config, {
           trigger: 'scheduled',
@@ -459,10 +460,12 @@ export class OpsServiceSupervisor {
 
     await this._autoSeedAdminIdsIfEmpty();
 
+    const isV22Data = fs.existsSync(path.join(absDataDir, 'workspace.db'));
+    const v22ServerJs = path.join(this.projectRoot, 'apps', 'server', 'v22', 'server.mjs');
     const startJs = path.join(this.projectRoot, 'apps', 'server', 'dist', 'start.js');
     const webDistHtml = path.join(this.projectRoot, 'apps', 'web', 'dist', 'index.html');
 
-    if (!fs.existsSync(startJs)) {
+    if (!isV22Data && !fs.existsSync(startJs)) {
       this.appendLog('SYS', '检测到后端尚未编译，正在自动执行编译...');
       if (this.config.mode === 'prod' && !fs.existsSync(webDistHtml)) {
         await this.runFullBuild();
@@ -493,7 +496,7 @@ export class OpsServiceSupervisor {
     };
 
     this.appendLog('SYS', `▶ 正在启动 OwnClass 服务 (模式=${this.config.mode}，地址=http://${host}:${port}，数据目录=${absDataDir})`);
-    const srv = spawn(process.execPath, [startJs], {
+    const srv = spawn(process.execPath, isV22Data ? [v22ServerJs, absDataDir] : [startJs], {
       cwd: this.projectRoot,
       env,
       detached: process.platform !== 'win32',
@@ -640,7 +643,7 @@ Environment=OWNCLASS_SECRET_KEY=${secretKey}
 Environment=OWNCLASS_ADMIN_IDS=${adminCsv}
 # Public HTTPS origin used for CSRF validation, PWA capability detection, and student share links:
 ${publicUrlLine}
-ExecStart=${nodeBin} ${path.join(projectRoot, 'apps/server/dist/start.js')}
+ExecStart=${nodeBin} ${fs.existsSync(path.join(absDataDir, 'workspace.db')) ? `${path.join(projectRoot, 'apps/server/v22/server.mjs')} ${absDataDir}` : path.join(projectRoot, 'apps/server/dist/start.js')}
 TimeoutStopSec=25
 Restart=always
 RestartSec=5

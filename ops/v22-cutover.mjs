@@ -1,0 +1,313 @@
+#!/usr/bin/env node
+/**
+ * OwnClass v2.2 `:8787` Production Cutover, Preflight, Cookie Smoke & 1-Minute Rollback Verifier (`ops/v22-cutover.mjs`)
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { listen, restoreWithAuthority } from '../apps/server/v22/server.mjs';
+import { cutoverLegacyAuthority } from '../packages/authority-store/v22/storage.mjs';
+import { migrateV3ToV22 } from '../scripts/migrate-v3-to-v2_2.mjs';
+
+const THIS_FILE = fileURLToPath(import.meta.url);
+
+export function computeDirectoryBytes(dirPath) {
+  if (!fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, ent.name);
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) stack.push(full);
+      else if (ent.isFile()) total += fs.statSync(full).size;
+    }
+  }
+  return total;
+}
+
+export function verifyDiskHeadroom3x(sourceDir, targetParentDir, simulatedFreeBytes = null) {
+  const sourceBytes = Math.max(1, computeDirectoryBytes(sourceDir));
+  const requiredBytes = sourceBytes * 3;
+  let freeBytes = simulatedFreeBytes;
+  if (!Number.isFinite(freeBytes)) {
+    fs.mkdirSync(targetParentDir, { recursive: true });
+    const sfs = fs.statfsSync(targetParentDir);
+    freeBytes = Number(sfs.bavail) * Number(sfs.bsize);
+  }
+  if (!(freeBytes > requiredBytes)) {
+    const err = new Error(
+      `INSUFFICIENT_DISK_3X: freeBytes=${freeBytes} must exceed 3x sourceBytes=${requiredBytes} (source=${sourceBytes})`,
+    );
+    err.code = 'INSUFFICIENT_DISK_3X';
+    throw err;
+  }
+  return { ok: true, sourceBytes, requiredBytes, freeBytes, ratio: Number((freeBytes / sourceBytes).toFixed(2)) };
+}
+
+export function checkpointSourceDatabases(sourceDir) {
+  const files = ['ownclass.db', 'ownclass.authority.db', 'ownclass.annotation.db', 'ownclass.cognitive.db'];
+  const checkpoints = [];
+  for (const name of files) {
+    const abs = path.join(sourceDir, name);
+    if (!fs.existsSync(abs)) continue;
+    const db = new DatabaseSync(abs);
+    try {
+      const row = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+      const busy = Number(row?.busy ?? 0);
+      if (busy !== 0) {
+        const err = new Error(`WAL_CHECKPOINT_BUSY:${name}:busy=${busy}`);
+        err.code = 'WAL_CHECKPOINT_BUSY';
+        throw err;
+      }
+      checkpoints.push({ file: name, busy, log: Number(row?.log ?? 0), checkpointed: Number(row?.checkpointed ?? 0) });
+    } finally {
+      db.close();
+    }
+    for (const ext of ['-wal', '-shm']) {
+      if (fs.existsSync(abs + ext) && fs.statSync(abs + ext).size === 0) {
+        fs.rmSync(abs + ext, { force: true });
+      }
+    }
+  }
+  return checkpoints;
+}
+
+export function assertPreGoLiveAuthorityUnpolluted(authorityDbPath) {
+  const uri = `${pathToFileURL(path.resolve(authorityDbPath)).href}?mode=ro`;
+  const db = new DatabaseSync(uri, { readOnly: true });
+  try {
+    const ddl =
+      db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='erasure_ledger'").get()?.sql ?? '';
+    const appId = db.prepare('PRAGMA application_id').get()?.application_id ?? 0;
+    const newScopeCount =
+      db.prepare("SELECT COUNT(*) AS c FROM erasure_ledger WHERE scope_kind NOT IN ('run','subject')").get()?.c ?? 0;
+    if (appId !== 0 || newScopeCount > 0 || ddl.includes("'entity'") || ddl.includes("'space'")) {
+      const err = new Error(
+        `AUTHORITY_ENUM_POLLUTED_PRE_GOLIVE: appId=${appId}, newScopeCount=${newScopeCount}`,
+      );
+      err.code = 'AUTHORITY_ENUM_POLLUTED_PRE_GOLIVE';
+      throw err;
+    }
+    return { ok: true, applicationId: appId, newScopeCount };
+  } finally {
+    db.close();
+  }
+}
+
+export function verifyPosixOwnership(targetDir, expectedOwner = 'tutor:tutor', strict = false) {
+  const st = fs.statSync(targetDir);
+  const actualUidGid = `${st.uid}:${st.gid}`;
+  if (!strict) {
+    return { ok: true, mode: 'advisory_non_root', expectedOwner, actualUidGid };
+  }
+  let resolvedExpected = expectedOwner;
+  try {
+    const passwd = fs.existsSync('/etc/passwd') ? fs.readFileSync('/etc/passwd', 'utf8') : '';
+    const group = fs.existsSync('/etc/group') ? fs.readFileSync('/etc/group', 'utf8') : '';
+    const [uName, gName] = expectedOwner.split(':');
+    const uLine = passwd.split('\n').find((l) => l.startsWith(`${uName}:`));
+    const gLine = group.split('\n').find((l) => l.startsWith(`${gName}:`));
+    if (uLine && gLine) {
+      resolvedExpected = `${uLine.split(':')[2]}:${gLine.split(':')[2]}`;
+    }
+  } catch {
+    // ignore
+  }
+  if (actualUidGid !== resolvedExpected && expectedOwner !== actualUidGid) {
+    const err = new Error(`OWNERSHIP_MISMATCH: expected ${expectedOwner} (${resolvedExpected}), got ${actualUidGid}`);
+    err.code = 'OWNERSHIP_MISMATCH';
+    throw err;
+  }
+  return { ok: true, mode: 'enforced', expectedOwner, actualUidGid };
+}
+
+export async function runDualSiteCookieSmoke(v22DataDir) {
+  const smokeCopy = fs.mkdtempSync(path.join(path.dirname(path.resolve(v22DataDir)), '.v22-smoke-'));
+  fs.cpSync(v22DataDir, smokeCopy, { recursive: true });
+  const svc = await listen(smokeCopy, { trustProxy: true, allowLegacyReadOnly: true });
+  try {
+    const smokeSpace = 'smoke_space_8787';
+    const smokeUser = 'smoke_teacher_8787';
+    await svc.enroll(smokeUser, smokeSpace, 'teacher', 'GlobalSmoke#1234', 'LocalSmoke#5678');
+
+    const res = await fetch(`${svc.url}/session`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-proto': 'https',
+        cookie: 'tutor_session=v2_live_443_teacher; tutor_student_session=v2_live_443_student',
+      },
+      body: JSON.stringify({
+        id: smokeUser,
+        space: smokeSpace,
+        password: 'GlobalSmoke#1234',
+        credential: 'LocalSmoke#5678',
+      }),
+    });
+    if (res.status !== 200) {
+      throw new Error(`COOKIE_SMOKE_LOGIN_FAILED:${res.status}`);
+    }
+    const setCookies = res.headers.getSetCookie?.() ?? [res.headers.get('set-cookie') ?? ''].filter(Boolean);
+    const joined = setCookies.join('\n');
+    if (!joined.includes('__Host-ownclass_v22_sid=')) {
+      throw new Error(`COOKIE_SMOKE_MISSING_HOST_PREFIX:${joined}`);
+    }
+    if (!/SameSite=Lax/i.test(joined) || !/Secure/i.test(joined) || !/HttpOnly/i.test(joined)) {
+      throw new Error(`COOKIE_SMOKE_MISSING_SECURITY_ATTRS:${joined}`);
+    }
+    if (/tutor_session=|tutor_student_session=/i.test(joined)) {
+      throw new Error(`COOKIE_SMOKE_TOUCHED_443_V2_COOKIES:${joined}`);
+    }
+    const peakRssMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2));
+    if (peakRssMb >= 512) {
+      throw new Error(`RUNTIME_RSS_LIMIT_EXCEEDED:${peakRssMb}`);
+    }
+    return { ok: true, issuedCookieName: '__Host-ownclass_v22_sid', preserved443Cookies: true, peakRssMb };
+  } finally {
+    await svc.close();
+    fs.rmSync(smokeCopy, { recursive: true, force: true });
+  }
+}
+
+export async function executeCutoverRehearsal({
+  sourceDir,
+  coldBackupDir,
+  targetDir,
+  pointerPath,
+  previousReleaseTarget,
+  candidateReleaseTarget,
+  simulatedFreeBytes = null,
+  requireOwner = null,
+  injectSmokeFailure = false,
+  openNewWrites = false,
+}) {
+  const startedMs = performance.now();
+  const absSource = path.resolve(sourceDir);
+  const absCold = path.resolve(coldBackupDir);
+  const absTarget = path.resolve(targetDir);
+  const absPointer = path.resolve(pointerPath);
+
+  const disk = verifyDiskHeadroom3x(absSource, path.dirname(absTarget), simulatedFreeBytes);
+  const checkpoints = checkpointSourceDatabases(absSource);
+  assertPreGoLiveAuthorityUnpolluted(path.join(absSource, 'ownclass.authority.db'));
+
+  if (fs.existsSync(absCold)) fs.rmSync(absCold, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(absCold), { recursive: true });
+  fs.cpSync(absSource, absCold, { recursive: true });
+
+  const migration = migrateV3ToV22({ sourceDir: absSource, targetDir: absTarget });
+  if (migration.peakRssMb >= 512) {
+    const err = new Error(`MIGRATION_RSS_EXCEEDED:${migration.peakRssMb}`);
+    err.code = 'MIGRATION_RSS_EXCEEDED';
+    throw err;
+  }
+  assertPreGoLiveAuthorityUnpolluted(path.join(absSource, 'ownclass.authority.db'));
+  assertPreGoLiveAuthorityUnpolluted(path.join(absTarget, 'authority.db'));
+
+  const ownership = verifyPosixOwnership(
+    absTarget,
+    requireOwner || 'tutor:tutor',
+    Boolean(requireOwner),
+  );
+
+  fs.mkdirSync(path.dirname(absPointer), { recursive: true });
+  const swapSymlink = (dest) => {
+    const tmpLink = `${absPointer}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    fs.symlinkSync(dest, tmpLink);
+    fs.renameSync(tmpLink, absPointer);
+  };
+  swapSymlink(path.resolve(candidateReleaseTarget));
+
+  try {
+    if (injectSmokeFailure) {
+      const err = new Error('INJECTED_PRE_WRITE_SMOKE_FAILURE');
+      err.code = 'PRE_WRITE_SMOKE_FAILURE';
+      throw err;
+    }
+    const cookieSmoke = await runDualSiteCookieSmoke(absTarget);
+    if (openNewWrites) {
+      cutoverLegacyAuthority(path.join(absTarget, 'authority.db'), path.join(absTarget, 'workspace.db'));
+      restoreWithAuthority(absTarget);
+    }
+    return {
+      ok: true,
+      rolledBack: false,
+      disk,
+      checkpoints,
+      ownership,
+      cookieSmoke,
+      migrationPeakRssMb: migration.peakRssMb,
+      activeRelease: fs.readlinkSync(absPointer),
+      openNewWrites,
+      elapsedMs: Math.round(performance.now() - startedMs),
+    };
+  } catch (err) {
+    const rbStart = performance.now();
+    swapSymlink(path.resolve(previousReleaseTarget));
+    assertPreGoLiveAuthorityUnpolluted(path.join(absSource, 'ownclass.authority.db'));
+    const rollbackMs = Math.round(performance.now() - rbStart);
+    if (rollbackMs > 60_000) {
+      throw new Error(`ROLLBACK_SLA_EXCEEDED:${rollbackMs}ms`);
+    }
+    return {
+      ok: false,
+      rolledBack: true,
+      rollbackMs,
+      rollbackWithin1Min: rollbackMs <= 60_000,
+      failureCode: err.code || 'CUTOVER_ABORTED',
+      failureMessage: err.message,
+      activeRelease: fs.readlinkSync(absPointer),
+      sourceAuthorityUnpolluted: true,
+    };
+  }
+}
+
+function parseCli(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    const next = () => argv[++i];
+    if (a === '--cmd') opts.cmd = next();
+    else if (a === '--source') opts.sourceDir = next();
+    else if (a === '--cold-backup') opts.coldBackupDir = next();
+    else if (a === '--target') opts.targetDir = next();
+    else if (a === '--pointer') opts.pointerPath = next();
+    else if (a === '--prev-release') opts.previousReleaseTarget = next();
+    else if (a === '--cand-release') opts.candidateReleaseTarget = next();
+    else if (a === '--simulate-disk-free-bytes') opts.simulatedFreeBytes = Number(next());
+    else if (a === '--require-owner') opts.requireOwner = next();
+    else if (a === '--inject-smoke-failure') opts.injectSmokeFailure = true;
+    else if (a === '--open-new-writes') opts.openNewWrites = true;
+  }
+  return opts;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === THIS_FILE) {
+  const opts = parseCli(process.argv.slice(2));
+  try {
+    if (opts.cmd === 'check-disk') {
+      const res = verifyDiskHeadroom3x(opts.sourceDir, opts.targetDir, opts.simulatedFreeBytes ?? null);
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } else if (opts.cmd === 'checkpoint') {
+      const res = checkpointSourceDatabases(opts.sourceDir);
+      process.stdout.write(`${JSON.stringify({ ok: true, checkpoints: res })}\n`);
+    } else if (opts.cmd === 'verify-pre-golive-authority') {
+      const res = assertPreGoLiveAuthorityUnpolluted(opts.sourceDir);
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } else if (opts.cmd === 'cookie-smoke') {
+      const res = await runDualSiteCookieSmoke(opts.targetDir);
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } else {
+      const res = await executeCutoverRehearsal(opts);
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      if (!res.ok) process.exitCode = 1;
+    }
+  } catch (err) {
+    process.stderr.write(`${JSON.stringify({ ok: false, code: err.code || 'CUTOVER_ERROR', message: err.message })}\n`);
+    process.exit(1);
+  }
+}

@@ -10,6 +10,10 @@ import (
 	"strings"
 )
 
+func stripCommentsV22(raw []byte) []byte {
+	return []byte(stripCommentsPreserveColsGo(string(raw)))
+}
+
 func checkV22(root string, only bool) {
 	base := filepath.Join(root, "packages")
 	_, gitErr := os.Stat(filepath.Join(root, ".git"))
@@ -32,9 +36,11 @@ func checkV22(root string, only bool) {
 	}
 
 	n := 0
-	allowed := regexp.MustCompile(`^(ownclass-[^/]+|authority-store|workspace-shell)/`)
+	allowed := regexp.MustCompile(`^(ownclass-l[0-4]|authority-store|workspace-shell)/`)
 	ext := regexp.MustCompile(`(\.[cm]?[jt]sx?|/package\.json)$`)
-	legacy := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*(@learning-kernel/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass/(plugins|web-sdk|authority-store-legacy))`)
+	codeOnlyExt := regexp.MustCompile(`\.[cm]?[jt]sx?$`)
+	testSpecRe := regexp.MustCompile(`\.(test|spec)\.`)
+	legacy := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*(@learning-kernel/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass/(plugins|web-sdk|authority-store-legacy)|portal-compat-routes)`)
 	appsReverse := regexp.MustCompile(`[\x27"\x60](apps/|([^\x27"\x60\n]*/)?apps/)`)
 	shell := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*workspace-shell`)
 	layer := regexp.MustCompile(`^ownclass-l([0-4])/`)
@@ -51,9 +57,6 @@ func checkV22(root string, only bool) {
 		}
 		name := filepath.ToSlash(strings.TrimPrefix(path, base+string(os.PathSeparator)))
 		if d.IsDir() {
-			if name == "ownclass-plugins" || name == "ownclass-web-sdk" {
-				return filepath.SkipDir
-			}
 			switch d.Name() {
 			case "node_modules", "tests", "dist":
 				return filepath.SkipDir
@@ -72,6 +75,7 @@ func checkV22(root string, only bool) {
 		}
 		if !strings.HasSuffix(name, ".json") {
 			n++
+			b = stripCommentsV22(b)
 		}
 		if legacy.Match(b) {
 			return errors.New("LEGACY")
@@ -98,6 +102,46 @@ func checkV22(root string, only bool) {
 		}
 		return nil
 	})
+
+	if err == nil {
+		for _, appSub := range []string{"apps/server/v22", "apps/web/src/v22"} {
+			appDir := filepath.Join(root, filepath.FromSlash(appSub))
+			if _, sErr := os.Stat(appDir); sErr != nil {
+				continue
+			}
+			err = filepath.WalkDir(appDir, func(path string, d fs.DirEntry, wErr error) error {
+				if wErr != nil {
+					return wErr
+				}
+				if d.IsDir() {
+					if path != appDir {
+						switch d.Name() {
+						case "node_modules", "tests", "dist":
+							return filepath.SkipDir
+						}
+					}
+					return nil
+				}
+				name := filepath.ToSlash(strings.TrimPrefix(path, appDir+string(os.PathSeparator)))
+				if !codeOnlyExt.MatchString(name) || testSpecRe.MatchString(name) {
+					return nil
+				}
+				b, rErr := os.ReadFile(path)
+				if rErr != nil {
+					return rErr
+				}
+				n++
+				b = stripCommentsV22(b)
+				if legacy.Match(b) {
+					return errors.New("LEGACY")
+				}
+				return nil
+			})
+			if err != nil {
+				break
+			}
+		}
+	}
 
 	reason := ""
 	if err != nil {

@@ -99,6 +99,15 @@ async function main() {
     return;
   }
 
+  if (cmd === 'cutover-v22') {
+    const child = spawn('/bin/sh', [path.join(OPS_DIR, 'cutover-8787.sh'), ...rest], {
+      cwd: PROJECT_ROOT,
+      stdio: 'inherit',
+    });
+    child.on('exit', (code) => process.exit(code ?? 0));
+    return;
+  }
+
   if (cmd === 'generate-cloud') {
     const gen = generateCloudDeployFiles(PROJECT_ROOT, cfg);
     console.log(`[OK] 已生成云端 systemd 与 crontab 部署配置至: ${gen.outputDir}`);
@@ -114,6 +123,7 @@ async function main() {
   node ops/cli.mjs list-backups                      查看所有热备份快照
   node ops/cli.mjs restore                         旧版恢复已停用，请使用教师端「设置 → 备份与恢复」
   node ops/cli.mjs apply-update <patch-or-zip>       导入 .patch 或增量 .zip 更新包（自动建立回滚点）
+  node ops/cli.mjs cutover-v22 [args...]             执行 :8787 v2.2 3x 磁盘预检、只读洗库、双站 Cookie 抽测与 1 分钟回滚切流
   node ops/cli.mjs generate-cloud                    生成 Linux 云端 systemd 与定时热备份 crontab 配置`);
 }
 
