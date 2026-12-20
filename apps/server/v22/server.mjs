@@ -26,10 +26,48 @@ async function hash(secret, encoded) {
   return salt + ':' + (await derive(secret, salt, 32)).toString('hex');
 }
 
+function deriveWithOpts(secret, saltBuf, keylen, opts) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    scrypt(secret, saltBuf, keylen, opts, (err, derivedKey) => {
+      if (err) rejectPromise(err);
+      else resolvePromise(derivedKey);
+    });
+  });
+}
+
 async function verify(secret, encoded) {
-  if (typeof secret !== 'string' || typeof encoded !== 'string') return false;
-  const result = await hash(secret, encoded);
-  return encoded.length === result.length && timingSafeEqual(Buffer.from(encoded), Buffer.from(result));
+  if (typeof secret !== 'string' || typeof encoded !== 'string' || secret.length < 1 || secret.length > 512) {
+    return false;
+  }
+  const raw = encoded.includes(':scrypt$') ? encoded.slice(encoded.indexOf(':scrypt$') + 1) : encoded;
+  if (raw.startsWith('scrypt$')) {
+    const parts = raw.split('$');
+    if (parts.length !== 6) return false;
+    const n = Number(parts[1]);
+    const r = Number(parts[2]);
+    const p = Number(parts[3]);
+    const saltHex = parts[4] ?? '';
+    const hashHex = parts[5] ?? '';
+    if (!Number.isInteger(n) || !Number.isInteger(r) || !Number.isInteger(p) || n <= 0 || r <= 0 || p <= 0) return false;
+    if (!saltHex || saltHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(saltHex)) return false;
+    if (!hashHex || hashHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hashHex)) return false;
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = await deriveWithOpts(secret, Buffer.from(saltHex, 'hex'), expected.length, {
+      N: n,
+      r,
+      p,
+      maxmem: 128 * n * r * 2,
+    });
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  }
+  const sep = encoded.indexOf(':');
+  if (sep <= 0) return false;
+  const salt = encoded.slice(0, sep);
+  const hexHash = encoded.slice(sep + 1);
+  if (!hexHash || hexHash.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hexHash)) return false;
+  const expected = Buffer.from(hexHash, 'hex');
+  const actual = await derive(secret, salt, expected.length);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 function ensureAuthSchema(db) {
@@ -188,13 +226,16 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) return null;
     const rawToken = authHeader.slice('Bearer '.length).trim();
     if (rawToken.length < 16) return null;
-    const digest = sha256Hex(rawToken);
+    const digestPlain = sha256Hex(rawToken);
+    const digestPrefixed = sha256Hex(`ai-mcp-token:${rawToken}`);
     const row = get(
       `SELECT c.principal_id AS id, c.space_id AS space, m.role AS role
        FROM principal_credentials c
        JOIN memberships m ON m.id = c.principal_id AND m.space = c.space_id
-       WHERE c.kind = 'mcp_api_token' AND c.secret_hash = ?`,
-      digest,
+       WHERE c.kind = 'mcp_api_token' AND c.secret_hash IN (?, ?)
+       ORDER BY c.cred_id ASC LIMIT 1`,
+      digestPlain,
+      digestPrefixed,
     );
     return row ? { id: row.id, space: row.space, role: row.role } : null;
   }
