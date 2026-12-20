@@ -144,14 +144,17 @@ export function ensureL1Columns(db) {
   }
 }
 
+let savepointSeq = 0;
 export function transaction(db, f) {
-  db.exec('BEGIN IMMEDIATE');
+  const nested = Boolean(db.inTransaction);
+  const sp = nested ? `oc_sp_${++savepointSeq}` : null;
+  db.exec(nested ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE');
   try {
     const r = f();
-    db.exec('COMMIT');
+    db.exec(nested ? `RELEASE SAVEPOINT ${sp}` : 'COMMIT');
     return r;
   } catch (e) {
-    db.exec('ROLLBACK');
+    db.exec(nested ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}` : 'ROLLBACK');
     throw e;
   }
 }
