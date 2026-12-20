@@ -50,6 +50,7 @@ import {
 } from '../harness/in-process-v3-server.mjs';
 import {
   MIGRATION_CACHE_DEP_DIRS,
+  V22_MIGRATION_DEP_DIRS,
   prepareMigratedWorkspaceInProcess,
   resolveGoldenMigrationCacheDir,
   seedWave2LegacySource,
@@ -949,7 +950,10 @@ test('Check 7: MINI_TARGETS temp Git fixture validates prepare-worktree symlinks
 test('Check 8: migration golden cache digest covers every relative import of scripts/migrate-*.mjs and invalidates on sub-module or server dist edits', (t) => {
   assert.deepEqual(MIGRATION_CACHE_DEP_DIRS, SERVER_RUNTIME_DEP_DIRS);
   assert.ok(MIGRATION_CACHE_DEP_DIRS.includes('apps/server/dist'), 'MIGRATION_CACHE_DEP_DIRS must cover apps/server/dist');
-  const migrateScripts = fs.globSync('scripts/migrate-*.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
+  const migrateScripts = [
+    ...fs.globSync('scripts/migrate-*.mjs', { cwd: REPO_ROOT }),
+    ...fs.globSync('scripts/v22-migrator-*.mjs', { cwd: REPO_ROOT }),
+  ].map(toPosix).sort();
   const migrateSet = new Set(migrateScripts);
   for (const expected of ['scripts/migrate-v2-staging.mjs', 'scripts/migrate-v2-catalog.mjs', 'scripts/migrate-v2-attempts.mjs']) {
     assert.ok(migrateSet.has(expected), `Expected decomposed module ${expected} in scripts/migrate-*.mjs`);
@@ -965,7 +969,8 @@ test('Check 8: migration golden cache digest covers every relative import of scr
       assert.ok(fs.existsSync(path.join(REPO_ROOT, targetRel)), `${scriptRel} imports missing relative path ${targetRel}`);
       const covered =
         migrateSet.has(targetRel) ||
-        MIGRATION_CACHE_DEP_DIRS.some((dir) => targetRel.startsWith(`${dir}/`) && targetRel.endsWith('.js'));
+        MIGRATION_CACHE_DEP_DIRS.some((dir) => targetRel.startsWith(`${dir}/`) && targetRel.endsWith('.js')) ||
+        V22_MIGRATION_DEP_DIRS.some((dir) => targetRel.startsWith(`${dir}/`) && targetRel.endsWith('.mjs'));
       assert.ok(covered, `${scriptRel} relative import ${targetRel} is not covered by computeMigrationCodeDigest`);
     }
   }

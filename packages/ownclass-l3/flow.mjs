@@ -8,6 +8,15 @@ import { start, step } from './run.mjs';
 const ok = (x) => {
   if (!x) throw new Error('INVALID_OR_DENIED');
 };
+const _STMT_CACHE = new WeakMap();
+function _prep(db, sql) {
+  let m = _STMT_CACHE.get(db);
+  if (!m) { m = new Map(); _STMT_CACHE.set(db, m); }
+  let st = m.get(sql);
+  if (!st) { st = db.prepare(sql); m.set(sql, st); }
+  return st;
+}
+
 
 export const DEFAULT_COHORT_POLICY = Object.freeze({
   versionBinding: 'snapshot_lock',
@@ -74,8 +83,9 @@ export function reduce(weights, epochs, events, sealed) {
 }
 
 export function connect(db) {
-  const run = (sql, ...p) => db.prepare(sql).run(...p);
-  const get = (sql, ...p) => db.prepare(sql).get(...p);
+  const run = (sql, ...p) => _prep(db, sql).run(...p);
+  const get = (sql, ...p) => _prep(db, sql).get(...p);
+  const all = (sql, ...p) => _prep(db, sql).all(...p);
   const json = JSON.stringify;
   const key = (a, id) => json([a.space, a.id, id]);
   const check = (a) => ok([a?.space, a?.id].every((x) => typeof x === 'string' && x.length));
@@ -148,9 +158,7 @@ export function connect(db) {
   const drainHooks = [];
 
   const concepts = (lockId) =>
-    db
-      .prepare('SELECT concept FROM lock_concepts WHERE lock_id=? ORDER BY concept')
-      .all(lockId)
+    all('SELECT concept FROM lock_concepts WHERE lock_id=? ORDER BY concept', lockId)
       .map((x) => x.concept);
 
   function view(a, id) {
@@ -200,12 +208,11 @@ export function connect(db) {
 
   function drain() {
     transaction(db, () => {
-      for (const { target, v } of db.prepare('SELECT target, v FROM oc_views WHERE applied < v').all()) {
-        const body = db
-          .prepare(
-            "SELECT score FROM oc_runs r JOIN oc_deps d ON d.run=r.id WHERE d.target=? AND json_extract(state,'$.phase')='RELEASED' ORDER BY id",
-          )
-          .all(target)
+      for (const { target, v } of all('SELECT target, v FROM oc_views WHERE applied < v')) {
+        const body = all(
+          "SELECT score FROM oc_runs r JOIN oc_deps d ON d.run=r.id WHERE d.target=? AND json_extract(state,'$.phase')='RELEASED' ORDER BY id",
+          target,
+        )
           .map((x) => x.score);
         run('UPDATE oc_views SET applied=?, body=? WHERE target=? AND v=?', v, json(body), target, v);
         run('INSERT INTO oc_outbox VALUES(?,?)', target, v);

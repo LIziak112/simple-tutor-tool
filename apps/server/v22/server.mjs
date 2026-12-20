@@ -70,7 +70,7 @@ async function verify(secret, encoded) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function ensureAuthSchema(db) {
+export function ensureAuthSchema(db) {
   const cols = db.prepare('PRAGMA table_info(principals)').all();
   if (cols.length > 0 && cols.some((c) => c.name === 'password' && c.notnull === 1)) {
     db.exec(`
@@ -108,7 +108,7 @@ function ensureAuthSchema(db) {
   ensurePortalV22Schema(db);
 }
 
-function recover(dir, opts = {}) {
+export function recover(dir, opts = {}) {
   const stores = openStores(dir, opts);
   const db = stores.workspace;
   try {
@@ -133,6 +133,46 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
   const sessions = new Map();
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
+
+  function resolveMcpBearerActor(req) {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) return null;
+    const rawToken = authHeader.slice('Bearer '.length).trim();
+    if (rawToken.length < 16) return null;
+    const digestPlain = sha256Hex(rawToken);
+    const digestPrefixed = sha256Hex(`ai-mcp-token:${rawToken}`);
+    const row = get(
+      `SELECT c.principal_id AS id, c.space_id AS space, m.role AS role
+       FROM principal_credentials c
+       JOIN memberships m ON m.id = c.principal_id AND m.space = c.space_id
+       WHERE c.kind = 'mcp_api_token'
+         AND c.secret_hash IN (?, ?)
+         AND NOT EXISTS (SELECT 1 FROM disabled_principals d WHERE d.principal_id = c.principal_id)
+       ORDER BY c.cred_id ASC LIMIT 1`,
+      digestPlain,
+      digestPrefixed,
+    );
+    return row ? { id: row.id, space: row.space, role: row.role } : null;
+  }
+
+  function resolveCookieSession(req, tls, name) {
+    const cookies = (req.headers.cookie ?? '').split(/;\s*/).filter((x) => x.startsWith(name + '='));
+    const sid = cookies.length === 1 && cookies[0].slice(name.length + 1);
+    const session = sessions.get(sid);
+    if (!session || session.tls !== tls || session.until <= Date.now()) return null;
+    if (get('SELECT 1 FROM disabled_principals WHERE principal_id=?', session.actor.id)) return null;
+    return { sid, session };
+  }
+
+  function resolveRequestActor(req) {
+    try {
+      const { tls, name } = transport(req, trustProxy);
+      return resolveCookieSession(req, tls, name)?.session.actor ?? resolveMcpBearerActor(req);
+    } catch {
+      return null;
+    }
+  }
+
   const portal = mountPortalV22Routes({
     dir,
     db,
@@ -143,6 +183,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     hash,
     verify,
     restoreWithAuthority,
+    resolveRequestActor,
   });
 
   async function provision(id, space, role, password, credential) {
@@ -221,25 +262,6 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     );
   }
 
-  function resolveMcpBearerActor(req) {
-    const authHeader = req.headers.authorization;
-    if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) return null;
-    const rawToken = authHeader.slice('Bearer '.length).trim();
-    if (rawToken.length < 16) return null;
-    const digestPlain = sha256Hex(rawToken);
-    const digestPrefixed = sha256Hex(`ai-mcp-token:${rawToken}`);
-    const row = get(
-      `SELECT c.principal_id AS id, c.space_id AS space, m.role AS role
-       FROM principal_credentials c
-       JOIN memberships m ON m.id = c.principal_id AND m.space = c.space_id
-       WHERE c.kind = 'mcp_api_token' AND c.secret_hash IN (?, ?)
-       ORDER BY c.cred_id ASC LIMIT 1`,
-      digestPlain,
-      digestPrefixed,
-    );
-    return row ? { id: row.id, space: row.space, role: row.role } : null;
-  }
-
   let ready = Promise.resolve();
   const server = createServer(async (req, res) => {
     const deny = (code = 403) => {
@@ -278,6 +300,9 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
         if (linkToken !== undefined) {
           only('space', 'id', 'linkToken');
           check(valid(space) && valid(id) && typeof linkToken === 'string');
+          check(!get('SELECT 1 FROM disabled_principals WHERE principal_id=?', id));
+          const prof = get('SELECT archived, link_enabled FROM space_member_profiles WHERE space_id=? AND principal_id=?', space, id);
+          if (prof) check(prof.archived === 0 && prof.link_enabled === 1);
           const tokRow = get(
             `SELECT m.role, c.secret_hash
              FROM memberships m
@@ -300,6 +325,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
 
         only('space', 'id', 'password', 'credential');
         check(valid(space) && valid(id));
+        check(!get('SELECT 1 FROM disabled_principals WHERE principal_id=?', id));
         const member = get('SELECT * FROM principals JOIN memberships USING(id) WHERE id=? AND space=?', id, space);
         const globalOK = await verify(password, member?.password);
         const localOK = await verify(credential, member?.credential);
@@ -311,11 +337,14 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
         return reply({ space, id });
       }
 
-      const cookies = (req.headers.cookie ?? '').split(/;\s*/).filter((x) => x.startsWith(name + '='));
-      const sid = cookies.length === 1 && cookies[0].slice(name.length + 1);
-      const session = sessions.get(sid);
-      const bearerActor = !session && ['/mcp', '/facets/gaps', '/course/catalog'].includes(req.url) ? resolveMcpBearerActor(req) : null;
-      if ((!session || session.tls !== tls || session.until <= Date.now()) && !bearerActor) return deny(401);
+      const cookieResolved = resolveCookieSession(req, tls, name);
+      const sid = cookieResolved?.sid ?? false;
+      const session = cookieResolved?.session ?? null;
+      const bearerActor =
+        !session && ['/mcp', '/facets/gaps', '/course/catalog', '/portal/snapshot'].includes(req.url)
+          ? resolveMcpBearerActor(req)
+          : null;
+      if (!session && !bearerActor) return deny(401);
       const a = bearerActor ?? session.actor;
       const effectiveActor = a.role === 'personal' ? { ...a, role: 'student' } : a;
 

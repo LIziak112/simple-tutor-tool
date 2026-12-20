@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import SQLite from 'better-sqlite3';
 
@@ -67,9 +67,17 @@ function listMemoTombstones(db) {
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_memo_client_keys'")
     .get();
   if (!hasMemoKeys) return [];
+  const cols = new Set(db.prepare('PRAGMA table_info(host_memo_client_keys)').all().map((c) => c.name));
+  if (cols.has('namespace_id')) {
+    return db
+      .prepare(
+        "SELECT namespace_id, owner_account_id, client_memo_key, memo_id, state FROM host_memo_client_keys WHERE state IN ('deleted','erased') ORDER BY rowid",
+      )
+      .all();
+  }
   return db
     .prepare(
-      "SELECT namespace_id, owner_account_id, client_memo_key, memo_id, state FROM host_memo_client_keys WHERE state IN ('deleted','erased') ORDER BY rowid",
+      "SELECT client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state FROM host_memo_client_keys WHERE state IN ('deleted','erased') ORDER BY rowid",
     )
     .all();
 }
@@ -97,7 +105,23 @@ export function inspectLegacyMemoTombstones(path) {
  * to v2.2 4-scope `erasure_ledger` (`application_id = 22001`) ONLY upon cutover to new writes,
  * preserving every existing row, `erasure_seq` monotonic watermark, and companion tables intact.
  */
-export function cutoverLegacyAuthority(authorityDbPath) {
+export function cutoverLegacyAuthority(authorityDbPath, workspaceDbPath = null) {
+  const resolvedWs = workspaceDbPath ?? join(dirname(authorityDbPath), 'workspace.db');
+  let wsTombstoneRows = [];
+  if (resolvedWs && existsSync(resolvedWs)) {
+    const wsRo = new DatabaseSync(resolvedWs, { readOnly: true });
+    try {
+      const hasWsIdx = wsRo
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstone_key_index'")
+        .get();
+      if (hasWsIdx) {
+        wsTombstoneRows = wsRo.prepare('SELECT ns, key_hash, principal_id FROM tombstone_key_index').all();
+      }
+    } finally {
+      wsRo.close();
+    }
+  }
+
   const db = SQLite.openManagedDatabase(authorityDbPath, 'authority_full');
   try {
     const existing = list(db);
@@ -165,6 +189,12 @@ export function cutoverLegacyAuthority(authorityDbPath) {
         ) STRICT;
         PRAGMA application_id=22001;
       `);
+      if (wsTombstoneRows.length > 0) {
+        const insIdx = db.prepare('INSERT OR REPLACE INTO tombstone_key_index(ns, key_hash, principal_id) VALUES(?,?,?)');
+        for (const r of wsTombstoneRows) {
+          insIdx.run(r.ns, r.key_hash, r.principal_id);
+        }
+      }
       if (highWaterSeq > 0) {
         const curSeq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name='erasure_ledger'").get();
         if (!curSeq) {

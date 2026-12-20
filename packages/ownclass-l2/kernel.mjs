@@ -5,6 +5,15 @@ import { assets, ensureL1Columns, transaction } from '../ownclass-l1/assets.mjs'
 export { compileSlots, deprecateEntity, linkEdge, lock, save, validateManifest } from '../ownclass-l1/assets.mjs';
 
 assertValidatorCoverage();
+const _STMT_CACHE = new WeakMap();
+function _prep(db, sql) {
+  let m = _STMT_CACHE.get(db);
+  if (!m) { m = new Map(); _STMT_CACHE.set(db, m); }
+  let st = m.get(sql);
+  if (!st) { st = db.prepare(sql); m.set(sql, st); }
+  return st;
+}
+
 
 export const DETERMINISTIC_GRADER_ID = 'ownclass.deterministic-v22';
 export const DETERMINISTIC_RULE_VERSION = '2.2.0';
@@ -300,9 +309,9 @@ export function append(
     });
   assertZeroPiiSkeleton(skelObj);
   const skeletonJson = JSON.stringify(skelObj);
-  return db
-    .prepare(
-      `INSERT INTO causal_events(
+  return _prep(
+    db,
+    `INSERT INTO causal_events(
         event_id, lock_id, event_space, actor_role, errata_epoch, grader_id, rule_version,
         concept_ids, occurred_at, recorded_at, bp, skeleton_json, payload
       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,

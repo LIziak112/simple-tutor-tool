@@ -32,6 +32,14 @@ const CORE_MIGRATION_SCRIPTS = [
   'scripts/migrate-v2-semantic.mjs',
 ];
 export const MIGRATION_CACHE_DEP_DIRS = SERVER_RUNTIME_DEP_DIRS;
+export const V22_MIGRATION_DEP_DIRS = [
+  'apps/server/v22',
+  'packages/authority-store/v22',
+  'packages/ownclass-l1',
+  'packages/ownclass-l2',
+  'packages/ownclass-l3',
+  'packages/ownclass-l4',
+];
 
 // 预计算的确定性测试口令哈希 (scrypt$16384$8$1, salt = 00112233445566778899aabbccddeeff)
 export const WAVE2_PASSWORD = 'Synthetic-only-123!';
@@ -361,6 +369,7 @@ function computeMigrationCodeDigest(rootDir = REPO_ROOT) {
     ...new Set([
       ...CORE_MIGRATION_SCRIPTS,
       ...fs.globSync('scripts/migrate-*.mjs', { cwd: rootDir }).map((f) => f.replace(/\\/g, '/')),
+      ...fs.globSync('scripts/v22-migrator-*.mjs', { cwd: rootDir }).map((f) => f.replace(/\\/g, '/')),
     ]),
   ].sort();
   const scriptFiles = [
@@ -380,6 +389,15 @@ function computeMigrationCodeDigest(rootDir = REPO_ROOT) {
     const absDir = path.join(rootDir, relDir);
     if (!fs.existsSync(absDir)) continue;
     for (const rel of fs.globSync('**/*.js', { cwd: absDir }).map((f) => f.replace(/\\/g, '/')).sort()) {
+      h.update(`${relDir}/${rel}\0`);
+      h.update(fs.readFileSync(path.join(absDir, rel)));
+      h.update('\0');
+    }
+  }
+  for (const relDir of V22_MIGRATION_DEP_DIRS) {
+    const absDir = path.join(rootDir, relDir);
+    if (!fs.existsSync(absDir)) continue;
+    for (const rel of fs.globSync('**/*.mjs', { cwd: absDir }).map((f) => f.replace(/\\/g, '/')).sort()) {
       h.update(`${relDir}/${rel}\0`);
       h.update(fs.readFileSync(path.join(absDir, rel)));
       h.update('\0');

@@ -8,6 +8,15 @@ import { classifyRetrievalContext } from './classifier.mjs';
 const ok = (x, code = 'INVALID_OR_DENIED') => {
   if (!x) throw new Error(code);
 };
+const _STMT_CACHE = new WeakMap();
+function _prep(db, sql) {
+  let m = _STMT_CACHE.get(db);
+  if (!m) { m = new Map(); _STMT_CACHE.set(db, m); }
+  let st = m.get(sql);
+  if (!st) { st = db.prepare(sql); m.set(sql, st); }
+  return st;
+}
+
 
 function parseEntityTarget(targetJson) {
   const [spaceId, principalId, targetKey] = JSON.parse(targetJson);
@@ -18,8 +27,7 @@ function computeRunArbitration(db, runRow) {
   const state = JSON.parse(runRow.state);
   const weights = JSON.parse(runRow.weights);
   const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase);
-  const evaluations = db
-    .prepare('SELECT m.*, e.bp FROM oc_marks m JOIN causal_events e USING(seq) WHERE run=?')
+  const evaluations = _prep(db, 'SELECT m.*, e.bp FROM oc_marks m JOIN causal_events e USING(seq) WHERE run=?')
     .all(runRow.id)
     .map((m) =>
       m.attempt === null
@@ -44,9 +52,9 @@ function computeRunArbitration(db, runRow) {
 }
 
 export function attachProjections(db, core) {
-  const run = (sql, ...args) => db.prepare(sql).run(...args);
-  const get = (sql, ...args) => db.prepare(sql).get(...args);
-  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const run = (sql, ...args) => _prep(db, sql).run(...args);
+  const get = (sql, ...args) => _prep(db, sql).get(...args);
+  const all = (sql, ...args) => _prep(db, sql).all(...args);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS pending_release_keys(
@@ -168,7 +176,6 @@ export function attachProjections(db, core) {
       });
     }
 
-    // Bi-temporal deterministic sort: occurredAt ASC, with calibrations on a target_event_seq immediately following it
     timeline.sort((a, b) => a.occurredAt - b.occurredAt || a.seq - b.seq);
 
     let status = 'no_gap';
@@ -349,7 +356,6 @@ export function attachProjections(db, core) {
   core.onDrain(drainFacets);
   drainFacets();
 
-  // Module 4.5: Real-Time Session Interaction View (Capability View Lens 3.2)
   function assembleInteractionView(actor, runId) {
     ok(actor && typeof actor.space === 'string' && typeof actor.id === 'string');
     const isTeacher = actor.role === 'teacher';
@@ -434,7 +440,6 @@ export function attachProjections(db, core) {
     };
   }
 
-  // Module 4.1: Course Catalog Tree & Class Roster + Learning Pack ZIP
   function projectCourseCatalog(actor, courseId, nowMs = Date.now()) {
     ok(actor && ['teacher', 'student'].includes(actor.role));
     const ent = get(
@@ -459,6 +464,7 @@ export function attachProjections(db, core) {
 
     const visibleItems = manifest.items.filter((item) => {
       if (actor.role === 'teacher') return true;
+      if (item.visible === false) return false;
       if (item.publishAtMs !== undefined && item.publishAtMs !== null && item.publishAtMs > nowMs) return false;
       if (item.entityId) {
         const targetEnt = get('SELECT lifecycle FROM entities WHERE space_id=? AND id=?', actor.space, item.entityId);
@@ -485,7 +491,14 @@ export function attachProjections(db, core) {
         entityId: item.entityId ?? null,
         order: item.order ?? 0,
         weightBp: item.weightBp ?? null,
-        ...(actor.role === 'teacher' ? { publishAtMs: item.publishAtMs ?? null } : {}),
+        ...(item.title !== undefined ? { title: item.title } : {}),
+        ...(item.itemType !== undefined ? { itemType: item.itemType } : {}),
+        ...(actor.role === 'teacher'
+          ? {
+              publishAtMs: item.publishAtMs ?? null,
+              ...(item.visible !== undefined ? { visible: item.visible } : {}),
+            }
+          : {}),
         children: buildTree(item.id),
       }));
     }
@@ -708,5 +721,7 @@ export function attachProjections(db, core) {
     recordCalibration,
     exportLearningPackZip,
     readFacetOutbox,
+    bumpGapTargets,
+    drainFacets,
   };
 }

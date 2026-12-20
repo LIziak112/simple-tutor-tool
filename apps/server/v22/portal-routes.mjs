@@ -13,6 +13,12 @@ const validId = (x) => typeof x === 'string' && /^[\w-]{1,96}$/.test(x);
 
 export function ensurePortalV22Schema(db) {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS tombstone_key_index(
+      ns TEXT NOT NULL,
+      key_hash TEXT NOT NULL,
+      principal_id TEXT NOT NULL,
+      PRIMARY KEY(ns, key_hash)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS spaces_v22(
       space_id TEXT PRIMARY KEY,
       kind TEXT NOT NULL CHECK(kind IN ('personal','class','shared_library')),
@@ -21,6 +27,72 @@ export function ensurePortalV22Schema(db) {
     ) STRICT;
     CREATE TABLE IF NOT EXISTS admin_principals(
       principal_id TEXT PRIMARY KEY REFERENCES principals(id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS disabled_principals(
+      principal_id TEXT PRIMARY KEY REFERENCES principals(id),
+      disabled_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS space_member_profiles(
+      space_id TEXT NOT NULL,
+      principal_id TEXT NOT NULL REFERENCES principals(id),
+      display_name TEXT NOT NULL,
+      local_login_name TEXT,
+      archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+      link_enabled INTEGER NOT NULL DEFAULT 1 CHECK(link_enabled IN (0,1)),
+      password_enabled INTEGER NOT NULL DEFAULT 1 CHECK(password_enabled IN (0,1)),
+      note TEXT NOT NULL DEFAULT '',
+      ai_policy_override TEXT,
+      PRIMARY KEY(space_id, principal_id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS space_settings_v22(
+      space_id TEXT PRIMARY KEY,
+      ai_settings_json TEXT,
+      practice_feedback_json TEXT,
+      capability_profile_json TEXT,
+      course_meta_json TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS system_settings_v22(
+      setting_key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS principal_prefs_v22(
+      principal_id TEXT PRIMARY KEY REFERENCES principals(id),
+      ink_profiles_json TEXT NOT NULL DEFAULT '[]',
+      registered_devices_json TEXT NOT NULL DEFAULT '[]',
+      ai_prompts_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS ai_connections_v22(
+      conn_id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL,
+      principal_id TEXT NOT NULL REFERENCES principals(id),
+      label TEXT NOT NULL,
+      base_url TEXT NOT NULL,
+      model_name TEXT NOT NULL,
+      api_key_ciphertext TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS media_public_assets(
+      asset_id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL,
+      media_key TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      visibility_slot TEXT NOT NULL CHECK(visibility_slot IN ('public','restricted')),
+      entity_id TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS cognitive_records_v22(
+      record_id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL,
+      principal_id TEXT NOT NULL,
+      category TEXT NOT NULL CHECK(category IN ('learning_report','attempt_review','teacher_rubric_proposal','student_companion')),
+      run_id TEXT,
+      author_role TEXT NOT NULL,
+      body_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS run_lineage(
       run_id TEXT PRIMARY KEY,
@@ -61,12 +133,16 @@ export function mountPortalV22Routes({
   hash,
   verify,
   restoreWithAuthority,
+  resolveRequestActor,
 }) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const benchState = { formal: [], memo: [], correction: [], scratch: [] };
   const backupSecret = randomBytes(32).toString('hex');
+
+  const isDisabled = (principalId) =>
+    Boolean(get('SELECT 1 FROM disabled_principals WHERE principal_id=?', principalId));
 
   async function provisionPersonal(id, password) {
     ok(validId(id) && typeof password === 'string' && password.length >= 6);
@@ -86,6 +162,31 @@ export function mountPortalV22Routes({
     run('INSERT OR IGNORE INTO admin_principals VALUES(?)', id);
   }
 
+  function servePublicPoolAsset(req, res, row) {
+    if (!row) {
+      res.writeHead(404);
+      res.end();
+      return true;
+    }
+    const actor = typeof resolveRequestActor === 'function' ? resolveRequestActor(req) : null;
+    if (row.visibility_slot === 'restricted') {
+      if (!actor || (actor.role !== 'teacher' && actor.role !== 'personal') || actor.space !== row.space_id) {
+        res.writeHead(403);
+        res.end();
+        return true;
+      }
+    }
+    try {
+      const bytes = stores.get(null, { actor: null, key: row.media_key });
+      res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+      res.end(bytes);
+    } catch {
+      res.writeHead(404);
+      res.end();
+    }
+    return true;
+  }
+
   function handleGet(req, res) {
     if (req.url === '/v22/ink-bench') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -100,6 +201,16 @@ export function mountPortalV22Routes({
       res.end(JSON.stringify({ cookieHeader: req.headers.cookie ?? '' }));
       return true;
     }
+    if (typeof req.url === 'string' && req.url.startsWith('/media_public/')) {
+      const key = decodeURIComponent(req.url.slice('/media_public/'.length));
+      const row = get('SELECT * FROM media_public_assets WHERE media_key=? ORDER BY visibility_slot ASC LIMIT 1', key);
+      return servePublicPoolAsset(req, res, row);
+    }
+    if (typeof req.url === 'string' && req.url.startsWith('/blobs/media/')) {
+      const fname = decodeURIComponent(req.url.slice('/blobs/media/'.length));
+      const row = get('SELECT * FROM media_public_assets WHERE filename=? ORDER BY asset_id ASC LIMIT 1', fname);
+      return servePublicPoolAsset(req, res, row);
+    }
     return false;
   }
 
@@ -112,35 +223,349 @@ export function mountPortalV22Routes({
       return true;
     }
     if (req.url === '/personal/session') {
-      only('id', 'password');
-      ok(validId(body.id) && typeof body.password === 'string');
-      const spaceId = `personal_${body.id}`;
+      only('id', 'loginName', 'password');
+      ok(typeof body.password === 'string');
+      let principalId = body.id;
+      if (!principalId && typeof body.loginName === 'string') {
+        const byLogin = get(
+          `SELECT mp.principal_id
+           FROM space_member_profiles mp
+           JOIN spaces_v22 s ON s.space_id = mp.space_id
+           WHERE s.kind = 'personal' AND mp.local_login_name = ? LIMIT 1`,
+          body.loginName,
+        );
+        principalId = byLogin?.principal_id;
+      }
+      ok(validId(principalId) && !isDisabled(principalId));
+      const spaceId = `personal_${principalId}`;
       const member = get(
         `SELECT p.password, m.role, s.kind
          FROM principals p
          JOIN memberships m ON m.id = p.id
          JOIN spaces_v22 s ON s.space_id = m.space
          WHERE p.id = ? AND m.space = ? AND s.kind = 'personal'`,
-        body.id,
+        principalId,
         spaceId,
       );
       ok(member && (await verify(body.password, member.password)));
       const sid = randomBytes(32).toString('hex');
       sessions.set(sid, {
-        actor: { id: body.id, space: spaceId, role: 'personal' },
+        actor: { id: principalId, space: spaceId, role: 'personal' },
         tls: transportInfo.tls,
         until: Date.now() + 3600000,
       });
       res.setHeader('Set-Cookie', `${transportInfo.name}=${sid}${transportInfo.attrs}; Max-Age=3600`);
-      res.end(JSON.stringify({ id: body.id, space: spaceId, role: 'personal', singleSession: true }));
+      res.end(JSON.stringify({ id: principalId, space: spaceId, role: 'personal', singleSession: true }));
+      return true;
+    }
+    if (req.url === '/space/session') {
+      only('space', 'id', 'loginName', 'credential');
+      ok(validId(body.space) && typeof body.credential === 'string');
+      let targetId = body.id;
+      if (!targetId && typeof body.loginName === 'string') {
+        const prof = get(
+          'SELECT principal_id FROM space_member_profiles WHERE space_id=? AND local_login_name=?',
+          body.space,
+          body.loginName,
+        );
+        targetId = prof?.principal_id;
+      }
+      ok(validId(targetId) && !isDisabled(targetId));
+      const prof = get('SELECT archived, password_enabled FROM space_member_profiles WHERE space_id=? AND principal_id=?', body.space, targetId);
+      if (prof) ok(prof.archived === 0 && prof.password_enabled === 1);
+      const credRow = get(
+        `SELECT m.role, COALESCE(c.secret_hash, m.credential) AS hash
+         FROM memberships m
+         LEFT JOIN principal_credentials c
+           ON c.principal_id = m.id AND c.space_id = m.space AND c.kind = 'space_password'
+         WHERE m.id = ? AND m.space = ?`,
+        targetId,
+        body.space,
+      );
+      ok(credRow && credRow.hash && (await verify(body.credential, credRow.hash)));
+      const sid = randomBytes(32).toString('hex');
+      sessions.set(sid, {
+        actor: { id: targetId, space: body.space, role: credRow.role },
+        tls: transportInfo.tls,
+        until: Date.now() + 3600000,
+      });
+      res.setHeader('Set-Cookie', `${transportInfo.name}=${sid}${transportInfo.attrs}; Max-Age=3600`);
+      res.end(JSON.stringify({ id: targetId, space: body.space, role: credRow.role, authMode: 'space_password' }));
       return true;
     }
     return false;
   }
 
+  function buildPortalSnapshot(actor, nowMs = Date.now()) {
+    const isTeacher = actor.role === 'teacher';
+    const isPersonal = actor.role === 'personal';
+    const isPrivileged = isTeacher || isPersonal;
+    const isAdmin = Boolean(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
+    const asStudent = isPersonal ? { ...actor, role: 'student' } : actor;
+    const asTeacher = isPersonal ? { ...actor, role: 'teacher' } : actor;
+
+    const prefRow = get('SELECT * FROM principal_prefs_v22 WHERE principal_id=?', actor.id);
+    const prefs = {
+      inkProfiles: prefRow ? JSON.parse(prefRow.ink_profiles_json) : [],
+      registeredDevices: prefRow ? JSON.parse(prefRow.registered_devices_json) : [],
+      aiPrompts: prefRow ? JSON.parse(prefRow.ai_prompts_json) : {},
+      aiConnections: all(
+        'SELECT conn_id AS id, label, base_url AS baseUrl, model_name AS modelName, updated_at AS updatedAt FROM ai_connections_v22 WHERE principal_id=? AND space_id=? ORDER BY conn_id',
+        actor.id,
+        actor.space,
+      ),
+    };
+
+    const spSetRow = get('SELECT * FROM space_settings_v22 WHERE space_id=?', actor.space);
+    const spaceSettings = {
+      aiSettings: spSetRow?.ai_settings_json ? JSON.parse(spSetRow.ai_settings_json) : null,
+      practiceFeedback: spSetRow?.practice_feedback_json ? JSON.parse(spSetRow.practice_feedback_json) : null,
+      capabilityProfile: spSetRow?.capability_profile_json ? JSON.parse(spSetRow.capability_profile_json) : null,
+      courseMeta: spSetRow?.course_meta_json ? JSON.parse(spSetRow.course_meta_json) : null,
+    };
+
+    const systemSettings = isAdmin
+      ? Object.fromEntries(
+          all('SELECT setting_key, value_json FROM system_settings_v22 ORDER BY setting_key').map((r) => [
+            r.setting_key,
+            JSON.parse(r.value_json),
+          ]),
+        )
+      : null;
+
+    const roster = isPrivileged
+      ? all(
+          `SELECT mp.principal_id AS principalId, mp.display_name AS displayName, mp.local_login_name AS localLoginName,
+                  mp.archived, mp.link_enabled AS linkEnabled, mp.password_enabled AS passwordEnabled,
+                  mp.note, mp.ai_policy_override AS aiPolicyOverride, m.role
+           FROM space_member_profiles mp
+           JOIN memberships m ON m.id = mp.principal_id AND m.space = mp.space_id
+           WHERE mp.space_id = ?
+           ORDER BY mp.principal_id`,
+          actor.space,
+        ).map((r) => ({
+          ...r,
+          archived: r.archived === 1,
+          linkEnabled: r.linkEnabled === 1,
+          passwordEnabled: r.passwordEnabled === 1,
+          aiPolicyOverride: r.aiPolicyOverride ? JSON.parse(r.aiPolicyOverride) : null,
+        }))
+      : [];
+
+    const entities = all(
+      `SELECT e.id, e.rev, e.lifecycle, e.superseded_by AS supersededBy,
+              cp.body AS publicBody,
+              cr.body AS restrictedBody,
+              cm.body AS manifestBody
+       FROM entities e
+       LEFT JOIN entity_components cp ON cp.space_id=e.space_id AND cp.id=e.id AND cp.slot='public'
+       LEFT JOIN entity_components cr ON cr.space_id=e.space_id AND cr.id=e.id AND cr.slot='restricted'
+       LEFT JOIN entity_components cm ON cm.space_id=e.space_id AND cm.id=e.id AND cm.slot='manifest'
+       WHERE e.space_id=? ${isPrivileged ? '' : "AND e.lifecycle != 'deprecated'"}
+       ORDER BY e.id`,
+      actor.space,
+    ).map((r) => {
+      const pub = r.publicBody ? JSON.parse(r.publicBody) : null;
+      return {
+        id: r.id,
+        rev: r.rev,
+        lifecycle: r.lifecycle,
+        supersededBy: r.supersededBy,
+        type: pub?.type ?? null,
+        title: pub?.title ?? null,
+        publicSlot: pub,
+        ...(isPrivileged && r.restrictedBody ? { restrictedSlot: JSON.parse(r.restrictedBody) } : {}),
+        ...(isPrivileged && r.manifestBody ? { manifestSlot: JSON.parse(r.manifestBody) } : {}),
+      };
+    });
+
+    const courses = entities
+      .filter((e) => e.type === 'course')
+      .map((e) => projections.projectCourseCatalog(isPrivileged ? asTeacher : asStudent, e.id, nowMs));
+
+    const hasActiveClosedBookRun =
+      !isPrivileged &&
+      Boolean(
+        get(
+          "SELECT 1 FROM oc_runs WHERE space=? AND student=? AND json_extract(state,'$.phase') IN ('IN_PROGRESS','LOCKED_EXPIRED') LIMIT 1",
+          actor.space,
+          actor.id,
+        ),
+      );
+    const knowledgeEdges = hasActiveClosedBookRun
+      ? []
+      : all('SELECT src, dst, kind FROM knowledge_edges WHERE space_id=? ORDER BY src, dst, kind', actor.space);
+
+    const attachments = all(
+      `SELECT asset_id AS id, media_key AS mediaKey, filename, mime_type AS mimeType,
+              size_bytes AS sizeBytes, sha256, visibility_slot AS visibilitySlot, entity_id AS entityId
+       FROM media_public_assets
+       WHERE space_id=? ${isPrivileged ? '' : "AND visibility_slot='public'"}
+       ORDER BY asset_id`,
+      actor.space,
+    );
+
+    const sharedLibrary = isPrivileged
+      ? all(
+          `SELECT e.id, e.rev, cp.body AS publicBody
+           FROM entities e
+           JOIN entity_components cp ON cp.space_id=e.space_id AND cp.id=e.id AND cp.slot='public'
+           WHERE e.space_id='shared_library'
+           ORDER BY e.id`,
+        ).map((r) => ({ id: r.id, rev: r.rev, publicSlot: JSON.parse(r.publicBody) }))
+      : [];
+
+    const runRows = isPrivileged
+      ? all('SELECT id, student FROM oc_runs WHERE space=? ORDER BY id', actor.space)
+      : all('SELECT id, student FROM oc_runs WHERE space=? AND student=? ORDER BY id', actor.space, actor.id);
+
+    const runs = runRows.map((rr) => {
+      const viewActor = isTeacher ? actor : asStudent;
+      const interaction = projections.assembleInteractionView(viewActor, rr.id);
+      const lineage = get('SELECT * FROM run_lineage WHERE run_id=?', rr.id);
+      const st = JSON.parse(get('SELECT state FROM oc_runs WHERE id=?', rr.id).state);
+      const canSeeEval = isPrivileged || st.phase === 'RELEASED';
+      const slotRollups = canSeeEval
+        ? st.slots.map((slotState, slotIdx) => {
+            const attRows = all(
+              `SELECT m.seq, m.epoch, e.skeleton_json
+               FROM oc_marks m JOIN causal_events e USING(seq)
+               WHERE m.run=? AND m.slot=? AND m.attempt IS NULL
+               ORDER BY m.seq ASC`,
+              rr.id,
+              slotIdx,
+            ).map((row) => ({
+              seq: row.seq,
+              epoch: row.epoch,
+              exposureWatermark: JSON.parse(row.skeleton_json).envelope?.exposure ?? 0,
+            }));
+            const markEvals = all(
+              `SELECT m.seq, m.attempt AS attemptSeq, m.epoch, m.human, e.bp
+               FROM oc_marks m JOIN causal_events e USING(seq)
+               WHERE m.run=? AND m.slot=? AND m.attempt IS NOT NULL
+               ORDER BY m.seq ASC`,
+              rr.id,
+              slotIdx,
+            ).map((m) => ({
+              seq: m.seq,
+              attemptSeq: m.attemptSeq,
+              epoch: m.epoch,
+              bp: m.bp,
+              channel: m.human ? 'human' : 'auto',
+            }));
+            const selfEvals = all(
+              'SELECT event_seq AS seq, attempt_seq AS attemptSeq, bp FROM slot_self_reviews WHERE run_id=? AND slot=? ORDER BY review_seq ASC',
+              rr.id,
+              slotIdx,
+            ).map((sr) => ({
+              seq: sr.seq,
+              attemptSeq: sr.attemptSeq,
+              epoch: slotState.epoch,
+              bp: sr.bp,
+              channel: 'self',
+            }));
+            const policy = lineage?.rollup_policy ?? 'latest_attempt';
+            return {
+              slot: slotIdx,
+              rollup: evaluateSlotRollupPolicy({
+                policy,
+                currentSlotEpoch: slotState.epoch,
+                attempts: attRows,
+                evaluations: [...markEvals, ...selfEvals],
+              }),
+              reflections: all(
+                'SELECT stuck_at AS stuckAt, error_cause AS errorCause, note_text AS noteText FROM slot_reflections WHERE run_id=? AND slot=? ORDER BY reflection_seq ASC',
+                rr.id,
+                slotIdx,
+              ),
+              redPenLayer: get("SELECT rev, content AS text FROM oc_pages WHERE run=? AND slot=? AND layer='red'", rr.id, slotIdx) ?? { rev: 0, text: '' },
+            };
+          })
+        : [];
+      return {
+        runId: rr.id,
+        studentId: rr.student,
+        lineage: lineage
+          ? {
+              parentEntityId: lineage.parent_entity_id,
+              sourceRunId: lineage.source_run_id,
+              attemptOrdinal: lineage.attempt_ordinal,
+              rollupPolicy: lineage.rollup_policy,
+            }
+          : null,
+        exposureWatermark: st.exposure ?? 0,
+        interaction,
+        slotRollups,
+      };
+    });
+
+    const releasedRunIds = new Set(
+      runRows
+        .filter((rr) => JSON.parse(get('SELECT state FROM oc_runs WHERE id=?', rr.id).state).phase === 'RELEASED')
+        .map((rr) => rr.id),
+    );
+    const cogRows = isPrivileged
+      ? all('SELECT * FROM cognitive_records_v22 WHERE space_id=? ORDER BY record_id', actor.space)
+      : all('SELECT * FROM cognitive_records_v22 WHERE space_id=? AND principal_id=? ORDER BY record_id', actor.space, actor.id);
+
+    const cognitive = {
+      learningReports: [],
+      attemptReviews: [],
+      teacherRubricProposals: [],
+      studentCompanions: [],
+    };
+    for (const cr of cogRows) {
+      const parsed = JSON.parse(cr.body_json);
+      const item = { id: cr.record_id, principalId: cr.principal_id, runId: cr.run_id, authorRole: cr.author_role, createdAt: cr.created_at, body: parsed };
+      if (cr.category === 'learning_report') cognitive.learningReports.push(item);
+      else if (cr.category === 'attempt_review') cognitive.attemptReviews.push(item);
+      else if (cr.category === 'teacher_rubric_proposal') {
+        if (isPrivileged || (cr.run_id && releasedRunIds.has(cr.run_id))) {
+          if (isPrivileged) cognitive.teacherRubricProposals.push(item);
+        }
+      } else if (cr.category === 'student_companion') {
+        cognitive.studentCompanions.push(item);
+      }
+    }
+
+    const calibrations = isPrivileged
+      ? all('SELECT target_key AS targetKey, action, effective_occurred_at AS effectiveOccurredAt, principal_id AS principalId FROM learner_calibrations WHERE space_id=? ORDER BY cal_seq', actor.space)
+      : all('SELECT target_key AS targetKey, action, effective_occurred_at AS effectiveOccurredAt FROM learner_calibrations WHERE space_id=? AND principal_id=? ORDER BY cal_seq', actor.space, actor.id);
+
+    const privateFiles = all(
+      'SELECT key FROM private_files WHERE space=? AND id=? ORDER BY key',
+      actor.space,
+      actor.id,
+    ).map((r) => r.key);
+
+    return {
+      actor: { id: actor.id, space: actor.space, role: actor.role, isAdmin },
+      prefs,
+      spaceSettings,
+      systemSettings,
+      roster,
+      entities,
+      courses,
+      knowledgeEdges,
+      attachments,
+      sharedLibrary,
+      runs,
+      cognitive,
+      calibrations,
+      privateFiles,
+    };
+  }
+
   async function handleAuthenticatedPost(req, res, actor, body, only) {
+    ok(!isDisabled(actor.id));
     const asStudent = actor.role === 'personal' ? { ...actor, role: 'student' } : actor;
     const asTeacher = actor.role === 'personal' ? { ...actor, role: 'teacher' } : actor;
+
+    if (req.url === '/portal/snapshot') {
+      only('nowMs');
+      res.end(JSON.stringify(buildPortalSnapshot(actor, body.nowMs ?? Date.now())));
+      return true;
+    }
 
     if (req.url === '/personal/self-study') {
       ok(actor.role === 'personal');
@@ -282,7 +707,6 @@ export function mountPortalV22Routes({
           const lockInfo = get('SELECT weights FROM snapshot_locks WHERE lock_id=? AND space_id=?', src.lock, actor.space);
           ok(lockInfo);
           lockId = `redo_lock_${body.newRun}`;
-          // Re-lock against current parent Entity revision without merging historical attempts
           lock(db, actor.space, parentEntity, actor.space, lockId, JSON.parse(lockInfo.weights), stores);
         }
         const prevCount = get(
@@ -418,7 +842,6 @@ export function mountPortalV22Routes({
           mf.sig.length === expectedSig.length &&
           timingSafeEqual(Buffer.from(mf.sig), Buffer.from(expectedSig)),
       );
-      // Isolated restore drill directory preserving live authority.db monotonic ratchet
       const drillDir = join(dir, 'restore_staging_v22');
       rmSync(drillDir, { recursive: true, force: true });
       mkdirSync(drillDir, { recursive: true });
@@ -431,7 +854,7 @@ export function mountPortalV22Routes({
         const srcPool = join(snapDir, pool);
         if (existsSync(srcPool)) cpSync(srcPool, join(drillDir, pool), { recursive: true });
       }
-      restoreWithAuthority(drillDir);
+      restoreWithAuthority(drillDir, { allowLegacyReadOnly: stores.legacyReadOnly });
       res.end(JSON.stringify({ restored: true, backupId: mf.backupId, verifiedReplayDir: drillDir }));
       return true;
     }
