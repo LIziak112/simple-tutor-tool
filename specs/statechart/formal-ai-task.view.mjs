@@ -1,5 +1,5 @@
 export const formalAiView = {
-  title: 'OwnClass v3 学生端正式 AI 伴学任务状态图（三通道 · 租约 · 策略门禁）',
+  title: 'OwnClass v2.2 正式 AI 伴学与暂存提案隔离状态图（三通道 · 租约 · 策略门禁 · staging_proposals）',
   colors: {
     准备与排队: { fill: '#dbeafe', stroke: '#2563eb', color: '#1f2937' },
     通道处理中: { fill: '#e0e7ff', stroke: '#4f46e5', color: '#1f2937' },
@@ -16,7 +16,8 @@ export const formalAiView = {
       v.disallowedActionExecuted !== null ||
       v.downgradeResumePingPong ||
       v.historyCorruptedByPendingEdit ||
-      v.invalidArchiveState
+      v.invalidArchiveState ||
+      v.aiBypassedStagingProposal
     ) {
       return '异常与挂起';
     }
@@ -38,6 +39,7 @@ export const formalAiView = {
     if (v.disallowedActionExecuted !== null) return '越过按钮门禁执行非法队列动作';
     if (v.downgradeResumePingPong) return '策略收紧后继续即刻弹回暂停';
     if (v.historyCorruptedByPendingEdit) return '历史首问被误覆写';
+    if (v.aiBypassedStagingProposal) return 'AI生成物绕过提案池直写事实';
     if (v.archived) return '已归档封存';
     switch (v.status) {
       case 'created':
@@ -92,6 +94,8 @@ export const formalAiView = {
         return '修改待发追问内容';
       case 'policy_to_guided':
         return '教师收紧为仅启发模式';
+      case 'v22_ai_stage_proposal':
+        return to.aiBypassedStagingProposal ? 'AI越权直写正式事实或实体' : 'AI提案写入暂存池待确认';
       case 'queue_resume':
         return !from.allowedActions.includes('resume') ? '越权调用继续接口' : '点击继续任务';
       case 'queue_retry':
@@ -181,5 +185,14 @@ export const formalAiInvariants = [
     harmCn: '多轮追问待发期修改当前追问会覆写第 1 轮已答历史提问并造成消息时间戳倒挂，而真正的待发追问未被更新',
     check: (v) =>
       v.historyCorruptedByPendingEdit ? v.historyCorruptedDetail ?? 'updatePendingTask 篡改了历史消息或未更新尾部待发追问' : null,
+  },
+  {
+    id: 'INV-AI-8',
+    promiseCn: '承重墙 #1：一切 AI 衍生题目、评分建议或图谱边生成物必须进入 staging_proposals 暂存池待人类显式确认，严禁直写 L1 entities/knowledge_edges 或 L2 causal_events 事实表',
+    harmCn: '未经人类教师审阅确认的 AI 幻觉评分或衍生题目直接混入不可篡改的因果事实流与正式资产库',
+    check: (v) =>
+      v.aiBypassedStagingProposal
+        ? v.aiBypassDetail ?? 'AI 生成物绕过 staging_proposals 暂存池或直接写入了 causal_events / entities 事实表'
+        : null,
   },
 ];

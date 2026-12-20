@@ -1,22 +1,22 @@
 export const recoveryCoordinatorInvariants = [
   {
     id: 'INV-REC-1',
-    promiseCn: '多存储恢复中途异常且逆序回滚也失败时，必须永久保持停写封锁（isWritesPaused() === true），绝不在脑裂库上开放写入',
-    harmCn: '权威库一部分停留在旧备份、另一部分留在新数据，放行写入会造成跨库数据脑裂损坏',
+    promiseCn: '双库双池（workspace + artifacts_principal）恢复中途异常且逆序回滚也失败时，必须永久保持停写封锁（isWritesPaused() === true），绝不在脑裂库上开放写入',
+    harmCn: 'workspace.db 与 artifacts_principal/ 产物池一部分停留在旧备份、另一部分留在新数据，放行写入会造成跨库池脑裂损坏',
     check(vars) {
-      if ((vars.storeAData !== vars.storeBData || vars.hadRollbackError) && !vars.writesPaused) {
-        return `存储库状态分裂 (${vars.storeAData} vs ${vars.storeBData}, rollbackErr=${vars.hadRollbackError}) 但未保持停写封锁`;
+      if ((vars.workspaceData !== vars.artifactsData || vars.hadRollbackError) && !vars.writesPaused) {
+        return `存储参与者状态分裂 (${vars.workspaceData} vs ${vars.artifactsData}, rollbackErr=${vars.hadRollbackError}) 但未保持停写封锁`;
       }
       return null;
     },
   },
   {
     id: 'INV-REC-2',
-    promiseCn: '恢复旧备份重新开放写入前，权威账本中全部历史永久擦除记录必须在所有权威存储上重放完毕',
-    harmCn: '已被永久擦除的学生历史作答或批注因恢复旧备份而违规复活对外可见',
+    promiseCn: '恢复旧备份重新开放写入前，authority.db 中全部四范围（run / subject / entity / space）永久擦除账本必须在 workspace 与 artifacts_principal 上重放完毕',
+    harmCn: '已被永久擦除的主体私有提交产物或脱敏事实因恢复旧备份而违规复活对外可见',
     check(vars) {
-      if (vars.phase === 'restored' && vars.hasErasure && !vars.writesPaused && (!vars.erasedOnA || !vars.erasedOnB)) {
-        return `旧备份恢复开放写入后，历史擦除记录未在全部存储重放完毕 (erasedOnA=${vars.erasedOnA}, erasedOnB=${vars.erasedOnB})`;
+      if (vars.phase === 'restored' && vars.hasErasure && !vars.writesPaused && (!vars.erasedOnWorkspace || !vars.erasedOnArtifacts)) {
+        return `旧备份恢复开放写入后，历史擦除记录未在全部存储重放完毕 (workspace=${vars.erasedOnWorkspace}, artifacts_principal=${vars.erasedOnArtifacts})`;
       }
       return null;
     },
@@ -35,12 +35,12 @@ export const recoveryCoordinatorInvariants = [
 ];
 
 export const recoveryCoordinatorView = {
-  title: '多存储备份恢复与永久擦除重放协调状态图',
+  title: 'OwnClass v2.2 双库双池备份恢复与四范围擦除重放协调状态图',
   state(vars) {
-    if ((vars.storeAData !== vars.storeBData || vars.hadRollbackError) && !vars.writesPaused) {
+    if ((vars.workspaceData !== vars.artifactsData || vars.hadRollbackError) && !vars.writesPaused) {
       return '脑裂未封锁危险态';
     }
-    if (vars.phase === 'restored' && vars.hasErasure && !vars.writesPaused && (!vars.erasedOnA || !vars.erasedOnB)) {
+    if (vars.phase === 'restored' && vars.hasErasure && !vars.writesPaused && (!vars.erasedOnWorkspace || !vars.erasedOnArtifacts)) {
       return '已擦除数据违规复活态';
     }
     if (vars.phase === 'restored' && (vars.newIncarnation <= 1 || vars.oldIncarnationActive || !vars.currentIncarnationActive)) {
@@ -70,11 +70,11 @@ export const recoveryCoordinatorView = {
   step(action, from) {
     switch (action) {
       case 'restore_ok':
-        return from.hasErasure ? '全部存储恢复、重放擦除并重建投影' : '全部存储恢复并重建投影成功';
+        return from.hasErasure ? '双库双池恢复、重放四范围擦除并重建刻面' : '双库双池恢复并重建刻面成功';
       case 'restore_fail_store_rollback_ok':
-        return '从库恢复异常并逆序回滚成功';
+        return '产物池恢复异常并逆序回滚成功';
       case 'restore_fail_proj_rollback_ok':
-        return '投影对账未过并逆序回滚成功';
+        return '刻面投影对账未过并逆序回滚成功';
       case 'restore_fail_rollback_fail':
         return '恢复与逆序回滚双双报错';
       case 'retry_while_halted':

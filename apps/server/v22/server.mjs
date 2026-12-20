@@ -104,6 +104,8 @@ export function ensureAuthSchema(db) {
       run TEXT,
       suggestion TEXT
     ) STRICT;
+    CREATE VIEW IF NOT EXISTS staging_proposals AS
+      SELECT key, id, space, run, suggestion FROM staging_proposals_v22;
   `);
   ensurePortalV22Schema(db);
 }
