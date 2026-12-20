@@ -553,3 +553,39 @@ test('listAiTaskQueueHeaders skips malformed JSON and non-object rows without th
   assert.equal(headers[0].claimedMcpRecordJson, null);
   assert.equal(warnings.filter((w) => w.includes('cognitive_store_deserialization_failed')).length, 2);
 });
+
+test('TLA-ts audit: evaluateIttPromotionGate fails closed on out-of-bounds trace counts (started > assigned, negative, or NaN)', () => {
+  const base = {
+    totalAssigned: 100,
+    totalStartedTraces: 95,
+    minRequiredSampleSize: 50,
+    maxAllowedDropoutRate: 0.1,
+    canaryMinusControlLowerBound: 0.02,
+    nonInferiorityMargin: 0.05,
+    humanApproved: true,
+  };
+  assert.equal(evaluateIttPromotionGate(base).allowPromotion, true);
+
+  const startedExceedsAssigned = evaluateIttPromotionGate({
+    ...base,
+    totalAssigned: 100,
+    totalStartedTraces: 250,
+  });
+  assert.equal(startedExceedsAssigned.allowPromotion, false);
+  assert.ok(startedExceedsAssigned.reasons.some((r) => r.startsWith('INVALID_ITT_TRACE_COUNTS')));
+
+  const negativeCounts = evaluateIttPromotionGate({
+    ...base,
+    totalAssigned: 100,
+    totalStartedTraces: -5,
+  });
+  assert.equal(negativeCounts.allowPromotion, false);
+  assert.ok(negativeCounts.reasons.some((r) => r.startsWith('INVALID_ITT_TRACE_COUNTS')));
+
+  const nanMargin = evaluateIttPromotionGate({
+    ...base,
+    canaryMinusControlLowerBound: Number.NaN,
+  });
+  assert.equal(nanMargin.allowPromotion, false);
+  assert.ok(nanMargin.reasons.includes('FAILED_NON_INFERIORITY_BOUND'));
+});

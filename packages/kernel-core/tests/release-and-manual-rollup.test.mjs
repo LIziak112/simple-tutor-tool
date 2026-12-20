@@ -72,3 +72,68 @@ test('manual slot corrections recompute a joint result and revocation restores t
   assert.equal(evaluate([otherUnit, manual]).score, 0.5);
   assert.equal(evaluate([manual, { ...manual, action: 'revoke', factId: 'rv', revokedFactId: 'override', casRevision: 2 }]).outcome, 'incorrect');
 });
+
+test('TLA-ts audit: fallbackToSelfAuthoredOnRevoke blocks objective-lane self-authored fallback after authoritative revoke and preserves lanePrecedence when allowed', () => {
+  const target = { scope: 'slot', slotId: 'a', deliveryId: 'del', unitId: 'a' };
+  const selfOnAuto = {
+    factId: 'self_auto', runSeq: 2, casRevision: 1, lane: 'auto', isSelfAuthored: true,
+    action: 'assert', outcome: 'correct', target,
+  };
+  const selfOnManualOlderCas = {
+    factId: 'self_manual', runSeq: 1, casRevision: 1, lane: 'manual', isSelfAuthored: true,
+    action: 'assert', outcome: 'incorrect', target,
+  };
+  const selfOnAutoNewerCas = {
+    factId: 'self_auto_newer', runSeq: 4, casRevision: 4, lane: 'auto', isSelfAuthored: true,
+    action: 'assert', outcome: 'correct', target,
+  };
+  const authAuto = {
+    factId: 'auth_auto', runSeq: 3, casRevision: 2, lane: 'auto', isSelfAuthored: false,
+    action: 'assert', outcome: 'incorrect', target,
+  };
+  const revokeAuth = {
+    factId: 'rev_auth', runSeq: 5, casRevision: 3, lane: 'auto', isSelfAuthored: false,
+    action: 'revoke', revokedFactId: 'auth_auto', target,
+  };
+
+  const baseCfg = {
+    ...policies.rollup,
+    excludeSelfAuthoredFromObjective: true,
+  };
+
+  // 1. After revoking authoritative objective verdict, fallbackToSelfAuthoredOnRevoke=false must return unscored/pending instead of falling back to selfOnAuto
+  const noFallback = rollup.resolveEffectiveVerdict(
+    [selfOnAuto, authAuto, revokeAuth],
+    false,
+    { ...baseCfg, fallbackToSelfAuthoredOnRevoke: false },
+  );
+  assert.equal(noFallback.status, 'unscored');
+  assert.equal(noFallback.outcome, undefined);
+
+  const noFallbackPending = rollup.resolveEffectiveVerdict(
+    [selfOnAuto, authAuto, revokeAuth],
+    true,
+    { ...baseCfg, fallbackToSelfAuthoredOnRevoke: false },
+  );
+  assert.equal(noFallbackPending.status, 'pending');
+
+  // 2. With fallbackToSelfAuthoredOnRevoke=true (or before any non-self objective verdict was asserted/revoked), lanePrecedence (manual > auto) MUST still govern over raw casRevision!
+  const withFallback = rollup.resolveEffectiveVerdict(
+    [selfOnManualOlderCas, authAuto, revokeAuth, selfOnAutoNewerCas],
+    false,
+    { ...baseCfg, fallbackToSelfAuthoredOnRevoke: true },
+  );
+  assert.equal(withFallback.status, 'resolved');
+  assert.equal(withFallback.winningLane, 'manual');
+  assert.equal(withFallback.outcome, 'incorrect');
+  assert.equal(withFallback.winningIsSelfAuthored, true);
+
+  const unrevokedSelfOnly = rollup.resolveEffectiveVerdict(
+    [selfOnManualOlderCas, selfOnAutoNewerCas],
+    false,
+    { ...baseCfg, fallbackToSelfAuthoredOnRevoke: false },
+  );
+  assert.equal(unrevokedSelfOnly.status, 'resolved');
+  assert.equal(unrevokedSelfOnly.winningLane, 'manual');
+  assert.equal(unrevokedSelfOnly.outcome, 'incorrect');
+});

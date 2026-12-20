@@ -40,8 +40,19 @@ export function naiveEvaluateRun(spec, snapshot) {
           lane: undefined,
         };
       }
-      const nonSelf = active.filter((v) => !(cfg.excludeSelfAuthoredFromObjective && objLanes.has(v.lane) && v.isSelfAuthored));
-      const pool = nonSelf.length > 0 ? nonSelf : active;
+      const isExcludedSelf = (v) => Boolean(cfg.excludeSelfAuthoredFromObjective && objLanes.has(v.lane) && v.isSelfAuthored);
+      const nonSelf = active.filter((v) => !isExcludedSelf(v));
+      const hadRevokedNonSelf = rawVerdicts.some((v) => v.action === 'assert' && revoked.has(v.factId) && !isExcludedSelf(v));
+      if (nonSelf.length === 0 && hadRevokedNonSelf && !cfg.fallbackToSelfAuthoredOnRevoke && cfg.objectiveLanes.length > 0) {
+        return {
+          att,
+          status: snapshot.pendingEvalDeliveryIds.has(lastDeliv.factId) ? 'pending' : 'unscored',
+          outcome: undefined,
+          isSelf: false,
+          lane: undefined,
+        };
+      }
+      const pool = nonSelf.length > 0 ? nonSelf : [...active];
       pool.sort((a, b) => {
         const ra = cfg.lanePrecedence.indexOf(a.lane);
         const rb = cfg.lanePrecedence.indexOf(b.lane);

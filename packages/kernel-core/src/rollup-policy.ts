@@ -151,37 +151,31 @@ export class DefaultRollupPolicy implements RollupPolicy {
         continue;
       }
 
-      // Separate non-self objective candidates vs self-authored candidates
-      const nonSelfCandidates = activeAsserts.filter(
-        (v) => !(config.excludeSelfAuthoredFromObjective && objectiveLaneSet.has(v.lane) && v.isSelfAuthored)
-      );
-      const eligible =
-        nonSelfCandidates.length > 0
-          ? nonSelfCandidates
-          : config.fallbackToSelfAuthoredOnRevoke || config.objectiveLanes.length === 0
-            ? activeAsserts
-            : [];
+      // Separate non-self objective candidates vs excluded self-authored objective candidates
+      const isExcludedSelfOnObjective = (v: VerdictFact): boolean =>
+        Boolean(config.excludeSelfAuthoredFromObjective && objectiveLaneSet.has(v.lane) && v.isSelfAuthored);
 
-      if (eligible.length === 0) {
-        // Only self-authored verdicts exist on an objective lane with exclusion enforced
-        const selfBest = [...activeAsserts].sort(
-          (a, b) => b.casRevision - a.casRevision || b.runSeq - a.runSeq
-        )[0]!;
+      const nonSelfCandidates = activeAsserts.filter((v) => !isExcludedSelfOnObjective(v));
+      const hadRevokedNonSelf = sorted.some(
+        (v) => v.action === 'assert' && revokedIds.has(v.factId) && !isExcludedSelfOnObjective(v)
+      );
+
+      if (
+        nonSelfCandidates.length === 0 &&
+        hadRevokedNonSelf &&
+        !config.fallbackToSelfAuthoredOnRevoke &&
+        config.objectiveLanes.length > 0
+      ) {
         unitVerdicts.push({
           target,
-          status: 'resolved',
-          ...(selfBest.outcome !== undefined ? { outcome: selfBest.outcome } : {}),
-          ...(selfBest.score !== undefined ? { score: selfBest.score } : {}),
-          ...(selfBest.grade !== undefined ? { grade: selfBest.grade } : {}),
-          diagnosticTags: [...(selfBest.diagnosticTags ?? [])],
-          ...(selfBest.rationale !== undefined ? { rationale: selfBest.rationale } : {}),
-          winningLane: selfBest.lane,
-          winningIsSelfAuthored: true,
-          winningFactId: selfBest.factId,
+          status: hasPendingJob ? 'pending' : 'unscored',
+          diagnosticTags: [],
           latestCasRevision,
         });
         continue;
       }
+
+      const eligible = nonSelfCandidates.length > 0 ? nonSelfCandidates : [...activeAsserts];
 
       // Winner by lanePrecedence, tie-break by highest casRevision then runSeq
       eligible.sort((a, b) => {

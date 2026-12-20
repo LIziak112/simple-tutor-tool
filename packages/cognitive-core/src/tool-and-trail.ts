@@ -116,15 +116,29 @@ export function evaluateIttPromotionGate(input: {
   readonly humanApproved: boolean;
 }): { readonly allowPromotion: boolean; readonly reasons: readonly string[] } {
   const reasons: string[] = [];
-  const dropoutRate = input.totalAssigned === 0 ? 1 : (input.totalAssigned - input.totalStartedTraces) / input.totalAssigned;
+  const validCounts =
+    Number.isInteger(input.totalAssigned) &&
+    Number.isInteger(input.totalStartedTraces) &&
+    input.totalAssigned >= 0 &&
+    input.totalStartedTraces >= 0 &&
+    input.totalStartedTraces <= input.totalAssigned;
+  if (!validCounts) {
+    reasons.push(
+      `INVALID_ITT_TRACE_COUNTS (started=${input.totalStartedTraces}, assigned=${input.totalAssigned})`,
+    );
+  }
+  const dropoutRate =
+    !validCounts || input.totalAssigned === 0
+      ? 1
+      : (input.totalAssigned - input.totalStartedTraces) / input.totalAssigned;
 
-  if (input.totalAssigned < input.minRequiredSampleSize) {
+  if (!(input.totalAssigned >= input.minRequiredSampleSize)) {
     reasons.push(`INSUFFICIENT_ITT_SAMPLE (${input.totalAssigned} < ${input.minRequiredSampleSize})`);
   }
-  if (dropoutRate > input.maxAllowedDropoutRate) {
+  if (validCounts && !(dropoutRate <= input.maxAllowedDropoutRate)) {
     reasons.push(`EXCESSIVE_DROPOUT_RATE (${dropoutRate.toFixed(2)} > ${input.maxAllowedDropoutRate})`);
   }
-  if (input.canaryMinusControlLowerBound < -input.nonInferiorityMargin) {
+  if (!(input.canaryMinusControlLowerBound >= -input.nonInferiorityMargin)) {
     reasons.push('FAILED_NON_INFERIORITY_BOUND');
   }
   if (!input.humanApproved) {
