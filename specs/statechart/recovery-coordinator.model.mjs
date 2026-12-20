@@ -48,9 +48,10 @@ export async function runRecoveryCoordinatorModelCheck(opts = {}) {
     { SqliteAuthorityStore },
     { openStores },
     { replay },
-    { install },
+    { install, save, lock },
     { connect },
-    { ensureAuthSchema },
+    { attachProjections },
+    { ensureAuthSchema, restoreWithAuthority },
   ] = await Promise.all([
     importRepoModule('packages/authority-store/src/recovery-coordinator.ts'),
     importRepoModule('packages/authority-store/src/authority-store.ts'),
@@ -58,6 +59,7 @@ export async function runRecoveryCoordinatorModelCheck(opts = {}) {
     importRepoModule('apps/server/v22/replay.mjs'),
     importRepoModule('packages/ownclass-l2/kernel.mjs'),
     importRepoModule('packages/ownclass-l3/flow.mjs'),
+    importRepoModule('packages/ownclass-l4/projections.mjs'),
     importRepoModule('apps/server/v22/server.mjs'),
   ]);
 
@@ -80,11 +82,42 @@ export async function runRecoveryCoordinatorModelCheck(opts = {}) {
           participants: ['workspace', 'artifacts_principal'],
         });
         replay(stores);
-        const wsClean = !stores.workspace.prepare("SELECT 1 FROM principals WHERE id='stu_erased'").get();
+        save(stores.workspace, 'sp_1', 'q_rec', { type: 'fill', stemMd: 'Q', answers: { kind: 'fill', blanks: [['1']] } });
+        lock(stores.workspace, 'sp_1', 'q_rec', 'sp_1', 'lock_rec', [10000]);
+        const core = connect(stores.workspace);
+        const projections = attachProjections(stores.workspace, core);
+        const t = { space: 'sp_1', id: 't_rec', role: 'teacher' };
+        const s = { space: 'sp_1', id: 'stu_run_erased', role: 'student' };
+        core.create(t, 'run_rec_1', 'stu_run_erased', 'lock_rec', 'q_rec', ['auto']);
+        core.write(s, 'run_rec_1', 'n1', { type: 'begin' });
+        core.write(s, 'run_rec_1', 'n2', { type: 'attempt', i: 0, answer: '0' });
+        core.write(s, 'run_rec_1', 'n3', { type: 'seal' });
+        core.write(t, 'run_rec_1', 'n4', { type: 'grade', i: 0, epoch: 0, bp: 0 });
+        core.write(t, 'run_rec_1', 'n5', { type: 'publish' });
+        stores.store.append({
+          namespaceId: 'sp_1',
+          eraseOpId: 'erase_v22_run_1',
+          scope: { kind: 'run', runId: 'run_rec_1' },
+          participants: ['workspace', 'artifacts_principal'],
+        });
+        const wsCleanSubj = !stores.workspace.prepare("SELECT 1 FROM principals WHERE id='stu_erased'").get();
         const poolClean = !fs.existsSync(path.join(tmpDir, 'artifacts_principal', 'stu_erased'));
-        return { wsClean, poolClean };
-      } finally {
         stores.close();
+        restoreWithAuthority(tmpDir);
+        const recheck = openStores(tmpDir);
+        try {
+          const core2 = connect(recheck.workspace);
+          const proj2 = attachProjections(recheck.workspace, core2);
+          const gapsAfter = proj2.readMistakeGaps(s);
+          const leakedFacet = recheck.workspace
+            .prepare("SELECT 1 FROM entity_facets WHERE instr(facet_json, 'run_rec_1') > 0")
+            .get();
+          return { wsClean: wsCleanSubj && gapsAfter.length === 0 && !leakedFacet, poolClean };
+        } finally {
+          recheck.close();
+        }
+      } finally {
+        try { stores.close(); } catch {}
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

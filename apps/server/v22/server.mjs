@@ -119,6 +119,7 @@ export function recover(dir, opts = {}) {
     ensureAuthSchema(db);
     const projections = attachProjections(db, core);
     replay(stores);
+    projections.drainFacets();
     return { stores, db, core, projections };
   } catch (e) {
     stores.close();
@@ -130,7 +131,7 @@ export function restoreWithAuthority(dir, opts = {}) {
   recover(dir, opts).stores.close();
 }
 
-export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PROXY === 'true', allowLegacyReadOnly = false } = {}) {
+export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PROXY === 'true', allowLegacyReadOnly = false, enableInkBench = false } = {}) {
   const { stores, db, core, projections } = recover(dir, { allowLegacyReadOnly });
   const sessions = new Map();
   const get = (sql, ...args) => db.prepare(sql).get(...args);
@@ -177,6 +178,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
 
   const portal = mountPortalV22Routes({
     dir,
+    enableInkBench,
     db,
     stores,
     core,
@@ -328,6 +330,8 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
         only('space', 'id', 'password', 'credential');
         check(valid(space) && valid(id));
         check(!get('SELECT 1 FROM disabled_principals WHERE principal_id=?', id));
+        const prof = get('SELECT archived, password_enabled FROM space_member_profiles WHERE space_id=? AND principal_id=?', space, id);
+        if (prof) check(prof.archived === 0 && prof.password_enabled !== 0);
         const member = get('SELECT * FROM principals JOIN memberships USING(id) WHERE id=? AND space=?', id, space);
         const globalOK = await verify(password, member?.password);
         const localOK = await verify(credential, member?.credential);

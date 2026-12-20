@@ -30,11 +30,28 @@ export function replay({ authority, workspace: db, store, legacyReadOnly = false
         WHEN EXISTS(SELECT 1 FROM erased_mark_edges WHERE seq=NEW.seq) BEGIN SELECT RAISE(ABORT,'IMMUTABLE');END;`);
 
       function wipeRun(id) {
+        const runRow = db.prepare('SELECT space, student FROM oc_runs WHERE id=?').get(id);
         run(
           `INSERT OR IGNORE INTO erased_mark_edges(seq,attempt,slot,epoch,human)
            SELECT seq,attempt,slot,epoch,human FROM oc_marks WHERE run=?`,
           id,
         );
+        if (hasTable('learner_calibrations')) {
+          run('DELETE FROM learner_calibrations WHERE target_event_seq IN (SELECT seq FROM event_links WHERE run=?)', id);
+        }
+        if (hasTable('entity_facets')) {
+          if (runRow) {
+            run(
+              "UPDATE entity_facets SET target_version = target_version + 1, status = 'pending', facet_json = '{}' WHERE space_id=? AND principal_id=?",
+              runRow.space,
+              runRow.student,
+            );
+          }
+          run(
+            "UPDATE entity_facets SET target_version = target_version + 1, status = 'pending', facet_json = '{}' WHERE instr(facet_json, ?) > 0",
+            `"runId":${JSON.stringify(id)}`,
+          );
+        }
         run('UPDATE causal_events SET payload=NULL WHERE seq IN (SELECT seq FROM event_links WHERE run=?)', id);
         for (const t of ['event_links', 'oc_deps', 'oc_pages', 'oc_marks', 'staging_proposals_v22', 'participant_draft_meta']) {
           if (hasTable(t)) run(`DELETE FROM ${t} WHERE run=?`, id);

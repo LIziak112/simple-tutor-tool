@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { replay } from '../../apps/server/v22/replay.mjs';
+import { listen, restoreWithAuthority } from '../../apps/server/v22/server.mjs';
 import {
   computeLegacyOwnerKeyHash,
   cutoverLegacyAuthority,
@@ -309,6 +310,147 @@ test('Interrogate Track B #1, #2, #3, #4: 4.2 slip_exempt on Evaluate seq + post
     stores.close();
   } finally {
     Date.now = origNow;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 10 Interrogate A-1 & A-2: run-scope erasure replay refolds entity_facets to zero residual runId/open_gap, and public_shape triggers block :::explain, &lbrack;&lbrack;, checked - [x], and freeform slotDefs', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-s10-int-a-'));
+  try {
+    const stores = openStores(dir);
+    const db = stores.workspace;
+    install(db);
+    const core = connect(db);
+    const projections = attachProjections(db, core);
+
+    save(db, 'sp1', 'q_gap', { type: 'fill', stemMd: 'Solve x', answers: { kind: 'fill', blanks: [['5']] } });
+    lock(db, 'sp1', 'q_gap', 'sp1', 'lock_gap', [10000], stores);
+
+    // A-2: public_shape_INSERT / UPDATE must reject :::explain, &lbrack;&lbrack;, checked - [x], and arbitrary slotDefs keys
+    for (const badPublic of [
+      JSON.stringify({ type: 'lecture', stemMd: 'Text\n:::explain\nhidden explanation\n:::' }),
+      JSON.stringify({ type: 'fill', stemMd: 'Fill &lbrack;&lbrack;42&rbrack;&rbrack;' }),
+      JSON.stringify({ type: 'choice', stemMd: 'Pick:\n- [x] secret option\n- [ ] distractor' }),
+      JSON.stringify({ type: 'fill', stemMd: 'Clean', slotDefs: [{ id: 's0', customLeak: 'answer=42' }] }),
+    ]) {
+      assert.throws(
+        () => db.prepare("UPDATE entity_components SET body=? WHERE space_id='sp1' AND id='q_gap' AND slot='public'").run(badPublic),
+        /PUBLIC_SLOT/,
+      );
+    }
+
+    // Inline math like $f(x) = 1 - [x]$ and valid UI slotDefs must remain allowed
+    db.prepare("UPDATE entity_components SET body=? WHERE space_id='sp1' AND id='q_gap' AND slot='public'").run(
+      JSON.stringify({
+        type: 'fill',
+        stemMd: 'Evaluate $f(x) = 1 - [x]$',
+        slotDefs: [{ id: 'b0', index: 0, kind: 'text', placeholder: '输入整数' }],
+      }),
+    );
+
+    const t = { space: 'sp1', id: 't1', role: 'teacher' };
+    const s = { space: 'sp1', id: 'stu1', role: 'student' };
+    core.create(t, 'run_erased', 'stu1', 'lock_gap', 'q_gap', ['auto']);
+    core.write(s, 'run_erased', 'n1', { type: 'begin' });
+    core.write(s, 'run_erased', 'n2', { type: 'attempt', i: 0, answer: '0' });
+    core.write(s, 'run_erased', 'n3', { type: 'seal' });
+    core.write(t, 'run_erased', 'n4', { type: 'grade', i: 0, epoch: 0, bp: 0 });
+    core.write(t, 'run_erased', 'n5', { type: 'publish' });
+    assert.equal(projections.readMistakeGaps(s).length, 1);
+
+    const snapWs = path.join(dir, 'snap-ws.db');
+    db.prepare('VACUUM INTO ?').run(snapWs);
+    stores.store.append({
+      namespaceId: 'sp1',
+      eraseOpId: 'op_run_erased_s10',
+      scope: { kind: 'run', runId: 'run_erased' },
+      participants: ['workspace', 'artifacts_principal'],
+    });
+    stores.close();
+
+    // Simulate restoring pre-erasure workspace.db snapshot and replaying authority.db via restoreWithAuthority
+    fs.copyFileSync(snapWs, path.join(dir, 'workspace.db'));
+    fs.rmSync(snapWs, { force: true });
+    restoreWithAuthority(dir);
+
+    const reopened = openStores(dir);
+    try {
+      const core2 = connect(reopened.workspace);
+      const proj2 = attachProjections(reopened.workspace, core2);
+      assert.deepEqual(proj2.readMistakeGaps(s), []);
+      const rawFacetLeak = reopened.workspace
+        .prepare("SELECT facet_json FROM entity_facets WHERE instr(facet_json, 'run_erased') > 0")
+        .all();
+      assert.deepEqual(rawFacetLeak, []);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 10 Interrogate B-1, B-2, B-4 & V2 salt:hex compat: production /v22/cookie-echo & /v22/bench-state return 404, archived member POST /session returns 403, malformed /media_public URI returns 400, and V2 salt:hex login succeeds', async () => {
+  const { scryptSync } = await import('node:crypto');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-s10-int-b-'));
+  const svc = await listen(dir, { trustProxy: false });
+  try {
+    // 1. Diagnostic endpoints locked off (404) by default when enableInkBench is not enabled
+    const echoRes = await fetch(`${svc.url}/v22/cookie-echo`, { headers: { cookie: 'tutor_session=secret_v2_443' } });
+    assert.equal(echoRes.status, 404);
+    assert.equal(await echoRes.text(), '');
+    assert.equal((await fetch(`${svc.url}/v22/bench-state`)).status, 404);
+    assert.equal(
+      (
+        await fetch(`${svc.url}/v22/bench-state`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ formal: ['x'] }),
+        })
+      ).status,
+      404,
+    );
+
+    // 2. Malformed percent-encoding on /media_public/ returns 400 rather than 403
+    assert.equal((await fetch(`${svc.url}/media_public/%E0%A4%A`)).status, 400);
+
+    // 3. Archived member cannot bypass /space/session revocation via legacy POST /session
+    await svc.enroll('stu_arch', 'sp_arch', 'student', 'GlobalPass#123', 'SpaceCred#456');
+    svc.stores.workspace
+      .prepare(
+        `INSERT INTO space_member_profiles(space_id, principal_id, display_name, local_login_name, archived, link_enabled, password_enabled)
+         VALUES('sp_arch', 'stu_arch', 'Archived Student', 'stu_arch', 1, 1, 1)`,
+      )
+      .run();
+    const archLogin = await fetch(`${svc.url}/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ space: 'sp_arch', id: 'stu_arch', password: 'GlobalPass#123', credential: 'SpaceCred#456' }),
+    });
+    assert.equal(archLogin.status, 403);
+
+    // 4. Migrated V2 salt:hex credential login succeeds seamlessly on /space/session
+    const v2Salt = 'v2mig_salt_01';
+    const v2Hash = `${v2Salt}:${scryptSync('V2ClassPass#789', v2Salt, 32).toString('hex')}`;
+    svc.stores.workspace.prepare("INSERT INTO spaces_v22(space_id, kind, title) VALUES('sp_v2', 'class', 'V2 Class')").run();
+    svc.stores.workspace.prepare("INSERT INTO principals(id, password) VALUES('stu_v2', NULL)").run();
+    svc.stores.workspace
+      .prepare("INSERT INTO memberships(id, space, role, credential) VALUES('stu_v2', 'sp_v2', 'student', ?)")
+      .run(v2Hash);
+    svc.stores.workspace
+      .prepare(
+        `INSERT INTO space_member_profiles(space_id, principal_id, display_name, local_login_name, archived, link_enabled, password_enabled)
+         VALUES('sp_v2', 'stu_v2', 'V2 Student', 'v2_alice', 0, 0, 1)`,
+      )
+      .run();
+    const v2Login = await fetch(`${svc.url}/space/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ space: 'sp_v2', loginName: 'v2_alice', credential: 'V2ClassPass#789' }),
+    });
+    assert.equal(v2Login.status, 200);
+  } finally {
+    await svc.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

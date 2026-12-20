@@ -125,6 +125,7 @@ export function ensurePortalV22Schema(db) {
 
 export function mountPortalV22Routes({
   dir,
+  enableInkBench = false,
   db,
   stores,
   core,
@@ -193,26 +194,45 @@ export function mountPortalV22Routes({
       res.end(JSON.stringify({ ok: true, data: { status: 'ok', storageLayout: 'v2.2-dual-db-dual-pool' } }));
       return true;
     }
-    if (req.url === '/v22/ink-bench') {
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end(renderInkBenchHtml());
-      return true;
-    }
-    if (req.url === '/v22/bench-state') {
-      res.end(JSON.stringify(benchState));
-      return true;
-    }
-    if (req.url === '/v22/cookie-echo') {
+    if (req.url === '/v22/ink-bench' || req.url === '/v22/bench-state' || req.url === '/v22/cookie-echo') {
+      if (!enableInkBench) {
+        res.writeHead(404);
+        res.end();
+        return true;
+      }
+      if (req.url === '/v22/ink-bench') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(renderInkBenchHtml());
+        return true;
+      }
+      if (req.url === '/v22/bench-state') {
+        res.end(JSON.stringify(benchState));
+        return true;
+      }
       res.end(JSON.stringify({ cookieHeader: req.headers.cookie ?? '' }));
       return true;
     }
     if (typeof req.url === 'string' && req.url.startsWith('/media_public/')) {
-      const key = decodeURIComponent(req.url.slice('/media_public/'.length));
+      let key;
+      try {
+        key = decodeURIComponent(req.url.slice('/media_public/'.length));
+      } catch {
+        res.writeHead(400);
+        res.end();
+        return true;
+      }
       const row = get('SELECT * FROM media_public_assets WHERE media_key=? ORDER BY visibility_slot ASC LIMIT 1', key);
       return servePublicPoolAsset(req, res, row);
     }
     if (typeof req.url === 'string' && req.url.startsWith('/blobs/media/')) {
-      const fname = decodeURIComponent(req.url.slice('/blobs/media/'.length));
+      let fname;
+      try {
+        fname = decodeURIComponent(req.url.slice('/blobs/media/'.length));
+      } catch {
+        res.writeHead(400);
+        res.end();
+        return true;
+      }
       const row = get('SELECT * FROM media_public_assets WHERE filename=? ORDER BY asset_id ASC LIMIT 1', fname);
       return servePublicPoolAsset(req, res, row);
     }
@@ -221,6 +241,11 @@ export function mountPortalV22Routes({
 
   async function handleUnauthenticatedPost(req, res, body, only, transportInfo) {
     if (req.url === '/v22/bench-state') {
+      if (!enableInkBench) {
+        res.writeHead(404);
+        res.end();
+        return true;
+      }
       for (const k of ['formal', 'memo', 'correction', 'scratch']) {
         if (Array.isArray(body[k])) benchState[k] = body[k];
       }

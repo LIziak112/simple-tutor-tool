@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { listen, restoreWithAuthority } from '../../apps/server/v22/server.mjs';
 import { runHealthcheck } from '../../ops/healthcheck.mjs';
-import { listBackups, runHotBackup, verifyBackupIntegrity } from '../../ops/hot-backup.mjs';
+import { exportBackupAsZip, listBackups, runHotBackup, verifyBackupIntegrity } from '../../ops/hot-backup.mjs';
 import { computeDirectoryBytes } from '../../ops/v22-cutover.mjs';
 import { createZipBuffer, previewUpdatePackage } from '../../ops/zip-and-patch.mjs';
 import { scan as scanV22Guard } from '../../scripts/v22-guard.mjs';
@@ -99,6 +99,8 @@ test('G7 (P1-3): ops/{hot-backup,healthcheck,zip-and-patch,cli}.mjs operate nati
     const verified = verifyBackupIntegrity(project, mf.backupId);
     assert.equal(verified.ok, true, verified.mismatches.join(', '));
     assert.equal(listBackups(project).length, 1);
+    const zipBytes = await exportBackupAsZip(project, mf.backupId);
+    assert.ok(Buffer.isBuffer(zipBytes) && zipBytes.length > 128 && zipBytes.readUInt32LE(0) === 0x04034b50);
 
     const mfDiskPath = path.join(verified.dir, 'backup-manifest.json');
     const rawMf = fs.readFileSync(mfDiskPath, 'utf8');

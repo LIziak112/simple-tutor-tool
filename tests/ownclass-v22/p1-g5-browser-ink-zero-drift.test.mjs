@@ -118,7 +118,7 @@ test(
   async () => {
     const dir = mkdtempSync(join(tmpdir(), 'oc-v22-g5-chromium-'));
     const profileDir = mkdtempSync(join(tmpdir(), 'oc-v22-chrome-prof-'));
-    const svc = await listen(dir, { trustProxy: false });
+    const svc = await listen(dir, { trustProxy: false, enableInkBench: true });
     await svc.enrollPersonal('chrome_user', 'chrome_pw_123456');
 
     // Simulated `:443` OwnClass V2 production server on same host `127.0.0.1`, different port

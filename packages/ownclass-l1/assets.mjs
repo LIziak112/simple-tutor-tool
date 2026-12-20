@@ -5,7 +5,7 @@ const LIFECYCLES = new Set(['incubating', 'active', 'deprecated']);
 const EDGE_KINDS = new Set(['Contains', 'Derives', 'Explains', 'Assesses', 'Contrasts', 'Anchors']);
 const FORBIDDEN_PUBLIC_KEY_RE =
   /^(answers?|analysis(?:Md)?|rubric|hints?|solution|correct|isCorrect|answerKey|secret|hiddenTestCases)$/i;
-const SEMANTIC_LEAK_MARKER_RE = /\[\[[^\]]*[^\s\]][^\]]*\]\]|:::\s*(?:answer|analysis|rubric|hint|solution)\b/i;
+const SEMANTIC_LEAK_MARKER_RE = /\[\[[^\]]*[^\s\]][^\]]*\]\]|&(?:lbrack|#91|#x5b);\s*&(?:lbrack|#91|#x5b);|^\s*(?:[-*+]|\d+\.)\s+\[[xX]\]|:::[\s\u00a0]*(?:answer|analysis|explain|rubric|hint|solution)\b/im;
 const ABSOLUTE_RUBRIC_POINT_KEY_RE = /^(points|absolute_?score|full_?marks|max_?score|score)$/i;
 
 export const assets = `
@@ -44,7 +44,19 @@ WHEN NEW.slot='public' BEGIN
     OR COALESCE(json_type(NEW.body,'$.options'),'array') != 'array'
     OR COALESCE(json_type(NEW.body,'$.prompts'),'array') != 'array'
     OR COALESCE(json_type(NEW.body,'$.items'),'array') != 'array'
-    OR COALESCE(json_type(NEW.body,'$.blocks'),'array') != 'array';
+    OR COALESCE(json_type(NEW.body,'$.blocks'),'array') != 'array'
+    OR COALESCE(json_type(NEW.body,'$.slotDefs'),'array') != 'array';
+  SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
+    SELECT 1 FROM json_each(NEW.body,'$.slotDefs') AS sd
+    WHERE CASE WHEN sd.type != 'object' THEN 1
+    ELSE (SELECT count(*) FROM json_each(sd.value)) = 0
+      OR EXISTS(
+        SELECT 1 FROM json_each(sd.value)
+        WHERE key NOT IN ('id','index','kind','label','placeholder','inputMode')
+          OR type NOT IN ('text','integer')
+      )
+    END
+  );
   SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
     SELECT 1 FROM json_each(NEW.body,'$.options') AS o
     WHERE CASE WHEN o.type != 'object' THEN 1
@@ -85,8 +97,16 @@ WHEN NEW.slot='public' BEGIN
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::answer*'
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::analysis*'
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::rubric*'
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::explain*'
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::hint*'
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::solution*'
+      OR instr(lower(t.value),'&lbrack;&lbrack;') > 0
+      OR instr(t.value,'&#91;&#91;') > 0
+      OR instr(lower(t.value),'&#x5b;&#x5b;') > 0
+      OR instr(replace(replace(replace(char(10) || lower(replace(t.value, char(13), '')), char(10) || char(9), char(10)), char(10) || '  ', char(10)), char(10) || ' ', char(10)), char(10) || '- [x]') > 0
+      OR instr(replace(replace(replace(char(10) || lower(replace(t.value, char(13), '')), char(10) || char(9), char(10)), char(10) || '  ', char(10)), char(10) || ' ', char(10)), char(10) || '* [x]') > 0
+      OR instr(replace(replace(replace(char(10) || lower(replace(t.value, char(13), '')), char(10) || char(9), char(10)), char(10) || '  ', char(10)), char(10) || ' ', char(10)), char(10) || '+ [x]') > 0
+      OR replace(replace(replace(char(10) || lower(replace(t.value, char(13), '')), char(10) || char(9), char(10)), char(10) || '  ', char(10)), char(10) || ' ', char(10)) GLOB '*' || char(10) || '[0-9]*. [[]x[]]*'
     )
   );
 END;`,
@@ -183,7 +203,7 @@ function assertCleanPublicString(text, label = 'ANSWER_LEAK') {
     /artifacts_principal\//i.test(text) ||
     stemMdLeaksAnswers(text) ||
     SEMANTIC_LEAK_MARKER_RE.test(text) ||
-    /:::[\s\u00a0]*(?:answer|analysis|rubric|hint|solution)\b/i.test(text)
+    /:::[\s\u00a0]*(?:answer|analysis|explain|rubric|hint|solution)\b/i.test(text)
   ) {
     throw new Error(label);
   }

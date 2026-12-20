@@ -276,6 +276,23 @@ export async function exportBackupAsZip(projectRoot, backupId) {
   const verified = verifyBackupIntegrity(projectRoot, backupId);
   if (!verified.ok) throw new Error('备份完整性校验未通过：' + verified.mismatches.join('，'));
   if (verified.manifest.format === 'ownclass-v3') return fs.readFileSync(path.join(verified.dir, 'archive.zip'));
+  if (verified.manifest.format === 'ownclass-v2.2') {
+    const { createZipBuffer } = await import('./zip-and-patch.mjs');
+    const entries = [
+      { relPath: 'backup-manifest.json', data: fs.readFileSync(path.join(verified.dir, 'backup-manifest.json')) },
+    ];
+    for (const file of verified.manifest.files) {
+      if (!/^(?:workspace\.db|authority\.db|secret\.key|(?:media_public|artifacts_principal)\/.+)$/.test(file.path)) {
+        throw new Error('v2.2 快照清单包含无法识别的文件。');
+      }
+      const absFile = path.join(verified.dir, file.path);
+      const data = fs.readFileSync(absFile);
+      const digest = crypto.createHash('sha256').update(data).digest('hex');
+      if (digest !== file.sha256) throw new Error('v2.2 快照文件在导出期间发生变动。');
+      entries.push({ relPath: file.path, data });
+    }
+    return createZipBuffer(entries);
+  }
   // Old snapshots can be converted only with their original instance identity and key.
   const { snapshotOfflineInstance } = await import('../apps/server/dist/offline-backup.js');
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-legacy-backup-'));
