@@ -9,6 +9,7 @@ import { install } from '../../../packages/ownclass-l2/kernel.mjs';
 import { connect } from '../../../packages/ownclass-l3/flow.mjs';
 import { attachProjections } from '../../../packages/ownclass-l4/projections.mjs';
 import { transport } from '../../../packages/ownclass-l4/session.mjs';
+import { ensurePortalV22Schema, mountPortalV22Routes } from './portal-routes.mjs';
 import { replay } from './replay.mjs';
 
 const derive = promisify(scrypt);
@@ -66,6 +67,7 @@ function ensureAuthSchema(db) {
       suggestion TEXT
     ) STRICT;
   `);
+  ensurePortalV22Schema(db);
 }
 
 function recover(dir, opts = {}) {
@@ -93,6 +95,17 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
   const sessions = new Map();
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
+  const portal = mountPortalV22Routes({
+    dir,
+    db,
+    stores,
+    core,
+    projections,
+    sessions,
+    hash,
+    verify,
+    restoreWithAuthority,
+  });
 
   async function provision(id, space, role, password, credential) {
     check(valid(id) && valid(space) && ['teacher', 'student'].includes(role) && password !== credential);
@@ -197,8 +210,12 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     res.setHeader('Content-Type', 'application/json');
     try {
       await ready;
+      if (req.method === 'GET' && portal.handleGet(req, res)) {
+        return;
+      }
       check(req.method === 'POST');
-      const { tls, name, attrs } = transport(req, trustProxy);
+      const transportInfo = transport(req, trustProxy);
+      const { tls, name, attrs } = transportInfo;
       const chunks = [];
       let size = 0;
       for await (const b of req) {
@@ -209,6 +226,11 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
       const body = JSON.parse(Buffer.concat(chunks));
       check(body && Object.getPrototypeOf(body) === Object.prototype);
       const only = (...fields) => check(Object.keys(body).every((k) => fields.includes(k)));
+
+      if (await portal.handleUnauthenticatedPost(req, res, body, only, transportInfo)) {
+        return;
+      }
+
       const { space, id, password, credential, linkToken, key, text, q, run: rid } = body;
 
       if (req.url === '/session') {
@@ -254,6 +276,11 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
       const bearerActor = !session && ['/mcp', '/facets/gaps', '/course/catalog'].includes(req.url) ? resolveMcpBearerActor(req) : null;
       if ((!session || session.tls !== tls || session.until <= Date.now()) && !bearerActor) return deny(401);
       const a = bearerActor ?? session.actor;
+      const effectiveActor = a.role === 'personal' ? { ...a, role: 'student' } : a;
+
+      if (await portal.handleAuthenticatedPost(req, res, a, body, only)) {
+        return;
+      }
 
       switch (req.url) {
         case '/logout':
@@ -278,17 +305,17 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
         }
         case '/mcp':
           only('q');
-          return reply(core.search(a, q));
+          return reply(core.search(effectiveActor, q));
         case '/view':
           only('run');
-          return reply(core.view(a, rid));
+          return reply(core.view(effectiveActor, rid));
         case '/view/interaction':
           only('run');
-          return reply(projections.assembleInteractionView(a, rid));
+          return reply(projections.assembleInteractionView(effectiveActor, rid));
         case '/draft/progress':
           only('run', 'slot', 'answerText', 'studentFlag', 'activeDeltaSec');
           return reply(
-            core.recordDraftProgress(a, rid, body.slot, {
+            core.recordDraftProgress(effectiveActor, rid, body.slot, {
               answerText: body.answerText,
               studentFlag: body.studentFlag,
               activeDeltaSec: body.activeDeltaSec ?? 0,
@@ -296,17 +323,22 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
           );
         case '/course/catalog':
           only('course', 'nowMs');
-          return reply(projections.projectCourseCatalog(a, body.course, body.nowMs ?? Date.now()));
+          return reply(projections.projectCourseCatalog(effectiveActor, body.course, body.nowMs ?? Date.now()));
         case '/cohort/roster':
           only('cohort');
           return reply(projections.projectCohortRoster(a, body.cohort));
         case '/facets/gaps':
-          only('includeCleared');
-          return reply(projections.readMistakeGaps(a, { includeCleared: body.includeCleared !== false }));
+          only('includeCleared', 'targetKey');
+          return reply(
+            projections.readMistakeGaps(effectiveActor, {
+              includeCleared: body.includeCleared !== false,
+              targetKey: body.targetKey ?? null,
+            }),
+          );
         case '/calibrate':
           only('targetKey', 'action', 'targetEventSeq', 'occurredAtMs');
           return reply(
-            projections.recordCalibration(a, {
+            projections.recordCalibration(effectiveActor, {
               targetKey: body.targetKey,
               action: body.action,
               targetEventSeq: body.targetEventSeq ?? null,
@@ -316,7 +348,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
         case '/pack/export': {
           only('course', 'cohort');
           res.setHeader('Content-Type', 'application/zip');
-          const zipBytes = await projections.exportLearningPackZip(a, {
+          const zipBytes = await projections.exportLearningPackZip(effectiveActor, {
             courseId: body.course ?? null,
             cohortId: body.cohort ?? null,
           });
@@ -324,11 +356,11 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
         }
         case '/write':
           only('run', 'nonce', 'command');
-          return reply(core.write(a, rid, body.nonce, body.command));
+          return reply(core.write(effectiveActor, rid, body.nonce, body.command));
         case '/ai': {
           only('run', 'suggestion');
           check(typeof body.suggestion === 'string');
-          const context = core.view(a, rid);
+          const context = core.view(effectiveActor, rid);
           const propKey = token();
           run('INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)', propKey, a.id, a.space, rid, body.suggestion);
           return reply({ key: propKey, context });
@@ -338,7 +370,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
           only('entity');
           const zip = req.url === '/zip';
           if (zip) res.setHeader('Content-Type', 'application/zip');
-          return await core.output(a, body.entity, zip ? 'zip' : 'api')((b) => res.end(b));
+          return await core.output(effectiveActor, body.entity, zip ? 'zip' : 'api')((b) => res.end(b));
         }
         default:
           return deny(404);
@@ -357,6 +389,14 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     stores,
     enroll(...args) {
       ready = ready.then(() => provision(...args));
+      return ready;
+    },
+    enrollPersonal(id, password) {
+      ready = ready.then(() => portal.provisionPersonal(id, password));
+      return ready;
+    },
+    grantAdmin(id) {
+      ready = ready.then(() => portal.grantAdmin(id));
       return ready;
     },
     enrollPasswordlessStudent(...args) {

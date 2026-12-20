@@ -200,7 +200,7 @@ for (const f of walkTsFiles(CORE_SRC)) scanCoreFile(f);
 for (const f of walkTsFiles(RUNTIME_SRC)) scanRuntimeFile(f);
 for (const f of walkTsFiles(WORKSPACE_CORE_SRC)) scanWorkspaceCoreFile(f);
 for (const f of walkCodeFiles(path.join(ROOT, 'packages', 'ownclass-l0')).sort()) scanV22PureFile(f);
-for (const rel of ['packages/ownclass-l3/run.mjs', 'packages/ownclass-l4/classifier.mjs']) {
+for (const rel of ['packages/ownclass-l3/run.mjs', 'packages/ownclass-l3/rollup.mjs', 'packages/ownclass-l4/classifier.mjs']) {
   const full = path.join(ROOT, rel);
   if (fs.existsSync(full)) scanV22PureFile(full);
 }

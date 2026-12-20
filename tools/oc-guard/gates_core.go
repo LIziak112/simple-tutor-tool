@@ -233,6 +233,7 @@ func runPurityGate(snap *RepoSnapshot) GateResult {
 	for _, rec := range snap.CodeFiles {
 		if strings.HasPrefix(rec.RelPath, "packages/ownclass-l0/") ||
 			rec.RelPath == "packages/ownclass-l3/run.mjs" ||
+			rec.RelPath == "packages/ownclass-l3/rollup.mjs" ||
 			rec.RelPath == "packages/ownclass-l4/classifier.mjs" {
 			lines := strings.Split(rec.Clean, "\n")
 			scanCommonClockRandom(rec, lines)

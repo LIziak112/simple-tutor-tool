@@ -554,20 +554,35 @@ export function attachProjections(db, core) {
     };
   }
 
-  function readMistakeGaps(actor, { includeCleared = true } = {}) {
+  function readMistakeGaps(actor, { includeCleared = true, targetKey = null } = {}) {
     ok(actor && actor.role === 'student');
-    const pending = get(
-      "SELECT 1 FROM entity_facets WHERE space_id=? AND principal_id=? AND projector='gap_v22' AND applied_version < target_version LIMIT 1",
-      actor.space,
-      actor.id,
-    );
+    ok(targetKey === null || (typeof targetKey === 'string' && targetKey.length > 0));
+    const pending = targetKey
+      ? get(
+          "SELECT 1 FROM entity_facets WHERE space_id=? AND principal_id=? AND target_key=? AND projector='gap_v22' AND applied_version < target_version LIMIT 1",
+          actor.space,
+          actor.id,
+          targetKey,
+        )
+      : get(
+          "SELECT 1 FROM entity_facets WHERE space_id=? AND principal_id=? AND projector='gap_v22' AND applied_version < target_version LIMIT 1",
+          actor.space,
+          actor.id,
+        );
     if (pending) throw new Error('PROJECTION_CATCHUP_PENDING');
 
-    const rows = all(
-      "SELECT facet_json, status FROM entity_facets WHERE space_id=? AND principal_id=? AND projector='gap_v22' ORDER BY target_key",
-      actor.space,
-      actor.id,
-    );
+    const rows = targetKey
+      ? all(
+          "SELECT facet_json, status FROM entity_facets WHERE space_id=? AND principal_id=? AND target_key=? AND projector='gap_v22' ORDER BY target_key",
+          actor.space,
+          actor.id,
+          targetKey,
+        )
+      : all(
+          "SELECT facet_json, status FROM entity_facets WHERE space_id=? AND principal_id=? AND projector='gap_v22' ORDER BY target_key",
+          actor.space,
+          actor.id,
+        );
     return rows
       .filter((r) => r.status !== 'no_gap' && (includeCleared || !['cleared', 'shelved', 'slip_exempt'].includes(r.status)))
       .map((r) => JSON.parse(r.facet_json));

@@ -33,6 +33,7 @@ var inkAncestorFiles = []string{
 	"apps/web/src/kernel/KernelTeacherGradingWorkspace.tsx",
 	"apps/web/src/portals/personal/PersonalLearningWorkspace.tsx",
 	"apps/web/src/kernel/KernelLessonOutlineFrame.tsx",
+	"apps/web/src/v22/V22WorkspaceAdapter.tsx",
 }
 
 var (

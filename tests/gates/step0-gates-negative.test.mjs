@@ -765,7 +765,7 @@ test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment
 });
 
 test('F-07 & PR-11b P2-3 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node check-deps guard all 21 containers, KernelRunPage/KernelAttemptHost subtrees, and CSS individual transforms', () => {
-  assert.equal(INK_ANCESTOR_FILES.length, 21, 'INK_ANCESTOR_FILES must cover all 21 handwriting ancestor containers');
+  assert.equal(INK_ANCESTOR_FILES.length, 22, 'INK_ANCESTOR_FILES must cover all 22 handwriting ancestor containers (including v2.2 V22WorkspaceAdapter)');
 
   const cleanV3Tmp = makeTempRoot({
     'apps/web/src/kernel/KernelAttemptHost.tsx': 'export function KernelAttemptHost({ children }: { children: unknown }) {\n  return <div data-slot="kernel-attempt-host"><div>{children}</div><KernelRunPage /></div>;\n}',
