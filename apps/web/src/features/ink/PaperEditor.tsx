@@ -36,7 +36,8 @@ import {
   MAX_PAPER_HEIGHT_LOGICAL,
   supportsCanvas2d,
 } from "./HeadlessPaperPad";
-import { InkPad, SessionPrefToggleButton } from "./InkPad";
+import { InkKitPaperPad } from "./InkKitPaperPad";
+import { SessionPrefToggleButton } from "./InkPad";
 import { useInkProfileSelection } from "./ink-profile-store";
 import { NoteToolbar } from "./NoteToolbar";
 
@@ -51,7 +52,7 @@ const PAPER_BG_ITEMS: ReadonlyArray<{
   { value: "white", label: "白纸" },
 ];
 
-/** 草稿与正式作答共用纸面和精简 NoteToolbar，正文由调用方各自保存。 */
+/** 草稿、红笔订正与随手记共用纸面和精简 NoteToolbar，底层统一收口至 `@ownclass/ink-kit`。 */
 export function PaperEditor({
   label,
   initial,
@@ -275,6 +276,7 @@ export function PaperEditor({
     <div
       ref={hostRef}
       data-slot="paper-editor"
+      data-ink-engine="ink-kit"
       data-paper-height-logical={effectiveLogicalHeight}
       className="flex min-w-0 flex-col gap-2"
     >
@@ -312,20 +314,17 @@ export function PaperEditor({
       ) : null}
       {mountPad ? (
         hasCanvas2d ? (
-          <InkPad
-            engine="atrament"
-            showToolbar={false}
-            inputMode={allowFingerWriting ? "session" : "pen"}
+          <InkKitPaperPad
             label={label}
             initial={initial}
             engineRef={engineRef}
             inputEnabled={inputEnabled}
+            allowFingerWriting={allowFingerWriting}
             background={background}
-            {...(initialHeight === undefined ? {} : { initialHeight })}
-            {...(resolvedCssHeight === undefined
-              ? {}
-              : { paperHeight: resolvedCssHeight })}
-            {...(maxDeletedPoints === undefined ? {} : { maxDeletedPoints })}
+            logicalHeight={effectiveLogicalHeight}
+            paperHeight={resolvedCssHeight}
+            initialHeight={initialHeight}
+            maxDeletedPoints={maxDeletedPoints}
             onEngineRebuild={() => {
               setGeneration((value) => value + 1);
               onEngineRebuild?.();

@@ -2,7 +2,6 @@ import type { NoteBackground, QuestionProcessFinish } from "@tutor/contract";
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -11,25 +10,12 @@ import {
   type EvidenceStroke,
   KernelEvidenceCanvas,
 } from "./components/ink-evidence-canvas";
-import { buildAtramentDoc, parseAtramentDoc } from "./engine/doc";
-import { eraseHit } from "./engine/erase";
-import { InkStore, mintStrokeId } from "./engine/history";
 import type {
   InkChangeReason,
   InkDoc,
   InkEngine,
-  InkPenColor,
-  InkPenSize,
 } from "./engine/ink-engine";
-import {
-  INK_ERASE_RADIUS,
-  INK_HIGHLIGHTER,
-  INK_PEN_COLORS,
-  INK_PEN_SIZES,
-  type InkInputMode,
-  type InkToolConfig,
-  resolveToolSpec,
-} from "./engine/types";
+import { createInkKitPaperAdapter, type InkKitPaperAdapter } from "./ink-kit-paper-bridge";
 import { useInkProfileSelection } from "./ink-profile-store";
 import {
   getSessionInputPreference,
@@ -113,7 +99,10 @@ function useReducerCounter(): [number, () => void] {
   return [n, bump];
 }
 
-/** 无 Canvas 2D 上下文环境（如虚拟 DOM 测试）下的同契约矢量手写面，复用真实 InkStore 与整笔橡皮命中。 */
+/**
+ * 无 Canvas 2D 上下文环境（如虚拟 DOM 测试）下的同契约矢量手写面，
+ * 与 `InkKitPaperPad` 共用 `@ownclass/ink-kit` (`InkCanvasEngine`) 状态与墓碑预算。
+ */
 export function HeadlessPaperPad({
   label,
   initial,
@@ -147,194 +136,94 @@ export function HeadlessPaperPad({
     getSessionInputPreference,
     () => "pen" as const,
   );
-  const storeRef = useRef<InkStore | null>(null);
-  if (storeRef.current === null) {
-    const s = new InkStore(
-      maxDeletedPoints !== undefined ? { maxDeletedPoints } : {},
-    );
-    if (initial && initial.engine === "atrament") {
-      const parsed = parseAtramentDoc(initial);
-      s.replace(parsed.strokes, initial.updatedAt, parsed.deleted);
-    }
-    storeRef.current = s;
-  }
-  const store = storeRef.current;
-
-  const toolStateRef = useRef<{
-    tool: InkToolConfig;
-    base: { color: InkPenColor; size: InkPenSize };
-    inputMode: InkInputMode;
-    enabled: boolean;
-  }>({
-    tool: {
-      type: "pen",
-      color: profile.config.color,
-      size: profile.config.size,
-    },
-    base: { color: profile.config.color, size: profile.config.size },
-    inputMode: profile.config.inputMode,
-    enabled: inputEnabled,
-  });
-
   const [, forceRender] = useReducerCounter();
   const onDocChangeRef = useRef(onDocChange);
   onDocChangeRef.current = onDocChange;
-  const listenersRef = useRef(
-    new Set<
-      (
-        doc: InkDoc,
-        reason: InkChangeReason,
-        finish?: QuestionProcessFinish,
-      ) => void
-    >(),
-  );
 
-  const emit = useCallback(
-    (reason: InkChangeReason) => {
-      const nextDoc = buildAtramentDoc(store);
-      forceRender();
-      onDocChangeRef.current(nextDoc, reason);
-      for (const listener of listenersRef.current) {
-        listener(nextDoc, reason);
-      }
-    },
-    [forceRender, store],
-  );
+  const adapterRef = useRef<InkKitPaperAdapter | null>(null);
+  const gestureCounterRef = useRef(1);
 
-  const engine = useMemo<InkEngine>(
-    () => ({
-      setProfile(cfg) {
-        toolStateRef.current.base = { color: cfg.color, size: cfg.size };
-        toolStateRef.current.inputMode = cfg.inputMode;
-        forceRender();
+  if (adapterRef.current === null) {
+    adapterRef.current = createInkKitPaperAdapter({
+      initial,
+      maxDeletedPoints,
+      allowTouchDraw:
+        profile.config.inputMode === "finger" ||
+        (allowFingerWriting && sessionPref === "finger"),
+      initialColor: profile.config.color,
+      initialSize: profile.config.size,
+      initialInputMode: profile.config.inputMode,
+      onChange: (doc, reason, finish) => {
+        onDocChangeRef.current(doc, reason, finish);
       },
-      getData: () => buildAtramentDoc(store),
-      setInputEnabled(enabled) {
-        toolStateRef.current.enabled = enabled;
-        forceRender();
-      },
-      load(data) {
-        if (data.engine !== "atrament") return;
-        const parsed = parseAtramentDoc(data);
-        store.replace(parsed.strokes, data.updatedAt, parsed.deleted);
-        emit("load");
-      },
-      exportPng: async () =>
-        new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }),
-      undo() {
-        if (store.undo()) emit("undo");
-      },
-      redo() {
-        if (store.redo()) emit("redo");
-      },
-      clear() {
-        if (store.peekStrokes().length > 0) {
-          store.commitClear();
-          emit("clear");
-        }
-      },
-      setTool(nextTool) {
-        const resolved = resolveToolSpec(nextTool, toolStateRef.current.base);
-        toolStateRef.current.base = resolved.base;
-        toolStateRef.current.tool = nextTool;
-        forceRender();
-      },
-      setInputMode(mode) {
-        toolStateRef.current.inputMode = mode;
-        forceRender();
-      },
-      on(_event, cb) {
-        listenersRef.current.add(cb);
-        return () => {
-          listenersRef.current.delete(cb);
-        };
-      },
-      canUndo: () => store.canUndo(),
-      canRedo: () => store.canRedo(),
-      destroy() {
-        listenersRef.current.clear();
-      },
-    }),
-    [emit, forceRender, store],
-  );
+      onVisualUpdate: forceRender,
+    });
+  }
+  const adapter = adapterRef.current;
+
+  const allowTouchDraw =
+    profile.config.inputMode === "finger" ||
+    (allowFingerWriting && sessionPref === "finger");
+
+  useEffect(() => {
+    adapter.imperativeEngine.setInputEnabled?.(inputEnabled);
+  }, [adapter, inputEnabled]);
+
+  useEffect(() => {
+    adapter.syncAllowTouchDraw(allowTouchDraw);
+  }, [adapter, allowTouchDraw]);
 
   const onEngineRebuildRef = useRef(onEngineRebuild);
   onEngineRebuildRef.current = onEngineRebuild;
 
   useEffect(() => {
-    engineRef.current = engine;
+    engineRef.current = adapter.imperativeEngine;
     onEngineRebuildRef.current?.();
     return () => {
-      if (engineRef.current === engine) engineRef.current = null;
+      if (engineRef.current === adapter.imperativeEngine) {
+        engineRef.current = null;
+      }
     };
-  }, [engine, engineRef]);
+  }, [adapter, engineRef]);
 
-  useEffect(() => {
-    toolStateRef.current.enabled = inputEnabled;
-  }, [inputEnabled]);
-
-  const activeTool = toolStateRef.current.tool;
-  const brush =
-    activeTool.type === "highlighter"
-      ? INK_HIGHLIGHTER
-      : {
-          color: INK_PEN_COLORS[toolStateRef.current.base.color],
-          weight: INK_PEN_SIZES[toolStateRef.current.base.size],
-        };
-  const allowTouchDraw =
-    profile.config.inputMode === "finger" ||
-    (allowFingerWriting && sessionPref === "finger") ||
-    toolStateRef.current.inputMode === "finger";
+  const toolbar = adapter.kitEngine.getToolbar();
+  const currentDoc = adapter.imperativeEngine.getData();
+  const visibleStrokes =
+    currentDoc.engine === "atrament" ? currentDoc.data.strokes : [];
 
   const handleStroke = (gesture: EvidenceStroke) => {
-    if (!inputEnabled) return;
-    if (toolStateRef.current.tool.type === "eraser") {
-      const hitIndices = new Set<number>();
-      const existing = store.peekStrokes();
-      let prev: { x: number; y: number } | undefined;
-      for (const pt of gesture.points) {
-        for (const idx of eraseHit(
-          existing,
-          pt.x,
-          pt.y,
-          INK_ERASE_RADIUS,
-          undefined,
-          prev,
-        )) {
-          hitIndices.add(idx);
-        }
-        prev = { x: pt.x, y: pt.y };
-      }
-      if (hitIndices.size > 0) {
-        store.commitErase([...hitIndices]);
-        emit("erase");
-      }
+    if (!inputEnabled || adapter.isScrollTool() || gesture.points.length === 0) {
       return;
     }
-    if (toolStateRef.current.tool.type === "scroll") return;
-    store.commitAdd([
-      {
-        id: mintStrokeId(),
-        tool:
-          toolStateRef.current.tool.type === "highlighter"
-            ? "highlighter"
-            : "pen",
-        color: brush.color,
-        weight: brush.weight,
-        points: gesture.points.map((pt) => ({
-          x: pt.x,
-          y: pt.y,
-          p: pt.p,
-          t: pt.t,
-        })),
-      },
-    ]);
-    emit("stroke");
+    const pointerId = gestureCounterRef.current++;
+    const first = gesture.points[0]!;
+    const accepted = adapter.recordPointerSampleDown({
+      pointerId,
+      pointerType: "pen",
+      x: first.x,
+      y: first.y,
+      pressure: first.p ?? 0.5,
+      timestampMs: first.t ?? 0,
+    });
+    if (!accepted) return;
+    for (let i = 1; i < gesture.points.length; i++) {
+      const pt = gesture.points[i]!;
+      adapter.recordPointerSampleMove({
+        pointerId,
+        pointerType: "pen",
+        x: pt.x,
+        y: pt.y,
+        pressure: pt.p ?? 0.5,
+        timestampMs: pt.t ?? i * 16,
+      });
+    }
+    adapter.finishPointerSample(pointerId, "up");
   };
 
   return (
     <div
       data-slot="ink-pad-canvas"
+      data-ink-engine="ink-kit"
       data-paper-background={background}
       className="relative w-full overflow-hidden rounded-xl border border-[var(--border-control)]"
       style={paperFallbackSurfaceStyle(background, logicalHeight)}
@@ -342,12 +231,12 @@ export function HeadlessPaperPad({
       <KernelEvidenceCanvas
         width={1000}
         height={logicalHeight}
-        strokes={store.peekStrokes()}
+        strokes={visibleStrokes}
         label={label}
-        tool={activeTool.type === "highlighter" ? "highlighter" : "pen"}
-        color={brush.color}
-        weight={brush.weight}
-        allowTouchDraw={allowTouchDraw}
+        tool={toolbar.activeTool === "highlighter" ? "highlighter" : "pen"}
+        color={toolbar.color}
+        weight={toolbar.width}
+        allowTouchDraw={adapter.kitEngine.getAllowTouchDraw()}
         className="block h-full w-full"
         onStroke={inputEnabled ? handleStroke : undefined}
       />
