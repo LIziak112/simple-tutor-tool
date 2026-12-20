@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto'
 import {step,start} from './run.mjs'
 import {transaction} from '../ownclass-l1/assets.mjs'
+import {createDeterministicZipAsync} from '../ownclass-l1/zip.mjs'
 import {append} from '../ownclass-l2/kernel.mjs'
 import {isDeepStrictEqual} from 'node:util'
 const ok=x=>{if(!x)throw Error('INVALID_OR_DENIED')}
@@ -246,8 +247,7 @@ export function connect(db){
    await Promise.resolve()
    let bytes=Buffer.from(snapshot)
    if(route==='zip'){
-    const {createLearningPackZipAsync}=await import('../../apps/server/src/learning-pack-zip.ts')
-    bytes=await createLearningPackZipAsync([{path:'scores.json',bytes}],new Date().toISOString())
+    bytes=await createDeterministicZipAsync([{path:'scores.json',bytes}],'2026-01-01T00:00:00.000Z')
    }
    // Only hand off to synchronous enqueue; deferred transports must revalidate.
    current()

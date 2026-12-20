@@ -226,6 +226,23 @@ func runPurityGate(snap *RepoSnapshot) GateResult {
 		}
 	}
 
+	for _, rec := range snap.CodeFiles {
+		if strings.HasPrefix(rec.RelPath, "packages/ownclass-l0/") ||
+			rec.RelPath == "packages/ownclass-l3/run.mjs" ||
+			rec.RelPath == "packages/ownclass-l4/classifier.mjs" {
+			lines := strings.Split(rec.Clean, "\n")
+			scanCommonClockRandom(rec, lines)
+			for i, text := range lines {
+				lineNo := i + 1
+				for _, spec := range extractLineImports(text) {
+					if isForbiddenCoreImport(spec) {
+						addV(rec.RelPath, lineNo, "CORE_ZERO_IO", fmt.Sprintf("Forbidden import %q in Layer 0.", spec))
+					}
+				}
+			}
+		}
+	}
+
 	if len(violations) > 0 {
 		var b strings.Builder
 		b.WriteString("PURITY GATE FAILED:\n")

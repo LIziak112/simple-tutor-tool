@@ -279,6 +279,27 @@ export function linkIsolatedNodeModules(sourceRoot, targetRoot) {
     }
   }
 
+  const rootDstNm = path.join(targetRoot, 'node_modules');
+  ensureRealDirectory(rootDstNm);
+  for (const pat of ['packages/*', 'packages/kits/*', 'apps/*']) {
+    for (const hit of fs.globSync(pat, { cwd: targetRoot, exclude: (n) => n === 'node_modules' || n === 'dist' })) {
+      const pkgJsonPath = path.join(targetRoot, hit, 'package.json');
+      if (!fs.existsSync(pkgJsonPath)) continue;
+      try {
+        const pkgName = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')).name;
+        if (typeof pkgName !== 'string' || !pkgName.trim()) continue;
+        const linkPath = path.join(rootDstNm, ...pkgName.split('/'));
+        if (!fs.existsSync(linkPath)) {
+          ensureRealDirectory(path.dirname(linkPath));
+          forceSymlink(path.join(targetRoot, hit), linkPath, true);
+          rewrittenWorkspaceLinks += 1;
+        }
+      } catch {
+        // ignore malformed package.json in temp fixtures
+      }
+    }
+  }
+
   ensureRealDirectory(path.join(targetRoot, 'node_modules', '.cache', 'ownclass-test'));
   return { workspaceNodeModulesDirs: wsDirs.length, rewrittenWorkspaceLinks, externalSymlinks };
 }

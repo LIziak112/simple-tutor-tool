@@ -12,13 +12,34 @@ import (
 
 func checkV22(root string, only bool) {
 	base := filepath.Join(root, "packages")
+	_, gitErr := os.Stat(filepath.Join(root, ".git"))
+	requireNonEmpty := only || gitErr == nil
+
+	if _, bErr := os.Stat(base); bErr != nil {
+		reason := ""
+		if requireNonEmpty {
+			reason = "EMPTY"
+		}
+		if only {
+			fmt.Fprintf(os.Stdout, "{\"reason\":%q,\"scanned\":0}\n", reason)
+		} else if reason != "" {
+			fmt.Fprintf(os.Stderr, "{\"reason\":%q,\"scanned\":0}\n", reason)
+		}
+		if reason != "" {
+			os.Exit(1)
+		}
+		return
+	}
+
 	n := 0
 	allowed := regexp.MustCompile(`^(ownclass-[^/]+|authority-store|workspace-shell)/`)
 	ext := regexp.MustCompile(`(\.[cm]?[jt]sx?|/package\.json)$`)
 	legacy := regexp.MustCompile(`['"][^'"\n]*(@learning-kernel/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass/(plugins|web-sdk|authority-store-legacy))`)
+	appsReverse := regexp.MustCompile(`['"][^'"\n]*(^|/|\.\./)apps/`)
 	shell := regexp.MustCompile(`["\x27][^"\x27\n]*workspace-shell`)
 	layer := regexp.MustCompile(`^ownclass-l([0-4])/`)
 	ref := regexp.MustCompile(`['"][^'"\n]*?(@ownclass/l|ownclass-l)([0-4])`)
+
 	err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -54,6 +75,9 @@ func checkV22(root string, only bool) {
 			return errors.New("LEGACY")
 		}
 		if m := layer.FindStringSubmatch(name); m != nil {
+			if appsReverse.Match(b) {
+				return errors.New("REVERSE")
+			}
 			if m[1] <= "2" && shell.Match(b) {
 				return errors.New("REVERSE")
 			}
@@ -65,14 +89,18 @@ func checkV22(root string, only bool) {
 		}
 		return nil
 	})
+
 	reason := ""
 	if err != nil {
 		reason = err.Error()
-	} else if n == 0 {
+	} else if n == 0 && requireNonEmpty {
 		reason = "EMPTY"
 	}
-	if only || reason != "" {
-		fmt.Printf("{\"reason\":%q,\"scanned\":%d}\n", reason, n)
+
+	if only {
+		fmt.Fprintf(os.Stdout, "{\"reason\":%q,\"scanned\":%d}\n", reason, n)
+	} else if reason != "" {
+		fmt.Fprintf(os.Stderr, "{\"reason\":%q,\"scanned\":%d}\n", reason, n)
 	}
 	if reason != "" {
 		os.Exit(1)

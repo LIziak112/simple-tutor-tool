@@ -168,9 +168,41 @@ function scanWorkspaceCoreFile(file) {
   });
 }
 
+function walkCodeFiles(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkCodeFiles(full));
+    else if (entry.isFile() && /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry.name)) out.push(full);
+  }
+  return out;
+}
+
+function scanV22PureFile(file) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const stripped = stripComments(raw);
+  scanCommonNondeterminism(file, stripped);
+  const lines = stripped.split('\n');
+  lines.forEach((text, idx) => {
+    const lineNo = idx + 1;
+    for (const spec of extractLineImports(text)) {
+      if (FORBIDDEN_CORE_IMPORTS.some((rx) => rx.test(spec))) {
+        addViolation(file, lineNo, 'CORE_ZERO_IO', `Forbidden import "${spec}" in Layer 0.`);
+      }
+    }
+  });
+}
+
 for (const f of walkTsFiles(CORE_SRC)) scanCoreFile(f);
 for (const f of walkTsFiles(RUNTIME_SRC)) scanRuntimeFile(f);
 for (const f of walkTsFiles(WORKSPACE_CORE_SRC)) scanWorkspaceCoreFile(f);
+for (const f of walkCodeFiles(path.join(ROOT, 'packages', 'ownclass-l0')).sort()) scanV22PureFile(f);
+for (const rel of ['packages/ownclass-l3/run.mjs', 'packages/ownclass-l4/classifier.mjs']) {
+  const full = path.join(ROOT, rel);
+  if (fs.existsSync(full)) scanV22PureFile(full);
+}
 
 if (violations.length > 0) {
   console.error('PURITY GATE FAILED:\n' + violations.map((v) => '  - ' + v).join('\n'));

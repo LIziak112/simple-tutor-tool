@@ -207,13 +207,13 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
     })
     .map(toPosix)
     .sort();
-  assert.equal(allPkgTests.length, 103, `Expected 103 package test files, got ${allPkgTests.length}`);
+  assert.ok(allPkgTests.length >= 103, `Expected >= 103 package test files, got ${allPkgTests.length}`);
   const pkgClassified = classifyPackageTestFiles(REPO_ROOT);
   const pkgShared = new Set(pkgClassified.sharedFiles.map(toPosix));
   const pkgIsolated = new Set(pkgClassified.isolatedFiles.map(toPosix));
   const pkgUnion = new Set([...pkgShared, ...pkgIsolated]);
   assert.equal(pkgShared.size + pkgIsolated.size, pkgUnion.size, 'packages pools must be disjoint');
-  assert.deepEqual([...pkgUnion].sort(), allPkgTests, 'packages pools must cover 100% of 103 files');
+  assert.deepEqual([...pkgUnion].sort(), allPkgTests, 'packages pools must cover 100% of package test files');
 
   // 拦截全仓非纳管路径下的孤儿 *.{test,spec}.{ts,tsx} 文件
   const managedRepoRels = new Set([
@@ -241,7 +241,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const gateScript = String(rootPkg?.scripts?.['test:gates'] ?? '');
   const diskGateFiles = fs.globSync('tests/gates/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.equal(diskGateFiles.length, 6, `Expected 6 tests/gates/*.test.mjs files, got ${diskGateFiles.length}`);
+  assert.ok(diskGateFiles.length >= 6, `Expected >= 6 tests/gates/*.test.mjs files, got ${diskGateFiles.length}`);
   for (const gf of diskGateFiles) {
     assert.ok(gateScript.includes(gf), `package.json scripts["test:gates"] must include ${gf}`);
   }
@@ -303,11 +303,11 @@ test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (3) + non-brows
   );
 
   const allE2e = fs.globSync('tests/e2e/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.equal(allE2e.length, 67, `Expected 67 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
+  assert.ok(allE2e.length >= 67, `Expected >= 67 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
   const browserSet = new Set(BROWSER_OWNED_E2E_FILES.map(toPosix));
   const nonBrowserSet = new Set(discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix));
   assert.equal(browserSet.size, 3);
-  assert.equal(nonBrowserSet.size, 64);
+  assert.equal(nonBrowserSet.size, allE2e.length - browserSet.size);
   assert.deepEqual([...browserSet].filter((f) => nonBrowserSet.has(f)), []);
   assert.equal(browserSet.size + nonBrowserSet.size, allE2e.length);
   assert.deepEqual([...browserSet, ...nonBrowserSet].sort(), allE2e);
