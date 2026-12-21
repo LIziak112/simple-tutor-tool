@@ -49,21 +49,47 @@ test('G8 Real-Machine Acceptance Regressions: SPA static/HEAD/health routes, gra
       await srv.enroll('s_other', 'cls_g8', 'student', 'OtherStuPass#123', 'OtherStuCred#123');
       await srv.grantAdmin('t_g8');
 
-      // Defect #1 & adversarial static traversal / null-byte / HEAD guards
-      for (const spaPath of ['/', '/t', '/s', '/p', '/a']) {
+      // Defect #1 & adversarial static traversal / null-byte / HEAD / runtime meta guards (including nobuild mode)
+      for (const spaPath of ['/', '/t', '/s', '/s/linktoken_12345678', '/p', '/a']) {
         const getRes = await fetch(`${srv.url}${spaPath}`);
         assert.equal(getRes.status, 200);
+        const htmlText = await getRes.text();
+        assert.match(htmlText, /<meta name="ownclass-runtime" content="v2\.2">/);
         const headRes = await fetch(`${srv.url}${spaPath}`, { method: 'HEAD' });
         assert.equal(headRes.status, 200);
         assert.equal((await headRes.text()).length, 0);
       }
-      for (const badPath of ['/%2e%2e/package.json', '/assets/%2e%2e/%2e%2e/package.json', '/%00evil', '/%E0%A4%A']) {
+      for (const badPath of ['/%2e%2e/package.json', '/assets/%2e%2e/%2e%2e/package.json', '/assets/missing.js', '/%00evil', '/%E0%A4%A']) {
         const r = await fetch(`${srv.url}${badPath}`);
         assert.ok(r.status === 400 || r.status === 404, `Expected 400/404 for ${badPath}, got ${r.status}`);
       }
       const cfg = await (await fetch(`${srv.url}/api/public/config`)).json();
       assert.equal(cfg.ok, true);
       assert.equal(cfg.data.storageLayout, 'v2.2-dual-db-dual-pool');
+
+      // Human UTF-8 loginName without raw space/UUID, cross-class duplicate disambiguation & token-only /s/<linkToken>
+      srv.db.prepare("INSERT OR REPLACE INTO space_member_profiles(space_id, principal_id, display_name, local_login_name, archived, link_enabled, password_enabled) VALUES('cls_g8','t_g8','考公老师','考公',0,1,1)").run();
+      srv.db.prepare("INSERT OR REPLACE INTO space_member_profiles(space_id, principal_id, display_name, local_login_name, archived, link_enabled, password_enabled) VALUES('cls_g8','s_g8','庄国权','庄国权',0,1,1)").run();
+      await srv.enrollPasswordlessStudent('s_link_only', 'cls_g8', 'tok_real_student_link_20261221');
+      await srv.enrollPersonal('t_g8', 'TeacherG8Pass#12');
+
+      const humanTJar = createCookieJar(srv.url);
+      assert.equal((await humanTJar.post('/space/session', { loginName: '考公', credential: 'TeacherG8Cred#12', role: 'teacher' })).status, 200);
+      const humanSJar = createCookieJar(srv.url);
+      assert.equal((await humanSJar.post('/space/session', { loginName: '庄国权', credential: 'StudentG8Cred#12', role: 'student' })).status, 200);
+      const linkOnlyJar = createCookieJar(srv.url);
+      const linkOnlyRes = await linkOnlyJar.post('/space/session', { linkToken: 'tok_real_student_link_20261221' });
+      assert.equal(linkOnlyRes.status, 200);
+      assert.equal(linkOnlyRes.data.id, 's_link_only');
+      const humanPJar = createCookieJar(srv.url);
+      assert.equal((await humanPJar.post('/personal/session', { loginName: '考公', password: 'TeacherG8Pass#12' })).status, 200);
+
+      await srv.enroll('s_dup2', 'cls_g8_b', 'student', 'DupStuPass#123', 'DupStuCred#123');
+      srv.db.prepare("INSERT OR REPLACE INTO space_member_profiles(space_id, principal_id, display_name, local_login_name, archived, link_enabled, password_enabled) VALUES('cls_g8','s_other','重名A','重名生',0,1,1)").run();
+      srv.db.prepare("INSERT OR REPLACE INTO space_member_profiles(space_id, principal_id, display_name, local_login_name, archived, link_enabled, password_enabled) VALUES('cls_g8_b','s_dup2','重名B','重名生',0,1,1)").run();
+      const dupJar = createCookieJar(srv.url);
+      assert.equal((await dupJar.post('/space/session', { loginName: '重名生', credential: 'OtherStuCred#123', role: 'student' })).status, 403);
+      assert.equal((await dupJar.post('/space/session', { space: '考公', loginName: '重名生', credential: 'OtherStuCred#123', role: 'student' })).status, 200);
 
       // Defect #3: Teacher authoring, 10-type exam auto-submit, errata withdrawal & secondary release
       const tJar = createCookieJar(srv.url);
@@ -93,7 +119,6 @@ test('G8 Real-Machine Acceptance Regressions: SPA static/HEAD/health routes, gra
         newDescriptor: { type: 'practice', title: '测验', stemMd: '题干', questions: [{ kind: 'choice', stemMd: 'Q1', answer: 'A' }, { kind: 'numeric', stemMd: 'Q2', answer: 5, tolerance: 0 }] },
         slot: 0,
         affectedRuns: ['r1'],
-        newAutoBp: 10000,
         nonce: 'err1',
       });
       assert.equal(errata.status, 200);
@@ -101,7 +126,7 @@ test('G8 Real-Machine Acceptance Regressions: SPA static/HEAD/health routes, gra
       assert.equal(afterWithdraw.phase, 'SUBMITTED_FROZEN');
       assert.equal(afterWithdraw.score, undefined);
 
-      assert.equal((await tJar.post('/teacher/grade-and-release', { run: 'r1', nonce: 'rel2', grades: [], release: true })).status, 200);
+      assert.equal((await tJar.post('/teacher/grade-and-release', { run: 'r1', nonce: 'rel2', grades: [{ slot: 0, bp: 10000 }], release: true })).status, 200);
       const afterReRelease = (await sJar.post('/view/interaction', { run: 'r1' })).data;
       assert.equal(afterReRelease.phase, 'RELEASED');
       assert.equal(afterReRelease.score, 10000);

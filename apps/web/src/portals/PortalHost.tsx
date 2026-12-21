@@ -17,6 +17,17 @@ import { watchSubjectIdentity } from "./subject-identity";
 import { createSubjectScope } from "./subject-scope";
 import { teacherLandingAfterAuth } from "./teacher-auth-landing";
 
+export function isV22Runtime(): boolean {
+  if (typeof window === "undefined") return false;
+  if ((window as Window & { __OWNCLASS_FORCE_V22__?: boolean }).__OWNCLASS_FORCE_V22__) {
+    return true;
+  }
+  return (
+    typeof document !== "undefined" &&
+    document.querySelector('meta[name="ownclass-runtime"]')?.getAttribute("content") === "v2.2"
+  );
+}
+
 const RESERVED_STUDENT_ROOT_SEGMENTS = new Set([
   "login",
   "ink-feel",
@@ -69,6 +80,7 @@ export function PortalHost({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
   const cache = useQueryClient();
   const [identityEpoch, setIdentityEpoch] = useState(0);
+  const v22 = isV22Runtime();
   const portal: PortalId = pathname.startsWith("/p")
     ? "personal"
     : pathname.startsWith("/a")
@@ -87,11 +99,11 @@ export function PortalHost({ children }: { children: ReactNode }) {
   const isPublicOrAuthShell = isAnonymousOrAuthShellPath(pathname);
   const session = useQuery<StudentMeData | TeacherInfo>({
     ...roleSessionQuery(role),
-    enabled: !isLinkEntry && !isPublicOrAuthShell,
+    enabled: !v22 && !isLinkEntry && !isPublicOrAuthShell,
   });
   const peer = useQuery<StudentMeData | TeacherInfo>({
     ...roleSessionQuery(role === "student" ? "teacher" : "student"),
-    enabled: portal === "personal" && !isPublicOrAuthShell,
+    enabled: !v22 && portal === "personal" && !isPublicOrAuthShell,
   });
   // 个人端沿用两侧既有缓存；任一侧变化都撤销旧租约，不把新Cookie借给旧工作。
   const pairedSubjectId =

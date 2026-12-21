@@ -1,6 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
 import { evaluateSlotRollupPolicy, SUPPORTED_ROLLUP_POLICIES } from '../../../packages/ownclass-l3/rollup.mjs';
@@ -143,7 +141,6 @@ export function mountPortalV22Routes({
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const benchState = { formal: [], memo: [], correction: [], scratch: [] };
-  const backupSecret = randomBytes(32).toString('hex');
   const handleWebStatic = createV22WebStaticHandler({ webRoot });
   const handleTeacherAdminPost = createTeacherAdminRoutes({
     dir,
@@ -315,22 +312,28 @@ export function mountPortalV22Routes({
     }
     if (req.url === '/personal/session') {
       only('id', 'loginName', 'password');
-      ok(typeof body.password === 'string');
-      let principalId = body.id;
-      if (!principalId && typeof body.loginName === 'string') {
-        const byLogin = get(
-          `SELECT mp.principal_id
+      ok(typeof body.password === 'string' && body.password.length > 0);
+      const ident = (typeof body.id === 'string' && body.id.trim()) || (typeof body.loginName === 'string' && body.loginName.trim()) || '';
+      ok(ident.length > 0);
+      let principalId = validId(ident) && get("SELECT 1 FROM memberships WHERE id=? AND space=? AND role='personal'", ident, `personal_${ident}`)
+        ? ident
+        : null;
+      if (!principalId) {
+        const hits = all(
+          `SELECT DISTINCT mp.principal_id
            FROM space_member_profiles mp
-           JOIN spaces_v22 s ON s.space_id = mp.space_id
-           WHERE s.kind = 'personal' AND mp.local_login_name = ? LIMIT 1`,
-          body.loginName,
+           JOIN memberships pm ON pm.id = mp.principal_id AND pm.space = 'personal_' || mp.principal_id AND pm.role = 'personal'
+           WHERE mp.local_login_name = ? AND mp.archived = 0
+           LIMIT 2`,
+          ident,
         );
-        principalId = byLogin?.principal_id;
+        ok(hits.length === 1);
+        principalId = hits[0].principal_id;
       }
       ok(validId(principalId) && !isDisabled(principalId));
       const spaceId = `personal_${principalId}`;
       const member = get(
-        `SELECT p.password, m.role, s.kind
+        `SELECT p.password
          FROM principals p
          JOIN memberships m ON m.id = p.id
          JOIN spaces_v22 s ON s.space_id = m.space
@@ -338,7 +341,7 @@ export function mountPortalV22Routes({
         principalId,
         spaceId,
       );
-      ok(member && (await verify(body.password, member.password)));
+      ok(member?.password && (await verify(body.password, member.password)));
       const sid = randomBytes(32).toString('hex');
       sessions.set(sid, {
         actor: { id: principalId, space: spaceId, role: 'personal' },
@@ -350,41 +353,105 @@ export function mountPortalV22Routes({
       return true;
     }
     if (req.url === '/space/session') {
-      only('space', 'id', 'loginName', 'credential');
-      ok(validId(body.space) && typeof body.credential === 'string');
-      let targetId = body.id;
-      if (!targetId && typeof body.loginName === 'string') {
-        const prof = get(
-          'SELECT principal_id FROM space_member_profiles WHERE space_id=? AND local_login_name=?',
-          body.space,
-          body.loginName,
+      only('space', 'id', 'loginName', 'credential', 'linkToken', 'role');
+      const spaceHint = typeof body.space === 'string' ? body.space.trim() : '';
+      const roleHint = body.role === 'teacher' || body.role === 'student' ? body.role : '';
+      const ident = (typeof body.id === 'string' && body.id.trim()) || (typeof body.loginName === 'string' && body.loginName.trim()) || '';
+
+      if (typeof body.linkToken === 'string' && body.linkToken.trim().length > 0) {
+        const candidateHash = createHash('sha256').update(body.linkToken.trim(), 'utf8').digest('hex');
+        const rows = all(
+          `SELECT m.id, m.space, m.role, c.secret_hash, smp.archived, smp.link_enabled
+           FROM principal_credentials c
+           JOIN memberships m ON m.id = c.principal_id AND m.space = c.space_id
+           LEFT JOIN space_member_profiles smp ON smp.space_id = m.space AND smp.principal_id = m.id
+           WHERE c.kind = 'space_token'
+             AND c.secret_hash = ?
+             AND (? = '' OR m.space = ?)
+             AND (? = '' OR m.id = ? OR smp.local_login_name = ?)
+           LIMIT 2`,
+          candidateHash,
+          spaceHint,
+          spaceHint,
+          ident,
+          ident,
+          ident,
         );
-        targetId = prof?.principal_id;
+        ok(rows.length === 1);
+        const row = rows[0];
+        ok(!isDisabled(row.id) && (row.archived == null || (row.archived === 0 && row.link_enabled === 1)));
+        ok(
+          row.secret_hash.length === candidateHash.length &&
+            timingSafeEqual(Buffer.from(row.secret_hash), Buffer.from(candidateHash)),
+        );
+        const sid = randomBytes(32).toString('hex');
+        sessions.set(sid, { actor: { id: row.id, space: row.space, role: row.role }, tls: transportInfo.tls, until: Date.now() + 3600000 });
+        res.setHeader('Set-Cookie', `${transportInfo.name}=${sid}${transportInfo.attrs}; Max-Age=3600`);
+        res.end(JSON.stringify({ id: row.id, space: row.space, role: row.role, authMode: 'space_token' }));
+        return true;
       }
-      ok(validId(targetId) && !isDisabled(targetId));
-      const prof = get('SELECT archived, password_enabled FROM space_member_profiles WHERE space_id=? AND principal_id=?', body.space, targetId);
-      if (prof) ok(prof.archived === 0 && prof.password_enabled === 1);
-      const credRow = get(
-        `SELECT m.role, COALESCE(c.secret_hash, m.credential) AS hash
+
+      ok(typeof body.credential === 'string' && body.credential.length > 0 && ident.length > 0);
+      const candidates = all(
+        `SELECT m.id, m.space, m.role, COALESCE(c.secret_hash, m.credential) AS hash,
+                smp.archived, smp.password_enabled
          FROM memberships m
+         LEFT JOIN space_member_profiles smp ON smp.space_id = m.space AND smp.principal_id = m.id
          LEFT JOIN principal_credentials c
            ON c.principal_id = m.id AND c.space_id = m.space AND c.kind = 'space_password'
-         WHERE m.id = ? AND m.space = ?`,
-        targetId,
-        body.space,
-      );
-      ok(credRow && credRow.hash && (await verify(body.credential, credRow.hash)));
+         WHERE m.role IN ('teacher', 'student')
+           AND (? = '' OR m.role = ?)
+           AND (m.id = ? OR smp.local_login_name = ?)
+           AND (
+             ? = ''
+             OR m.space = ?
+             OR EXISTS (
+               SELECT 1 FROM space_member_profiles tp
+               JOIN memberships tm ON tm.id = tp.principal_id AND tm.space = tp.space_id
+               WHERE tp.space_id = m.space AND tm.role = 'teacher' AND tp.archived = 0 AND tp.local_login_name = ?
+             )
+           )`,
+        roleHint,
+        roleHint,
+        ident,
+        ident,
+        spaceHint,
+        spaceHint,
+        spaceHint,
+      ).filter((r) => !isDisabled(r.id) && (r.archived == null || (r.archived === 0 && r.password_enabled === 1)));
+
+      ok(candidates.length === 1 && candidates[0].hash && (await verify(body.credential, candidates[0].hash)));
+      const hit = candidates[0];
       const sid = randomBytes(32).toString('hex');
-      sessions.set(sid, {
-        actor: { id: targetId, space: body.space, role: credRow.role },
-        tls: transportInfo.tls,
-        until: Date.now() + 3600000,
-      });
+      sessions.set(sid, { actor: { id: hit.id, space: hit.space, role: hit.role }, tls: transportInfo.tls, until: Date.now() + 3600000 });
       res.setHeader('Set-Cookie', `${transportInfo.name}=${sid}${transportInfo.attrs}; Max-Age=3600`);
-      res.end(JSON.stringify({ id: targetId, space: body.space, role: credRow.role, authMode: 'space_password' }));
+      res.end(JSON.stringify({ id: hit.id, space: hit.space, role: hit.role, authMode: 'space_password' }));
       return true;
     }
     return false;
+  }
+
+  function computeSlotRollupAndReflections(runId, slotIdx, slotState, policy) {
+    const attempts = all(
+      `SELECT m.seq, m.epoch, e.skeleton_json FROM oc_marks m JOIN causal_events e USING(seq)
+       WHERE m.run=? AND m.slot=? AND m.attempt IS NULL ORDER BY m.seq ASC`,
+      runId,
+      slotIdx,
+    ).map((row) => ({ seq: row.seq, epoch: row.epoch, exposureWatermark: JSON.parse(row.skeleton_json).envelope?.exposure ?? 0 }));
+    const markEvals = all(
+      `SELECT m.seq, m.attempt AS attemptSeq, m.epoch, m.human, e.bp FROM oc_marks m JOIN causal_events e USING(seq)
+       WHERE m.run=? AND m.slot=? AND m.attempt IS NOT NULL ORDER BY m.seq ASC`,
+      runId,
+      slotIdx,
+    ).map((m) => ({ seq: m.seq, attemptSeq: m.attemptSeq, epoch: m.epoch, bp: m.bp, channel: m.human ? 'human' : 'auto' }));
+    const selfEvals = all(
+      'SELECT event_seq AS seq, attempt_seq AS attemptSeq, bp FROM slot_self_reviews WHERE run_id=? AND slot=? ORDER BY review_seq ASC',
+      runId,
+      slotIdx,
+    ).map((sr) => ({ seq: sr.seq, attemptSeq: sr.attemptSeq, epoch: slotState.epoch, bp: sr.bp, channel: 'self' }));
+    const rollup = evaluateSlotRollupPolicy({ policy, currentSlotEpoch: slotState.epoch, attempts, evaluations: [...markEvals, ...selfEvals] });
+    const reflections = all('SELECT stuck_at AS stuckAt, error_cause AS errorCause, note_text AS noteText FROM slot_reflections WHERE run_id=? AND slot=? ORDER BY reflection_seq ASC', runId, slotIdx);
+    return { rollup, reflections };
   }
 
   function buildPortalSnapshot(actor, nowMs = Date.now()) {
@@ -518,57 +585,11 @@ export function mountPortalV22Routes({
       const canSeeEval = isPrivileged || st.phase === 'RELEASED';
       const slotRollups = canSeeEval
         ? st.slots.map((slotState, slotIdx) => {
-            const attRows = all(
-              `SELECT m.seq, m.epoch, e.skeleton_json
-               FROM oc_marks m JOIN causal_events e USING(seq)
-               WHERE m.run=? AND m.slot=? AND m.attempt IS NULL
-               ORDER BY m.seq ASC`,
-              rr.id,
-              slotIdx,
-            ).map((row) => ({
-              seq: row.seq,
-              epoch: row.epoch,
-              exposureWatermark: JSON.parse(row.skeleton_json).envelope?.exposure ?? 0,
-            }));
-            const markEvals = all(
-              `SELECT m.seq, m.attempt AS attemptSeq, m.epoch, m.human, e.bp
-               FROM oc_marks m JOIN causal_events e USING(seq)
-               WHERE m.run=? AND m.slot=? AND m.attempt IS NOT NULL
-               ORDER BY m.seq ASC`,
-              rr.id,
-              slotIdx,
-            ).map((m) => ({
-              seq: m.seq,
-              attemptSeq: m.attemptSeq,
-              epoch: m.epoch,
-              bp: m.bp,
-              channel: m.human ? 'human' : 'auto',
-            }));
-            const selfEvals = all(
-              'SELECT event_seq AS seq, attempt_seq AS attemptSeq, bp FROM slot_self_reviews WHERE run_id=? AND slot=? ORDER BY review_seq ASC',
-              rr.id,
-              slotIdx,
-            ).map((sr) => ({
-              seq: sr.seq,
-              attemptSeq: sr.attemptSeq,
-              epoch: slotState.epoch,
-              bp: sr.bp,
-              channel: 'self',
-            }));
-            const policy = lineage?.rollup_policy ?? 'latest_attempt';
+            const { rollup, reflections } = computeSlotRollupAndReflections(rr.id, slotIdx, slotState, lineage?.rollup_policy ?? 'latest_attempt');
             return {
               slot: slotIdx,
-              rollup: evaluateSlotRollupPolicy({
-                policy,
-                currentSlotEpoch: slotState.epoch,
-                attempts: attRows,
-                evaluations: [...markEvals, ...selfEvals],
-              }),
-              reflections: all(
-                'SELECT stuck_at AS stuckAt, error_cause AS errorCause, note_text AS noteText FROM slot_reflections WHERE run_id=? AND slot=? ORDER BY reflection_seq ASC',
-                rr.id,
-                slotIdx,
-              ),
+              rollup,
+              reflections,
               redPenLayer: get("SELECT rev, content AS text FROM oc_pages WHERE run=? AND slot=? AND layer='red'", rr.id, slotIdx) ?? { rev: 0, text: '' },
             };
           })
@@ -845,112 +866,9 @@ export function mountPortalV22Routes({
       ok(slotState);
       if (actor.role === 'student' && st.phase !== 'RELEASED') throw new Error('denied');
 
-      const attempts = all(
-        `SELECT m.seq, m.epoch, e.skeleton_json
-         FROM oc_marks m JOIN causal_events e USING(seq)
-         WHERE m.run=? AND m.slot=? AND m.attempt IS NULL
-         ORDER BY m.seq ASC`,
-        body.run,
-        body.slot,
-      ).map((row) => {
-        const skel = JSON.parse(row.skeleton_json);
-        return { seq: row.seq, epoch: row.epoch, exposureWatermark: skel.envelope?.exposure ?? 0 };
-      });
-
-      const markEvals = all(
-        `SELECT m.seq, m.attempt AS attemptSeq, m.epoch, m.human, e.bp
-         FROM oc_marks m JOIN causal_events e USING(seq)
-         WHERE m.run=? AND m.slot=? AND m.attempt IS NOT NULL
-         ORDER BY m.seq ASC`,
-        body.run,
-        body.slot,
-      ).map((m) => ({
-        seq: m.seq,
-        attemptSeq: m.attemptSeq,
-        epoch: m.epoch,
-        bp: m.bp,
-        channel: m.human ? 'human' : 'auto',
-      }));
-
-      const selfEvals = all(
-        'SELECT event_seq AS seq, attempt_seq AS attemptSeq, bp FROM slot_self_reviews WHERE run_id=? AND slot=? ORDER BY review_seq ASC',
-        body.run,
-        body.slot,
-      ).map((sr) => ({
-        seq: sr.seq,
-        attemptSeq: sr.attemptSeq,
-        epoch: slotState.epoch,
-        bp: sr.bp,
-        channel: 'self',
-      }));
-
-      const rolled = evaluateSlotRollupPolicy({
-        policy,
-        currentSlotEpoch: slotState.epoch,
-        attempts,
-        evaluations: [...markEvals, ...selfEvals],
-      });
-      const reflections = all(
-        'SELECT stuck_at AS stuckAt, error_cause AS errorCause, note_text AS noteText FROM slot_reflections WHERE run_id=? AND slot=? ORDER BY reflection_seq ASC',
-        body.run,
-        body.slot,
-      );
+      const { rollup, reflections } = computeSlotRollupAndReflections(body.run, body.slot, slotState, policy);
       const draftMeta = core.readDraftMeta(actor.role === 'personal' ? asTeacher : actor, body.run, body.slot);
-      res.end(JSON.stringify({ ...rolled, draftMeta, reflections }));
-      return true;
-    }
-
-    if (req.url === '/admin/backup') {
-      only('label');
-      ok(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
-      const backupId = `bkp_${Date.now()}_${randomUUID().slice(0, 8)}`;
-      const snapDir = join(dir, 'backups_v22', backupId);
-      mkdirSync(snapDir, { recursive: true });
-      const snapWsFile = join(snapDir, 'workspace.snapshot.bin');
-      const escaped = snapWsFile.replaceAll("'", "''");
-      db.exec(`VACUUM INTO '${escaped}'`);
-      for (const pool of ['media_public', 'artifacts_principal']) {
-        const srcPool = join(dir, pool);
-        if (existsSync(srcPool)) cpSync(srcPool, join(snapDir, pool), { recursive: true });
-      }
-      const wsDigest = createHash('sha256').update(readFileSync(snapWsFile)).digest('hex');
-      const sig = createHmac('sha256', backupSecret).update(`${backupId}:${wsDigest}`).digest('hex');
-      const manifest = { backupId, label: String(body.label ?? ''), wsDigest, sig };
-      writeFileSync(join(snapDir, 'manifest.json'), JSON.stringify(manifest));
-      res.end(JSON.stringify(manifest));
-      return true;
-    }
-
-    if (req.url === '/admin/restore') {
-      only('backupId');
-      ok(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
-      ok(typeof body.backupId === 'string' && /^bkp_[\w-]+$/.test(body.backupId));
-      const snapDir = join(dir, 'backups_v22', body.backupId);
-      const mfPath = join(snapDir, 'manifest.json');
-      ok(existsSync(mfPath));
-      const mf = JSON.parse(readFileSync(mfPath, 'utf8'));
-      const snapWsFile = join(snapDir, 'workspace.snapshot.bin');
-      const actualDigest = createHash('sha256').update(readFileSync(snapWsFile)).digest('hex');
-      const expectedSig = createHmac('sha256', backupSecret).update(`${mf.backupId}:${actualDigest}`).digest('hex');
-      ok(
-        actualDigest === mf.wsDigest &&
-          mf.sig.length === expectedSig.length &&
-          timingSafeEqual(Buffer.from(mf.sig), Buffer.from(expectedSig)),
-      );
-      const drillDir = join(dir, 'restore_staging_v22');
-      rmSync(drillDir, { recursive: true, force: true });
-      mkdirSync(drillDir, { recursive: true });
-      writeFileSync(join(drillDir, 'workspace.db'), readFileSync(snapWsFile));
-      const authSnap = join(drillDir, 'authority.snapshot.bin');
-      stores.authority.exec(`VACUUM INTO '${authSnap.replaceAll("'", "''")}'`);
-      writeFileSync(join(drillDir, 'authority.db'), readFileSync(authSnap));
-      rmSync(authSnap, { force: true });
-      for (const pool of ['media_public', 'artifacts_principal']) {
-        const srcPool = join(snapDir, pool);
-        if (existsSync(srcPool)) cpSync(srcPool, join(drillDir, pool), { recursive: true });
-      }
-      restoreWithAuthority(drillDir, { allowLegacyReadOnly: stores.legacyReadOnly });
-      res.end(JSON.stringify({ restored: true, backupId: mf.backupId, verifiedReplayDir: drillDir }));
+      res.end(JSON.stringify({ ...rollup, draftMeta, reflections }));
       return true;
     }
 

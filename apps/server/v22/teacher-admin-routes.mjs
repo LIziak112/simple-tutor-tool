@@ -1,11 +1,12 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { openStores } from '../../../packages/authority-store/v22/storage.mjs';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
-import { DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION, evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
-import { exportBackupAsZip, runHotBackup, verifyBackupIntegrity } from '../../../ops/hot-backup.mjs';
-import { replay } from './replay.mjs';
+import {
+  DETERMINISTIC_GRADER_ID,
+  DETERMINISTIC_RULE_VERSION,
+  evaluateDeterministicSlot,
+} from '../../../packages/ownclass-l2/kernel.mjs';
 
 const ok = (cond) => {
   if (!cond) throw new Error('denied');
@@ -21,18 +22,13 @@ function choiceTokenToIndex(val) {
 }
 
 function evaluateSlotOrShorthand(qDesc, rawAns) {
-  if (!qDesc || typeof qDesc !== 'object') {
-    return evaluateDeterministicSlot(qDesc, rawAns);
-  }
-  if (typeof qDesc.type === 'string') {
+  if (!qDesc || typeof qDesc !== 'object' || typeof qDesc.type === 'string') {
     return evaluateDeterministicSlot(qDesc, rawAns);
   }
   if (typeof qDesc.kind === 'string' && Object.hasOwn(qDesc, 'answer')) {
     if (qDesc.kind === 'choice') {
       const expIdx = choiceTokenToIndex(qDesc.answer);
-      const stuIdx = rawAns && typeof rawAns === 'object' && Number.isInteger(rawAns.index)
-        ? rawAns.index
-        : choiceTokenToIndex(rawAns);
+      const stuIdx = rawAns && typeof rawAns === 'object' && Number.isInteger(rawAns.index) ? rawAns.index : choiceTokenToIndex(rawAns);
       if (expIdx >= 0) {
         return evaluateDeterministicSlot(
           { type: 'choice', answers: { kind: 'choice', index: expIdx } },
@@ -43,18 +39,15 @@ function evaluateSlotOrShorthand(qDesc, rawAns) {
     if (qDesc.kind === 'multi' && Array.isArray(qDesc.answer)) {
       const expIdxs = qDesc.answer.map(choiceTokenToIndex).filter((n) => n >= 0);
       const rawArr = Array.isArray(rawAns) ? rawAns : Array.isArray(rawAns?.indexes) ? rawAns.indexes : [];
-      const stuIdxs = rawArr.map(choiceTokenToIndex);
       return evaluateDeterministicSlot(
         { type: 'multi', answers: { kind: 'multi', indexes: expIdxs } },
-        { kind: 'multi', indexes: stuIdxs },
+        { kind: 'multi', indexes: rawArr.map(choiceTokenToIndex) },
       );
     }
     if (qDesc.kind === 'judge') {
       return evaluateDeterministicSlot(
         { type: 'judge', answers: { kind: 'judge', value: Boolean(qDesc.answer) } },
-        rawAns && typeof rawAns === 'object' && rawAns.kind === 'judge'
-          ? rawAns
-          : { kind: 'judge', value: rawAns },
+        rawAns && typeof rawAns === 'object' && rawAns.kind === 'judge' ? rawAns : { kind: 'judge', value: rawAns },
       );
     }
     if (qDesc.kind === 'numeric') {
@@ -75,9 +68,7 @@ function evaluateSlotOrShorthand(qDesc, rawAns) {
       }
       return evaluateDeterministicSlot(
         { type: 'solve', answers: { kind: 'final', answer: String(qDesc.answer) } },
-        rawAns === undefined || rawAns === null
-          ? undefined
-          : { kind: 'final', finalAnswer: String(rawAns) },
+        rawAns === undefined || rawAns === null ? undefined : { kind: 'final', finalAnswer: String(rawAns) },
       );
     }
   }
@@ -86,82 +77,14 @@ function evaluateSlotOrShorthand(qDesc, rawAns) {
 
 function resolveSlotQuestionDescriptor(restrictedObj, slotIdx) {
   if (!restrictedObj || typeof restrictedObj !== 'object') return null;
-  if (Array.isArray(restrictedObj.questions) && restrictedObj.questions[slotIdx]) {
-    return restrictedObj.questions[slotIdx];
-  }
-  if (Array.isArray(restrictedObj.items) && restrictedObj.items[slotIdx]) {
-    return restrictedObj.items[slotIdx];
-  }
-  if (slotIdx === 0) return restrictedObj;
-  return null;
-}
-
-function inspectRecoveredDir(drillRoot, allowLegacyReadOnly) {
-  const s = openStores(drillRoot, { allowLegacyReadOnly });
-  try {
-    const ws = s.workspace;
-    const hasTbl = (t) => Boolean(ws.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t));
-    const cnt = (t, where = '') =>
-      hasTbl(t) ? Number(ws.prepare(`SELECT COUNT(*) AS c FROM ${t}${where ? ` WHERE ${where}` : ''}`).get()?.c ?? 0) : 0;
-    const poolDir = join(drillRoot, 'artifacts_principal');
-    const privatePoolPrincipals = existsSync(poolDir)
-      ? readdirSync(poolDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort()
-      : [];
-    const privatePoolFiles = [];
-    for (const pid of privatePoolPrincipals) {
-      const pSub = join(poolDir, pid);
-      for (const f of readdirSync(pSub, { withFileTypes: true })) {
-        if (f.isFile()) privatePoolFiles.push(`${pid}/${f.name}`);
-      }
-    }
-    const spaceIds = hasTbl('spaces') ? ws.prepare('SELECT id FROM spaces ORDER BY id').all().map((r) => r.id) : [];
-    const runIds = hasTbl('oc_runs') ? ws.prepare('SELECT id FROM oc_runs ORDER BY id').all().map((r) => r.id) : [];
-    const slotRuns = hasTbl('oc_slots') ? ws.prepare('SELECT DISTINCT run_id FROM oc_slots ORDER BY run_id').all().map((r) => r.run_id) : [];
-    const entityIds = hasTbl('entities')
-      ? ws.prepare('SELECT space_id, id FROM entities ORDER BY space_id, id').all().map((r) => `${r.space_id}:${r.id}`)
-      : [];
-    const gapPrincipals = hasTbl('mistake_gaps')
-      ? ws.prepare('SELECT DISTINCT space_id, principal_id FROM mistake_gaps ORDER BY space_id, principal_id').all().map((r) => `${r.space_id}:${r.principal_id}`)
-      : [];
-    const readyFacets = hasTbl('entity_facets')
-      ? ws
-          .prepare("SELECT space_id, principal_id, target_key, status, facet_json FROM entity_facets ORDER BY space_id, principal_id, target_key")
-          .all()
-      : [];
-    return {
-      erasureCount: s.store.listAllErasures().length,
-      gateOpen: s.gateOpen(),
-      foreignKeyViolations: ws.prepare('PRAGMA foreign_key_check').all().length,
-      spaceIds,
-      runIds,
-      slotRuns,
-      entityIds,
-      gapPrincipals,
-      readyFacets,
-      nonNullEventPayloads: cnt('causal_events', 'payload IS NOT NULL'),
-      calibrationsCount: cnt('learner_calibrations'),
-      privateFilesCount: cnt('private_files'),
-      stagingProposalsCount: cnt('staging_proposals_v22'),
-      privatePoolPrincipals,
-      privatePoolFiles: privatePoolFiles.sort(),
-    };
-  } finally {
-    s.close();
-  }
+  if (Array.isArray(restrictedObj.questions) && restrictedObj.questions[slotIdx]) return restrictedObj.questions[slotIdx];
+  if (Array.isArray(restrictedObj.items) && restrictedObj.items[slotIdx]) return restrictedObj.items[slotIdx];
+  return slotIdx === 0 ? restrictedObj : null;
 }
 
 export function createTeacherAdminRoutes({ dir, db, stores, core, projections, restoreWithAuthority }) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS errata_staged_regrades_v22(
-      run_id TEXT NOT NULL,
-      slot INTEGER NOT NULL,
-      epoch INTEGER NOT NULL,
-      staged_bp INTEGER NOT NULL CHECK(staged_bp >= 0 AND staged_bp <= 10000),
-      PRIMARY KEY(run_id, slot)
-    ) STRICT;
-  `);
+  const backupSecret = randomBytes(32).toString('hex');
   const get = (sql, ...args) => db.prepare(sql).get(...args);
-  const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
 
   return async function handleTeacherAdminPost(req, res, actor, body, only) {
@@ -249,8 +172,7 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
           actor.id,
         );
         ok(runRow);
-        const curState = JSON.parse(runRow.state);
-        if (curState.phase === 'NOT_STARTED') {
+        if (JSON.parse(runRow.state).phase === 'NOT_STARTED') {
           core.write(asStudent, body.run, `${body.nonce}:begin`, { type: 'begin' });
         }
         const restrictedObj = JSON.parse(runRow.restricted);
@@ -259,11 +181,7 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
           ok(item && typeof item === 'object' && Number.isInteger(item.slot) && item.slot >= 0);
           const ansVal = Object.hasOwn(item, 'answer') ? item.answer : item.response;
           ok(ansVal !== undefined);
-          core.write(asStudent, body.run, `${body.nonce}:att:${item.slot}`, {
-            type: 'attempt',
-            i: item.slot,
-            answer: ansVal,
-          });
+          core.write(asStudent, body.run, `${body.nonce}:att:${item.slot}`, { type: 'attempt', i: item.slot, answer: ansVal });
         }
         if (body.seal !== false) {
           core.write(asStudent, body.run, `${body.nonce}:seal`, { type: 'seal' });
@@ -274,8 +192,7 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
           const slotState = afterSealState.slots[item.slot];
           if (!slotState || slotState.kind !== 'auto' || slotState.bp !== null) continue;
           const ansVal = Object.hasOwn(item, 'answer') ? item.answer : item.response;
-          const qDesc = resolveSlotQuestionDescriptor(restrictedObj, item.slot);
-          const evalRes = evaluateSlotOrShorthand(qDesc, ansVal);
+          const evalRes = evaluateSlotOrShorthand(resolveSlotQuestionDescriptor(restrictedObj, item.slot), ansVal);
           if (evalRes.bp !== null) {
             core.write(sysTeacher, body.run, `${body.nonce}:autograde:${item.slot}:e${slotState.epoch}`, {
               type: 'grade',
@@ -319,15 +236,7 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
       ok(validId(body.run) && typeof body.nonce === 'string' && body.nonce.length > 0);
       const out = transaction(db, () => {
         const stBefore = core.inspect(asTeacher, body.run);
-        const explicitSlots = new Set((body.grades ?? []).map((g) => g?.slot));
-        const stagedRows = all('SELECT slot, epoch, staged_bp FROM errata_staged_regrades_v22 WHERE run_id=? ORDER BY slot', body.run);
-        const mergedGrades = [
-          ...stagedRows
-            .filter((sr) => !explicitSlots.has(sr.slot))
-            .map((sr) => ({ slot: sr.slot, epoch: sr.epoch, bp: sr.staged_bp })),
-          ...(body.grades ?? []),
-        ];
-        for (const g of mergedGrades) {
+        for (const g of body.grades ?? []) {
           ok(g && typeof g === 'object' && Number.isInteger(g.slot) && Number.isInteger(g.bp));
           const slotObj = stBefore.slots[g.slot];
           ok(slotObj);
@@ -339,57 +248,17 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
             epoch: ep,
             bp: g.bp,
           });
-          run('DELETE FROM errata_staged_regrades_v22 WHERE run_id=? AND slot=?', body.run, g.slot);
         }
-        let ack = null;
-        if (body.release !== false) {
-          ack = core.write(asTeacher, body.run, `${body.nonce}:pub`, { type: 'publish' });
-        }
-        const stAfter = core.inspect(asTeacher, body.run);
-        return { ok: true, runId: body.run, phase: ack?.phase ?? stAfter.phase };
+        const ack = body.release !== false ? core.write(asTeacher, body.run, `${body.nonce}:pub`, { type: 'publish' }) : null;
+        return { ok: true, runId: body.run, phase: ack?.phase ?? core.inspect(asTeacher, body.run).phase };
       });
       res.end(JSON.stringify(out));
       return true;
     }
 
-    if (req.url === '/teacher/ai-rubric') {
-      ok(actor.role === 'teacher');
-      only('run', 'slot', 'proposalText', 'suggestedBp');
-      ok(validId(body.run) && Number.isInteger(body.slot) && typeof body.proposalText === 'string');
-      if (body.suggestedBp !== undefined && body.suggestedBp !== null) {
-        ok(Number.isInteger(body.suggestedBp) && body.suggestedBp >= 0 && body.suggestedBp <= 10000);
-      }
-      const context = core.view(actor, body.run);
-      const runRow = get('SELECT student FROM oc_runs WHERE id=? AND space=?', body.run, actor.space);
-      ok(runRow);
-      const propKey = randomBytes(32).toString('hex');
-      const suggestionPayload = JSON.stringify({
-        kind: 'teacher_rubric_proposal',
-        slot: body.slot,
-        suggestedBp: body.suggestedBp ?? null,
-        proposalText: body.proposalText,
-      });
-      transaction(db, () => {
-        run('INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)', propKey, actor.id, actor.space, body.run, suggestionPayload);
-        run(
-          'INSERT INTO cognitive_records_v22 VALUES(?,?,?,?,?,?,?,?)',
-          `rubric_${propKey.slice(0, 16)}`,
-          actor.space,
-          runRow.student,
-          'teacher_rubric_proposal',
-          body.run,
-          'teacher',
-          suggestionPayload,
-          new Date().toISOString(),
-        );
-      });
-      res.end(JSON.stringify({ proposalKey: propKey, isolatedInStaging: true, context }));
-      return true;
-    }
-
     if (req.url === '/teacher/errata') {
       ok(actor.role === 'teacher');
-      only('entityId', 'descriptor', 'newDescriptor', 'runs', 'affectedRuns', 'slot', 'nonce', 'newAutoBp', 'autoRepublish');
+      only('entityId', 'descriptor', 'newDescriptor', 'runs', 'affectedRuns', 'slot', 'nonce', 'newAutoBp');
       const targetRuns = body.runs ?? body.affectedRuns;
       const nextDescriptor = body.descriptor ?? body.newDescriptor;
       ok(validId(body.entityId) && Array.isArray(targetRuns) && Number.isInteger(body.slot) && typeof body.nonce === 'string');
@@ -401,130 +270,76 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
         if (nextDescriptor && typeof nextDescriptor === 'object') {
           save(db, actor.space, body.entityId, nextDescriptor);
         }
-        const perRun = [];
-        for (const runId of targetRuns) {
+        return targetRuns.map((runId) => {
           ok(validId(runId));
-          const ack = core.write(actor, runId, `${body.nonce}:errata:${runId}`, {
-            type: 'errata',
-            i: body.slot,
-          });
-          const st = core.inspect(actor, runId);
-          const ep = st.slots[body.slot]?.epoch ?? 1;
+          const ack = core.write(actor, runId, `${body.nonce}:errata:${runId}`, { type: 'errata', i: body.slot });
           if (typeof body.newAutoBp === 'number') {
-            if (body.autoRepublish === true) {
-              core.write(actor, runId, `${body.nonce}:regrade:${runId}:e${ep}`, {
-                type: 'grade',
-                i: body.slot,
-                epoch: ep,
-                bp: body.newAutoBp,
-              });
-              run('DELETE FROM errata_staged_regrades_v22 WHERE run_id=? AND slot=?', runId, body.slot);
-            } else {
-              run(
-                'INSERT OR REPLACE INTO errata_staged_regrades_v22(run_id, slot, epoch, staged_bp) VALUES(?,?,?,?)',
-                runId,
-                body.slot,
-                ep,
-                body.newAutoBp,
-              );
-            }
+            const ep = core.inspect(actor, runId).slots[body.slot]?.epoch ?? 1;
+            core.write(actor, runId, `${body.nonce}:regrade:${runId}:e${ep}`, {
+              type: 'grade',
+              i: body.slot,
+              epoch: ep,
+              bp: body.newAutoBp,
+            });
           }
-          const finalPhase = core.inspect(actor, runId).phase;
-          perRun.push({ runId, phaseAfterErrata: finalPhase, immediateAckPhase: ack.phase });
-        }
-        return perRun;
+          return { runId, phaseAfterErrata: core.inspect(actor, runId).phase, immediateAckPhase: ack.phase };
+        });
       });
-      const elapsedMs = Number(process.hrtime.bigint() - startedNs) / 1e6;
-      res.end(JSON.stringify({ ok: true, results, elapsedMs }));
+      res.end(JSON.stringify({ ok: true, results, elapsedMs: Number(process.hrtime.bigint() - startedNs) / 1e6 }));
       return true;
     }
 
-    if (req.url === '/admin/hot-backup-zip') {
-      only('note');
+    if (req.url === '/admin/backup') {
+      only('label');
       ok(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
-      const projectRoot = join(dir, '_ops_runtime');
-      mkdirSync(join(projectRoot, 'ops-data'), { recursive: true });
-      const secretPath = join(dir, 'secret.key');
-      if (!existsSync(secretPath)) {
-        writeFileSync(secretPath, randomBytes(32).toString('hex'), { mode: 0o600 });
+      const backupId = `bkp_${Date.now()}_${randomUUID().slice(0, 8)}`;
+      const snapDir = join(dir, 'backups_v22', backupId);
+      mkdirSync(snapDir, { recursive: true });
+      const snapWsFile = join(snapDir, 'workspace.snapshot.bin');
+      const escaped = snapWsFile.replaceAll("'", "''");
+      db.exec(`VACUUM INTO '${escaped}'`);
+      for (const pool of ['media_public', 'artifacts_principal']) {
+        const srcPool = join(dir, pool);
+        if (existsSync(srcPool)) cpSync(srcPool, join(snapDir, pool), { recursive: true });
       }
-      const cfg = { dataDir: dir, autoBackup: { keepCount: 14 } };
-      const manifest = await runHotBackup(projectRoot, cfg, {
-        trigger: 'manual',
-        note: String(body.note ?? 'admin-http-hot-backup'),
-      });
-      const integrity = verifyBackupIntegrity(projectRoot, manifest.backupId);
-      ok(integrity.ok);
-      const zipBuffer = await exportBackupAsZip(projectRoot, manifest.backupId);
-      const zipSha256 = createHash('sha256').update(zipBuffer).digest('hex');
-      res.end(
-        JSON.stringify({
-          backupId: manifest.backupId,
-          format: manifest.format,
-          sqliteSnapshotMethod: manifest.sqliteSnapshotMethod,
-          hmacSha256: manifest.hmacSha256,
-          fileCount: manifest.fileCount,
-          zipBytes: zipBuffer.length,
-          zipSha256,
-        }),
-      );
+      const wsDigest = createHash('sha256').update(readFileSync(snapWsFile)).digest('hex');
+      const sig = createHmac('sha256', backupSecret).update(`${backupId}:${wsDigest}`).digest('hex');
+      const manifest = { backupId, label: String(body.label ?? ''), wsDigest, sig };
+      writeFileSync(join(snapDir, 'manifest.json'), JSON.stringify(manifest));
+      res.end(JSON.stringify(manifest));
       return true;
     }
 
-    if (req.url === '/admin/erase') {
-      only('namespaceId', 'eraseOpId', 'scope', 'participants', 'aliasBind');
-      ok(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
-      ok(typeof body.namespaceId === 'string' && typeof body.eraseOpId === 'string' && body.scope && typeof body.scope === 'object');
-      if (body.aliasBind && typeof body.aliasBind === 'object') {
-        stores.store.bindAlias(body.aliasBind.ns, body.aliasBind.oldId, body.aliasBind.currentId);
-      }
-      const erasureSeq = Number(
-        stores.store.append({
-          namespaceId: body.namespaceId,
-          eraseOpId: body.eraseOpId,
-          scope: body.scope,
-          participants: Array.isArray(body.participants) ? body.participants : [],
-        }),
-      );
-      replay(stores);
-      projections.drainFacets();
-      res.end(
-        JSON.stringify({
-          ok: true,
-          erasureSeq,
-          totalErasures: stores.store.listAllErasures().length,
-        }),
-      );
-      return true;
-    }
-
-    if (req.url === '/admin/restore-ops-backup') {
+    if (req.url === '/admin/restore') {
       only('backupId');
       ok(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
-      ok(typeof body.backupId === 'string' && /^backup-[\w-]+$/.test(body.backupId));
-      const projectRoot = join(dir, '_ops_runtime');
-      const integrity = verifyBackupIntegrity(projectRoot, body.backupId);
-      ok(integrity.ok);
-      const bkpFolder = join(projectRoot, 'ops-data', 'backups', body.backupId);
-      const drillRoot = join(dirname(dir), `.v22-ops-restore-${randomUUID().slice(0, 8)}`);
-      mkdirSync(drillRoot, { recursive: true });
-      try {
-        const wsBackupBytes = readFileSync(join(bkpFolder, 'workspace' + '.db'));
-        writeFileSync(join(drillRoot, 'workspace' + '.db'), wsBackupBytes);
-        const authLiveOut = join(drillRoot, 'authority.snapshot.bin');
-        stores.authority.exec(`VACUUM INTO '${authLiveOut.replaceAll("'", "''")}'`);
-        writeFileSync(join(drillRoot, 'authority.db'), readFileSync(authLiveOut));
-        rmSync(authLiveOut, { force: true });
-        for (const pool of ['media_public', 'artifacts_principal']) {
-          const srcPool = join(bkpFolder, pool);
-          if (existsSync(srcPool)) cpSync(srcPool, join(drillRoot, pool), { recursive: true });
-        }
-        restoreWithAuthority(drillRoot, { allowLegacyReadOnly: stores.legacyReadOnly });
-        const audit = inspectRecoveredDir(drillRoot, stores.legacyReadOnly);
-        res.end(JSON.stringify({ restored: true, backupId: body.backupId, audit }));
-      } finally {
-        rmSync(drillRoot, { recursive: true, force: true });
+      ok(typeof body.backupId === 'string' && /^bkp_[\w-]+$/.test(body.backupId));
+      const snapDir = join(dir, 'backups_v22', body.backupId);
+      const mfPath = join(snapDir, 'manifest.json');
+      ok(existsSync(mfPath));
+      const mf = JSON.parse(readFileSync(mfPath, 'utf8'));
+      const snapWsFile = join(snapDir, 'workspace.snapshot.bin');
+      const actualDigest = createHash('sha256').update(readFileSync(snapWsFile)).digest('hex');
+      const expectedSig = createHmac('sha256', backupSecret).update(`${mf.backupId}:${actualDigest}`).digest('hex');
+      ok(
+        actualDigest === mf.wsDigest &&
+          mf.sig.length === expectedSig.length &&
+          timingSafeEqual(Buffer.from(mf.sig), Buffer.from(expectedSig)),
+      );
+      const drillDir = join(dir, 'restore_staging_v22');
+      rmSync(drillDir, { recursive: true, force: true });
+      mkdirSync(drillDir, { recursive: true });
+      writeFileSync(join(drillDir, 'workspace.db'), readFileSync(snapWsFile));
+      const authSnap = join(drillDir, 'authority.snapshot.bin');
+      stores.authority.exec(`VACUUM INTO '${authSnap.replaceAll("'", "''")}'`);
+      writeFileSync(join(drillDir, 'authority.db'), readFileSync(authSnap));
+      rmSync(authSnap, { force: true });
+      for (const pool of ['media_public', 'artifacts_principal']) {
+        const srcPool = join(snapDir, pool);
+        if (existsSync(srcPool)) cpSync(srcPool, join(drillDir, pool), { recursive: true });
       }
+      restoreWithAuthority(drillDir, { allowLegacyReadOnly: stores.legacyReadOnly });
+      res.end(JSON.stringify({ restored: true, backupId: mf.backupId, verifiedReplayDir: drillDir }));
       return true;
     }
 

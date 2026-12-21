@@ -186,13 +186,16 @@ export interface V22PortalClient {
     readonly linkToken?: string;
   }): Promise<{ readonly space: string; readonly id: string; readonly authMode?: string }>;
   loginSpacePasswordOnly(input: {
-    readonly space: string;
+    readonly space?: string;
     readonly id?: string;
     readonly loginName?: string;
-    readonly credential: string;
-  }): Promise<{ readonly id: string; readonly space: string; readonly role: string }>;
+    readonly credential?: string;
+    readonly linkToken?: string;
+    readonly role?: 'teacher' | 'student';
+  }): Promise<{ readonly id: string; readonly space: string; readonly role: string; readonly authMode?: string }>;
   loginPersonalSingleSession(input: {
-    readonly id: string;
+    readonly id?: string;
+    readonly loginName?: string;
     readonly password: string;
   }): Promise<{ readonly id: string; readonly space: string; readonly role: 'personal'; readonly singleSession: true }>;
   fetchCurrentSession(): Promise<{
@@ -222,7 +225,7 @@ export interface V22PortalClient {
     readonly seal?: boolean;
   }): Promise<{
     readonly runId: string;
-    readonly autoGraded: readonly { readonly slot: number; readonly bp: number; readonly verdict: string }[];
+    readonly autoGraded: readonly { readonly slot: number; readonly bp?: number; readonly verdict?: string }[];
     readonly view: V22InteractionViewDto;
   }>;
   submitSelfReview(run: string, slot: number, bp: number): Promise<{
@@ -259,15 +262,15 @@ export interface V22PortalClient {
     readonly action: 'slip_exempt' | 'shelved' | 'reactivate';
     readonly targetEventSeq?: number | null;
     readonly occurredAtMs?: number;
-  }): Promise<{ readonly eventSeq: number; readonly effectiveOccurredAt: number }>;
+  }): Promise<{ readonly calSeq: number; readonly gaps: readonly V22MistakeGapDto[] }>;
   exportLearningPackZip(opts?: { readonly course?: string | null; readonly cohort?: string | null }): Promise<Uint8Array>;
   runPersonalSelfStudy(input: {
     readonly action: 'author_and_start' | 'submit_and_release';
     readonly payload: Readonly<Record<string, unknown>>;
-  }): Promise<{ readonly runId?: string; readonly view: V22InteractionViewDto; readonly gaps?: readonly V22MistakeGapDto[] }>;
+  }): Promise<Readonly<Record<string, unknown>>>;
   createAdminBackup(label: string): Promise<V22AdminBackupManifestDto>;
-  restoreAdminBackup(backupId: string): Promise<{ readonly restored: boolean; readonly backupId: string }>;
-  queryMcp(q: string): Promise<readonly string[]>;
+  restoreAdminBackup(backupId: string): Promise<{ readonly restored: true; readonly backupId: string }>;
+  queryMcp(query: string): Promise<readonly string[]>;
 }
 
 export function createV22PortalClient(options: V22PortalClientOptions): V22PortalClient {
@@ -275,12 +278,8 @@ export function createV22PortalClient(options: V22PortalClientOptions): V22Porta
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
 
   function buildHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-    };
-    if (options.bearerToken) {
-      headers.authorization = `Bearer ${options.bearerToken}`;
-    }
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (options.bearerToken) headers['authorization'] = `Bearer ${options.bearerToken}`;
     return headers;
   }
 
@@ -291,11 +290,8 @@ export function createV22PortalClient(options: V22PortalClientOptions): V22Porta
       headers: buildHeaders(),
       body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      throw new V22HttpError(res.status, path);
-    }
-    const raw = await res.text();
-    return JSON.parse(raw) as T;
+    if (!res.ok) throw new V22HttpError(res.status, path);
+    return JSON.parse(await res.text()) as T;
   }
 
   async function postBinary(path: string, payload: Readonly<Record<string, unknown>>): Promise<Uint8Array> {
@@ -305,21 +301,14 @@ export function createV22PortalClient(options: V22PortalClientOptions): V22Porta
       headers: buildHeaders(),
       body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      throw new V22HttpError(res.status, path);
-    }
-    const buf = await res.arrayBuffer();
-    return new Uint8Array(buf);
+    if (!res.ok) throw new V22HttpError(res.status, path);
+    return new Uint8Array(await res.arrayBuffer());
   }
 
   return {
     loginSpaceSession(input) {
       if (input.linkToken !== undefined) {
-        return postJson('/session', {
-          space: input.space,
-          id: input.id,
-          linkToken: input.linkToken,
-        });
+        return postJson('/session', { space: input.space, id: input.id, linkToken: input.linkToken });
       }
       return postJson('/session', {
         space: input.space,
@@ -330,110 +319,69 @@ export function createV22PortalClient(options: V22PortalClientOptions): V22Porta
     },
     loginSpacePasswordOnly(input) {
       return postJson('/space/session', {
-        space: input.space,
+        ...(input.space ? { space: input.space } : {}),
         ...(input.id ? { id: input.id } : {}),
         ...(input.loginName ? { loginName: input.loginName } : {}),
-        credential: input.credential,
+        ...(input.role ? { role: input.role } : {}),
+        ...(input.linkToken ? { linkToken: input.linkToken } : { credential: input.credential ?? '' }),
       });
     },
     loginPersonalSingleSession(input) {
-      return postJson('/personal/session', { id: input.id, password: input.password });
+      return postJson('/personal/session', {
+        ...(input.id ? { id: input.id } : {}),
+        ...(input.loginName ? { loginName: input.loginName } : {}),
+        password: input.password,
+      });
     },
-    fetchCurrentSession() {
-      return postJson('/session/current', {});
-    },
-    fetchPortalSnapshot(nowMs) {
-      return postJson('/portal/snapshot', { nowMs: nowMs ?? Date.now() });
-    },
+    fetchCurrentSession: () => postJson('/session/current', {}),
+    fetchPortalSnapshot: (nowMs) => postJson('/portal/snapshot', { nowMs: nowMs ?? Date.now() }),
     async logout() {
       await postJson('/logout', {});
     },
-    fetchInteractionView(runId) {
-      return postJson('/view/interaction', { run: runId });
-    },
-    recordDraftProgress(input) {
-      return postJson('/draft/progress', {
+    fetchInteractionView: (runId) => postJson('/view/interaction', { run: runId }),
+    recordDraftProgress: (input) =>
+      postJson('/draft/progress', {
         run: input.run,
         slot: input.slot,
         answerText: input.answerText ?? '',
         studentFlag: input.studentFlag,
         activeDeltaSec: input.activeDeltaSec ?? 0,
-      });
-    },
-    dispatchCommand(run, nonce, command) {
-      return postJson('/write', { run, nonce, command });
-    },
-    submitExamAnswers(input) {
-      return postJson('/exam/submit', {
-        run: input.run,
-        nonce: input.nonce,
-        answers: input.answers,
-        seal: input.seal ?? true,
-      });
-    },
-    submitSelfReview(run, slot, bp) {
-      return postJson('/exam/self-review', { run, slot, bp });
-    },
-    submitReflection(input) {
-      return postJson('/exam/reflect', {
+      }),
+    dispatchCommand: (run, nonce, command) => postJson('/write', { run, nonce, command }),
+    submitExamAnswers: (input) =>
+      postJson('/exam/submit', { run: input.run, nonce: input.nonce, answers: input.answers, seal: input.seal ?? true }),
+    submitSelfReview: (run, slot, bp) => postJson('/exam/self-review', { run, slot, bp }),
+    submitReflection: (input) =>
+      postJson('/exam/reflect', {
         run: input.run,
         slot: input.slot,
         stuckAt: input.stuckAt,
         errorCause: input.errorCause,
         noteText: input.noteText,
         redPenInk: input.redPenInk ?? '',
-      });
-    },
-    startWrongPracticeRedo(input) {
-      return postJson('/exam/redo', {
+      }),
+    startWrongPracticeRedo: (input) =>
+      postJson('/exam/redo', {
         sourceRun: input.sourceRun,
         newRun: input.newRun,
         useLatestRevision: input.useLatestRevision,
-      });
-    },
-    fetchSlotRollup(run, slot, policy) {
-      return postJson('/exam/rollup', { run, slot, policy });
-    },
-    fetchCourseCatalog(course, nowMs) {
-      return postJson('/course/catalog', { course, nowMs: nowMs ?? Date.now() });
-    },
-    fetchCohortRoster(cohort) {
-      return postJson('/cohort/roster', { cohort });
-    },
-    fetchMistakeGaps(opts = {}) {
-      return postJson('/facets/gaps', {
-        includeCleared: opts.includeCleared ?? true,
-        targetKey: opts.targetKey ?? null,
-      });
-    },
-    recordCalibration(input) {
-      return postJson('/calibrate', {
+      }),
+    fetchSlotRollup: (run, slot, policy) => postJson('/exam/rollup', { run, slot, policy }),
+    fetchCourseCatalog: (course, nowMs) => postJson('/course/catalog', { course, nowMs: nowMs ?? Date.now() }),
+    fetchCohortRoster: (cohort) => postJson('/cohort/roster', { cohort }),
+    fetchMistakeGaps: (opts = {}) =>
+      postJson('/facets/gaps', { includeCleared: opts.includeCleared ?? true, targetKey: opts.targetKey ?? null }),
+    recordCalibration: (input) =>
+      postJson('/calibrate', {
         targetKey: input.targetKey,
         action: input.action,
         targetEventSeq: input.targetEventSeq ?? null,
         occurredAtMs: input.occurredAtMs ?? Date.now(),
-      });
-    },
-    exportLearningPackZip(opts = {}) {
-      return postBinary('/pack/export', {
-        course: opts.course ?? null,
-        cohort: opts.cohort ?? null,
-      });
-    },
-    runPersonalSelfStudy(input) {
-      return postJson('/personal/self-study', {
-        action: input.action,
-        payload: input.payload,
-      });
-    },
-    createAdminBackup(label) {
-      return postJson('/admin/backup', { label });
-    },
-    restoreAdminBackup(backupId) {
-      return postJson('/admin/restore', { backupId });
-    },
-    queryMcp(q) {
-      return postJson('/mcp', { q });
-    },
+      }),
+    exportLearningPackZip: (opts = {}) => postBinary('/pack/export', { course: opts.course ?? null, cohort: opts.cohort ?? null }),
+    runPersonalSelfStudy: (input) => postJson('/personal/self-study', { action: input.action, payload: input.payload }),
+    createAdminBackup: (label) => postJson('/admin/backup', { label }),
+    restoreAdminBackup: (backupId) => postJson('/admin/restore', { backupId }),
+    queryMcp: (query) => postJson('/mcp', { q: query }),
   };
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { Button } from '@/components/ui/button';
 import type { InkDoc } from '@/features/ink/engine/ink-engine';
@@ -12,7 +12,6 @@ import {
 import {
   createV22PortalClient,
   type V22AdminBackupManifestDto,
-  type V22InteractionViewDto,
   type V22MistakeGapDto,
   type V22PortalRole,
   type V22PortalSnapshotDto,
@@ -30,12 +29,24 @@ interface QueuedOutboxCommand {
 
 const PAD_STORAGE_PREFIX = 'ownclass:v22:pad-doc:v1:';
 const OUTBOX_STORAGE_PREFIX = 'ownclass:v22:cmd-outbox:v1:';
+const RESERVED_STUDENT_SEGMENTS = new Set([
+  'login', 'ink-feel', 'home', 'settings', 'courses', 'lectures',
+  'reports', 'records', 'wrong', 'memos', 'cognitive', 'assignments',
+]);
 
 function detectPortalFromPathname(pathname: string): V22PortalRole {
   if (pathname.startsWith('/t')) return 'teacher';
   if (pathname.startsWith('/a')) return 'admin';
   if (pathname.startsWith('/p')) return 'personal';
   return 'student';
+}
+
+function extractUrlLinkToken(pathname: string): string | null {
+  const parts = pathname.split('/').filter(Boolean);
+  if (parts.length !== 2 || parts[0]?.toLowerCase() !== 's') return null;
+  const candidate = parts[1] ?? '';
+  if (candidate.length < 12 || RESERVED_STUDENT_SEGMENTS.has(candidate.toLowerCase())) return null;
+  return candidate;
 }
 
 function coerceToAtramentInkDoc(raw: unknown): InkDoc | undefined {
@@ -46,17 +57,10 @@ function coerceToAtramentInkDoc(raw: unknown): InkDoc | undefined {
     if (rec['engine'] === 'atrament' && typeof rec['data'] === 'object' && rec['data'] !== null) {
       return parsed as InkDoc;
     }
-    const innerDoc =
-      typeof rec['document'] === 'object' && rec['document'] !== null
-        ? (rec['document'] as Record<string, unknown>)
-        : rec;
-    const ink =
-      typeof innerDoc['ink'] === 'object' && innerDoc['ink'] !== null
-        ? (innerDoc['ink'] as Record<string, unknown>)
-        : rec;
-    const rawStrokes = Array.isArray(ink['strokes']) ? ink['strokes'] : null;
-    if (!rawStrokes) return undefined;
-    const strokes = rawStrokes
+    const docObj = typeof rec['document'] === 'object' && rec['document'] !== null ? (rec['document'] as Record<string, unknown>) : rec;
+    const ink = typeof docObj['ink'] === 'object' && docObj['ink'] !== null ? (docObj['ink'] as Record<string, unknown>) : rec;
+    if (!Array.isArray(ink['strokes'])) return undefined;
+    const strokes = ink['strokes']
       .filter((s): s is Record<string, unknown> => typeof s === 'object' && s !== null && Array.isArray((s as Record<string, unknown>)['points']))
       .map((s, idx) => ({
         id: typeof s['id'] === 'string' && s['id'].length >= 8 ? s['id'] : `rescued_stk_${idx + 1}_v22`,
@@ -71,13 +75,7 @@ function coerceToAtramentInkDoc(raw: unknown): InkDoc | undefined {
         })),
       }))
       .filter((s) => s.points.length > 0);
-    if (strokes.length === 0) return undefined;
-    return {
-      engine: 'atrament',
-      version: 1,
-      data: { width: 1000, strokes },
-      updatedAt: Date.now(),
-    };
+    return strokes.length > 0 ? { engine: 'atrament', version: 1, data: { width: 1000, strokes }, updatedAt: Date.now() } : undefined;
   } catch {
     return undefined;
   }
@@ -88,38 +86,24 @@ function readPersistedPadDocs(scopeId: string): Partial<Record<V22HandwritingPad
   const result: Partial<Record<V22HandwritingPadKind, InkDoc>> = {};
   for (const kind of ['formal', 'memo', 'correction', 'scratch'] as const) {
     try {
-      const raw = window.localStorage.getItem(`${PAD_STORAGE_PREFIX}${scopeId}:${kind}`);
-      if (!raw) continue;
-      const doc = coerceToAtramentInkDoc(raw);
+      const doc = coerceToAtramentInkDoc(window.localStorage.getItem(`${PAD_STORAGE_PREFIX}${scopeId}:${kind}`));
       if (doc) result[kind] = doc;
     } catch {
-      // ignore storage read failure
+      // ignore storage read error
     }
   }
   return result;
 }
 
-function readRescueHintsFromSearch(search: string): {
-  readonly principalId: string;
-  readonly legacyIds: readonly string[];
-  readonly legacyOpaqueIds: readonly string[];
-  readonly legacyNamespaces: readonly string[];
-} {
+function readSearchHints(search: string) {
   const sp = new URLSearchParams(search);
-  const principalId = sp.get('principal')?.trim() || 'v22_local_learner';
-  const legacyIds = (sp.get('legacyIds') ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const legacyOpaqueIds = (sp.get('legacyOpaqueIds') ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const legacyNamespaces = (sp.get('legacyNs') ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return { principalId, legacyIds, legacyOpaqueIds, legacyNamespaces };
+  const csv = (key: string) => (sp.get(key) ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  return {
+    principalId: sp.get('principal')?.trim() || 'v22_local_learner',
+    legacyIds: csv('legacyIds'),
+    legacyOpaqueIds: csv('legacyOpaqueIds'),
+    legacyNamespaces: csv('legacyNs'),
+  };
 }
 
 export function V22PortalApp() {
@@ -127,47 +111,38 @@ export function V22PortalApp() {
   const navigate = useNavigate();
   const { themeId, setTheme } = useTheme();
   const portal = detectPortalFromPathname(location.pathname);
+  const urlLinkToken = extractUrlLinkToken(location.pathname);
   const client = useMemo(() => createV22PortalClient({ baseUrl: '' }), []);
+  const hints = useMemo(() => readSearchHints(location.search), [location.search]);
 
-  const searchHints = useMemo(() => readRescueHintsFromSearch(location.search), [location.search]);
-
-  const [sessionActor, setSessionActor] = useState<{
-    readonly id: string;
-    readonly space: string;
-    readonly role: string;
-    readonly isAdmin: boolean;
-  } | null>(null);
+  const [sessionActor, setSessionActor] = useState<{ id: string; space: string; role: string; isAdmin: boolean } | null>(null);
   const [snapshot, setSnapshot] = useState<V22PortalSnapshotDto | null>(null);
   const [gaps, setGaps] = useState<readonly V22MistakeGapDto[]>([]);
   const [latestBackup, setLatestBackup] = useState<V22AdminBackupManifestDto | null>(null);
 
-  const [spaceInput, setSpaceInput] = useState('cls_1');
-  const [idInput, setIdInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
-  const [credentialInput, setCredentialInput] = useState('');
-  const [linkTokenInput, setLinkTokenInput] = useState('');
-  const [statusMsg, setStatusMsg] = useState<string>('');
+  const [accountInput, setAccountInput] = useState('');
+  const [secretInput, setSecretInput] = useState('');
+  const [spaceInput, setSpaceInput] = useState('');
+  const [statusMsg, setStatusMsg] = useState('');
+  const redeemedTokenRef = useRef<string | null>(null);
 
-  const activePrincipalId = sessionActor?.id ?? searchHints.principalId;
-  const activeSpaceId = sessionActor?.space ?? (searchHints.legacyNamespaces[0] ?? 'local_space');
+  const activePrincipalId = sessionActor?.id ?? hints.principalId;
+  const activeSpaceId = sessionActor?.space ?? (hints.legacyNamespaces[0] ?? 'local_space');
   const storageScope = `${activeSpaceId}:${activePrincipalId}`;
 
-  const [padDocs, setPadDocs] = useState<Partial<Record<V22HandwritingPadKind, InkDoc>>>(() =>
-    readPersistedPadDocs(storageScope),
-  );
+  const [padDocs, setPadDocs] = useState<Partial<Record<V22HandwritingPadKind, InkDoc>>>(() => readPersistedPadDocs(storageScope));
   const [rescueReport, setRescueReport] = useState<V22OfflineRescueReport | null>(null);
   const [rescuedBaseImagesCount, setRescuedBaseImagesCount] = useState(0);
   const [exportedLocalOnlyJson, setExportedLocalOnlyJson] = useState<string | null>(null);
   const [pendingOutbox, setPendingOutbox] = useState<readonly QueuedOutboxCommand[]>([]);
-  const [inheritedBgPref, setInheritedBgPref] = useState<string>('grid');
-  const [inheritedLayoutPref, setInheritedLayoutPref] = useState<string>('auto');
+  const [inheritedPrefs, setInheritedPrefs] = useState<{ bg: string; layout: string }>({ bg: 'grid', layout: 'auto' });
 
   useEffect(() => {
     const root = document.documentElement;
-    const prevInline = root.style.getPropertyValue('--paper-surface');
+    const prev = root.style.getPropertyValue('--paper-surface');
     root.style.setProperty('--paper-surface', '#F1EFE9');
     return () => {
-      if (prevInline) root.style.setProperty('--paper-surface', prevInline);
+      if (prev) root.style.setProperty('--paper-surface', prev);
       else root.style.removeProperty('--paper-surface');
     };
   }, [themeId]);
@@ -178,8 +153,8 @@ export function V22PortalApp() {
     setRescuedBaseImagesCount(0);
     setExportedLocalOnlyJson(null);
     try {
-      const rawOutbox = window.localStorage.getItem(`${OUTBOX_STORAGE_PREFIX}${storageScope}`);
-      setPendingOutbox(rawOutbox ? (JSON.parse(rawOutbox) as QueuedOutboxCommand[]) : []);
+      const raw = window.localStorage.getItem(`${OUTBOX_STORAGE_PREFIX}${storageScope}`);
+      setPendingOutbox(raw ? (JSON.parse(raw) as QueuedOutboxCommand[]) : []);
     } catch {
       setPendingOutbox([]);
     }
@@ -190,77 +165,73 @@ export function V22PortalApp() {
       const cur = await client.fetchCurrentSession();
       if (!cur.authenticated) return;
       setSessionActor(cur.actor);
-      const snap = await client.fetchPortalSnapshot();
-      setSnapshot(snap);
+      setSnapshot(await client.fetchPortalSnapshot());
       if (cur.actor.role === 'student' || cur.actor.role === 'personal') {
-        const g = await client.fetchMistakeGaps({ includeCleared: true });
-        setGaps(g);
+        setGaps(await client.fetchMistakeGaps({ includeCleared: true }));
       }
     } catch {
-      // unauthenticated or offline; keep local state intact
+      // unauthenticated or offline
     }
   }, [client]);
 
   useEffect(() => {
+    if (urlLinkToken && redeemedTokenRef.current !== urlLinkToken) {
+      redeemedTokenRef.current = urlLinkToken;
+      void client
+        .loginSpacePasswordOnly({ linkToken: urlLinkToken })
+        .then(async () => {
+          await refreshAuthenticatedState();
+          void navigate('/s', { replace: true });
+        })
+        .catch(() => {
+          setStatusMsg('专属免密链接无效或已停用，请改用登录名与密码登录');
+        });
+      return;
+    }
     void refreshAuthenticatedState();
-  }, [refreshAuthenticatedState]);
+  }, [client, navigate, refreshAuthenticatedState, urlLinkToken]);
 
   useEffect(() => {
     let cancelled = false;
+    const allowedNs = [...new Set([activeSpaceId, ...hints.legacyNamespaces].filter(Boolean))];
     const prefs = createV22ScopedInkPreferences({
       principalId: activePrincipalId,
-      legacyAccountIds: searchHints.legacyIds,
-      legacyNamespaceIds: [
-        ...new Set([activeSpaceId, ...searchHints.legacyNamespaces].filter(Boolean)),
-      ],
+      legacyAccountIds: hints.legacyIds,
+      legacyNamespaceIds: allowedNs,
     });
-    setInheritedBgPref(prefs.getFormalInkBackground());
-    setInheritedLayoutPref(prefs.getScratchpadLayout());
+    setInheritedPrefs({ bg: prefs.getFormalInkBackground(), layout: prefs.getScratchpadLayout() });
 
-    void (async () => {
-      const report = await probeLegacyOfflineInkStoresReadOnly({
-        activePrincipal: {
-          principalId: activePrincipalId,
-          spaceId: activeSpaceId,
-          legacyAccountIds: [activePrincipalId, ...searchHints.legacyIds],
-          legacyOpaqueIds: [activePrincipalId, ...searchHints.legacyIds, ...searchHints.legacyOpaqueIds],
-          allowedNamespaceIds: [
-            ...new Set([activeSpaceId, ...searchHints.legacyNamespaces].filter(Boolean)),
-          ],
-        },
-      });
+    void probeLegacyOfflineInkStoresReadOnly({
+      activePrincipal: {
+        principalId: activePrincipalId,
+        spaceId: activeSpaceId,
+        legacyAccountIds: [activePrincipalId, ...hints.legacyIds],
+        legacyOpaqueIds: [activePrincipalId, ...hints.legacyIds, ...hints.legacyOpaqueIds],
+        allowedNamespaceIds: allowedNs,
+      },
+    }).then((report) => {
       if (cancelled) return;
       setRescueReport(report);
       let baseImgHits = 0;
-      const hydratedPads: Partial<Record<V22HandwritingPadKind, InkDoc>> = {};
+      const hydrated: Partial<Record<V22HandwritingPadKind, InkDoc>> = {};
       for (const item of report.syncableItems) {
-        if (item.baseImageData !== undefined && !item.missingBaseImage) {
-          baseImgHits += 1;
-        }
+        if (item.baseImageData !== undefined && !item.missingBaseImage) baseImgHits += 1;
         const doc = coerceToAtramentInkDoc(item.payload);
         if (!doc) continue;
-        if (item.category === 'scratchpad' && !hydratedPads.scratch) {
-          hydratedPads.scratch = doc;
-        } else if (!hydratedPads.formal) {
-          hydratedPads.formal = doc;
-        }
+        if (item.category === 'scratchpad' && !hydrated.scratch) hydrated.scratch = doc;
+        else if (!hydrated.formal) hydrated.formal = doc;
       }
       for (const localItem of report.localOnlyItems) {
         const redDoc = coerceToAtramentInkDoc(localItem.payload);
-        if (redDoc && !hydratedPads.correction) {
-          hydratedPads.correction = redDoc;
-        }
+        if (redDoc && !hydrated.correction) hydrated.correction = redDoc;
       }
       setRescuedBaseImagesCount(baseImgHits);
-      if (Object.keys(hydratedPads).length > 0) {
-        setPadDocs((prev) => ({ ...hydratedPads, ...prev }));
-      }
-    })();
-
+      if (Object.keys(hydrated).length > 0) setPadDocs((prev) => ({ ...hydrated, ...prev }));
+    });
     return () => {
       cancelled = true;
     };
-  }, [activePrincipalId, activeSpaceId, searchHints.legacyIds, searchHints.legacyOpaqueIds, searchHints.legacyNamespaces]);
+  }, [activePrincipalId, activeSpaceId, hints.legacyIds, hints.legacyNamespaces, hints.legacyOpaqueIds]);
 
   const flushOutbox = useCallback(async () => {
     const outboxKey = `${OUTBOX_STORAGE_PREFIX}${storageScope}`;
@@ -279,12 +250,7 @@ export function V22PortalApp() {
     for (const cmd of queue) {
       try {
         if (cmd.kind === 'draft_progress') {
-          await client.recordDraftProgress({
-            run: cmd.run,
-            slot: cmd.slot ?? 0,
-            studentFlag: cmd.studentFlag ?? null,
-            activeDeltaSec: 1,
-          });
+          await client.recordDraftProgress({ run: cmd.run, slot: cmd.slot ?? 0, studentFlag: cmd.studentFlag ?? null, activeDeltaSec: 1 });
         } else if (cmd.command) {
           await client.dispatchCommand(cmd.run, cmd.nonce, cmd.command);
         }
@@ -299,25 +265,20 @@ export function V22PortalApp() {
       // ignore
     }
     setPendingOutbox(remaining);
-    if (remaining.length === 0 && sessionActor) {
-      await refreshAuthenticatedState();
-    }
+    if (remaining.length === 0 && sessionActor) await refreshAuthenticatedState();
   }, [client, refreshAuthenticatedState, sessionActor, storageScope]);
 
   useEffect(() => {
-    const onOnline = () => {
-      void flushOutbox();
-    };
+    const onOnline = () => void flushOutbox();
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
   }, [flushOutbox]);
 
-  function enqueueOutboxCommand(entry: QueuedOutboxCommand) {
-    const outboxKey = `${OUTBOX_STORAGE_PREFIX}${storageScope}`;
+  function enqueueOutbox(entry: QueuedOutboxCommand) {
     const next = [...pendingOutbox.filter((x) => x.nonce !== entry.nonce), entry];
     setPendingOutbox(next);
     try {
-      window.localStorage.setItem(outboxKey, JSON.stringify(next));
+      window.localStorage.setItem(`${OUTBOX_STORAGE_PREFIX}${storageScope}`, JSON.stringify(next));
     } catch {
       // ignore
     }
@@ -333,46 +294,38 @@ export function V22PortalApp() {
     const activeRun = snapshot?.runs[0]?.runId;
     if (!activeRun || !sessionActor || kind === 'correction') return;
     const layer = kind === 'formal' ? 'exam' : kind === 'memo' ? 'book' : 'round';
-    const serialized = JSON.stringify(doc);
     const currentRev = snapshot?.runs[0]?.interaction.slots[0]?.workspaceLayers?.[layer]?.rev ?? 0;
     const nonce = `pad:${activeRun}:${layer}:r${currentRev}:n${doc.engine === 'atrament' ? doc.data.strokes.length : 0}`;
-    const command = { type: 'draft', i: 0, layer, rev: currentRev, text: serialized };
+    const command = { type: 'draft', i: 0, layer, rev: currentRev, text: JSON.stringify(doc) };
     void client.dispatchCommand(activeRun, nonce, command).then(
       () => refreshAuthenticatedState(),
-      () => enqueueOutboxCommand({ nonce, kind: 'write', run: activeRun, command }),
+      () => enqueueOutbox({ nonce, kind: 'write', run: activeRun, command }),
     );
   }
 
   async function handleLoginSubmit(e: React.FormEvent) {
     e.preventDefault();
     setStatusMsg('');
+    const acct = accountInput.trim();
+    const space = spaceInput.trim();
     try {
       if (portal === 'personal') {
-        await client.loginPersonalSingleSession({ id: idInput.trim(), password: passwordInput });
-      } else if (linkTokenInput.trim().length > 0) {
-        await client.loginSpaceSession({
-          space: spaceInput.trim(),
-          id: idInput.trim(),
-          linkToken: linkTokenInput.trim(),
-        });
-      } else if (passwordInput.length > 0) {
-        await client.loginSpaceSession({
-          space: spaceInput.trim(),
-          id: idInput.trim(),
-          password: passwordInput,
-          credential: credentialInput,
-        });
+        await client.loginPersonalSingleSession({ loginName: acct, password: secretInput });
+      } else if (portal === 'student' && !acct && secretInput.trim().length >= 12) {
+        await client.loginSpacePasswordOnly({ ...(space ? { space } : {}), linkToken: secretInput.trim() });
       } else {
         await client.loginSpacePasswordOnly({
-          space: spaceInput.trim(),
-          id: idInput.trim(),
-          credential: credentialInput,
+          ...(space ? { space } : {}),
+          loginName: acct,
+          credential: secretInput,
+          role: portal === 'student' ? 'student' : 'teacher',
         });
       }
       setStatusMsg('登录成功');
+      setSecretInput('');
       await refreshAuthenticatedState();
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : '登录未通过');
+    } catch {
+      setStatusMsg('登录名、密码或班级空间不匹配，请核对后重试');
     }
   }
 
@@ -380,7 +333,7 @@ export function V22PortalApp() {
     try {
       await client.logout();
     } finally {
-      const fallbackScope = `${searchHints.legacyNamespaces[0] ?? 'local_space'}:${searchHints.principalId}`;
+      const fallbackScope = `${hints.legacyNamespaces[0] ?? 'local_space'}:${hints.principalId}`;
       setSessionActor(null);
       setSnapshot(null);
       setGaps([]);
@@ -389,66 +342,34 @@ export function V22PortalApp() {
       setRescuedBaseImagesCount(0);
       setExportedLocalOnlyJson(null);
       setPendingOutbox([]);
-      setStatusMsg('已退出当前空间会话');
+      setStatusMsg('已退出当前会话');
     }
   }
 
-  const activeInteraction: V22InteractionViewDto | null = snapshot?.runs[0]?.interaction ?? null;
+  const activeInteraction = snapshot?.runs[0]?.interaction ?? null;
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-6xl flex-col gap-4 bg-background text-foreground" data-slot="v22-portal-app">
-      <nav
-        aria-label="OwnClass v2.2 四端导航"
-        className="flex flex-wrap items-center justify-between gap-2 border-b bg-card px-4 py-2"
-      >
+      <nav aria-label="OwnClass v2.2 四端导航" className="flex flex-wrap items-center justify-between gap-2 border-b bg-card px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
-          {([
-            ['/t', '教师端 /t'],
-            ['/s', '学生端 /s'],
-            ['/p', '个人端 /p'],
-            ['/a', '管理端 /a'],
-          ] as const).map(([href, label]) => (
-            <Button
-              key={href}
-              type="button"
-              variant={location.pathname.startsWith(href) ? 'default' : 'outline'}
-              className="min-h-11 min-w-11 px-3"
-              onClick={() => void navigate(href)}
-            >
+          {([['/t', '教师端 /t'], ['/s', '学生端 /s'], ['/p', '个人端 /p'], ['/a', '管理端 /a']] as const).map(([href, label]) => (
+            <Button key={href} type="button" variant={location.pathname.startsWith(href) ? 'default' : 'outline'} className="min-h-11 min-w-11 px-3" onClick={() => void navigate(href)}>
               {label}
             </Button>
           ))}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            className="min-h-11 min-w-11 px-3"
-            data-testid="v22-theme-toggle"
-            onClick={() => setTheme(themeId === 'dark' ? 'light' : 'dark')}
-          >
+          <Button type="button" variant="outline" className="min-h-11 min-w-11 px-3" data-testid="v22-theme-toggle" onClick={() => setTheme(themeId === 'dark' ? 'light' : 'dark')}>
             {themeId === 'dark' ? '切换浅色主题' : '切换深夜主题'}
           </Button>
           {pendingOutbox.length > 0 ? (
-            <Button
-              type="button"
-              variant="outline"
-              className="min-h-11 min-w-11 px-3"
-              data-testid="v22-flush-outbox"
-              onClick={() => void flushOutbox()}
-            >
+            <Button type="button" variant="outline" className="min-h-11 min-w-11 px-3" data-testid="v22-flush-outbox" onClick={() => void flushOutbox()}>
               补传离线队列 ({pendingOutbox.length})
             </Button>
           ) : null}
           {sessionActor ? (
-            <Button
-              type="button"
-              variant="outline"
-              className="min-h-11 min-w-11 px-3"
-              data-testid="v22-logout-btn"
-              onClick={() => void handleLogout()}
-            >
-              退出登录 ({sessionActor.id})
+            <Button type="button" variant="outline" className="min-h-11 min-w-11 px-3" data-testid="v22-logout-btn" onClick={() => void handleLogout()}>
+              退出登录
             </Button>
           ) : null}
         </div>
@@ -467,33 +388,15 @@ export function V22PortalApp() {
         onMarkUnsure={(slot, nextFlag) => {
           if (!activeInteraction) return;
           const nonce = `flag:${activeInteraction.runId}:${slot}:${nextFlag ?? 'clear'}`;
-          void client
-            .recordDraftProgress({
-              run: activeInteraction.runId,
-              slot,
-              studentFlag: nextFlag,
-              activeDeltaSec: 1,
-            })
-            .then(
-              () => refreshAuthenticatedState(),
-              () =>
-                enqueueOutboxCommand({
-                  nonce,
-                  kind: 'draft_progress',
-                  run: activeInteraction.runId,
-                  slot,
-                  studentFlag: nextFlag,
-                }),
-            );
+          void client.recordDraftProgress({ run: activeInteraction.runId, slot, studentFlag: nextFlag, activeDeltaSec: 1 }).then(
+            () => refreshAuthenticatedState(),
+            () => enqueueOutbox({ nonce, kind: 'draft_progress', run: activeInteraction.runId, slot, studentFlag: nextFlag }),
+          );
         }}
-        onCalibrateGap={(targetKey, action) => {
-          void client.recordCalibration({ targetKey, action }).then(() => refreshAuthenticatedState());
-        }}
-        onTriggerBackup={() => {
-          void client.createAdminBackup('实机管理台热备').then((mf) => setLatestBackup(mf));
-        }}
+        onCalibrateGap={(targetKey, action) => void client.recordCalibration({ targetKey, action }).then(() => refreshAuthenticatedState())}
+        onTriggerBackup={() => void client.createAdminBackup('实机管理台热备').then((mf) => setLatestBackup(mf))}
       >
-        {rescueReport && rescueReport.legacyDbFound ? (
+        {rescueReport?.legacyDbFound ? (
           <section
             className="flex flex-col gap-2 rounded-lg border bg-card p-4 text-sm"
             data-slot="v22-offline-rescue-panel"
@@ -503,37 +406,21 @@ export function V22PortalApp() {
             data-rescue-tombstoned={rescueReport.tombstonedCount}
             data-rescue-foreign={rescueReport.foreignOwnerCount}
             data-rescue-base-images={rescuedBaseImagesCount}
-            data-inherited-bg={inheritedBgPref}
-            data-inherited-layout={inheritedLayoutPref}
+            data-inherited-bg={inheritedPrefs.bg}
+            data-inherited-layout={inheritedPrefs.layout}
           >
             <h2 className="text-base font-medium text-foreground">旧版离线笔迹只读抢救中心</h2>
             <p className="text-muted-foreground">
-              可恢复未交草稿 {rescueReport.syncableItems.length} 项（关联共享底图 {rescuedBaseImagesCount} 张） ·
-              已删除记录已自动跳过 {rescueReport.tombstonedCount} 项 · 本机专属红笔订正{' '}
-              {rescueReport.localOnlyItems.length} 项（不出设备，未交草稿绝不自动交卷） · 继承纸纹 {inheritedBgPref} /{' '}
-              {inheritedLayoutPref}
+              可恢复未交草稿 {rescueReport.syncableItems.length} 项（关联共享底图 {rescuedBaseImagesCount} 张） · 已删除记录已自动跳过{' '}
+              {rescueReport.tombstonedCount} 项 · 本机专属红笔订正 {rescueReport.localOnlyItems.length} 项（不出设备，未交草稿绝不自动交卷） ·
+              继承纸纹 {inheritedPrefs.bg} / {inheritedPrefs.layout}
             </p>
             {rescueReport.localOnlyItems.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="min-h-11 min-w-11 px-3"
-                  data-testid="v22-export-local-redpen"
-                  onClick={() => {
-                    const target = rescueReport.localOnlyItems[0];
-                    if (!target) return;
-                    void exportLocalOnlyRescuedItem({
-                      report: rescueReport,
-                      itemId: target.itemId,
-                      confirmedByPrincipalId: rescueReport.principalId,
-                      userConfirmedExport: true,
-                      format: 'json',
-                    }).then(async (blob) => {
-                      setExportedLocalOnlyJson(await blob.text());
-                    });
-                  }}
-                >
+                <Button type="button" variant="outline" className="min-h-11 min-w-11 px-3" data-testid="v22-export-local-redpen" onClick={() => {
+                  const target = rescueReport.localOnlyItems[0];
+                  if (target) void exportLocalOnlyRescuedItem({ report: rescueReport, itemId: target.itemId, confirmedByPrincipalId: rescueReport.principalId, userConfirmedExport: true, format: 'json' }).then(async (b) => setExportedLocalOnlyJson(await b.text()));
+                }}>
                   本人确认本地导出红笔订正 JSON
                 </Button>
                 {exportedLocalOnlyJson ? (
@@ -547,65 +434,43 @@ export function V22PortalApp() {
         ) : null}
 
         {!sessionActor ? (
-          <form
-            onSubmit={(e) => void handleLoginSubmit(e)}
-            className="flex flex-col gap-3 rounded-lg border bg-card p-4"
-            data-slot="v22-login-form"
-          >
+          <form onSubmit={(e) => void handleLoginSubmit(e)} className="flex flex-col gap-3 rounded-lg border bg-card p-4" data-slot="v22-login-form">
             <h2 className="text-base font-medium text-foreground">
-              {portal === 'personal' ? '个人书房单会话登录 (/p)' : `空间会话登录 (${portal})`}
+              {portal === 'personal' ? '个人学习登录' : portal === 'student' ? '学生登录' : portal === 'admin' ? '管理端登录' : '教师登录'}
             </h2>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-sm">
+                <span>{portal === 'student' ? '登录名（用免密令牌可留空）' : '登录名'}</span>
+                <input
+                  aria-label="登录名"
+                  autoComplete="username"
+                  value={accountInput}
+                  onChange={(e) => setAccountInput(e.target.value)}
+                  placeholder={portal === 'student' ? '如：张三' : '请输入登录名'}
+                  className="min-h-11 rounded-md border bg-background px-3"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-sm">
+                <span>{portal === 'student' ? '密码或免密链接令牌' : '密码'}</span>
+                <input
+                  type="password"
+                  aria-label="密码"
+                  autoComplete="current-password"
+                  value={secretInput}
+                  onChange={(e) => setSecretInput(e.target.value)}
+                  placeholder={portal === 'student' ? '密码或免密令牌' : '请输入密码'}
+                  required
+                  className="min-h-11 rounded-md border bg-background px-3"
+                />
+              </label>
               {portal !== 'personal' ? (
-                <label className="flex flex-col gap-1 text-sm">
-                  <span>班级/空间 ID</span>
+                <label className="flex flex-col gap-1 text-sm sm:col-span-2">
+                  <span>任课老师登录名或空间 ID（仅跨班重名时选填）</span>
                   <input
                     aria-label="空间ID"
                     value={spaceInput}
                     onChange={(e) => setSpaceInput(e.target.value)}
-                    className="min-h-11 rounded-md border bg-background px-3"
-                  />
-                </label>
-              ) : null}
-              <label className="flex flex-col gap-1 text-sm">
-                <span>账号主体 ID</span>
-                <input
-                  aria-label="账号主体ID"
-                  value={idInput}
-                  onChange={(e) => setIdInput(e.target.value)}
-                  className="min-h-11 rounded-md border bg-background px-3"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-sm">
-                <span>全局口令</span>
-                <input
-                  type="password"
-                  aria-label="全局口令"
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  className="min-h-11 rounded-md border bg-background px-3"
-                />
-              </label>
-              {portal !== 'personal' ? (
-                <label className="flex flex-col gap-1 text-sm">
-                  <span>空间口令或免密令牌</span>
-                  <input
-                    type="password"
-                    aria-label="空间口令"
-                    value={credentialInput}
-                    onChange={(e) => setCredentialInput(e.target.value)}
-                    placeholder="空间口令"
-                    className="min-h-11 rounded-md border bg-background px-3"
-                  />
-                </label>
-              ) : null}
-              {portal === 'student' ? (
-                <label className="flex flex-col gap-1 text-sm">
-                  <span>免密链接令牌（可选）</span>
-                  <input
-                    aria-label="免密令牌"
-                    value={linkTokenInput}
-                    onChange={(e) => setLinkTokenInput(e.target.value)}
+                    placeholder="默认自动识别所属班级空间"
                     className="min-h-11 rounded-md border bg-background px-3"
                   />
                 </label>

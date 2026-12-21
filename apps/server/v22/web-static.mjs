@@ -1,9 +1,10 @@
-import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createGzip } from 'node:zlib';
 
 const DEFAULT_WEB_DIST = fileURLToPath(new URL('../../web/dist', import.meta.url));
+const RUNTIME_META_TAG = '<meta name="ownclass-runtime" content="v2.2">';
+const FALLBACK_INDEX_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">${RUNTIME_META_TAG}<title>OwnClass</title></head><body><div id="root"></div></body></html>`;
 
 const MIME_BY_EXT = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -28,118 +29,46 @@ const MIME_BY_EXT = Object.freeze({
   '.map': 'application/json; charset=utf-8',
 });
 
-const COMPRESSIBLE_EXTS = new Set([
-  '.html',
-  '.js',
-  '.mjs',
-  '.css',
-  '.json',
-  '.webmanifest',
-  '.svg',
-  '.txt',
-  '.map',
-]);
-
-const GZIP_MIN_BYTES = 1024;
+const RESERVED_PREFIXES = ['/api', '/blobs', '/media_public', '/mcp', '/v22'];
 
 function isInsideRoot(root, candidate) {
-  if (process.platform === 'win32') {
-    const r = root.toLowerCase();
-    const c = candidate.toLowerCase();
-    return c === r || c.startsWith(r + sep);
-  }
-  return candidate === root || candidate.startsWith(root + sep);
+  const r = process.platform === 'win32' ? root.toLowerCase() : root;
+  const c = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  return c === r || c.startsWith(r + sep);
 }
 
-function acceptsGzip(headerVal) {
-  if (typeof headerVal !== 'string' || !headerVal.includes('gzip')) return false;
-  for (const part of headerVal.split(',')) {
-    const tokens = part.trim().split(';').map((s) => s.trim());
-    if (tokens[0]?.toLowerCase() !== 'gzip' && tokens[0] !== '*') continue;
-    const qPart = tokens.slice(1).find((t) => /^q=/i.test(t));
-    if (!qPart) return true;
-    const q = Number(qPart.slice(2));
-    if (Number.isFinite(q) && q > 0) return true;
-  }
-  return false;
+function injectRuntimeMeta(html) {
+  if (html.includes('name="ownclass-runtime"')) return Buffer.from(html, 'utf8');
+  const idx = html.indexOf('</head>');
+  const tagged = idx >= 0 ? `${html.slice(0, idx)}${RUNTIME_META_TAG}${html.slice(idx)}` : `${RUNTIME_META_TAG}${html}`;
+  return Buffer.from(tagged, 'utf8');
 }
 
-function buildWeakEtag(st, gzipEncoded) {
-  return `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}${gzipEncoded ? '-gz' : ''}"`;
-}
-
-function etagMatches(ifNoneMatch, etag) {
-  if (typeof ifNoneMatch !== 'string' || !ifNoneMatch.trim()) return false;
-  if (ifNoneMatch.trim() === '*') return true;
-  const bare = etag.replace(/^W\//, '');
-  return ifNoneMatch.split(',').some((part) => part.trim().replace(/^W\//, '') === bare);
-}
-
-function sendNotFoundNoStore(req, res) {
-  res.writeHead(404, {
-    'Content-Type': 'text/plain; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  });
-  res.end(req.method === 'HEAD' ? undefined : '404 Not Found');
-  return true;
-}
-
-function streamStaticFile(req, res, filePath, st, ext, cacheControl) {
-  const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream';
-  const compressible = COMPRESSIBLE_EXTS.has(ext) && st.size >= GZIP_MIN_BYTES;
-  const useGzip = compressible && acceptsGzip(req.headers['accept-encoding']);
-  const etag = buildWeakEtag(st, useGzip);
-  const headers = {
+function sendBytes(req, res, status, contentType, cacheControl, body) {
+  const buf = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
+  res.writeHead(status, {
     'Content-Type': contentType,
-    'X-Content-Type-Options': 'nosniff',
+    'Content-Length': String(buf.length),
     'Cache-Control': cacheControl,
-    ETag: etag,
-  };
-  if (compressible) headers.Vary = 'Accept-Encoding';
-  if (etagMatches(req.headers['if-none-match'], etag)) {
-    res.writeHead(304, headers);
-    res.end();
-    return true;
-  }
-  if (useGzip) {
-    headers['Content-Encoding'] = 'gzip';
-  } else {
-    headers['Content-Length'] = String(st.size);
-  }
-  res.writeHead(200, headers);
-  if (req.method === 'HEAD' || st.size === 0) {
-    res.end();
-    return true;
-  }
-  const fsStream = createReadStream(filePath, { highWaterMark: 64 * 1024 });
-  if (!useGzip) {
-    fsStream.on('error', () => {
-      if (!res.headersSent) res.writeHead(500);
-      res.destroy();
-    });
-    fsStream.pipe(res);
-    return true;
-  }
-  const gz = createGzip({ level: 6 });
-  fsStream.on('error', () => gz.destroy());
-  res.on('close', () => {
-    if (!fsStream.destroyed) fsStream.destroy();
+    'X-Content-Type-Options': 'nosniff',
   });
-  fsStream.pipe(gz).pipe(res);
+  res.end(req.method === 'HEAD' ? undefined : buf);
   return true;
 }
 
 export function createV22WebStaticHandler({ webRoot, publicUrl = process.env.PUBLIC_URL ?? '' } = {}) {
   let resolvedRoot = null;
-  let indexHtmlPath = null;
+  let indexHtmlBytes = null;
   if (webRoot !== null && webRoot !== false) {
-    const candidateRoot = typeof webRoot === 'string' && webRoot.length > 0 ? resolve(webRoot) : DEFAULT_WEB_DIST;
+    const explicitRoot = typeof webRoot === 'string' && webRoot.length > 0;
+    const candidateRoot = explicitRoot ? resolve(webRoot) : DEFAULT_WEB_DIST;
     if (existsSync(join(candidateRoot, 'index.html'))) {
       resolvedRoot = realpathSync(candidateRoot);
-      indexHtmlPath = join(resolvedRoot, 'index.html');
-    } else if (typeof webRoot === 'string' && webRoot.length > 0) {
+      indexHtmlBytes = injectRuntimeMeta(readFileSync(join(resolvedRoot, 'index.html'), 'utf8'));
+    } else if (explicitRoot) {
       throw new Error(`v2.2 webRoot requires index.html inside ${candidateRoot}`);
+    } else {
+      indexHtmlBytes = Buffer.from(FALLBACK_INDEX_HTML, 'utf8');
     }
   }
 
@@ -149,101 +78,104 @@ export function createV22WebStaticHandler({ webRoot, publicUrl = process.env.PUB
     try {
       pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     } catch {
-      return sendNotFoundNoStore(req, res);
+      return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
     }
 
     if (pathname === '/api/health' || pathname === '/api/public/health') {
-      const payload = JSON.stringify({
-        ok: true,
-        data: { status: 'ok', storageLayout: 'v2.2-dual-db-dual-pool', runtime: 'ownclass-v2.2' },
-      });
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end(req.method === 'HEAD' ? undefined : payload);
-      return true;
+      return sendBytes(
+        req,
+        res,
+        200,
+        'application/json; charset=utf-8',
+        'no-store',
+        JSON.stringify({ ok: true, data: { status: 'ok', storageLayout: 'v2.2-dual-db-dual-pool', runtime: 'ownclass-v2.2' } }),
+      );
     }
 
     if (pathname === '/api/public/config') {
       const configuredUrl = String(publicUrl || process.env.PUBLIC_URL || '').trim();
-      const effectiveUrl = configuredUrl || `http://${req.headers.host || '127.0.0.1'}`;
-      const payload = JSON.stringify({
-        ok: true,
-        data: {
-          pwaEnabled: /^https:\/\//i.test(configuredUrl),
-          publicUrl: effectiveUrl,
-          storageLayout: 'v2.2-dual-db-dual-pool',
-          runtime: 'ownclass-v2.2',
-        },
-      });
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end(req.method === 'HEAD' ? undefined : payload);
-      return true;
+      return sendBytes(
+        req,
+        res,
+        200,
+        'application/json; charset=utf-8',
+        'no-store',
+        JSON.stringify({
+          ok: true,
+          data: {
+            pwaEnabled: /^https:\/\//i.test(configuredUrl),
+            publicUrl: configuredUrl || `http://${req.headers.host || '127.0.0.1'}`,
+            storageLayout: 'v2.2-dual-db-dual-pool',
+            runtime: 'ownclass-v2.2',
+          },
+        }),
+      );
     }
 
-    if (
-      pathname === '/api' ||
-      pathname.startsWith('/api/') ||
-      pathname === '/blobs' ||
-      pathname.startsWith('/blobs/') ||
-      pathname === '/media_public' ||
-      pathname.startsWith('/media_public/') ||
-      pathname === '/mcp' ||
-      pathname.startsWith('/mcp/') ||
-      pathname === '/v22' ||
-      pathname.startsWith('/v22/')
-    ) {
-      return sendNotFoundNoStore(req, res);
-    }
-
-    if (!resolvedRoot || !indexHtmlPath) {
-      return sendNotFoundNoStore(req, res);
+    if (!indexHtmlBytes || RESERVED_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
+      return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
     }
 
     let decoded;
     try {
       decoded = decodeURIComponent(pathname);
     } catch {
-      return sendNotFoundNoStore(req, res);
+      return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
     }
     if (decoded.includes('\0') || decoded.includes('\\')) {
-      return sendNotFoundNoStore(req, res);
+      return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
     }
 
-    const relTarget = decoded.replace(/^\/+/, '');
-    const candidate = relTarget ? resolve(resolvedRoot, relTarget) : indexHtmlPath;
-    if (!isInsideRoot(resolvedRoot, candidate)) {
-      return sendNotFoundNoStore(req, res);
-    }
-
-    if (existsSync(candidate)) {
-      const real = realpathSync(candidate);
-      if (!isInsideRoot(resolvedRoot, real)) return sendNotFoundNoStore(req, res);
-      const st = statSync(real);
-      if (st.isFile()) {
-        const ext = extname(real).toLowerCase();
-        const cacheControl =
-          decoded.startsWith('/assets/') && ext !== '.html' ? 'public, max-age=31536000, immutable' : 'no-cache';
-        return streamStaticFile(req, res, real, st, ext, cacheControl);
+    if (resolvedRoot) {
+      const relTarget = decoded.replace(/^\/+/, '');
+      if (!relTarget) {
+        return sendBytes(req, res, 200, MIME_BY_EXT['.html'], 'no-cache', indexHtmlBytes);
+      }
+      const candidate = resolve(resolvedRoot, relTarget);
+      if (!isInsideRoot(resolvedRoot, candidate)) {
+        return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
+      }
+      if (existsSync(candidate)) {
+        const real = realpathSync(candidate);
+        if (!isInsideRoot(resolvedRoot, real)) {
+          return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
+        }
+        const st = statSync(real);
+        if (st.isFile()) {
+          const ext = extname(real).toLowerCase();
+          if (real === join(resolvedRoot, 'index.html')) {
+            return sendBytes(req, res, 200, MIME_BY_EXT['.html'], 'no-cache', indexHtmlBytes);
+          }
+          const cacheControl = decoded.startsWith('/assets/') && ext !== '.html' ? 'public, max-age=31536000, immutable' : 'no-cache';
+          res.writeHead(200, {
+            'Content-Type': MIME_BY_EXT[ext] ?? 'application/octet-stream',
+            'Content-Length': String(st.size),
+            'Cache-Control': cacheControl,
+            'X-Content-Type-Options': 'nosniff',
+          });
+          if (req.method === 'HEAD' || st.size === 0) {
+            res.end();
+            return true;
+          }
+          const stream = createReadStream(real);
+          stream.on('error', () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.destroy();
+          });
+          stream.pipe(res);
+          return true;
+        }
       }
     }
 
     if (decoded.startsWith('/assets/') || posix.extname(decoded) !== '') {
-      return sendNotFoundNoStore(req, res);
+      return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
     }
 
     const accept = String(req.headers.accept ?? '*/*');
     if (accept.includes('text/html') || accept.includes('*/*')) {
-      const indexStat = statSync(indexHtmlPath);
-      return streamStaticFile(req, res, indexHtmlPath, indexStat, '.html', 'no-cache');
+      return sendBytes(req, res, 200, MIME_BY_EXT['.html'], 'no-cache', indexHtmlBytes);
     }
-
-    return sendNotFoundNoStore(req, res);
+    return sendBytes(req, res, 404, 'text/plain; charset=utf-8', 'no-store', '404 Not Found');
   };
 }
