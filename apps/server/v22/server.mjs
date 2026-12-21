@@ -11,6 +11,16 @@ import { connect } from '../../../packages/ownclass-l3/flow.mjs';
 import { attachProjections } from '../../../packages/ownclass-l4/projections.mjs';
 import { transport } from '../../../packages/ownclass-l4/session.mjs';
 import { ensurePortalV22Schema, mountPortalV22Routes } from './portal-routes.mjs';
+import {
+  buildLoginRateScope,
+  clearLoginFailures,
+  createPersistentSessionStore,
+  INVALID_CREDENTIALS_MESSAGE,
+  isRateLimited,
+  LOCKED_MESSAGE,
+  recordLoginFailure,
+  sendAuthJsonError,
+} from './auth-security.mjs';
 import { replay } from './replay.mjs';
 
 const derive = promisify(scrypt);
@@ -134,7 +144,7 @@ export function restoreWithAuthority(dir, opts = {}) {
 
 export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = process.env.TRUST_PROXY === 'true', allowLegacyReadOnly = false, enableInkBench = false, webRoot } = {}) {
   const { stores, db, core, projections } = recover(dir, { allowLegacyReadOnly });
-  const sessions = new Map();
+  const sessions = createPersistentSessionStore(db);
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
 
@@ -166,8 +176,8 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
   function resolveCookieSession(req, tls, name) {
     const cookies = (req.headers.cookie ?? '').split(/;\s*/).filter((x) => x.startsWith(name + '='));
     const sid = cookies.length === 1 && cookies[0].slice(name.length + 1);
-    const session = sessions.get(sid);
-    if (!session || session.tls !== tls || session.until <= Date.now()) return null;
+    const session = sessions.getSession(sid, tls);
+    if (!session) return null;
     if (get('SELECT 1 FROM disabled_principals WHERE principal_id=?', session.actor.id)) return null;
     if (
       get(
@@ -192,6 +202,7 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
 
   const portal = mountPortalV22Routes({
     dir,
+    trustProxy,
     enableInkBench,
     webRoot,
     db,
@@ -344,16 +355,26 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
 
         only('space', 'id', 'password', 'credential');
         check(valid(space) && valid(id));
+        const rateScope = buildLoginRateScope(req, id, trustProxy);
+        if (isRateLimited(db, rateScope).locked) {
+          return sendAuthJsonError(res, 429, 'LOCKED', LOCKED_MESSAGE);
+        }
         check(!get('SELECT 1 FROM disabled_principals WHERE principal_id=?', id));
         const prof = get('SELECT archived, password_enabled FROM space_member_profiles WHERE space_id=? AND principal_id=?', space, id);
         if (prof) check(prof.archived === 0 && prof.password_enabled !== 0);
         const member = get('SELECT * FROM principals JOIN memberships USING(id) WHERE id=? AND space=?', id, space);
         const globalOK = await verify(password, member?.password);
         const localOK = await verify(credential, member?.credential);
-        check(globalOK && localOK);
-        const sid = token();
-        for (const [k, v] of sessions) if (v.until <= Date.now()) sessions.delete(k);
-        sessions.set(sid, { actor: { id, space, role: member.role }, tls, until: Date.now() + 3600000 });
+        if (!globalOK || !localOK) {
+          const strike = recordLoginFailure(db, rateScope);
+          if (strike.locked) {
+            return sendAuthJsonError(res, 429, 'LOCKED', LOCKED_MESSAGE);
+          }
+          return sendAuthJsonError(res, 403, 'INVALID_CREDENTIALS', INVALID_CREDENTIALS_MESSAGE);
+        }
+        clearLoginFailures(db, rateScope);
+        sessions.pruneExpired();
+        const sid = sessions.issueSession({ actor: { id, space, role: member.role }, tls });
         res.setHeader('Set-Cookie', name + '=' + sid + attrs + '; Max-Age=3600');
         return reply({ space, id });
       }

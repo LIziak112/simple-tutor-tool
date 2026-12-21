@@ -56,6 +56,15 @@ function sendBytes(req, res, status, contentType, cacheControl, body) {
   return true;
 }
 
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
+const SPEC_FILES = Object.freeze({
+  'rules.md': { rel: 'docs/dsl/规范.md', contentType: 'text/markdown; charset=utf-8' },
+  'example.md': { rel: 'docs/dsl/完整样例.md', contentType: 'text/markdown; charset=utf-8' },
+  'prompt.md': { rel: 'docs/dsl/提示词模板.md', contentType: 'text/markdown; charset=utf-8' },
+  'schema.json': { rel: 'docs/dsl/schema/content.json', contentType: 'application/json; charset=utf-8' },
+  'capabilities.json': { rel: 'docs/dsl/schema/capabilities.json', contentType: 'application/json; charset=utf-8' },
+});
+
 export function createV22WebStaticHandler({ webRoot, publicUrl = process.env.PUBLIC_URL ?? '' } = {}) {
   let resolvedRoot = null;
   let indexHtmlBytes = null;
@@ -88,7 +97,15 @@ export function createV22WebStaticHandler({ webRoot, publicUrl = process.env.PUB
         200,
         'application/json; charset=utf-8',
         'no-store',
-        JSON.stringify({ ok: true, data: { status: 'ok', storageLayout: 'v2.2-dual-db-dual-pool', runtime: 'ownclass-v2.2' } }),
+        JSON.stringify({
+          ok: true,
+          data: {
+            status: 'ok',
+            time: new Date().toISOString(),
+            storageLayout: 'v2.2-dual-db-dual-pool',
+            runtime: 'ownclass-v2.2',
+          },
+        }),
       );
     }
 
@@ -110,6 +127,19 @@ export function createV22WebStaticHandler({ webRoot, publicUrl = process.env.PUB
           },
         }),
       );
+    }
+
+    if (pathname.startsWith('/api/public/spec/')) {
+      const fileKey = pathname.slice('/api/public/spec/'.length);
+      const spec = SPEC_FILES[fileKey];
+      if (!spec) {
+        return sendBytes(req, res, 404, 'application/json; charset=utf-8', 'no-store', JSON.stringify({ ok: false, error: 'NOT_FOUND', message: '规范文件不存在' }));
+      }
+      const absPath = join(REPO_ROOT, spec.rel);
+      if (!existsSync(absPath)) {
+        return sendBytes(req, res, 404, 'application/json; charset=utf-8', 'no-store', JSON.stringify({ ok: false, error: 'NOT_FOUND', message: '规范文件未找到' }));
+      }
+      return sendBytes(req, res, 200, spec.contentType, 'no-cache', readFileSync(absPath));
     }
 
     if (!indexHtmlBytes || RESERVED_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {

@@ -16,6 +16,7 @@ validate_args() {
   v_pointer=""
   v_prev=""
   v_cand=""
+  v_upgrade_existing=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --source)
@@ -60,6 +61,10 @@ validate_args() {
       --inject-smoke-failure|--open-new-writes)
         shift 1
         ;;
+      --upgrade-existing-target)
+        v_upgrade_existing=1
+        shift 1
+        ;;
       *)
         echo "Unknown option: $1" >&2
         exit 2
@@ -67,7 +72,16 @@ validate_args() {
     esac
   done
 
-  if [ -z "$v_source" ] || [ -z "$v_target" ] || [ -z "$v_cold" ] || [ -z "$v_pointer" ] || [ -z "$v_prev" ] || [ -z "$v_cand" ]; then
+  if [ "$v_upgrade_existing" -eq 1 ]; then
+    if [ -z "$v_target" ]; then
+      echo "Usage: sh ops/cutover-8787.sh --upgrade-existing-target --target <v22-data> [--source <v3-data>] [--pointer <current-symlink> --cand-release <v22-rel> [--prev-release <v3-rel>]] [--require-owner tutor:tutor] [--open-new-writes]" >&2
+      exit 2
+    fi
+    if [ -n "$v_pointer" ] && [ -z "$v_cand" ]; then
+      echo "Missing --cand-release when --pointer is provided with --upgrade-existing-target" >&2
+      exit 2
+    fi
+  elif [ -z "$v_source" ] || [ -z "$v_target" ] || [ -z "$v_cold" ] || [ -z "$v_pointer" ] || [ -z "$v_prev" ] || [ -z "$v_cand" ]; then
     echo "Usage: sh ops/cutover-8787.sh --source <v3-data> --cold-backup <cold-snap> --target <v22-data> --pointer <current-symlink> --prev-release <v3-rel> --cand-release <v22-rel> [--require-owner tutor:tutor] [--open-new-writes]" >&2
     exit 2
   fi

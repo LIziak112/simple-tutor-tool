@@ -183,18 +183,170 @@ export async function runDualSiteCookieSmoke(v22DataDir) {
   }
 }
 
-export async function executeCutoverRehearsal({
-  sourceDir,
-  coldBackupDir,
+function atomicSwapSymlink(absPointer, dest) {
+  fs.mkdirSync(path.dirname(absPointer), { recursive: true });
+  const tmpLink = `${absPointer}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  fs.symlinkSync(dest, tmpLink);
+  fs.renameSync(tmpLink, absPointer);
+}
+
+function verifyWorkspaceDatabaseReadOnly(workspaceDbPath) {
+  const uri = `${pathToFileURL(path.resolve(workspaceDbPath)).href}?mode=ro`;
+  const db = new DatabaseSync(uri, { readOnly: true });
+  try {
+    const integrityRows = db.prepare('PRAGMA integrity_check').all();
+    const okIntegrity =
+      integrityRows.length === 1 && String(integrityRows[0]?.integrity_check ?? '').toLowerCase() === 'ok';
+    if (!okIntegrity) {
+      const detail = integrityRows.map((r) => r?.integrity_check).filter(Boolean).join('; ');
+      const err = new Error(`WORKSPACE_INTEGRITY_CHECK_FAILED: ${detail}`);
+      err.code = 'WORKSPACE_INTEGRITY_CHECK_FAILED';
+      throw err;
+    }
+    const fkRows = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkRows.length > 0) {
+      const err = new Error(`WORKSPACE_FOREIGN_KEY_CHECK_FAILED: count=${fkRows.length}`);
+      err.code = 'WORKSPACE_FOREIGN_KEY_CHECK_FAILED';
+      throw err;
+    }
+    return { ok: true, integrityCheck: 'ok', foreignKeyViolations: 0 };
+  } finally {
+    db.close();
+  }
+}
+
+export async function upgradeExistingCutoverTarget({
   targetDir,
-  pointerPath,
-  previousReleaseTarget,
-  candidateReleaseTarget,
-  simulatedFreeBytes = null,
+  sourceDir = null,
+  pointerPath = null,
+  previousReleaseTarget = null,
+  candidateReleaseTarget = null,
   requireOwner = null,
   injectSmokeFailure = false,
   openNewWrites = false,
 }) {
+  const startedMs = performance.now();
+  const absTarget = path.resolve(targetDir);
+  const absSource = sourceDir ? path.resolve(sourceDir) : null;
+  const absPointer = pointerPath ? path.resolve(pointerPath) : null;
+  const targetWorkspaceDb = path.join(absTarget, 'workspace.db');
+  const targetAuthorityDb = path.join(absTarget, 'authority.db');
+
+  if (!fs.existsSync(absTarget) || !fs.existsSync(targetWorkspaceDb) || !fs.existsSync(targetAuthorityDb)) {
+    const err = new Error(
+      `MISSING_EXISTING_TARGET_DB: target=${absTarget} must exist with both workspace.db and authority.db`,
+    );
+    err.code = 'MISSING_EXISTING_TARGET_DB';
+    throw err;
+  }
+
+  const workspaceCheck = verifyWorkspaceDatabaseReadOnly(targetWorkspaceDb);
+  assertPreGoLiveAuthorityUnpolluted(targetAuthorityDb);
+
+  const sourceAuthorityDb = absSource ? path.join(absSource, 'ownclass.authority.db') : null;
+  const hasSourceAuthority = Boolean(sourceAuthorityDb && fs.existsSync(sourceAuthorityDb));
+  if (hasSourceAuthority) {
+    assertPreGoLiveAuthorityUnpolluted(sourceAuthorityDb);
+  }
+
+  enforceOwnerAsRoot(requireOwner, [absTarget]);
+  const ownership = verifyPosixOwnership(
+    absTarget,
+    requireOwner || 'tutor:tutor',
+    Boolean(requireOwner),
+  );
+
+  if (absPointer && candidateReleaseTarget) {
+    atomicSwapSymlink(absPointer, path.resolve(candidateReleaseTarget));
+  }
+
+  try {
+    if (injectSmokeFailure) {
+      const err = new Error('INJECTED_PRE_WRITE_SMOKE_FAILURE');
+      err.code = 'PRE_WRITE_SMOKE_FAILURE';
+      throw err;
+    }
+    const cookieSmoke = await runDualSiteCookieSmoke(absTarget);
+    if (openNewWrites) {
+      cutoverLegacyAuthority(targetAuthorityDb, targetWorkspaceDb);
+      restoreWithAuthority(absTarget);
+      enforceOwnerAsRoot(requireOwner, [absTarget]);
+    }
+    return {
+      ok: true,
+      upgradeExistingTarget: true,
+      rolledBack: false,
+      workspaceCheck,
+      ownership,
+      cookieSmoke,
+      activeRelease: absPointer && fs.existsSync(absPointer) ? fs.readlinkSync(absPointer) : null,
+      openNewWrites,
+      sourceAuthorityUnpolluted: hasSourceAuthority ? true : null,
+      elapsedMs: Math.round(performance.now() - startedMs),
+    };
+  } catch (err) {
+    let sourceAuthorityUnpolluted = null;
+    if (hasSourceAuthority) {
+      assertPreGoLiveAuthorityUnpolluted(sourceAuthorityDb);
+      sourceAuthorityUnpolluted = true;
+    }
+    if (absPointer && previousReleaseTarget) {
+      const rbStart = performance.now();
+      atomicSwapSymlink(absPointer, path.resolve(previousReleaseTarget));
+      enforceOwnerAsRoot(requireOwner, [absTarget]);
+      const rollbackMs = Math.round(performance.now() - rbStart);
+      if (rollbackMs > 60_000) {
+        throw new Error(`ROLLBACK_SLA_EXCEEDED:${rollbackMs}ms`);
+      }
+      return {
+        ok: false,
+        upgradeExistingTarget: true,
+        rolledBack: true,
+        rollbackMs,
+        rollbackWithin1Min: rollbackMs <= 60_000,
+        failureCode: err.code || 'CUTOVER_ABORTED',
+        failureMessage: err.message,
+        activeRelease: fs.readlinkSync(absPointer),
+        sourceAuthorityUnpolluted,
+      };
+    }
+    return {
+      ok: false,
+      upgradeExistingTarget: true,
+      rolledBack: false,
+      failureCode: err.code || 'CUTOVER_ABORTED',
+      failureMessage: err.message,
+      sourceAuthorityUnpolluted,
+    };
+  }
+}
+
+export async function executeCutoverRehearsal({
+  sourceDir = null,
+  coldBackupDir = null,
+  targetDir,
+  pointerPath = null,
+  previousReleaseTarget = null,
+  candidateReleaseTarget = null,
+  simulatedFreeBytes = null,
+  requireOwner = null,
+  injectSmokeFailure = false,
+  openNewWrites = false,
+  upgradeExistingTarget = false,
+}) {
+  if (upgradeExistingTarget) {
+    return upgradeExistingCutoverTarget({
+      targetDir,
+      sourceDir,
+      pointerPath,
+      previousReleaseTarget,
+      candidateReleaseTarget,
+      requireOwner,
+      injectSmokeFailure,
+      openNewWrites,
+    });
+  }
+
   const startedMs = performance.now();
   const absSource = path.resolve(sourceDir);
   const absCold = path.resolve(coldBackupDir);
@@ -238,13 +390,7 @@ export async function executeCutoverRehearsal({
     Boolean(requireOwner),
   );
 
-  fs.mkdirSync(path.dirname(absPointer), { recursive: true });
-  const swapSymlink = (dest) => {
-    const tmpLink = `${absPointer}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-    fs.symlinkSync(dest, tmpLink);
-    fs.renameSync(tmpLink, absPointer);
-  };
-  swapSymlink(path.resolve(candidateReleaseTarget));
+  atomicSwapSymlink(absPointer, path.resolve(candidateReleaseTarget));
 
   try {
     if (injectSmokeFailure) {
@@ -272,7 +418,7 @@ export async function executeCutoverRehearsal({
     };
   } catch (err) {
     const rbStart = performance.now();
-    swapSymlink(path.resolve(previousReleaseTarget));
+    atomicSwapSymlink(absPointer, path.resolve(previousReleaseTarget));
     assertPreGoLiveAuthorityUnpolluted(path.join(absSource, 'ownclass.authority.db'));
     enforceOwnerAsRoot(requireOwner, [absSource, absCold, absTarget]);
     const rollbackMs = Math.round(performance.now() - rbStart);
@@ -308,6 +454,7 @@ function parseCli(argv) {
     else if (a === '--require-owner') opts.requireOwner = next();
     else if (a === '--inject-smoke-failure') opts.injectSmokeFailure = true;
     else if (a === '--open-new-writes') opts.openNewWrites = true;
+    else if (a === '--upgrade-existing-target') opts.upgradeExistingTarget = true;
   }
   return opts;
 }
@@ -328,7 +475,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === THIS_FILE) {
       const res = await runDualSiteCookieSmoke(opts.targetDir);
       process.stdout.write(`${JSON.stringify(res)}\n`);
     } else {
-      const res = await executeCutoverRehearsal(opts);
+      const res = opts.upgradeExistingTarget
+        ? await upgradeExistingCutoverTarget(opts)
+        : await executeCutoverRehearsal(opts);
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       if (!res.ok) process.exitCode = 1;
     }

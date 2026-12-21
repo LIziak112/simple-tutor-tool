@@ -10,23 +10,16 @@ import {
 import { defaultClientServices } from "./clients/default-services";
 import { createHttpRuntime } from "./clients/http-runtime";
 import { createClientServices } from "./clients/services";
+import { createV22ClientServices } from "./clients/v22-client-services";
 import { portalCapabilitiesOf } from "./registry";
 import { createPortalRoutes } from "./routes";
+import { isV22Runtime } from "./runtime-mode";
 import { prefetchAuthenticatedStudent } from "./student-auth-prefetch";
 import { watchSubjectIdentity } from "./subject-identity";
 import { createSubjectScope } from "./subject-scope";
 import { teacherLandingAfterAuth } from "./teacher-auth-landing";
 
-export function isV22Runtime(): boolean {
-  if (typeof window === "undefined") return false;
-  if ((window as Window & { __OWNCLASS_FORCE_V22__?: boolean }).__OWNCLASS_FORCE_V22__) {
-    return true;
-  }
-  return (
-    typeof document !== "undefined" &&
-    document.querySelector('meta[name="ownclass-runtime"]')?.getAttribute("content") === "v2.2"
-  );
-}
+export { isV22Runtime };
 
 const RESERVED_STUDENT_ROOT_SEGMENTS = new Set([
   "login",
@@ -99,11 +92,11 @@ export function PortalHost({ children }: { children: ReactNode }) {
   const isPublicOrAuthShell = isAnonymousOrAuthShellPath(pathname);
   const session = useQuery<StudentMeData | TeacherInfo>({
     ...roleSessionQuery(role),
-    enabled: !v22 && !isLinkEntry && !isPublicOrAuthShell,
+    enabled: !isLinkEntry && !isPublicOrAuthShell,
   });
   const peer = useQuery<StudentMeData | TeacherInfo>({
     ...roleSessionQuery(role === "student" ? "teacher" : "student"),
-    enabled: !v22 && portal === "personal" && !isPublicOrAuthShell,
+    enabled: portal === "personal" && !isPublicOrAuthShell,
   });
   // 个人端沿用两侧既有缓存；任一侧变化都撤销旧租约，不把新Cookie借给旧工作。
   const pairedSubjectId =
@@ -134,8 +127,11 @@ export function PortalHost({ children }: { children: ReactNode }) {
     };
   }, [cache, scope]);
   const clients = useMemo(
-    () => createClientServices(createHttpRuntime(scope)),
-    [scope],
+    () =>
+      v22
+        ? createV22ClientServices(createHttpRuntime(scope))
+        : createClientServices(createHttpRuntime(scope)),
+    [scope, v22],
   );
   const routes = useMemo(() => createPortalRoutes(portal), [portal]);
   const accountKind = session.data?.accountKind;

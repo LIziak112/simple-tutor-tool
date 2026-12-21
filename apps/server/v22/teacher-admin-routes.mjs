@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
@@ -7,6 +7,8 @@ import {
   DETERMINISTIC_RULE_VERSION,
   evaluateDeterministicSlot,
 } from '../../../packages/ownclass-l2/kernel.mjs';
+import { loadOrCreateInstanceSecret } from './auth-security.mjs';
+import { buildActorProfile } from './portal-readonly-util.mjs';
 
 const ok = (cond) => {
   if (!cond) throw new Error('denied');
@@ -83,7 +85,7 @@ function resolveSlotQuestionDescriptor(restrictedObj, slotIdx) {
 }
 
 export function createTeacherAdminRoutes({ dir, db, stores, core, projections, restoreWithAuthority }) {
-  const backupSecret = randomBytes(32).toString('hex');
+  const backupSecret = loadOrCreateInstanceSecret(dir);
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
 
@@ -93,11 +95,11 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
 
     if (req.url === '/session/current') {
       only();
-      const isAdmin = Boolean(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
+      const profile = buildActorProfile(db, actor);
       res.end(
         JSON.stringify({
           authenticated: true,
-          actor: { id: actor.id, space: actor.space, role: actor.role, isAdmin },
+          actor: profile,
           legacyReadOnly: Boolean(stores.legacyReadOnly),
         }),
       );

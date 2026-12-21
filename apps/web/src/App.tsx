@@ -11,9 +11,6 @@ import { adminRoutes } from "./portals/admin-routes";
 import { personalRoutes } from "./portals/personal/routes";
 import { studentRoutes } from "./portals/student-routes";
 import { teacherRoutes } from "./portals/teacher-routes";
-import { isV22Runtime } from "./portals/PortalHost";
-
-const V22PortalApp = lazy(() => import("./v22/V22PortalApp"));
 
 /**
  * 开发环境专属路由（T1.8 渲染开发页）。
@@ -55,14 +52,6 @@ const PersonalRegisterPage = lazy(
 
 /** 顶层路由编排：公开页、持久认证外壳与四大门户（`/t`、`/s`、`/p`、`/a`）模块化路由表汇总 */
 export function App() {
-  if (isV22Runtime()) {
-    return (
-      <Suspense fallback={<AuthScreenLoading text="正在进入工作台…" />}>
-        <V22PortalApp />
-      </Suspense>
-    );
-  }
-
   return (
     <Routes>
       <Route path="/" element={<HomePage />} />

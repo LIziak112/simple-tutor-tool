@@ -281,7 +281,7 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
           spId,
           lockId,
           primaryParentEntity,
-          JSON.stringify({ versionBinding: 'snapshot_lock', disclosure: pol?.answer_release === 'after_due' ? 'on_cohort_release' : 'on_submit', aiAssistance: 'closed_book_disabled', rollupPolicy }),
+          JSON.stringify({ versionBinding: 'snapshot_lock', disclosure: pol?.answer_release === 'after_due' ? 'on_cohort_release' : 'on_submit', aiAssistance: 'closed_book_disabled', rollupPolicy, ...(asg?.title ? { title: asg.title } : {}) }),
           cohortReleased ? 1 : 0,
           dueMs,
         );

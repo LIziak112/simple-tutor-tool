@@ -3,128 +3,33 @@ import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1
 import { append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
 import { evaluateSlotRollupPolicy, SUPPORTED_ROLLUP_POLICIES } from '../../../packages/ownclass-l3/rollup.mjs';
 import { renderInkBenchHtml } from './ink-bench-page.mjs';
+import {
+  buildLoginRateScope,
+  clearLoginFailures,
+  INVALID_CREDENTIALS_MESSAGE,
+  isRateLimited,
+  LOCKED_MESSAGE,
+  recordLoginFailure,
+  sendAuthJsonError,
+  sendMediaWithRange,
+} from './auth-security.mjs';
+import { createLearnerReadonlyQueryHandler } from './portal-readonly-learner.mjs';
+import { createTeacherReadonlyQueryHandler } from './portal-readonly-teacher.mjs';
+import { buildActorProfile, safeJsonParse } from './portal-readonly-util.mjs';
+import { ensurePortalV22Schema } from './portal-schema.mjs';
 import { createTeacherAdminRoutes } from './teacher-admin-routes.mjs';
 import { createV22WebStaticHandler } from './web-static.mjs';
+
+export { ensurePortalV22Schema };
 
 const ok = (cond) => {
   if (!cond) throw new Error('denied');
 };
 const validId = (x) => typeof x === 'string' && /^[\w-]{1,96}$/.test(x);
 
-export function ensurePortalV22Schema(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS tombstone_key_index(
-      ns TEXT NOT NULL,
-      key_hash TEXT NOT NULL,
-      principal_id TEXT NOT NULL,
-      PRIMARY KEY(ns, key_hash)
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS spaces_v22(
-      space_id TEXT PRIMARY KEY,
-      kind TEXT NOT NULL CHECK(kind IN ('personal','class','shared_library')),
-      owner_principal_id TEXT REFERENCES principals(id),
-      title TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS admin_principals(
-      principal_id TEXT PRIMARY KEY REFERENCES principals(id)
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS disabled_principals(
-      principal_id TEXT PRIMARY KEY REFERENCES principals(id),
-      disabled_at TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS space_member_profiles(
-      space_id TEXT NOT NULL,
-      principal_id TEXT NOT NULL REFERENCES principals(id),
-      display_name TEXT NOT NULL,
-      local_login_name TEXT,
-      archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
-      link_enabled INTEGER NOT NULL DEFAULT 1 CHECK(link_enabled IN (0,1)),
-      password_enabled INTEGER NOT NULL DEFAULT 1 CHECK(password_enabled IN (0,1)),
-      note TEXT NOT NULL DEFAULT '',
-      ai_policy_override TEXT,
-      PRIMARY KEY(space_id, principal_id)
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS space_settings_v22(
-      space_id TEXT PRIMARY KEY,
-      ai_settings_json TEXT,
-      practice_feedback_json TEXT,
-      capability_profile_json TEXT,
-      course_meta_json TEXT
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS system_settings_v22(
-      setting_key TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS principal_prefs_v22(
-      principal_id TEXT PRIMARY KEY REFERENCES principals(id),
-      ink_profiles_json TEXT NOT NULL DEFAULT '[]',
-      registered_devices_json TEXT NOT NULL DEFAULT '[]',
-      ai_prompts_json TEXT NOT NULL DEFAULT '{}',
-      updated_at TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS ai_connections_v22(
-      conn_id TEXT PRIMARY KEY,
-      space_id TEXT NOT NULL,
-      principal_id TEXT NOT NULL REFERENCES principals(id),
-      label TEXT NOT NULL,
-      base_url TEXT NOT NULL,
-      model_name TEXT NOT NULL,
-      api_key_ciphertext TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS media_public_assets(
-      asset_id TEXT PRIMARY KEY,
-      space_id TEXT NOT NULL,
-      media_key TEXT NOT NULL,
-      filename TEXT NOT NULL,
-      mime_type TEXT NOT NULL,
-      size_bytes INTEGER NOT NULL,
-      sha256 TEXT NOT NULL,
-      visibility_slot TEXT NOT NULL CHECK(visibility_slot IN ('public','restricted')),
-      entity_id TEXT
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS cognitive_records_v22(
-      record_id TEXT PRIMARY KEY,
-      space_id TEXT NOT NULL,
-      principal_id TEXT NOT NULL,
-      category TEXT NOT NULL CHECK(category IN ('learning_report','attempt_review','teacher_rubric_proposal','student_companion')),
-      run_id TEXT,
-      author_role TEXT NOT NULL,
-      body_json TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS run_lineage(
-      run_id TEXT PRIMARY KEY,
-      space_id TEXT NOT NULL,
-      principal_id TEXT NOT NULL,
-      parent_entity_id TEXT NOT NULL,
-      source_run_id TEXT,
-      attempt_ordinal INTEGER NOT NULL CHECK(attempt_ordinal >= 1),
-      rollup_policy TEXT NOT NULL DEFAULT 'latest_attempt'
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS slot_self_reviews(
-      review_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      event_seq INTEGER NOT NULL REFERENCES causal_events(seq),
-      run_id TEXT NOT NULL,
-      slot INTEGER NOT NULL,
-      attempt_seq INTEGER NOT NULL REFERENCES causal_events(seq),
-      bp INTEGER NOT NULL CHECK(bp >= 0 AND bp <= 10000)
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS slot_reflections(
-      reflection_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      event_seq INTEGER NOT NULL REFERENCES causal_events(seq),
-      run_id TEXT NOT NULL,
-      slot INTEGER NOT NULL,
-      stuck_at TEXT NOT NULL,
-      error_cause TEXT NOT NULL,
-      note_text TEXT NOT NULL
-    ) STRICT;
-  `);
-}
-
 export function mountPortalV22Routes({
   dir,
+  trustProxy = false,
   enableInkBench = false,
   webRoot,
   db,
@@ -150,6 +55,8 @@ export function mountPortalV22Routes({
     projections,
     restoreWithAuthority,
   });
+  const handleTeacherReadonlyOp = createTeacherReadonlyQueryHandler({ dir, db, projections });
+  const handleLearnerReadonlyOp = createLearnerReadonlyQueryHandler({ db, projections });
 
   const isDisabled = (principalId) =>
     Boolean(get('SELECT 1 FROM disabled_principals WHERE principal_id=?', principalId));
@@ -188,9 +95,11 @@ export function mountPortalV22Routes({
     }
     try {
       const bytes = stores.get(null, { actor: null, key: row.media_key });
-      res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
-      res.setHeader('Content-Length', String(bytes.length));
-      res.end(req.method === 'HEAD' ? undefined : bytes);
+      return sendMediaWithRange(req, res, bytes, {
+        contentType: row.mime_type || '',
+        filename: row.filename || '',
+        cacheControl: row.visibility_slot === 'restricted' ? 'private, no-store' : 'public, max-age=3600',
+      });
     } catch {
       res.writeHead(404);
       res.end();
@@ -201,7 +110,12 @@ export function mountPortalV22Routes({
   function handleGet(req, res) {
     const rawUrl = typeof req.url === 'string' ? req.url : '/';
     const pathname = rawUrl.split('?')[0];
-    if (pathname === '/api/health' || pathname === '/api/public/health' || pathname === '/api/public/config') {
+    if (
+      pathname === '/api/health' ||
+      pathname === '/api/public/health' ||
+      pathname === '/api/public/config' ||
+      pathname.startsWith('/api/public/spec/')
+    ) {
       return handleWebStatic(req, res);
     }
     if (req.url === '/v22/ink-bench' || req.url === '/v22/bench-state' || req.url === '/v22/cookie-echo') {
@@ -281,13 +195,10 @@ export function mountPortalV22Routes({
         const bytes = row.content !== null
           ? Buffer.from(row.content, 'utf8')
           : stores.get(principalId, { actor: principalId, key: fileKey });
-        res.writeHead(200, {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': String(bytes.length),
-          'Cache-Control': 'private, no-store',
-          'X-Content-Type-Options': 'nosniff',
+        return sendMediaWithRange(req, res, bytes, {
+          contentType: 'application/octet-stream',
+          cacheControl: 'private, no-store',
         });
-        res.end(req.method === 'HEAD' ? undefined : bytes);
       } catch {
         res.writeHead(404, { 'Cache-Control': 'no-store' });
         res.end();
@@ -298,6 +209,29 @@ export function mountPortalV22Routes({
   }
 
   async function handleUnauthenticatedPost(req, res, body, only, transportInfo) {
+    if (req.url === '/session/public') {
+      only();
+      const actor = typeof resolveRequestActor === 'function' ? resolveRequestActor(req) : null;
+      const hasTeacher = Boolean(get("SELECT 1 FROM memberships WHERE role IN ('teacher','personal') LIMIT 1"));
+      const settingsRow = get("SELECT value_json FROM system_settings_v22 WHERE setting_key='settings'");
+      const settings = safeJsonParse(settingsRow?.value_json, {});
+      const invite = typeof settings?.personalInviteCode === 'string' && settings.personalInviteCode.trim().length > 0;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          data: {
+            authenticated: Boolean(actor),
+            actor: actor ? buildActorProfile(db, actor) : null,
+            teacherStatus: {
+              hasTeacher,
+              registrationOpen: Boolean(settings?.allowRegistration),
+              personalRegistrationOpen: hasTeacher && invite,
+            },
+          },
+        }),
+      );
+      return true;
+    }
     if (req.url === '/v22/bench-state') {
       if (!enableInkBench) {
         res.writeHead(404);
@@ -315,6 +249,10 @@ export function mountPortalV22Routes({
       ok(typeof body.password === 'string' && body.password.length > 0);
       const ident = (typeof body.id === 'string' && body.id.trim()) || (typeof body.loginName === 'string' && body.loginName.trim()) || '';
       ok(ident.length > 0);
+      const rateScope = buildLoginRateScope(req, ident, trustProxy);
+      if (isRateLimited(db, rateScope).locked) {
+        return sendAuthJsonError(res, 429, 'LOCKED', LOCKED_MESSAGE);
+      }
       let principalId = validId(ident) && get("SELECT 1 FROM memberships WHERE id=? AND space=? AND role='personal'", ident, `personal_${ident}`)
         ? ident
         : null;
@@ -327,10 +265,16 @@ export function mountPortalV22Routes({
            LIMIT 2`,
           ident,
         );
-        ok(hits.length === 1);
+        if (hits.length !== 1) {
+          const strike = recordLoginFailure(db, rateScope);
+          return sendAuthJsonError(res, strike.locked ? 429 : 403, strike.locked ? 'LOCKED' : 'INVALID_CREDENTIALS', strike.locked ? LOCKED_MESSAGE : INVALID_CREDENTIALS_MESSAGE);
+        }
         principalId = hits[0].principal_id;
       }
-      ok(validId(principalId) && !isDisabled(principalId));
+      if (!validId(principalId) || isDisabled(principalId)) {
+        const strike = recordLoginFailure(db, rateScope);
+        return sendAuthJsonError(res, strike.locked ? 429 : 403, strike.locked ? 'LOCKED' : 'INVALID_CREDENTIALS', strike.locked ? LOCKED_MESSAGE : INVALID_CREDENTIALS_MESSAGE);
+      }
       const spaceId = `personal_${principalId}`;
       const member = get(
         `SELECT p.password
@@ -341,7 +285,11 @@ export function mountPortalV22Routes({
         principalId,
         spaceId,
       );
-      ok(member?.password && (await verify(body.password, member.password)));
+      if (!member?.password || !(await verify(body.password, member.password))) {
+        const strike = recordLoginFailure(db, rateScope);
+        return sendAuthJsonError(res, strike.locked ? 429 : 403, strike.locked ? 'LOCKED' : 'INVALID_CREDENTIALS', strike.locked ? LOCKED_MESSAGE : INVALID_CREDENTIALS_MESSAGE);
+      }
+      clearLoginFailures(db, rateScope);
       const sid = randomBytes(32).toString('hex');
       sessions.set(sid, {
         actor: { id: principalId, space: spaceId, role: 'personal' },
@@ -392,6 +340,10 @@ export function mountPortalV22Routes({
       }
 
       ok(typeof body.credential === 'string' && body.credential.length > 0 && ident.length > 0);
+      const rateScope = buildLoginRateScope(req, ident, trustProxy);
+      if (isRateLimited(db, rateScope).locked) {
+        return sendAuthJsonError(res, 429, 'LOCKED', LOCKED_MESSAGE);
+      }
       const candidates = all(
         `SELECT m.id, m.space, m.role, COALESCE(c.secret_hash, m.credential) AS hash,
                 smp.archived, smp.password_enabled
@@ -410,7 +362,8 @@ export function mountPortalV22Routes({
                JOIN memberships tm ON tm.id = tp.principal_id AND tm.space = tp.space_id
                WHERE tp.space_id = m.space AND tm.role = 'teacher' AND tp.archived = 0 AND tp.local_login_name = ?
              )
-           )`,
+           )
+         ORDER BY m.space ASC`,
         roleHint,
         roleHint,
         ident,
@@ -420,8 +373,53 @@ export function mountPortalV22Routes({
         spaceHint,
       ).filter((r) => !isDisabled(r.id) && (r.archived == null || (r.archived === 0 && r.password_enabled === 1)));
 
-      ok(candidates.length === 1 && candidates[0].hash && (await verify(body.credential, candidates[0].hash)));
-      const hit = candidates[0];
+      const distinctPrincipals = new Set(candidates.map((c) => c.id));
+      if (spaceHint === '' && candidates.length >= 2 && distinctPrincipals.size >= 2) {
+        return sendAuthJsonError(res, 409, 'TEACHER_LOGIN_REQUIRED', '存在多个同名学生账号，请补充任课老师的登录名');
+      }
+
+      if (candidates.length === 0 && roleHint !== 'student') {
+        const personalRow = get(
+          `SELECT p.id, p.password, EXISTS(SELECT 1 FROM admin_principals ap WHERE ap.principal_id = p.id) AS isAdmin
+           FROM principals p
+           WHERE (
+             p.id = ?
+             OR EXISTS (
+               SELECT 1 FROM space_member_profiles mp
+               WHERE mp.principal_id = p.id AND mp.local_login_name = ? AND mp.archived = 0
+             )
+           )
+           AND EXISTS (
+             SELECT 1 FROM memberships m
+             WHERE m.id = p.id AND m.space = 'personal_' || p.id AND m.role = 'personal'
+           )
+           LIMIT 1`,
+          ident,
+          ident,
+        );
+        if (personalRow && !isDisabled(personalRow.id) && personalRow.password && (await verify(body.credential, personalRow.password))) {
+          clearLoginFailures(db, rateScope);
+          const spaceId = `personal_${personalRow.id}`;
+          const sid = randomBytes(32).toString('hex');
+          sessions.set(sid, { actor: { id: personalRow.id, space: spaceId, role: 'personal' }, tls: transportInfo.tls, until: Date.now() + 3600000 });
+          res.setHeader('Set-Cookie', `${transportInfo.name}=${sid}${transportInfo.attrs}; Max-Age=3600`);
+          res.end(JSON.stringify({ id: personalRow.id, space: spaceId, role: 'personal', isAdmin: Boolean(personalRow.isAdmin), authMode: 'personal_fallback' }));
+          return true;
+        }
+      }
+
+      let hit = null;
+      for (const cand of candidates) {
+        if (cand.hash && (await verify(body.credential, cand.hash))) {
+          hit = cand;
+          break;
+        }
+      }
+      if (!hit) {
+        const strike = recordLoginFailure(db, rateScope);
+        return sendAuthJsonError(res, strike.locked ? 429 : 403, strike.locked ? 'LOCKED' : 'INVALID_CREDENTIALS', strike.locked ? LOCKED_MESSAGE : INVALID_CREDENTIALS_MESSAGE);
+      }
+      clearLoginFailures(db, rateScope);
       const sid = randomBytes(32).toString('hex');
       sessions.set(sid, { actor: { id: hit.id, space: hit.space, role: hit.role }, tls: transportInfo.tls, until: Date.now() + 3600000 });
       res.setHeader('Set-Cookie', `${transportInfo.name}=${sid}${transportInfo.attrs}; Max-Age=3600`);
@@ -676,6 +674,23 @@ export function mountPortalV22Routes({
     }
     const asStudent = actor.role === 'personal' ? { ...actor, role: 'student' } : actor;
     const asTeacher = actor.role === 'personal' ? { ...actor, role: 'teacher' } : actor;
+
+    if (req.url === '/portal/query') {
+      only('op', 'params');
+      ok(typeof body.op === 'string' && body.op.length > 0 && body.op.length <= 64);
+      const params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params : {};
+      const out = handleTeacherReadonlyOp(actor, body.op, params) ?? handleLearnerReadonlyOp(actor, body.op, params);
+      if (!out) {
+        sendAuthJsonError(res, 404, 'NOT_FOUND', '不支持的查询操作');
+        return true;
+      }
+      if (!out.ok) {
+        sendAuthJsonError(res, out.status || 403, out.error || 'FORBIDDEN', out.message || '无权访问');
+        return true;
+      }
+      res.end(JSON.stringify({ ok: true, data: out.data }));
+      return true;
+    }
 
     if (req.url === '/portal/snapshot') {
       only('nowMs');

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { listen, restoreWithAuthority } from '../../apps/server/v22/server.mjs';
@@ -206,6 +207,166 @@ test('G7 (P1-3): POSIX /bin/sh cutover-8787.sh enforces >3x disk preflight, <512
     assert.ok(okReport.migrationPeakRssMb < 512);
     assert.ok(okReport.cookieSmoke.peakRssMb < 512);
     assert.equal(fs.readlinkSync(pointer), candRel);
+  } finally {
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
+
+test('G7 (P1-3): --upgrade-existing-target performs safe in-place authority upgrade preserving grayscale writes while keeping fresh cutover fail-closed on non-empty target', async () => {
+  const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-g7-upgrade-existing-'));
+  try {
+    const sourceDir = path.join(rootTmp, 'live-v3-data');
+    const coldBackup = path.join(rootTmp, 'outside-cold-backup');
+    const targetDir = path.join(rootTmp, 'v22-live-grayscale');
+    const prevRel = path.join(rootTmp, 'releases', 'v3-prev');
+    const candRel = path.join(rootTmp, 'releases', 'v22-cand');
+    const pointer = path.join(rootTmp, 'current');
+    fs.mkdirSync(prevRel, { recursive: true });
+    fs.mkdirSync(candRel, { recursive: true });
+    fs.symlinkSync(prevRel, pointer);
+    await buildMinimalV3Source(sourceDir);
+
+    const readAppId = (dbPath) => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return db.prepare('PRAGMA application_id').get()?.application_id ?? 0;
+      } finally {
+        db.close();
+      }
+    };
+
+    // Phase 1: Fresh cutover WITHOUT --open-new-writes populates targetDir; authority.db stays application_id == 0
+    const phase1 = spawnSync(
+      '/bin/sh',
+      [
+        CUTOVER_SH,
+        '--source', sourceDir,
+        '--cold-backup', coldBackup,
+        '--target', targetDir,
+        '--pointer', pointer,
+        '--prev-release', prevRel,
+        '--cand-release', candRel,
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.equal(phase1.status, 0, phase1.stderr);
+    const phase1Report = JSON.parse(phase1.stdout);
+    assert.equal(phase1Report.ok, true);
+    assert.equal(phase1Report.openNewWrites, false);
+    assert.equal(readAppId(path.join(targetDir, 'authority.db')), 0);
+    assert.equal(readAppId(path.join(sourceDir, 'ownclass.authority.db')), 0);
+
+    // Grayscale write simulation: insert a marker row into targetDir/workspace.db
+    const markerKey = 'grayscale_marker_v22';
+    const markerVal = JSON.stringify({ phase: 'grayscale', note: 'must-survive-upgrade' });
+    {
+      const ws = new DatabaseSync(path.join(targetDir, 'workspace.db'));
+      try {
+        ws.prepare(
+          'INSERT INTO system_settings_v22(setting_key, value_json, updated_at) VALUES (?, ?, ?)',
+        ).run(markerKey, markerVal, '2026-12-21T07:40:00Z');
+      } finally {
+        ws.close();
+      }
+    }
+
+    // Fresh cutover WITHOUT --upgrade-existing-target against non-empty targetDir MUST fail closed with TARGET_DIR_NOT_EMPTY
+    const nonEmptyFresh = spawnSync(
+      '/bin/sh',
+      [
+        CUTOVER_SH,
+        '--source', sourceDir,
+        '--cold-backup', coldBackup,
+        '--target', targetDir,
+        '--pointer', pointer,
+        '--prev-release', prevRel,
+        '--cand-release', candRel,
+        '--open-new-writes',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.notEqual(nonEmptyFresh.status, 0);
+    assert.match(nonEmptyFresh.stderr, /TARGET_DIR_NOT_EMPTY/);
+
+    // Verify marker survived failed fresh cutover and authority.db remained 0
+    {
+      const ws = new DatabaseSync(path.join(targetDir, 'workspace.db'), { readOnly: true });
+      try {
+        const row = ws.prepare('SELECT value_json FROM system_settings_v22 WHERE setting_key = ?').get(markerKey);
+        assert.equal(row?.value_json, markerVal);
+      } finally {
+        ws.close();
+      }
+    }
+    assert.equal(readAppId(path.join(targetDir, 'authority.db')), 0);
+
+    // Missing DBs fail closed with MISSING_EXISTING_TARGET_DB
+    const emptyTarget = path.join(rootTmp, 'v22-missing-dbs');
+    fs.mkdirSync(emptyTarget, { recursive: true });
+    const missingRun = spawnSync(
+      '/bin/sh',
+      [CUTOVER_SH, '--upgrade-existing-target', '--target', emptyTarget],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.notEqual(missingRun.status, 0);
+    assert.match(missingRun.stderr, /MISSING_EXISTING_TARGET_DB/);
+
+    // Pre-write smoke failure with --pointer + --cand-release + --prev-release rolls back cleanly
+    const rbUpgrade = spawnSync(
+      '/bin/sh',
+      [
+        CUTOVER_SH,
+        '--upgrade-existing-target',
+        '--target', targetDir,
+        '--source', sourceDir,
+        '--pointer', pointer,
+        '--prev-release', prevRel,
+        '--cand-release', candRel,
+        '--inject-smoke-failure',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.equal(rbUpgrade.status, 1);
+    const rbReport = JSON.parse(rbUpgrade.stdout);
+    assert.equal(rbReport.rolledBack, true);
+    assert.equal(rbReport.rollbackWithin1Min, true);
+    assert.equal(rbReport.failureCode, 'PRE_WRITE_SMOKE_FAILURE');
+    assert.equal(rbReport.sourceAuthorityUnpolluted, true);
+    assert.equal(fs.readlinkSync(pointer), prevRel);
+    assert.equal(readAppId(path.join(targetDir, 'authority.db')), 0);
+
+    // Phase 2: In-place upgrade WITHOUT --cold-backup upgrades authority.db to 22001 & preserves grayscale marker
+    const phase2 = spawnSync(
+      '/bin/sh',
+      [
+        CUTOVER_SH,
+        '--upgrade-existing-target',
+        '--target', targetDir,
+        '--source', sourceDir,
+        '--open-new-writes',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.equal(phase2.status, 0, phase2.stderr);
+    const phase2Report = JSON.parse(phase2.stdout);
+    assert.equal(phase2Report.ok, true);
+    assert.equal(phase2Report.upgradeExistingTarget, true);
+    assert.equal(phase2Report.rolledBack, false);
+    assert.equal(phase2Report.openNewWrites, true);
+    assert.equal(phase2Report.sourceAuthorityUnpolluted, true);
+    assert.equal(readAppId(path.join(targetDir, 'authority.db')), 22001);
+    assert.equal(readAppId(path.join(sourceDir, 'ownclass.authority.db')), 0);
+
+    // Verify grayscale marker survived untouched
+    {
+      const ws = new DatabaseSync(path.join(targetDir, 'workspace.db'), { readOnly: true });
+      try {
+        const row = ws.prepare('SELECT value_json FROM system_settings_v22 WHERE setting_key = ?').get(markerKey);
+        assert.equal(row?.value_json, markerVal);
+      } finally {
+        ws.close();
+      }
+    }
   } finally {
     fs.rmSync(rootTmp, { recursive: true, force: true });
   }
