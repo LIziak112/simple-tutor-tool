@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Navigate, Route, Routes } from "react-router";
 import { AuthScreenLoading } from "./features/auth/AuthScreen";
 import { LoginShellLayout } from "./features/auth/LoginShell";
@@ -11,6 +11,8 @@ import { adminRoutes } from "./portals/admin-routes";
 import { personalRoutes } from "./portals/personal/routes";
 import { studentRoutes } from "./portals/student-routes";
 import { teacherRoutes } from "./portals/teacher-routes";
+
+const V22PortalApp = lazy(() => import("./v22/V22PortalApp"));
 
 /**
  * 开发环境专属路由（T1.8 渲染开发页）。
@@ -50,8 +52,61 @@ const PersonalRegisterPage = lazy(
   () => import("./pages/personal/PersonalRegisterPage"),
 );
 
+function useV22BackendMode(): boolean {
+  const [isV22, setIsV22] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return Boolean(
+      (window as Window & { __OWNCLASS_FORCE_V22__?: boolean })
+        .__OWNCLASS_FORCE_V22__,
+    );
+  });
+
+  useEffect(() => {
+    if (isV22 || typeof fetch !== "function") return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/health", {
+          method: "GET",
+          cache: "no-store",
+          credentials: "same-origin",
+        });
+        if (!res.ok) return;
+        const body: unknown = await res.json();
+        if (
+          !cancelled &&
+          typeof body === "object" &&
+          body !== null &&
+          typeof (body as Record<string, unknown>)["data"] === "object" &&
+          (body as { data?: { storageLayout?: unknown } }).data
+            ?.storageLayout === "v2.2-dual-db-dual-pool"
+        ) {
+          setIsV22(true);
+        }
+      } catch {
+        // Offline or unit-test environment without backend health endpoint
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isV22]);
+
+  return isV22;
+}
+
 /** 顶层路由编排：公开页、持久认证外壳与四大门户（`/t`、`/s`、`/p`、`/a`）模块化路由表汇总 */
 export function App() {
+  const isV22Runtime = useV22BackendMode();
+
+  if (isV22Runtime) {
+    return (
+      <Suspense fallback={<AuthScreenLoading text="正在进入工作台…" />}>
+        <V22PortalApp />
+      </Suspense>
+    );
+  }
+
   return (
     <Routes>
       <Route path="/" element={<HomePage />} />

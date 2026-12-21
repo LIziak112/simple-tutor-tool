@@ -57,7 +57,6 @@ async function snapshotOnline(dataDir, target, config, key) {
 
 async function runV22DualPoolBackup(projectRoot, dataDir, key, options = {}, keepCount = 14) {
   const { DatabaseSync } = await import('node:sqlite');
-  const { pathToFileURL } = await import('node:url');
   const backupId = 'backup-' + crypto.randomUUID();
   const root = getBackupsRoot(projectRoot);
   const staging = fs.mkdtempSync(path.join(root, '.staging-v22-'));
@@ -67,10 +66,9 @@ async function runV22DualPoolBackup(projectRoot, dataDir, key, options = {}, kee
       const srcDbPath = path.join(dataDir, dbName);
       if (!fs.existsSync(srcDbPath)) throw new Error(`找不到 v2.2 核心库: ${dbName}`);
       const dstDbPath = path.join(staging, dbName);
-      const hasWal = fs.existsSync(`${srcDbPath}-wal`);
-      const uri = `${pathToFileURL(srcDbPath).href}?mode=ro${hasWal ? '' : '&immutable=1'}`;
-      const ro = new DatabaseSync(uri, { readOnly: true });
+      const ro = new DatabaseSync(srcDbPath, { readOnly: true, timeout: 30000 });
       try {
+        ro.exec('PRAGMA busy_timeout = 30000');
         ro.prepare('VACUUM INTO ?').run(dstDbPath);
       } finally {
         ro.close();

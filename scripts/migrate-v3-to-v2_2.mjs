@@ -30,6 +30,9 @@ const TRANSIENT_TABLES = Object.freeze([
   ['ownclass.db', 'erased_runs_queue', ['run_id']],
   ['ownclass.db', 'host_sessions', ['token_hash']],
   ['ownclass.db', 'host_login_rate_limits', ['scope_key']],
+  ['ownclass.db', 'eval_jobs', ['job_id']],
+  ['ownclass.db', 'host_content_import_keys', ['namespace_id', 'dsl_unit_id']],
+  ['ownclass.annotation.db', 'annotation_idempotency', ['scope_key']],
   ['ownclass.cognitive.db', 'memory_auto_projections', ['namespace_id', 'learner_opaque_id', 'memory_id']],
   ['ownclass.cognitive.db', 'skill_execution_traces', ['namespace_id', 'trace_id']],
   ['ownclass.cognitive.db', 'cognitive_projection_cursors', ['namespace_id']],
@@ -79,7 +82,9 @@ export function migrateV3ToV22({
   const openSourceRo = (dbFile) => {
     const hasActiveWal = existsSync(`${dbFile}-wal`);
     const uri = `${pathToFileURL(dbFile).href}?mode=ro${hasActiveWal ? '' : '&immutable=1'}`;
-    return new DatabaseSync(uri, { readOnly: true });
+    const ro = new DatabaseSync(uri, { readOnly: true });
+    ro.exec('PRAGMA cache_size = -4096');
+    return ro;
   };
   const mainRo = openSourceRo(sourceFiles.main);
   const authRo = openSourceRo(sourceFiles.authority);
@@ -110,6 +115,7 @@ export function migrateV3ToV22({
     stores = openStores(workDir, { allowLegacyReadOnly: true });
     const wsDb = stores.workspace;
     wsDb.pragma('synchronous = NORMAL');
+    wsDb.exec('PRAGMA cache_size = -8192');
     install(wsDb);
     const core = connect(wsDb);
     ensureAuthSchema(wsDb);
@@ -167,7 +173,7 @@ export function migrateV3ToV22({
     };
 
     for (const [dbLabel, tblName, pkCols] of TRANSIENT_TABLES) {
-      const dbRef = dbLabel === 'ownclass.db' ? mainRo : cogRo;
+      const dbRef = dbLabel === 'ownclass.db' ? mainRo : dbLabel === 'ownclass.annotation.db' ? annRo : cogRo;
       let count = 0;
       for (const _row of paginateByPk(dbRef, tblName, pkCols, pageSize)) count += 1;
       if (count > 0) {
@@ -227,7 +233,7 @@ export function migrateV3ToV22({
 
     const totalManifestRows = Number(wsDb.prepare('SELECT COUNT(*) AS n FROM migration_pk_manifest').get()?.n ?? 0);
     const pkMappings =
-      totalManifestRows <= 10_000
+      totalManifestRows <= 2_500
         ? wsDb.prepare('SELECT * FROM migration_pk_manifest ORDER BY source_db, source_table, source_pk').all()
         : [];
 

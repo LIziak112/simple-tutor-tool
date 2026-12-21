@@ -5,6 +5,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 NODE_BIN=${NODE_BIN:-node}
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=384}"
 
 HAS_REQUIRE_OWNER=0
 

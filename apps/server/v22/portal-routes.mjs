@@ -5,6 +5,8 @@ import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1
 import { append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
 import { evaluateSlotRollupPolicy, SUPPORTED_ROLLUP_POLICIES } from '../../../packages/ownclass-l3/rollup.mjs';
 import { renderInkBenchHtml } from './ink-bench-page.mjs';
+import { createTeacherAdminRoutes } from './teacher-admin-routes.mjs';
+import { createV22WebStaticHandler } from './web-static.mjs';
 
 const ok = (cond) => {
   if (!cond) throw new Error('denied');
@@ -126,6 +128,7 @@ export function ensurePortalV22Schema(db) {
 export function mountPortalV22Routes({
   dir,
   enableInkBench = false,
+  webRoot,
   db,
   stores,
   core,
@@ -141,6 +144,15 @@ export function mountPortalV22Routes({
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const benchState = { formal: [], memo: [], correction: [], scratch: [] };
   const backupSecret = randomBytes(32).toString('hex');
+  const handleWebStatic = createV22WebStaticHandler({ webRoot });
+  const handleTeacherAdminPost = createTeacherAdminRoutes({
+    dir,
+    db,
+    stores,
+    core,
+    projections,
+    restoreWithAuthority,
+  });
 
   const isDisabled = (principalId) =>
     Boolean(get('SELECT 1 FROM disabled_principals WHERE principal_id=?', principalId));
@@ -180,7 +192,8 @@ export function mountPortalV22Routes({
     try {
       const bytes = stores.get(null, { actor: null, key: row.media_key });
       res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
-      res.end(bytes);
+      res.setHeader('Content-Length', String(bytes.length));
+      res.end(req.method === 'HEAD' ? undefined : bytes);
     } catch {
       res.writeHead(404);
       res.end();
@@ -189,10 +202,10 @@ export function mountPortalV22Routes({
   }
 
   function handleGet(req, res) {
-    if (req.url === '/api/health') {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(JSON.stringify({ ok: true, data: { status: 'ok', storageLayout: 'v2.2-dual-db-dual-pool' } }));
-      return true;
+    const rawUrl = typeof req.url === 'string' ? req.url : '/';
+    const pathname = rawUrl.split('?')[0];
+    if (pathname === '/api/health' || pathname === '/api/public/health' || pathname === '/api/public/config') {
+      return handleWebStatic(req, res);
     }
     if (req.url === '/v22/ink-bench' || req.url === '/v22/bench-state' || req.url === '/v22/cookie-echo') {
       if (!enableInkBench) {
@@ -212,10 +225,10 @@ export function mountPortalV22Routes({
       res.end(JSON.stringify({ cookieHeader: req.headers.cookie ?? '' }));
       return true;
     }
-    if (typeof req.url === 'string' && req.url.startsWith('/media_public/')) {
+    if (pathname.startsWith('/media_public/')) {
       let key;
       try {
-        key = decodeURIComponent(req.url.slice('/media_public/'.length));
+        key = decodeURIComponent(pathname.slice('/media_public/'.length));
       } catch {
         res.writeHead(400);
         res.end();
@@ -224,10 +237,10 @@ export function mountPortalV22Routes({
       const row = get('SELECT * FROM media_public_assets WHERE media_key=? ORDER BY visibility_slot ASC LIMIT 1', key);
       return servePublicPoolAsset(req, res, row);
     }
-    if (typeof req.url === 'string' && req.url.startsWith('/blobs/media/')) {
+    if (pathname.startsWith('/blobs/media/')) {
       let fname;
       try {
-        fname = decodeURIComponent(req.url.slice('/blobs/media/'.length));
+        fname = decodeURIComponent(pathname.slice('/blobs/media/'.length));
       } catch {
         res.writeHead(400);
         res.end();
@@ -236,7 +249,55 @@ export function mountPortalV22Routes({
       const row = get('SELECT * FROM media_public_assets WHERE filename=? ORDER BY asset_id ASC LIMIT 1', fname);
       return servePublicPoolAsset(req, res, row);
     }
-    return false;
+    if (pathname.startsWith('/artifacts_principal/')) {
+      const actor = resolveRequestActor(req);
+      if (!actor) {
+        res.writeHead(401, { 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+      const parts = pathname.slice('/artifacts_principal/'.length).split('/');
+      if (parts.length !== 2 || !validId(parts[0]) || !/^[a-f0-9]{64}$/.test(parts[1])) {
+        res.writeHead(403, { 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+      const [principalId, fileKey] = parts;
+      if (actor.id !== principalId) {
+        res.writeHead(403, { 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+      const row = get(
+        'SELECT content FROM private_files WHERE key=? AND id=? AND (space=? OR space=?)',
+        fileKey,
+        principalId,
+        actor.space,
+        `personal_${actor.id}`,
+      );
+      if (!row) {
+        res.writeHead(403, { 'Cache-Control': 'no-store' });
+        res.end();
+        return true;
+      }
+      try {
+        const bytes = row.content !== null
+          ? Buffer.from(row.content, 'utf8')
+          : stores.get(principalId, { actor: principalId, key: fileKey });
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(bytes.length),
+          'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(req.method === 'HEAD' ? undefined : bytes);
+      } catch {
+        res.writeHead(404, { 'Cache-Control': 'no-store' });
+        res.end();
+      }
+      return true;
+    }
+    return handleWebStatic(req, res);
   }
 
   async function handleUnauthenticatedPost(req, res, body, only, transportInfo) {
@@ -563,9 +624,10 @@ export function mountPortalV22Routes({
       : all('SELECT target_key AS targetKey, action, effective_occurred_at AS effectiveOccurredAt FROM learner_calibrations WHERE space_id=? AND principal_id=? ORDER BY cal_seq', actor.space, actor.id);
 
     const privateFiles = all(
-      'SELECT key FROM private_files WHERE space=? AND id=? ORDER BY key',
-      actor.space,
+      'SELECT key FROM private_files WHERE id=? AND (space=? OR space=?) ORDER BY key',
       actor.id,
+      actor.space,
+      `personal_${actor.id}`,
     ).map((r) => r.key);
 
     return {
@@ -588,6 +650,9 @@ export function mountPortalV22Routes({
 
   async function handleAuthenticatedPost(req, res, actor, body, only) {
     ok(!isDisabled(actor.id));
+    if (await handleTeacherAdminPost(req, res, actor, body, only)) {
+      return true;
+    }
     const asStudent = actor.role === 'personal' ? { ...actor, role: 'student' } : actor;
     const asTeacher = actor.role === 'personal' ? { ...actor, role: 'teacher' } : actor;
 

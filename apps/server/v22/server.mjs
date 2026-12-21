@@ -1,7 +1,8 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { openStores } from '../../../packages/authority-store/v22/storage.mjs';
@@ -131,7 +132,7 @@ export function restoreWithAuthority(dir, opts = {}) {
   recover(dir, opts).stores.close();
 }
 
-export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PROXY === 'true', allowLegacyReadOnly = false, enableInkBench = false } = {}) {
+export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = process.env.TRUST_PROXY === 'true', allowLegacyReadOnly = false, enableInkBench = false, webRoot } = {}) {
   const { stores, db, core, projections } = recover(dir, { allowLegacyReadOnly });
   const sessions = new Map();
   const get = (sql, ...args) => db.prepare(sql).get(...args);
@@ -151,6 +152,10 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
        WHERE c.kind = 'mcp_api_token'
          AND c.secret_hash IN (?, ?)
          AND NOT EXISTS (SELECT 1 FROM disabled_principals d WHERE d.principal_id = c.principal_id)
+         AND NOT EXISTS (
+           SELECT 1 FROM space_member_profiles smp
+           WHERE smp.space_id = c.space_id AND smp.principal_id = c.principal_id AND smp.archived = 1
+         )
        ORDER BY c.cred_id ASC LIMIT 1`,
       digestPlain,
       digestPrefixed,
@@ -164,6 +169,15 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     const session = sessions.get(sid);
     if (!session || session.tls !== tls || session.until <= Date.now()) return null;
     if (get('SELECT 1 FROM disabled_principals WHERE principal_id=?', session.actor.id)) return null;
+    if (
+      get(
+        'SELECT 1 FROM space_member_profiles WHERE space_id=? AND principal_id=? AND archived=1',
+        session.actor.space,
+        session.actor.id,
+      )
+    ) {
+      return null;
+    }
     return { sid, session };
   }
 
@@ -179,6 +193,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
   const portal = mountPortalV22Routes({
     dir,
     enableInkBench,
+    webRoot,
     db,
     stores,
     core,
@@ -277,7 +292,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     res.setHeader('Content-Type', 'application/json');
     try {
       await ready;
-      if (req.method === 'GET' && portal.handleGet(req, res)) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && portal.handleGet(req, res)) {
         return;
       }
       check(req.method === 'POST');
@@ -375,7 +390,7 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
         case '/artifacts_principal': {
           only('key');
           check(typeof key === 'string' && /^[a-f0-9]{64}$/.test(key));
-          const row = get('SELECT content AS text FROM private_files WHERE key=? AND id=? AND space=?', key, a.id, a.space);
+          const row = get('SELECT content AS text FROM private_files WHERE key=? AND id=? AND (space=? OR space=?)', key, a.id, a.space, `personal_${a.id}`);
           check(row);
           return reply({ text: row.text ?? stores.get(a.id, { actor: a.id, key }).toString() });
         }
@@ -456,10 +471,14 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
     }
   });
 
-  server.listen(port, '127.0.0.1');
+  server.listen(port, host);
   await once(server, 'listening');
+  const addr = server.address();
+  const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : addr.address;
   return {
-    url: `http://127.0.0.1:${server.address().port}`,
+    url: `http://${displayHost}:${addr.port}`,
+    legacyReadOnly: stores.legacyReadOnly,
+    db,
     core,
     projections,
     stores,
@@ -492,6 +511,31 @@ export async function listen(dir, { port = 0, trustProxy = process.env.TRUST_PRO
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const svc = await listen(resolve(process.argv[2]), { port: Number(process.env.PORT ?? 8080) });
-  process.stdout.write(`${svc.url}\n`);
+  const rawDataDir = process.argv[2] ?? process.env.OWNCLASS_V22_DATA_DIR ?? process.env.OWNCLASS_DATA_DIR ?? './data-v22';
+  const dataDir = resolve(rawDataDir);
+  if (existsSync(join(dataDir, 'tutor.db'))) {
+    throw new Error('Legacy tutor.db detected. Migrate data before starting OwnClass v2.2.');
+  }
+  const svc = await listen(dataDir, {
+    port: Number(process.env.PORT ?? 8080),
+    host: process.env.HOST || '127.0.0.1',
+    allowLegacyReadOnly: process.env.OWNCLASS_ALLOW_LEGACY_AUTHORITY_RO !== 'false',
+  });
+  let stopping = false;
+  const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
+    void svc.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    );
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  process.on('message', (msg) => {
+    if (msg === 'shutdown' || (typeof msg === 'object' && msg !== null && msg.type === 'ownclass.shutdown')) {
+      shutdown();
+    }
+  });
+  process.stdout.write(`OwnClass v2.2 server listening on ${svc.url}\n`);
 }

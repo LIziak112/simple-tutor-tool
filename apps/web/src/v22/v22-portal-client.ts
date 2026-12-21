@@ -146,6 +146,21 @@ export interface V22AdminBackupManifestDto {
   readonly sig: string;
 }
 
+export interface V22PortalSnapshotDto {
+  readonly actor: {
+    readonly id: string;
+    readonly space: string;
+    readonly role: 'teacher' | 'student' | 'personal';
+    readonly isAdmin: boolean;
+  };
+  readonly courses: readonly V22CourseCatalogDto[];
+  readonly runs: readonly {
+    readonly runId: string;
+    readonly studentId: string;
+    readonly interaction: V22InteractionViewDto;
+  }[];
+}
+
 export interface V22PortalClientOptions {
   readonly baseUrl: string;
   readonly fetchImpl?: typeof fetch;
@@ -170,10 +185,22 @@ export interface V22PortalClient {
     readonly credential?: string;
     readonly linkToken?: string;
   }): Promise<{ readonly space: string; readonly id: string; readonly authMode?: string }>;
+  loginSpacePasswordOnly(input: {
+    readonly space: string;
+    readonly id?: string;
+    readonly loginName?: string;
+    readonly credential: string;
+  }): Promise<{ readonly id: string; readonly space: string; readonly role: string }>;
   loginPersonalSingleSession(input: {
     readonly id: string;
     readonly password: string;
   }): Promise<{ readonly id: string; readonly space: string; readonly role: 'personal'; readonly singleSession: true }>;
+  fetchCurrentSession(): Promise<{
+    readonly authenticated: boolean;
+    readonly actor: { readonly id: string; readonly space: string; readonly role: string; readonly isAdmin: boolean };
+    readonly legacyReadOnly: boolean;
+  }>;
+  fetchPortalSnapshot(nowMs?: number): Promise<V22PortalSnapshotDto>;
   logout(): Promise<void>;
   fetchInteractionView(runId: string): Promise<V22InteractionViewDto>;
   recordDraftProgress(input: {
@@ -188,6 +215,16 @@ export interface V22PortalClient {
     nonce: string,
     command: Readonly<Record<string, unknown>>,
   ): Promise<{ readonly seq?: number; readonly phase?: string; readonly rev?: number }>;
+  submitExamAnswers(input: {
+    readonly run: string;
+    readonly nonce: string;
+    readonly answers: readonly { readonly slot: number; readonly answer: unknown }[];
+    readonly seal?: boolean;
+  }): Promise<{
+    readonly runId: string;
+    readonly autoGraded: readonly { readonly slot: number; readonly bp: number; readonly verdict: string }[];
+    readonly view: V22InteractionViewDto;
+  }>;
   submitSelfReview(run: string, slot: number, bp: number): Promise<{
     readonly eventSeq: number;
     readonly attemptSeq: number;
@@ -291,8 +328,22 @@ export function createV22PortalClient(options: V22PortalClientOptions): V22Porta
         credential: input.credential ?? '',
       });
     },
+    loginSpacePasswordOnly(input) {
+      return postJson('/space/session', {
+        space: input.space,
+        ...(input.id ? { id: input.id } : {}),
+        ...(input.loginName ? { loginName: input.loginName } : {}),
+        credential: input.credential,
+      });
+    },
     loginPersonalSingleSession(input) {
       return postJson('/personal/session', { id: input.id, password: input.password });
+    },
+    fetchCurrentSession() {
+      return postJson('/session/current', {});
+    },
+    fetchPortalSnapshot(nowMs) {
+      return postJson('/portal/snapshot', { nowMs: nowMs ?? Date.now() });
     },
     async logout() {
       await postJson('/logout', {});
@@ -311,6 +362,14 @@ export function createV22PortalClient(options: V22PortalClientOptions): V22Porta
     },
     dispatchCommand(run, nonce, command) {
       return postJson('/write', { run, nonce, command });
+    },
+    submitExamAnswers(input) {
+      return postJson('/exam/submit', {
+        run: input.run,
+        nonce: input.nonce,
+        answers: input.answers,
+        seal: input.seal ?? true,
+      });
     },
     submitSelfReview(run, slot, bp) {
       return postJson('/exam/self-review', { run, slot, bp });

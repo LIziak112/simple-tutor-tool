@@ -2,6 +2,7 @@
 /**
  * OwnClass v2.2 `:8787` Production Cutover, Preflight, Cookie Smoke & 1-Minute Rollback Verifier (`ops/v22-cutover.mjs`)
  */
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -95,6 +96,15 @@ export function assertPreGoLiveAuthorityUnpolluted(authorityDbPath) {
     return { ok: true, applicationId: appId, newScopeCount };
   } finally {
     db.close();
+  }
+}
+
+function enforceOwnerAsRoot(ownerSpec, paths) {
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0 || !ownerSpec) return;
+  for (const p of paths) {
+    if (p && fs.existsSync(p)) {
+      spawnSync('chown', ['-R', ownerSpec, p], { stdio: 'ignore' });
+    }
   }
 }
 
@@ -199,7 +209,20 @@ export async function executeCutoverRehearsal({
   fs.mkdirSync(path.dirname(absCold), { recursive: true });
   fs.cpSync(absSource, absCold, { recursive: true });
 
-  const migration = migrateV3ToV22({ sourceDir: absSource, targetDir: absTarget });
+  const migCli = path.resolve(path.dirname(THIS_FILE), '../scripts/migrate-v3-to-v2_2.mjs');
+  const migChild = spawnSync(
+    process.execPath,
+    ['--max-old-space-size=384', migCli, '--source', absSource, '--target', absTarget],
+    { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=384' } },
+  );
+  if (migChild.status !== 0) {
+    let parsedErr = null;
+    try { parsedErr = JSON.parse(migChild.stderr.trim().split('\n').pop() ?? ''); } catch { parsedErr = null; }
+    const err = new Error(parsedErr?.message || migChild.stderr || 'MIGRATION_SUBPROCESS_FAILED');
+    err.code = parsedErr?.code || 'MIGRATION_SUBPROCESS_FAILED';
+    throw err;
+  }
+  const migration = JSON.parse(migChild.stdout.trim().split('\n').pop());
   if (migration.peakRssMb >= 512) {
     const err = new Error(`MIGRATION_RSS_EXCEEDED:${migration.peakRssMb}`);
     err.code = 'MIGRATION_RSS_EXCEEDED';
@@ -208,6 +231,7 @@ export async function executeCutoverRehearsal({
   assertPreGoLiveAuthorityUnpolluted(path.join(absSource, 'ownclass.authority.db'));
   assertPreGoLiveAuthorityUnpolluted(path.join(absTarget, 'authority.db'));
 
+  enforceOwnerAsRoot(requireOwner, [absSource, absCold, absTarget]);
   const ownership = verifyPosixOwnership(
     absTarget,
     requireOwner || 'tutor:tutor',
@@ -232,6 +256,7 @@ export async function executeCutoverRehearsal({
     if (openNewWrites) {
       cutoverLegacyAuthority(path.join(absTarget, 'authority.db'), path.join(absTarget, 'workspace.db'));
       restoreWithAuthority(absTarget);
+      enforceOwnerAsRoot(requireOwner, [absTarget]);
     }
     return {
       ok: true,
@@ -249,6 +274,7 @@ export async function executeCutoverRehearsal({
     const rbStart = performance.now();
     swapSymlink(path.resolve(previousReleaseTarget));
     assertPreGoLiveAuthorityUnpolluted(path.join(absSource, 'ownclass.authority.db'));
+    enforceOwnerAsRoot(requireOwner, [absSource, absCold, absTarget]);
     const rollbackMs = Math.round(performance.now() - rbStart);
     if (rollbackMs > 60_000) {
       throw new Error(`ROLLBACK_SLA_EXCEEDED:${rollbackMs}ms`);

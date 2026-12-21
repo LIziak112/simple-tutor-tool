@@ -72,17 +72,46 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
   const { nsToSpaceId, legacySubjectToPrincipal } = idState;
   const { mediaMap, putPrincipalArtifact } = assetState;
 
-  const specsByKey = new Map();
   for (const sp of paginateByPk(mainRo, 'compiled_specs', ['namespace_id', 'spec_id', 'version'], pageSize)) {
-    specsByKey.set(`${sp.namespace_id}\0${sp.spec_id}\0${sp.version}`, JSON.parse(sp.spec_json));
     recordMapped('ownclass.db', 'compiled_specs', `${sp.namespace_id}:${sp.spec_id}:${sp.version}`, 'snapshot_locks', `${sp.spec_id}@${sp.version}`, 'COMPILED_SPEC');
   }
-
-  const contentItemsByKey = new Map();
   for (const ci of paginateByPk(mainRo, 'content_items', ['namespace_id', 'item_id', 'version'], pageSize)) {
-    contentItemsByKey.set(`${ci.namespace_id}\0${ci.item_id}\0${ci.version}`, JSON.parse(ci.payload_json));
     recordMapped('ownclass.db', 'content_items', `${ci.namespace_id}:${ci.item_id}:${ci.version}`, 'entity_revisions', `${ci.item_id}@${ci.version}`, 'CONTENT_ITEM');
   }
+
+  const specStmt = prep(mainRo, 'SELECT spec_json FROM compiled_specs WHERE namespace_id=? AND spec_id=? AND version=?');
+  const specCache = new Map();
+  const specsByKey = {
+    has(keyStr) {
+      const [ns, sid, ver] = keyStr.split('\0');
+      return Boolean(specCache.has(keyStr) || specStmt.get(ns, sid, ver));
+    },
+    get(keyStr) {
+      if (specCache.has(keyStr)) return specCache.get(keyStr);
+      const [ns, sid, ver] = keyStr.split('\0');
+      const row = specStmt.get(ns, sid, ver);
+      if (!row) return undefined;
+      const parsed = JSON.parse(row.spec_json);
+      if (specCache.size >= 32) specCache.delete(specCache.keys().next().value);
+      specCache.set(keyStr, parsed);
+      return parsed;
+    },
+  };
+
+  const ciStmt = prep(mainRo, 'SELECT payload_json FROM content_items WHERE namespace_id=? AND item_id=? AND version=?');
+  const ciCache = new Map();
+  const contentItemsByKey = {
+    get(keyStr) {
+      if (ciCache.has(keyStr)) return ciCache.get(keyStr);
+      const [ns, iid, ver] = keyStr.split('\0');
+      const row = ciStmt.get(ns, iid, ver);
+      if (!row) return undefined;
+      const parsed = JSON.parse(row.payload_json);
+      if (ciCache.size >= 64) ciCache.delete(ciCache.keys().next().value);
+      ciCache.set(keyStr, parsed);
+      return parsed;
+    },
+  };
 
   const assignmentPolicies = new Map();
   for (const pol of paginateByPk(mainRo, 'host_assignment_policies', ['assignment_id'], pageSize)) {
@@ -134,6 +163,8 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
   const rubForRun = prep(mainRo, 'SELECT * FROM host_question_rubric_reviews WHERE namespace_id = ? AND run_id = ?');
   const subEvForRun = prep(mainRo, 'SELECT * FROM host_submitted_evidence WHERE namespace_id = ? AND run_id = ?');
   const frzInkForRun = prep(mainRo, 'SELECT * FROM host_frozen_draft_ink WHERE namespace_id = ? AND run_id = ?');
+  const hasNativeScratchTbl = Boolean(prep(mainRo, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_native_submission_scratch'").get());
+  const nativeScratchForRun = hasNativeScratchTbl ? prep(mainRo, 'SELECT * FROM host_native_submission_scratch WHERE namespace_id = ? AND run_id = ?') : null;
   const subAudForRun = prep(mainRo, 'SELECT * FROM host_submission_audit WHERE namespace_id = ? AND run_id = ?');
   const runExistsInSource = prep(mainRo, 'SELECT 1 FROM runs WHERE run_id = ?');
   const nodeAnnForRun = prep(annRo, 'SELECT * FROM node_annotations WHERE run_id = ?');
@@ -356,10 +387,33 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
       }
     }
 
+    const hasScratchAnnSlot = new Set();
     for (const na of nodeAnnForRun.all(runRow.run_id)) {
       const slotIdx = nodeIdxMap.get(na.node_id) ?? 0;
-      prep(wsDb, 'INSERT OR REPLACE INTO oc_pages(run,slot,layer,rev,content) VALUES(?,?,?,?,?)').run(runRow.run_id, slotIdx, 'exam', Math.max(1, Number(na.revision ?? 1)), na.draft_json);
-      recordMapped('ownclass.annotation.db', 'node_annotations', na.scope_key, 'oc_pages', `${runRow.run_id}:${slotIdx}:exam`, 'ANNOTATION_SCRATCH');
+      const isScratch = String(na.scope_key ?? '').endsWith('|scratch');
+      const targetLayer = isScratch ? 'round' : 'exam';
+      if (isScratch) hasScratchAnnSlot.add(slotIdx);
+      prep(wsDb, 'INSERT OR REPLACE INTO oc_pages(run,slot,layer,rev,content) VALUES(?,?,?,?,?)').run(runRow.run_id, slotIdx, targetLayer, Math.max(1, Number(na.revision ?? 1)), na.draft_json);
+      recordMapped('ownclass.annotation.db', 'node_annotations', na.scope_key, 'oc_pages', `${runRow.run_id}:${slotIdx}:${targetLayer}`, isScratch ? 'ANNOTATION_SCRATCH' : 'ANNOTATION_FORMAL');
+    }
+    if (nativeScratchForRun) {
+      for (const nsRow of nativeScratchForRun.all(runRow.namespace_id, runRow.run_id)) {
+        const slotIdx = nodeIdxMap.get(nsRow.node_id) ?? 0;
+        const pkStr = `${nsRow.namespace_id}:${nsRow.run_id}:${nsRow.node_id}:${nsRow.operation_id}:${nsRow.command_hash}`;
+        let parsedScratch = null;
+        try { parsedScratch = JSON.parse(nsRow.scratch_json); } catch { parsedScratch = null; }
+        if (parsedScratch?.state === 'frozen' && parsedScratch.document && !hasScratchAnnSlot.has(slotIdx)) {
+          prep(wsDb, 'INSERT OR REPLACE INTO oc_pages(run,slot,layer,rev,content) VALUES(?,?,?,?,?)').run(
+            runRow.run_id,
+            slotIdx,
+            'round',
+            Math.max(1, Number(parsedScratch.revision ?? 1)),
+            JSON.stringify(parsedScratch.document),
+          );
+          hasScratchAnnSlot.add(slotIdx);
+        }
+        recordMapped('ownclass.db', 'host_native_submission_scratch', pkStr, 'oc_pages', `${runRow.run_id}:${slotIdx}:round`, 'NATIVE_SUBMISSION_SCRATCH');
+      }
     }
     for (const ha of histAnnForRun.all(runRow.run_id)) {
       const layer = ha.phase === 'correction' ? 'red' : 'exam';
@@ -589,6 +643,17 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
     scanSidecarOrphans(mainRo, 'ownclass.db', 'host_question_corrections', ['namespace_id', 'run_id', 'node_id'], (r) => `${r.namespace_id}:${r.run_id}:${r.node_id}`);
     scanSidecarOrphans(mainRo, 'ownclass.db', 'host_question_rubric_reviews', ['namespace_id', 'run_id', 'node_id'], (r) => `${r.namespace_id}:${r.run_id}:${r.node_id}`);
     scanSidecarOrphans(mainRo, 'ownclass.db', 'host_frozen_draft_ink', ['namespace_id', 'run_id', 'node_id', 'artifact_id', 'revision'], (r) => `${r.namespace_id}:${r.run_id}:${r.artifact_id}:${r.revision}`);
+    scanSidecarOrphans(mainRo, 'ownclass.db', 'host_native_submission_scratch', ['namespace_id', 'run_id', 'node_id', 'operation_id', 'command_hash'], (r) => `${r.namespace_id}:${r.run_id}:${r.node_id}:${r.operation_id}:${r.command_hash}`);
+    for (const asStu of paginateByPk(mainRo, 'host_assignment_students', ['namespace_id', 'assignment_id', 'student_id'], pageSize)) {
+      const pk = `${asStu.namespace_id}:${asStu.assignment_id}:${asStu.student_id}`;
+      if (tombstones.isSubjectRecordTombstoned(asStu.namespace_id, asStu.student_id, 0)) recordTombstoned('ownclass.db', 'host_assignment_students', pk);
+      else recordMapped('ownclass.db', 'host_assignment_students', pk, 'cohort_sessions', `cohort_${asStu.assignment_id}`, 'ASSIGNMENT_ROSTER_STUDENT');
+    }
+    for (const cas of paginateByPk(mainRo, 'host_course_attempt_sources', ['run_id'], pageSize)) {
+      if (tombstonedRunIds.has(cas.run_id)) recordTombstoned('ownclass.db', 'host_course_attempt_sources', cas.run_id);
+      else if (runExistsInSource.get(cas.run_id)) recordMapped('ownclass.db', 'host_course_attempt_sources', cas.run_id, 'run_lineage', cas.run_id, 'COURSE_ATTEMPT_SOURCE');
+      else recordQuarantined('ownclass.db', 'host_course_attempt_sources', cas.run_id, 'ORPHAN_COURSE_ATTEMPT_SOURCE', cas);
+    }
     scanSidecarOrphans(annRo, 'ownclass.annotation.db', 'node_annotations', ['scope_key'], (r) => r.scope_key);
     scanSidecarOrphans(annRo, 'ownclass.annotation.db', 'historical_node_annotations', ['scope_key', 'phase'], (r) => `${r.scope_key}:${r.phase}`);
 

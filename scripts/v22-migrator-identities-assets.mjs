@@ -275,9 +275,13 @@ export function migrateIdentitiesAndKvPrefs(ctx) {
     }
 
     for (const sysRow of kvByKey.get('settings')) {
+      const settingKey =
+        sysRow.prefKey === 'settings'
+          ? `${sysRow.namespaceId}:${sysRow.scopeId}`
+          : `${sysRow.namespaceId}:${sysRow.scopeId}:${sysRow.prefKey}`;
       wsDb
         .prepare('INSERT OR REPLACE INTO system_settings_v22(setting_key, value_json, updated_at) VALUES(?,?,?)')
-        .run(`${sysRow.namespaceId}:${sysRow.scopeId}`, JSON.stringify(sysRow.value), sysRow.updatedAt);
+        .run(settingKey, JSON.stringify(sysRow.value), sysRow.updatedAt);
     }
 
     const spaceSettingsAcc = new Map();
@@ -286,7 +290,21 @@ export function migrateIdentitiesAndKvPrefs(ctx) {
       return spaceSettingsAcc.get(sp);
     };
     for (const r of kvByKey.get('ai_settings')) ensureSpAcc(nsToSpaceId.get(r.namespaceId) ?? r.namespaceId).ai = JSON.stringify(r.value);
-    for (const r of kvByKey.get('practice_feedback')) ensureSpAcc(nsToSpaceId.get(r.namespaceId) ?? r.namespaceId).pf = JSON.stringify(r.value);
+    for (const r of kvByKey.get('practice_feedback')) {
+      const acc = ensureSpAcc(nsToSpaceId.get(r.namespaceId) ?? r.namespaceId);
+      const prevParsed = acc.pf ? JSON.parse(acc.pf) : null;
+      const prevIsPlain = prevParsed !== null && typeof prevParsed === 'object' && !Array.isArray(prevParsed);
+      const curIsPlain = r.value !== null && typeof r.value === 'object' && !Array.isArray(r.value);
+      let nextVal;
+      if (curIsPlain) {
+        nextVal = prevIsPlain ? { ...prevParsed, ...r.value } : r.value;
+      } else if (r.value === null || r.value === undefined) {
+        nextVal = prevIsPlain && Object.keys(prevParsed).length > 0 ? prevParsed : null;
+      } else {
+        nextVal = prevIsPlain && Object.keys(prevParsed).length > 0 ? { ...prevParsed, value: r.value } : r.value;
+      }
+      acc.pf = JSON.stringify(nextVal);
+    }
     for (const r of kvByKey.get('capability_profile')) ensureSpAcc(nsToSpaceId.get(r.namespaceId) ?? r.namespaceId).cp = JSON.stringify(r.value);
     for (const r of kvByKey.get('course_meta')) ensureSpAcc(nsToSpaceId.get(r.namespaceId) ?? r.namespaceId).cm[r.scopeId] = r.value;
     for (const [spId, v] of spaceSettingsAcc.entries()) {
@@ -341,16 +359,25 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
   const { personalNsSet, allStudentsById, nsToSpaceId, legacySubjectToPrincipal } = idState;
 
   const mediaMap = new Map();
+  mediaMap.__quarantinedMissing = new Set();
+  const inferImageMime = (fname) => {
+    const ext = extname(String(fname)).toLowerCase();
+    if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+    if (ext === '.webp') return 'image/webp';
+    if (ext === '.gif') return 'image/gif';
+    if (ext === '.svg') return 'image/svg+xml';
+    return 'image/png';
+  };
   let mediaPublicCount = 0;
   let artifactsPrincipalCount = 0;
   let sharedLibraryCount = 0;
 
   const putPublicMedia = (spaceId, filename, srcBlobPath, visibilitySlot = 'public', entityId = null, mimeType = 'image/png', expectedSha = null) => {
-    const copied = readOnlyCopyFileVerified(srcBlobPath, null, expectedSha);
+    const copied = readOnlyCopyFileVerified(srcBlobPath, null, expectedSha, { returnBytes: false });
     const mediaKey = copied.sha256;
     if (!dryRun) {
       const dstFile = join(workDir, 'media_public', mediaKey);
-      if (!existsSync(dstFile)) writeFileSync(dstFile, copied.bytes, { mode: 0o600 });
+      if (!existsSync(dstFile)) readOnlyCopyFileVerified(srcBlobPath, dstFile, mediaKey, { returnBytes: false });
     }
     mediaPublicCount += 1;
     const assetId = `${spaceId}:${filename}:${mediaKey.slice(0, 12)}`;
@@ -362,13 +389,13 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
   };
 
   const putPrincipalArtifact = (principalId, spaceId, logicalRef, srcBlobPath) => {
-    const copied = readOnlyCopyFileVerified(srcBlobPath, null);
+    const copied = readOnlyCopyFileVerified(srcBlobPath, null, null, { returnBytes: false });
     const fileKey = toSafeFileKey(`${spaceId}:${principalId}:${logicalRef}`, copied.sha256);
     if (!dryRun) {
       const dirP = join(workDir, 'artifacts_principal', principalId);
       mkdirSync(dirP, { recursive: true, mode: 0o700 });
       const dst = join(dirP, fileKey);
-      if (!existsSync(dst)) writeFileSync(dst, copied.bytes, { mode: 0o600 });
+      if (!existsSync(dst)) readOnlyCopyFileVerified(srcBlobPath, dst, copied.sha256, { returnBytes: false });
     }
     artifactsPrincipalCount += 1;
     wsDb.prepare('INSERT OR REPLACE INTO private_files(key, id, space, content) VALUES(?,?,?,NULL)').run(fileKey, principalId, spaceId);
@@ -377,7 +404,13 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
 
   for (const mRow of paginateByPk(mainRo, 'host_media_namespaces', ['namespace_id', 'filename'], pageSize)) {
     const spId = nsToSpaceId.get(mRow.namespace_id) ?? mRow.namespace_id;
-    const res = putPublicMedia(spId, mRow.filename, join(resolvedSource, 'blobs', 'media', mRow.filename), 'public', null, 'image/png');
+    const srcMediaFile = join(resolvedSource, 'blobs', 'media', mRow.filename);
+    if (!existsSync(srcMediaFile)) {
+      mediaMap.__quarantinedMissing.add(mRow.filename);
+      recordQuarantined('ownclass.db', 'host_media_namespaces', `${mRow.namespace_id}:${mRow.filename}`, 'MISSING_LEGACY_MEDIA_FILE_ON_DISK', mRow);
+      continue;
+    }
+    const res = putPublicMedia(spId, mRow.filename, srcMediaFile, 'public', null, inferImageMime(mRow.filename));
     recordMapped('ownclass.db', 'host_media_namespaces', `${mRow.namespace_id}:${mRow.filename}`, 'media_public_assets', res.mediaKey, 'PUBLIC_MEDIA');
   }
 
@@ -385,7 +418,7 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
   if (existsSync(srcMediaDir)) {
     for (const fname of readdirSync(srcMediaDir).sort()) {
       const full = join(srcMediaDir, fname);
-      if (!mediaMap.has(fname) && lstatSync(full).isFile()) putPublicMedia('shared_library', fname, full, 'public', null, 'image/png');
+      if (!mediaMap.has(fname) && lstatSync(full).isFile()) putPublicMedia('shared_library', fname, full, 'public', null, inferImageMime(fname));
     }
   }
 
@@ -605,16 +638,38 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
         wsDb.prepare('INSERT INTO spaces_v22(space_id,kind,owner_principal_id,title) VALUES(?,?,?,?)').run(personalSpace, 'personal', ownerPid, `${ownerPid} 的个人书房`);
         wsDb.prepare('INSERT OR IGNORE INTO memberships(id,space,role,credential) VALUES(?,?,?,NULL)').run(ownerPid, personalSpace, 'personal');
       }
-      const memoMediaRefs = [...String(memo.content).matchAll(/blobs\/memos\/([A-Za-z0-9._-]+)/g)].map((m) => m[1]);
+      const parsedTagsRaw = JSON.parse(memo.tags_json || '[]');
+      const structuredMemoMedia =
+        parsedTagsRaw && typeof parsedTagsRaw === 'object' && !Array.isArray(parsedTagsRaw) && parsedTagsRaw.memoMedia
+          ? parsedTagsRaw.memoMedia
+          : null;
+      const structuredMediaFile =
+        structuredMemoMedia &&
+        /^[0-9a-f]{64}$/i.test(String(structuredMemoMedia.sha256 ?? '')) &&
+        /^[a-z0-9]{1,12}$/i.test(String(structuredMemoMedia.format ?? ''))
+          ? `${String(structuredMemoMedia.sha256).toLowerCase()}.${String(structuredMemoMedia.format).toLowerCase()}`
+          : null;
+      const memoMediaRefs = [
+        ...new Set([
+          ...[...String(memo.content).matchAll(/blobs\/memos\/([A-Za-z0-9._-]+)/g)].map((m) => m[1]),
+          ...(structuredMediaFile ? [structuredMediaFile] : []),
+        ]),
+      ];
       const srcMemosDir = join(resolvedSource, 'blobs', 'memos');
-      for (const mFile of memoMediaRefs) putPrincipalArtifact(ownerPid, personalSpace, `memo:${memo.memo_id}:${mFile}`, join(srcMemosDir, mFile));
+      const memoArtifactKeys = [];
+      for (const mFile of memoMediaRefs) {
+        const art = putPrincipalArtifact(ownerPid, personalSpace, `memo:${memo.memo_id}:${mFile}`, join(srcMemosDir, mFile));
+        memoArtifactKeys.push(art.fileKey);
+      }
 
       const memoEntId = `memo_${memo.memo_id}`;
       save(wsDb, personalSpace, memoEntId, {
         type: 'memo',
         title: `随手记 ${memo.memo_id}`,
         stemMd: sanitizePublicMarkdown(memo.content, mediaMap),
-        tags: JSON.parse(memo.tags_json || '[]'),
+        tags: Array.isArray(parsedTagsRaw) ? parsedTagsRaw : (Array.isArray(parsedTagsRaw?.tags) ? parsedTagsRaw.tags : []),
+        memoMeta: Array.isArray(parsedTagsRaw) ? null : parsedTagsRaw,
+        memoArtifactKeys,
         anchoredRunId: memo.run_id ?? null,
         anchoredNodeId: memo.node_id ?? null,
       });

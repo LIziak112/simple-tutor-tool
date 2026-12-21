@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { parseDocument, studentStemMd } from '@tutor/md-dsl';
 import { computeLegacyOwnerKeyHash } from '../packages/authority-store/v22/storage.mjs';
@@ -24,6 +24,11 @@ export const CANONICAL_16_KV_PREF_KEYS = Object.freeze([
 ]);
 
 const CANONICAL_16_KV_SET = new Set(CANONICAL_16_KV_PREF_KEYS);
+export const LEGACY_V2_COMPAT_KV_MAP = Object.freeze({
+  student_self_review_enabled: 'practice_feedback',
+  practice_feedback_policy: 'practice_feedback',
+  personal_student_id: 'settings',
+});
 
 export function failMigration(code, detail = '') {
   const msg = detail ? `${code}: ${detail}` : code;
@@ -81,7 +86,9 @@ export function* paginateByPk(roDb, tableName, pkCols, pageSize = 256) {
   }
 }
 
-export function readOnlyCopyFileVerified(srcAssetFile, dstAssetFile, expectedSha256 = null) {
+const STREAM_COPY_SLAB = Buffer.allocUnsafe(64 * 1024);
+
+export function readOnlyCopyFileVerified(srcAssetFile, dstAssetFile, expectedSha256 = null, { returnBytes = true } = {}) {
   const resolvedSrc = resolve(srcAssetFile);
   if (!existsSync(resolvedSrc)) {
     failMigration('MISSING_SOURCE_BLOB', resolvedSrc);
@@ -91,21 +98,35 @@ export function readOnlyCopyFileVerified(srcAssetFile, dstAssetFile, expectedSha
     failMigration('INVALID_SOURCE_BLOB', resolvedSrc);
   }
   const fd = openSync(resolvedSrc, constants.O_RDONLY | constants.O_NOFOLLOW);
-  let bytes;
+  const hasher = createHash('sha256');
+  let sizeBytes = 0;
+  let chunks = returnBytes ? [] : null;
   try {
-    bytes = readFileSync(fd);
+    while (true) {
+      const n = readSync(fd, STREAM_COPY_SLAB, 0, STREAM_COPY_SLAB.length, null);
+      if (n <= 0) break;
+      const slice = STREAM_COPY_SLAB.subarray(0, n);
+      hasher.update(slice);
+      sizeBytes += n;
+      if (chunks) chunks.push(Buffer.from(slice));
+    }
   } finally {
     closeSync(fd);
   }
-  const actualSha = sha256Hex(bytes);
+  const actualSha = hasher.digest('hex');
   if (expectedSha256 && actualSha.toLowerCase() !== expectedSha256.toLowerCase()) {
     failMigration('BLOB_CHECKSUM_MISMATCH', `${resolvedSrc} expected ${expectedSha256}, got ${actualSha}`);
   }
+  const bytes = chunks ? Buffer.concat(chunks, sizeBytes) : null;
   if (dstAssetFile) {
     mkdirSync(dirname(dstAssetFile), { recursive: true, mode: 0o700 });
-    writeFileSync(dstAssetFile, bytes, { mode: 0o600 });
+    if (bytes) {
+      writeFileSync(dstAssetFile, bytes, { mode: 0o600 });
+    } else {
+      copyFileSync(resolvedSrc, dstAssetFile);
+    }
   }
-  return { bytes, sha256: actualSha, sizeBytes: bytes.byteLength };
+  return { bytes, sha256: actualSha, sizeBytes };
 }
 
 export function collectTombstoneFilter(authRo, mainRo, pageSize = 256) {
@@ -217,7 +238,10 @@ export function collectTombstoneFilter(authRo, mainRo, pageSize = 256) {
 export function validateAndGroupKvPrefs(mainRo, pageSize = 256) {
   const byKey = new Map(CANONICAL_16_KV_PREF_KEYS.map((k) => [k, []]));
   for (const row of paginateByPk(mainRo, 'host_kv_prefs', ['namespace_id', 'scope_id', 'pref_key'], pageSize)) {
-    if (!CANONICAL_16_KV_SET.has(row.pref_key)) {
+    const mappedCanonicalKey = CANONICAL_16_KV_SET.has(row.pref_key)
+      ? row.pref_key
+      : LEGACY_V2_COMPAT_KV_MAP[row.pref_key] ?? null;
+    if (!mappedCanonicalKey) {
       failMigration('UNKNOWN_KV_PREF_KEY', `${row.namespace_id}/${row.scope_id}/${row.pref_key}`);
     }
     let parsed;
@@ -226,11 +250,18 @@ export function validateAndGroupKvPrefs(mainRo, pageSize = 256) {
     } catch {
       failMigration('CORRUPT_KV_PREF_JSON', `${row.namespace_id}/${row.scope_id}/${row.pref_key}`);
     }
-    byKey.get(row.pref_key).push({
+    let normalizedVal = parsed;
+    if (row.pref_key === 'student_self_review_enabled') {
+      normalizedVal = { studentSelfReviewEnabled: Boolean(parsed) };
+    } else if (row.pref_key === 'practice_feedback_policy') {
+      normalizedVal = { practiceFeedbackPolicy: parsed ?? null };
+    }
+    byKey.get(mappedCanonicalKey).push({
       namespaceId: row.namespace_id,
       scopeId: row.scope_id,
       prefKey: row.pref_key,
-      value: parsed,
+      canonicalKey: mappedCanonicalKey,
+      value: normalizedVal,
       updatedAt: row.updated_at,
     });
   }
@@ -308,9 +339,12 @@ export function sanitizePublicMarkdown(rawMd, mediaMap) {
 export function rewriteMarkdownMediaRefs(rawText, mediaMap) {
   if (typeof rawText !== 'string' || !rawText.includes('blobs/media/')) return rawText;
   return rawText.replace(/(?:\.\.?\/|\/)*blobs\/media\/([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif))/gi, (full, filename) => {
-    const mappedSha = mediaMap.get(filename);
-    if (!mappedSha) failMigration('MISSING_SOURCE_MEDIA', filename);
-    return `media_public/${mappedSha}`;
+    const mappedSha = mediaMap?.get(filename);
+    if (mappedSha) return `media_public/${mappedSha}`;
+    if (mediaMap?.__quarantinedMissing?.has(filename)) {
+      return `media_public/quarantined_missing_${filename}`;
+    }
+    failMigration('MISSING_SOURCE_MEDIA', filename);
   });
 }
 
