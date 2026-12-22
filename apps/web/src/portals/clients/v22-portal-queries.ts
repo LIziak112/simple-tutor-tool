@@ -102,6 +102,10 @@ export function createV22PortalQueryOverrides(
         "teacher.attempts",
         { ...(params ?? {}) },
       ) as ReturnType<ClientServices["fetchTeacherAttemptsApi"]>,
+    fetchTeacherAttemptDetailApi: (attemptId) =>
+      queryV22(looseRecordSchema, "teacher.attemptDetail", {
+        id: attemptId,
+      }) as ReturnType<ClientServices["fetchTeacherAttemptDetailApi"]>,
     fetchPendingMarksApi: (params) =>
       queryV22(
         looseRecordSchema,
@@ -182,10 +186,11 @@ export function createV22PortalQueryOverrides(
       queryV22(looseRecordSchema, "teacher.reportDetail", { id }) as ReturnType<
         ClientServices["fetchReportDetail"]
       >,
-    sharedMemosApi: () =>
-      queryV22(looseRecordSchema, "teacher.sharedMemos") as ReturnType<
-        ClientServices["sharedMemosApi"]
-      >,
+    sharedMemosApi: (studentId, cursor) =>
+      queryV22(looseRecordSchema, "teacher.sharedMemos", {
+        studentId,
+        ...(cursor !== undefined ? { cursor } : {}),
+      }) as ReturnType<ClientServices["sharedMemosApi"]>,
     previewLearningPackApi: (params) =>
       queryV22(
         looseRecordSchema,
@@ -215,10 +220,10 @@ export function createV22PortalQueryOverrides(
         id,
         courseId,
       }) as ReturnType<ClientServices["fetchStudentLectureApi"]>,
-    fetchLessonLandingApi: (courseId, unitId) =>
+    fetchLessonLandingApi: (lectureId, courseId) =>
       queryV22(looseRecordSchema, "student.lessonLanding", {
-        courseId,
-        unitId,
+        unitId: lectureId,
+        ...(courseId !== undefined ? { courseId } : {}),
       }) as ReturnType<ClientServices["fetchLessonLandingApi"]>,
     fetchStudentAssignmentsApi: () =>
       queryV22(looseRecordSchema, "student.assignments") as ReturnType<
@@ -290,10 +295,13 @@ export function createV22PortalQueryOverrides(
       queryV22(looseRecordSchema, "student.aiConnections") as ReturnType<
         ClientServices["fetchStudentAiConnectionsApi"]
       >,
-    fetchStudentAiStatusApi: () =>
-      queryV22(looseRecordSchema, "student.aiStatus") as ReturnType<
-        ClientServices["fetchStudentAiStatusApi"]
-      >,
+    fetchStudentAiStatusApi: (attemptId, questionId, signal) =>
+      queryV22(
+        looseRecordSchema,
+        "student.aiStatus",
+        { attemptId, questionId },
+        signal,
+      ) as ReturnType<ClientServices["fetchStudentAiStatusApi"]>,
     fetchStudentAiQueueSummaryApi: () =>
       queryV22(looseRecordSchema, "student.aiQueueSummary") as ReturnType<
         ClientServices["fetchStudentAiQueueSummaryApi"]
@@ -304,16 +312,20 @@ export function createV22PortalQueryOverrides(
         "student.aiTasks",
         (params ?? {}) as Record<string, unknown>,
       ) as ReturnType<ClientServices["listStudentAiQueueApi"]>,
-    listStudentAiTasksApi: (params) =>
+    listStudentAiTasksApi: (params, signal) =>
       queryV22(
         looseRecordSchema,
         "student.aiTasks",
         (params ?? {}) as Record<string, unknown>,
+        signal,
       ) as ReturnType<ClientServices["listStudentAiTasksApi"]>,
-    fetchStudentAiTaskApi: (id) =>
-      queryV22(looseRecordSchema, "student.aiTaskDetail", { id }) as ReturnType<
-        ClientServices["fetchStudentAiTaskApi"]
-      >,
+    fetchStudentAiTaskApi: (id, signal) =>
+      queryV22(
+        looseRecordSchema,
+        "student.aiTaskDetail",
+        { id },
+        signal,
+      ) as ReturnType<ClientServices["fetchStudentAiTaskApi"]>,
     listStudentAiAttemptReviewsApi: (params) =>
       queryV22(
         looseRecordSchema,
@@ -322,16 +334,23 @@ export function createV22PortalQueryOverrides(
           ? { attemptId: params }
           : (params ?? {}) as Record<string, unknown>,
       ) as ReturnType<ClientServices["listStudentAiAttemptReviewsApi"]>,
-    fetchStudentAiAttemptReviewDetailApi: (id) =>
-      queryV22(looseRecordSchema, "student.aiAttemptReviewDetail", {
-        id,
-      }) as ReturnType<ClientServices["fetchStudentAiAttemptReviewDetailApi"]>,
-    fetchStudentAiAttemptReviewPreviewApi: (id) =>
+    fetchStudentAiAttemptReviewDetailApi: (id, signal) =>
+      queryV22(
+        looseRecordSchema,
+        "student.aiAttemptReviewDetail",
+        { id },
+        signal,
+      ) as ReturnType<ClientServices["fetchStudentAiAttemptReviewDetailApi"]>,
+    fetchStudentAiAttemptReviewPreviewApi: (attemptId) =>
       queryV22(looseRecordSchema, "student.aiAttemptReviewPreview", {
-        id,
+        attemptId,
       }) as ReturnType<ClientServices["fetchStudentAiAttemptReviewPreviewApi"]>,
-    fetchInkProfiles: () =>
-      queryV22(looseRecordSchema, "common.inkProfiles") as ReturnType<
+    fetchInkProfiles: (account) =>
+      queryV22(
+        z.object({ profiles: z.array(z.unknown()) }),
+        "common.inkProfiles",
+        { role: account?.role },
+      ).then((d) => d.profiles) as ReturnType<
         ClientServices["fetchInkProfiles"]
       >,
     listDevicesApi: () =>

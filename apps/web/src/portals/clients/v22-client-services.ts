@@ -9,6 +9,8 @@ import { ApiError } from "@/lib/api-error";
 import type { HttpRuntime } from "./http-runtime";
 import type { ClientServices } from "./service-types";
 import { createClientServices } from "./services";
+import { createV22AiMutationOverrides } from "./v22-ai-mutations";
+import { createV22LearnerMutationOverrides } from "./v22-learner-mutations";
 import { createV22ManageContentMutationOverrides } from "./v22-manage-content-mutations";
 import { createV22ManageOrgMutationOverrides } from "./v22-manage-org-mutations";
 import { createV22PortalQueryOverrides } from "./v22-portal-queries";
@@ -171,12 +173,16 @@ export function createV22ClientServices(http: HttpRuntime): ClientServices {
 
   const orgMutationOverrides = createV22ManageOrgMutationOverrides(http, clearSessionCache);
   const contentMutationOverrides = createV22ManageContentMutationOverrides(http, deps);
+  const learnerMutationOverrides = createV22LearnerMutationOverrides(http);
+  const aiMutationOverrides = createV22AiMutationOverrides(http);
 
   const services: ClientServices = {
     ...base,
     ...queryOverrides,
     ...orgMutationOverrides,
     ...contentMutationOverrides,
+    ...learnerMutationOverrides,
+    ...aiMutationOverrides,
 
     fetchPublicSession: async (signal?: AbortSignal) => {
       const snap = await readV22PublicSession(signal);

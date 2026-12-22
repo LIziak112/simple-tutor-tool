@@ -15,7 +15,7 @@ import {
   safeJsonParse,
 } from './portal-readonly-util.mjs';
 
-export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMapper }) {
+export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMapper, learnerWriter, memosWriter, aiWriter }) {
   const { toContractUuid, fromContractUuid } = uuidMapper ?? createContractUuidMapper(db);
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -724,11 +724,13 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
         });
         return { ok: true, data: { attempts, total: attempts.length } };
       }
+      case 'teacher.attemptDetail':
+        return learnerWriter.buildTeacherAttemptDetail(actor, params?.id ?? params?.attemptId);
       case 'teacher.pendingMarks':
-        return { ok: true, data: { marks: loadPendingMarks(actor.space) } };
+        return { ok: true, data: { marks: learnerWriter ? learnerWriter.buildPendingMarks(actor, params) : loadPendingMarks(actor.space) } };
       case 'teacher.analyticsOverview': {
         const roster = loadRoster(actor.space, true);
-        const pendingMarks = loadPendingMarks(actor.space);
+        const pendingMarks = learnerWriter ? learnerWriter.buildPendingMarks(actor, {}) : loadPendingMarks(actor.space);
         const range = buildAnalyticsRange(params);
         const focusDays = Number.isInteger(Number(params?.focusDays)) && Number(params.focusDays) >= 1 ? Number(params.focusDays) : 14;
         const focusFrom = new Date(Date.now() - focusDays * 86400_000).toISOString();
@@ -844,18 +846,15 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
         };
       }
       case 'teacher.capabilityProfile':
-        return { ok: true, data: safeJsonParse(spSetRow?.capability_profile_json, { enabled: {} }) };
+        return { ok: true, data: aiWriter.readCapabilityProfile(actor.space) };
       case 'teacher.practiceFeedbackSettings':
-        return { ok: true, data: safeJsonParse(spSetRow?.practice_feedback_json, { studentSelfReviewEnabled: false, practiceFeedbackPolicy: 'immediate' }) };
+        return { ok: true, data: aiWriter.readPracticeFeedbackSettings(actor.space) };
       case 'teacher.aiSettings':
-        return { ok: true, data: safeJsonParse(spSetRow?.ai_settings_json, { enabled: false }) };
+        return { ok: true, data: aiWriter.readTeacherAiSettings(actor.space) };
       case 'teacher.aiPrompts':
-        return { ok: true, data: safeJsonParse(prefRow?.ai_prompts_json, { templates: [] }) };
-      case 'teacher.aiPolicyOverride': {
-        const sid = fromContractUuid(params?.studentId);
-        const row = get('SELECT ai_policy_override FROM space_member_profiles WHERE space_id=? AND principal_id=?', actor.space, sid);
-        return { ok: true, data: { override: safeJsonParse(row?.ai_policy_override, null) } };
-      }
+        return { ok: true, data: aiWriter.readTeacherAiPrompts(actor) };
+      case 'teacher.aiPolicyOverride':
+        return { ok: true, data: aiWriter.readAiPolicyOverride(actor, params?.subject ?? params?.studentId ?? params) };
       case 'teacher.studentReports':
       case 'teacher.sharedMemos': {
         if (op === 'teacher.studentReports') {
@@ -875,19 +874,7 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
             },
           };
         }
-        const sharedMemos = loadSpaceEntities(db, actor.space)
-          .filter((e) => e.type === 'memo' && String(e.id).startsWith('shared_memo_'))
-          .map((e, idx) => ({
-            id: toContractUuid(e.id),
-            seq: idx + 1,
-            kind: 'text',
-            text: String(e.restrictedSlot?.content ?? e.publicSlot?.stemMd ?? e.title ?? ''),
-            media: null,
-            tags: Array.isArray(e.restrictedSlot?.tags) ? e.restrictedSlot.tags : [],
-            recordedAt: resolveIsoTimestamp(e.restrictedSlot?.createdAt),
-            sourceLabel: null,
-          }));
-        return { ok: true, data: { memos: sharedMemos, nextCursor: null } };
+        return { ok: true, data: memosWriter.listSharedMemosForTeacher(actor, params?.studentId) };
       }
       case 'teacher.reportDetail': {
         const targetId = fromContractUuid(params?.id);

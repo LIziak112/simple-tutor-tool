@@ -368,7 +368,7 @@ export function createCourseAssignmentWriteHandler({ db, stores, core, projectio
               }
             }
             const questions = qEnts.length > 0
-              ? qEnts.map((qe) => qe.restrictedSlot ?? qe.publicSlot)
+              ? qEnts.map((qe) => ({ id: qe.restrictedSlot?.questionLocalId ?? qe.id, unitId: qe.restrictedSlot?.unitId ?? gUnits[0], ...(qe.restrictedSlot ?? qe.publicSlot) }))
               : [{ type: 'short', stemMd: sanitizePublicText(title, '练习题'), difficulty: 1, knowledge: [] }];
             const kinds = questions.map(slotKindForQuestion);
             const weights = distributeEqualWeights(questions.length);

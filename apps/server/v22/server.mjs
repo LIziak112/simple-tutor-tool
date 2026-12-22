@@ -303,6 +303,9 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
     res.setHeader('Content-Type', 'application/json');
     try {
       await ready;
+      if (await portal.handleRestRoute(req, res)) {
+        return;
+      }
       if ((req.method === 'GET' || req.method === 'HEAD') && portal.handleGet(req, res)) {
         return;
       }

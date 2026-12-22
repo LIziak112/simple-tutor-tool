@@ -16,9 +16,13 @@ import {
 import { createLearnerReadonlyQueryHandler } from './portal-readonly-learner.mjs';
 import { createTeacherReadonlyQueryHandler } from './portal-readonly-teacher.mjs';
 import { buildActorProfile, createContractUuidMapper, safeJsonParse } from './portal-readonly-util.mjs';
+import { createKernelGateway } from './portal-kernel-gateway.mjs';
+import { createAiAndStagingHandler } from './portal-write-ai.mjs';
 import { createBinaryWriteHandler } from './portal-write-binary.mjs';
 import { createContentWriteHandler } from './portal-write-content.mjs';
 import { createCourseAssignmentWriteHandler } from './portal-write-courses.mjs';
+import { createLearnerWriteHandler } from './portal-write-learner.mjs';
+import { createMemosAndOutboxHandler } from './portal-write-memos.mjs';
 import { createOrgWriteHandler } from './portal-write-org.mjs';
 import { ensurePortalV22Schema } from './portal-schema.mjs';
 import { createTeacherAdminRoutes } from './teacher-admin-routes.mjs';
@@ -60,8 +64,12 @@ export function mountPortalV22Routes({
     restoreWithAuthority,
   });
   const uuidMapper = createContractUuidMapper(db);
-  const handleTeacherReadonlyOp = createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMapper });
-  const handleLearnerReadonlyOp = createLearnerReadonlyQueryHandler({ db, projections, uuidMapper });
+  const kernelGateway = createKernelGateway({ db, stores, core, projections, uuidMapper });
+  const learnerWriter = createLearnerWriteHandler({ db, stores, core, projections, uuidMapper, kernelGateway });
+  const memosWriter = createMemosAndOutboxHandler({ db, stores, uuidMapper });
+  const aiWriter = createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learnerWriter });
+  const handleTeacherReadonlyOp = createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMapper, learnerWriter, memosWriter, aiWriter });
+  const handleLearnerReadonlyOp = createLearnerReadonlyQueryHandler({ db, projections, uuidMapper, learnerWriter, memosWriter, aiWriter });
   const orgWriter = createOrgWriteHandler({ db, sessions, hash, verify, uuidMapper });
   const handleCourseAssignmentMutateOp = createCourseAssignmentWriteHandler({ db, stores, core, projections, uuidMapper });
   const handleContentMutateOp = createContentWriteHandler({ db, uuidMapper, handleCourseAssignmentMutateOp });
@@ -703,7 +711,7 @@ export function mountPortalV22Routes({
       const params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params : {};
       let out;
       try {
-        out = (await orgWriter.handleOrgMutateOp(actor, body.op, params)) ?? handleCourseAssignmentMutateOp(actor, body.op, params) ?? handleContentMutateOp(actor, body.op, params);
+        out = aiWriter.handleAiMutateOp(actor, body.op, params) ?? memosWriter.handleMemosMutateOp(actor, body.op, params) ?? learnerWriter.handleLearnerMutateOp(actor, body.op, params) ?? (await orgWriter.handleOrgMutateOp(actor, body.op, params)) ?? handleCourseAssignmentMutateOp(actor, body.op, params) ?? handleContentMutateOp(actor, body.op, params);
       } catch (e) {
         sendAuthJsonError(res, e?.status || 400, e?.code || 'VALIDATION_ERROR', e?.message || '操作失败');
         return true;
@@ -935,9 +943,28 @@ export function mountPortalV22Routes({
     return false;
   }
 
+  async function handleRestRoute(req, res) {
+    try {
+      const actor = typeof resolveRequestActor === 'function' ? resolveRequestActor(req) : null;
+      if (actor && isDisabled(actor.id)) {
+        sendAuthJsonError(res, 403, 'ACCOUNT_DISABLED', '账号已停用');
+        return true;
+      }
+      if (await kernelGateway.handleRestRoute(req, res, actor)) return true;
+      if (await memosWriter.handleRestRoute(req, res, actor)) return true;
+      if (await aiWriter.handleRestRoute(req, res, actor)) return true;
+      if (await learnerWriter.handleRestRoute(req, res, actor)) return true;
+      return false;
+    } catch (e) {
+      sendAuthJsonError(res, e?.status || 400, e?.code || 'VALIDATION_ERROR', e?.message || '操作失败');
+      return true;
+    }
+  }
+
   return {
     provisionPersonal,
     grantAdmin,
+    handleRestRoute,
     handleGet,
     handleRawPost: binaryWriter.handleRawPost,
     handleUnauthenticatedPost,
