@@ -57,25 +57,27 @@ export function createV22PortalQueryOverrides(
       queryV22(looseRecordSchema, "teacher.lectureUsage", { id }) as ReturnType<
         ClientServices["fetchLectureUsageApi"]
       >,
-    fetchQuestionDetail: (id) =>
+    fetchQuestionDetail: (id, unitId) =>
       queryV22(looseRecordSchema, "teacher.questionDetail", {
         id,
+        unitId,
       }) as ReturnType<ClientServices["fetchQuestionDetail"]>,
     fetchLectureDetail: (id) =>
       queryV22(looseRecordSchema, "teacher.lectureDetail", {
         id,
       }) as ReturnType<ClientServices["fetchLectureDetail"]>,
-    fetchTeacherCourses: () =>
-      queryV22(looseRecordSchema, "teacher.courses") as ReturnType<
-        ClientServices["fetchTeacherCourses"]
-      >,
+    fetchTeacherCourses: (archived) =>
+      queryV22(looseRecordSchema, "teacher.courses", {
+        archived,
+      }) as ReturnType<ClientServices["fetchTeacherCourses"]>,
     fetchCourseDetail: (id) =>
       queryV22(looseRecordSchema, "teacher.courseDetail", { id }) as ReturnType<
         ClientServices["fetchCourseDetail"]
       >,
-    fetchCourseStudentView: (id) =>
+    fetchCourseStudentView: (id, studentId) =>
       queryV22(looseRecordSchema, "teacher.courseStudentView", {
         id,
+        studentId,
       }) as ReturnType<ClientServices["fetchCourseStudentView"]>,
     fetchCourseProgressApi: (id) =>
       queryV22(looseRecordSchema, "teacher.courseProgress", {
@@ -85,10 +87,11 @@ export function createV22PortalQueryOverrides(
       queryV22(looseRecordSchema, "teacher.students", {
         includeArchived,
       }) as ReturnType<ClientServices["fetchStudentsApi"]>,
-    fetchAssignmentsApi: () =>
-      queryV22(looseRecordSchema, "teacher.assignments") as ReturnType<
-        ClientServices["fetchAssignmentsApi"]
-      >,
+    fetchAssignmentsApi: (courseId, includeDeleted) =>
+      queryV22(looseRecordSchema, "teacher.assignments", {
+        courseId,
+        includeDeleted,
+      }) as ReturnType<ClientServices["fetchAssignmentsApi"]>,
     fetchAssignmentDetailApi: (id) =>
       queryV22(looseRecordSchema, "teacher.assignmentDetail", {
         id,
@@ -162,9 +165,10 @@ export function createV22PortalQueryOverrides(
       queryV22(looseRecordSchema, "teacher.aiPrompts") as ReturnType<
         ClientServices["fetchTeacherAiPromptsApi"]
       >,
-    fetchAiPolicyOverrideApi: (studentId) =>
+    fetchAiPolicyOverrideApi: (subject) =>
       queryV22(looseRecordSchema, "teacher.aiPolicyOverride", {
-        studentId,
+        studentId: typeof subject === "string" ? subject : subject?.id,
+        subject,
       }) as ReturnType<ClientServices["fetchAiPolicyOverrideApi"]>,
     fetchStudentReports: (params) =>
       queryV22(

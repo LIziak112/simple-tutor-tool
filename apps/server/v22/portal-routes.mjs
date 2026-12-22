@@ -15,7 +15,11 @@ import {
 } from './auth-security.mjs';
 import { createLearnerReadonlyQueryHandler } from './portal-readonly-learner.mjs';
 import { createTeacherReadonlyQueryHandler } from './portal-readonly-teacher.mjs';
-import { buildActorProfile, safeJsonParse } from './portal-readonly-util.mjs';
+import { buildActorProfile, createContractUuidMapper, safeJsonParse } from './portal-readonly-util.mjs';
+import { createBinaryWriteHandler } from './portal-write-binary.mjs';
+import { createContentWriteHandler } from './portal-write-content.mjs';
+import { createCourseAssignmentWriteHandler } from './portal-write-courses.mjs';
+import { createOrgWriteHandler } from './portal-write-org.mjs';
 import { ensurePortalV22Schema } from './portal-schema.mjs';
 import { createTeacherAdminRoutes } from './teacher-admin-routes.mjs';
 import { createV22WebStaticHandler } from './web-static.mjs';
@@ -55,8 +59,13 @@ export function mountPortalV22Routes({
     projections,
     restoreWithAuthority,
   });
-  const handleTeacherReadonlyOp = createTeacherReadonlyQueryHandler({ dir, db, projections });
-  const handleLearnerReadonlyOp = createLearnerReadonlyQueryHandler({ db, projections });
+  const uuidMapper = createContractUuidMapper(db);
+  const handleTeacherReadonlyOp = createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMapper });
+  const handleLearnerReadonlyOp = createLearnerReadonlyQueryHandler({ db, projections, uuidMapper });
+  const orgWriter = createOrgWriteHandler({ db, sessions, hash, verify, uuidMapper });
+  const handleCourseAssignmentMutateOp = createCourseAssignmentWriteHandler({ db, stores, core, projections, uuidMapper });
+  const handleContentMutateOp = createContentWriteHandler({ db, uuidMapper, handleCourseAssignmentMutateOp });
+  const binaryWriter = createBinaryWriteHandler({ dir, db, stores, projections, verify, restoreWithAuthority, resolveRequestActor, uuidMapper });
 
   const isDisabled = (principalId) =>
     Boolean(get('SELECT 1 FROM disabled_principals WHERE principal_id=?', principalId));
@@ -108,6 +117,7 @@ export function mountPortalV22Routes({
   }
 
   function handleGet(req, res) {
+    if (binaryWriter.handleBinaryGet(req, res)) return true;
     const rawUrl = typeof req.url === 'string' ? req.url : '/';
     const pathname = rawUrl.split('?')[0];
     if (
@@ -209,6 +219,15 @@ export function mountPortalV22Routes({
   }
 
   async function handleUnauthenticatedPost(req, res, body, only, transportInfo) {
+    if (req.url === '/portal/mutate' && typeof body.op === 'string' && body.op.startsWith('public.')) {
+      only('op', 'params');
+      const params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params : {};
+      const out = await orgWriter.handlePublicMutateOp(body.op, params, res, transportInfo);
+      if (!out) return sendAuthJsonError(res, 404, 'NOT_FOUND', '不支持的公开写操作'), true;
+      if (!out.ok) return sendAuthJsonError(res, out.status || 400, out.error || 'VALIDATION_ERROR', out.message || '请求失败'), true;
+      res.end(JSON.stringify({ ok: true, data: out.data }));
+      return true;
+    }
     if (req.url === '/session/public') {
       only();
       const actor = typeof resolveRequestActor === 'function' ? resolveRequestActor(req) : null;
@@ -675,6 +694,32 @@ export function mountPortalV22Routes({
     const asStudent = actor.role === 'personal' ? { ...actor, role: 'student' } : actor;
     const asTeacher = actor.role === 'personal' ? { ...actor, role: 'teacher' } : actor;
 
+    if (await binaryWriter.handleBinaryAuthedJsonPost(req, res, actor, body)) {
+      return true;
+    }
+    if (req.url === '/portal/mutate') {
+      only('op', 'params');
+      ok(typeof body.op === 'string' && body.op.length > 0 && body.op.length <= 64);
+      const params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params : {};
+      let out;
+      try {
+        out = (await orgWriter.handleOrgMutateOp(actor, body.op, params)) ?? handleCourseAssignmentMutateOp(actor, body.op, params) ?? handleContentMutateOp(actor, body.op, params);
+      } catch (e) {
+        sendAuthJsonError(res, e?.status || 400, e?.code || 'VALIDATION_ERROR', e?.message || '操作失败');
+        return true;
+      }
+      if (!out) {
+        sendAuthJsonError(res, 404, 'NOT_FOUND', '不支持的写操作');
+        return true;
+      }
+      if (!out.ok) {
+        res.writeHead(out.status || 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: out.error || 'VALIDATION_ERROR', message: out.message || '操作失败', ...(out._issues ? { _issues: out._issues } : {}) }));
+        return true;
+      }
+      res.end(JSON.stringify({ ok: true, data: out.data }));
+      return true;
+    }
     if (req.url === '/portal/query') {
       only('op', 'params');
       ok(typeof body.op === 'string' && body.op.length > 0 && body.op.length <= 64);
@@ -894,6 +939,7 @@ export function mountPortalV22Routes({
     provisionPersonal,
     grantAdmin,
     handleGet,
+    handleRawPost: binaryWriter.handleRawPost,
     handleUnauthenticatedPost,
     handleAuthenticatedPost,
   };

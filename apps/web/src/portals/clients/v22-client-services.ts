@@ -9,6 +9,8 @@ import { ApiError } from "@/lib/api-error";
 import type { HttpRuntime } from "./http-runtime";
 import type { ClientServices } from "./service-types";
 import { createClientServices } from "./services";
+import { createV22ManageContentMutationOverrides } from "./v22-manage-content-mutations";
+import { createV22ManageOrgMutationOverrides } from "./v22-manage-org-mutations";
 import { createV22PortalQueryOverrides } from "./v22-portal-queries";
 
 const RFC_UUID_RE =
@@ -122,6 +124,7 @@ async function throwIfNotOk(res: Response, fallbackCode = "UNAUTHORIZED"): Promi
  */
 export function createV22ClientServices(http: HttpRuntime): ClientServices {
   const base = createClientServices(http);
+  const deps = (): ClientServices => services;
   const queryOverrides = createV22PortalQueryOverrides(http);
 
   let inFlightSession: Promise<V22PublicSession> | null = null;
@@ -166,9 +169,14 @@ export function createV22ClientServices(http: HttpRuntime): ClientServices {
     return snap.actor;
   }
 
+  const orgMutationOverrides = createV22ManageOrgMutationOverrides(http, clearSessionCache);
+  const contentMutationOverrides = createV22ManageContentMutationOverrides(http, deps);
+
   const services: ClientServices = {
     ...base,
     ...queryOverrides,
+    ...orgMutationOverrides,
+    ...contentMutationOverrides,
 
     fetchPublicSession: async (signal?: AbortSignal) => {
       const snap = await readV22PublicSession(signal);
@@ -318,12 +326,12 @@ export function createV22ClientServices(http: HttpRuntime): ClientServices {
     },
 
     downloadBackupApi: async () => {
-      const res = await postV22Raw(http, "/admin/backup", {
+      const res = await postV22Raw(http, "/portal/backup/download", {
         label: "manual",
       });
       await throwIfNotOk(res, "BACKUP_FAILED");
       const blob = await res.blob();
-      const filename = base.filenameFromDisposition(res, "ownclass-backup.json");
+      const filename = base.filenameFromDisposition(res, "ownclass-backup.zip");
       base.saveBlobAs(blob, filename);
       return filename;
     },

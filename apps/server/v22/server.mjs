@@ -309,6 +309,9 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
       check(req.method === 'POST');
       const transportInfo = transport(req, trustProxy);
       const { tls, name, attrs } = transportInfo;
+      if (await portal.handleRawPost(req, res, transportInfo)) {
+        return;
+      }
       const chunks = [];
       let size = 0;
       for await (const b of req) {

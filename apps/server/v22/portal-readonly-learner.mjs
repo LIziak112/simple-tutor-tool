@@ -4,22 +4,29 @@ import {
   isLectureEntity,
   isRealCourseEntity,
   loadSpaceEntities,
+  readSpaceMeta,
   resolveEntityOrCohortTitle,
   resolveIsoTimestamp,
   safeJsonParse,
 } from './portal-readonly-util.mjs';
 
-export function createLearnerReadonlyQueryHandler({ db, projections }) {
-  const { toContractUuid, fromContractUuid } = createContractUuidMapper();
+export function createLearnerReadonlyQueryHandler({ db, projections, uuidMapper }) {
+  const { toContractUuid, fromContractUuid } = uuidMapper ?? createContractUuidMapper(db);
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
 
   function projectStudentCourses(actor, asStudent) {
     const entities = loadSpaceEntities(db, actor.space);
     return entities
-      .filter(isRealCourseEntity)
+      .filter((e) => {
+        if (!isRealCourseEntity(e)) return false;
+        if (actor.role === 'personal') return true;
+        const members = e.restrictedSlot?.memberIds;
+        return !Array.isArray(members) || members.includes(actor.id);
+      })
       .map((e) => {
         const pub = e.publicSlot ?? {};
+        const rest = e.restrictedSlot ?? {};
         const manifestItems = Array.isArray(e.manifestSlot?.items)
           ? e.manifestSlot.items
           : Array.isArray(pub.items)
@@ -33,8 +40,8 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
         }
         return {
           id: toContractUuid(e.id),
-          name: String(pub.name || pub.title || e.id).trim() || e.id,
-          description: pub.description ? String(pub.description) : null,
+          name: String(rest.name || rest.title || pub.name || pub.title || e.id).trim() || e.id,
+          description: (rest.description ?? pub.description) ? String(rest.description ?? pub.description) : null,
           visibleLectureCount:
             manifestItems.filter((it) => (it?.kind ?? it?.itemType) === 'lecture' && it?.visible !== false).length ||
             (catalog?.entries?.filter((x) => x.kind === 'lecture').length ?? 0),
@@ -102,6 +109,7 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
     return gaps.map((g, idx) => {
       const ent = entById.get(g.targetKey) ?? null;
       const pub = ent?.publicSlot ?? {};
+      const rest = ent?.restrictedSlot ?? {};
       const stem = String(pub.stemMd || pub.title || g.targetKey || '错题记录');
       const asgId = toContractUuid(`gap_asg_${g.targetKey || idx}`);
       return {
@@ -115,8 +123,8 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
         unitTitle: null,
         attemptNo: 1,
         type: 'short',
-        difficulty: Number.isInteger(pub.difficulty) ? pub.difficulty : 1,
-        knowledge: Array.isArray(pub.knowledge) && pub.knowledge.length > 0 ? pub.knowledge : [],
+        difficulty: Number.isInteger(rest.difficulty ?? pub.difficulty) ? (rest.difficulty ?? pub.difficulty) : 1,
+        knowledge: Array.isArray(rest.knowledge ?? pub.knowledge) ? (rest.knowledge ?? pub.knowledge) : [],
         stemMd: stem,
         answers: null,
         solutionMd: null,
@@ -144,37 +152,64 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
       case 'common.inkProfiles':
         return { ok: true, data: { profiles: safeJsonParse(prefRow?.ink_profiles_json, []) } };
       case 'common.devices':
-        return { ok: true, data: { devices: safeJsonParse(prefRow?.registered_devices_json, []) } };
+        return { ok: true, data: { devices: safeJsonParse(prefRow?.registered_devices_json, []), unassignedSessionCount: 0, currentDeviceId: null } };
       case 'common.resolveLearningContext':
         return { ok: true, data: { contexts: [] } };
       case 'student.courses':
         return { ok: true, data: { courses: projectStudentCourses(actor, asStudent) } };
       case 'student.courseDetail': {
         const targetId = fromContractUuid(params?.id);
+        const entities = loadSpaceEntities(db, actor.space);
+        const entitiesById = new Map(entities.map((e) => [e.id, e]));
         const course = projectStudentCourses(actor, asStudent).find(
           (c) => c.id === toContractUuid(targetId) || c.id === params?.id,
         );
         if (!course) return { ok: false, status: 404, error: 'NOT_FOUND', message: '课程不存在' };
-        return { ok: true, data: { id: course.id, name: course.name, description: course.description, items: [] } };
+        const crsEnt = entitiesById.get(fromContractUuid(course.id));
+        const items = (crsEnt?.manifestSlot?.items ?? [])
+          .filter((it) => it.visible !== false && (!it.publishAtMs || it.publishAtMs <= Date.now()))
+          .map((it, idx) => {
+            const kind = it.itemType === 'section' || it.kind === 'section' ? 'section' : (it.itemType === 'unit' || it.kind === 'unit' ? 'unit' : 'lecture');
+            const refEnt = it.entityId ? entitiesById.get(it.entityId) : null;
+            return {
+              id: toContractUuid(it.id),
+              parentId: it.parentId ? toContractUuid(it.parentId) : null,
+              kind,
+              refId: kind === 'section' ? null : (kind === 'unit' ? String(it.entityId || '') : toContractUuid(it.entityId || '')),
+              title: String(kind === 'section' ? (it.title || '分节') : (refEnt?.title || it.title || '内容')),
+              order: Number.isInteger(it.order) ? it.order : idx,
+            };
+          });
+        return { ok: true, data: { id: course.id, name: course.name, description: course.description, items } };
       }
       case 'student.courseAttachments': {
+        const spaceMeta = readSpaceMeta(db, actor.space);
+        const targetCourseUuid = params?.courseId ? String(params.courseId) : null;
+        const targetCourseRaw = targetCourseUuid ? fromContractUuid(targetCourseUuid) : null;
         const rows = all(
-          "SELECT asset_id, media_key, filename, mime_type, size_bytes FROM media_public_assets WHERE space_id=? AND visibility_slot='public' ORDER BY asset_id",
+          "SELECT asset_id, filename, size_bytes, entity_id FROM media_public_assets WHERE space_id=? AND visibility_slot='public' ORDER BY asset_id DESC",
           actor.space,
-        );
-        return {
-          ok: true,
-          data: {
-            attachments: rows.map((r) => ({
+        ).filter((r) => !String(r.asset_id).includes(':media:'));
+        const attachments = rows
+          .filter((r) => {
+            if (!targetCourseUuid) return true;
+            const am = spaceMeta?.attachmentsMeta?.[r.asset_id] ?? {};
+            return am.courseId === targetCourseUuid || r.entity_id === targetCourseRaw;
+          })
+          .map((r) => {
+            const am = spaceMeta?.attachmentsMeta?.[r.asset_id] ?? {};
+            const ext = (String(r.filename).split('.').pop() || '').toLowerCase();
+            const format = ['pdf', 'docx', 'txt', 'md'].includes(ext) ? ext : (am.format || 'pdf');
+            return {
               id: toContractUuid(r.asset_id),
-              filename: r.filename,
-              mimeType: r.mime_type,
-              sizeBytes: r.size_bytes,
-              url: `/media_public/${encodeURIComponent(r.media_key)}`,
-              createdAt: '2026-01-01T00:00:00.000Z',
-            })),
-          },
-        };
+              fileName: String(r.filename || 'document.pdf').slice(0, 200),
+              format,
+              bytes: Math.max(1, Number(r.size_bytes) || 1),
+              pageCount: null,
+              createdAt: resolveIsoTimestamp(am.createdAt),
+            };
+          });
+        return { ok: true, data: { attachments } };
       }
       case 'student.lectures': {
         const entities = loadSpaceEntities(db, actor.space);
@@ -182,10 +217,10 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
           .filter(isLectureEntity)
           .map((e) => ({
             id: toContractUuid(e.id),
-            kind: e.publicSlot?.kind === 'lesson' ? 'lesson' : 'lecture',
+            kind: (e.restrictedSlot?.kind ?? e.publicSlot?.kind) === 'lesson' ? 'lesson' : 'lecture',
             title: String(e.title),
-            topic: e.publicSlot?.topic ? String(e.publicSlot.topic) : null,
-            updatedAt: resolveIsoTimestamp(e.publicSlot?.updatedAt),
+            topic: (e.restrictedSlot?.topic ?? e.publicSlot?.topic) ? String(e.restrictedSlot?.topic ?? e.publicSlot?.topic) : null,
+            updatedAt: resolveIsoTimestamp(e.restrictedSlot?.updatedAt ?? e.publicSlot?.updatedAt),
           }));
         return { ok: true, data: { lectures, courses: [] } };
       }
@@ -193,15 +228,15 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
         const targetId = fromContractUuid(params?.id);
         const ent = loadSpaceEntities(db, actor.space).find((e) => e.id === targetId);
         if (!ent) return { ok: false, status: 404, error: 'NOT_FOUND', message: '讲义不存在' };
-        const isLesson = ent.publicSlot?.kind === 'lesson';
+        const isLesson = (ent.restrictedSlot?.kind ?? ent.publicSlot?.kind) === 'lesson';
         return {
           ok: true,
           data: {
             id: toContractUuid(ent.id),
             title: String(ent.title),
             kind: isLesson ? 'lesson' : 'lecture',
-            markdown: isLesson ? null : (String(ent.publicSlot?.stemMd ?? ent.publicSlot?.markdown ?? ent.title ?? '') || '# 讲义'),
-            updatedAt: resolveIsoTimestamp(ent.publicSlot?.updatedAt),
+            markdown: isLesson ? null : (String(ent.publicSlot?.stemMd ?? ent.title ?? '') || '# 讲义'),
+            updatedAt: resolveIsoTimestamp(ent.restrictedSlot?.updatedAt ?? ent.publicSlot?.updatedAt),
             courseId: toContractUuid(params?.courseId || actor.space),
             courseName: '我的课程',
             companionUnits: [],
@@ -221,7 +256,7 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
             courseName: '我的课程',
             unitId: ent.id,
             title: String(ent.title),
-            topic: ent.publicSlot?.topic ? String(ent.publicSlot.topic) : null,
+            topic: (ent.restrictedSlot?.topic ?? ent.publicSlot?.topic) ? String(ent.restrictedSlot?.topic ?? ent.publicSlot?.topic) : null,
             questionCount: countEntityQuestions(ent),
             typeDistribution: {},
             practiceRecommendation: null,
@@ -240,35 +275,39 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
           actor.space,
           actor.id,
         );
-        const assignments = rows.map((r) => {
-          const st = safeJsonParse(r.state, { phase: 'NOT_STARTED', slots: [] });
-          const target = safeJsonParse(r.target, []);
-          const released = st.phase === 'RELEASED';
-          const status = released ? 'graded' : st.phase === 'SUBMITTED_FROZEN' ? 'submitted' : st.phase === 'IN_PROGRESS' ? 'in_progress' : 'not_started';
-          const unitId = String(r.entity_id || target[2] || r.id);
-          const unitTitle = resolveEntityOrCohortTitle(db, actor.space, unitId, null, unitId);
-          const title = resolveEntityOrCohortTitle(db, actor.space, unitId, r.policy_json, unitTitle);
-          return {
-            id: toContractUuid(r.cohort_id || r.id),
-            title,
-            units: [{ id: unitId, title: unitTitle }],
-            unitCount: 1,
-            questionCount: st.slots.length,
-            dueAt: r.deadline_ms ? resolveIsoTimestamp(r.deadline_ms) : null,
-            createdAt: '2026-01-01T00:00:00.000Z',
-            status,
-          };
-        });
+        const assignments = rows
+          .filter((r) => !safeJsonParse(r.policy_json, {})?.deletedAt)
+          .map((r) => {
+            const st = safeJsonParse(r.state, { phase: 'NOT_STARTED', slots: [] });
+            const target = safeJsonParse(r.target, []);
+            const pol = safeJsonParse(r.policy_json, {});
+            const released = st.phase === 'RELEASED';
+            const status = released ? 'graded' : st.phase === 'SUBMITTED_FROZEN' ? 'submitted' : st.phase === 'IN_PROGRESS' ? 'in_progress' : 'not_started';
+            const unitIds = Array.isArray(pol?.unitIds) && pol.unitIds.length > 0 ? pol.unitIds : [String(r.entity_id || target[2] || r.id)];
+            const units = unitIds.map((uid) => ({
+              id: String(uid),
+              title: resolveEntityOrCohortTitle(db, actor.space, uid, null, String(uid)),
+            }));
+            const title = resolveEntityOrCohortTitle(db, actor.space, r.entity_id || unitIds[0], r.policy_json, units[0]?.title || '练习作业');
+            return {
+              id: toContractUuid(r.cohort_id || r.id),
+              title,
+              units,
+              unitCount: units.length,
+              questionCount: st.slots.length,
+              dueAt: r.deadline_ms ? resolveIsoTimestamp(r.deadline_ms) : null,
+              createdAt: resolveIsoTimestamp(pol?.createdAt),
+              status,
+            };
+          });
         return { ok: true, data: { assignments } };
       }
       case 'student.records': {
         const records = loadStudentRecords(actor);
         return { ok: true, data: { records, total: records.length } };
       }
-      case 'student.wrongQuestions': {
-        const questions = loadStudentWrongQuestions(actor, asStudent);
-        return { ok: true, data: { questions } };
-      }
+      case 'student.wrongQuestions':
+        return { ok: true, data: { questions: loadStudentWrongQuestions(actor, asStudent) } };
       case 'student.attemptContext':
         return { ok: true, data: { attempts: [] } };
       case 'student.notebook':
@@ -279,20 +318,22 @@ export function createLearnerReadonlyQueryHandler({ db, projections }) {
         const memos = entities
           .filter((e) => e.type === 'memo')
           .map((e, idx) => {
-            const ts = resolveIsoTimestamp(e.publicSlot?.createdAt);
-            const rawTags = Array.isArray(e.publicSlot?.tags) ? e.publicSlot.tags : [];
+            const rest = e.restrictedSlot ?? {};
+            const pub = e.publicSlot ?? {};
+            const ts = resolveIsoTimestamp(rest.createdAt ?? pub.createdAt);
+            const rawTags = Array.isArray(rest.tags ?? pub.tags) ? (rest.tags ?? pub.tags) : [];
             return {
               id: toContractUuid(e.id),
               seq: idx + 1,
               kind: 'text',
-              text: String(e.publicSlot?.content ?? e.publicSlot?.stemMd ?? e.title ?? ''),
+              text: String(rest.content ?? pub.content ?? pub.stemMd ?? e.title ?? ''),
               media: null,
               anchor: { kind: 'none' },
               tags: rawTags.map((t) => String(t).trim()).filter(Boolean).slice(0, 5),
               source: 'web',
               device: 'desktop',
               createdAt: ts,
-              recordedAt: resolveIsoTimestamp(e.publicSlot?.recordedAt ?? e.publicSlot?.createdAt, ts),
+              recordedAt: resolveIsoTimestamp(rest.recordedAt ?? pub.recordedAt ?? ts, ts),
             };
           });
         return { ok: true, data: { memos, nextCursor: null } };
