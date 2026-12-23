@@ -12,28 +12,14 @@ import { exportBackupAsZip, listBackups, runHotBackup, verifyBackupIntegrity } f
 import { computeDirectoryBytes } from '../../ops/v22-cutover.mjs';
 import { createZipBuffer, previewUpdatePackage } from '../../ops/zip-and-patch.mjs';
 import { scan as scanV22Guard } from '../../scripts/v22-guard.mjs';
-import { checkpointAndCleanSqliteDir, createV3TestServer } from '../harness/in-process-v3-server.mjs';
+import { materializeG7MinimalV3Fixture } from './fixtures/v3-golden-fixtures.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '../..');
 const CUTOVER_SH = path.join(REPO_ROOT, 'ops', 'cutover-8787.sh');
 
 async function buildMinimalV3Source(sourceDir) {
-  fs.mkdirSync(sourceDir, { recursive: true });
-  const srv = createV3TestServer({
-    initialDataDir: sourceDir,
-    secretKey: 'g7-cutover-secret-key-0123456789abcdef0123456789abcdef',
-  });
-  await srv.restart();
-  fs.mkdirSync(path.join(sourceDir, 'blobs', 'media'), { recursive: true });
-  fs.writeFileSync(path.join(sourceDir, 'blobs', 'media', 'diagram.txt'), 'linear-equation-diagram');
-  fs.mkdirSync(path.join(sourceDir, 'shared'), { recursive: true });
-  fs.writeFileSync(
-    path.join(sourceDir, 'shared', 'shared-note.md'),
-    '---\nkind: lecture\n---\n\n# 切流共享讲义\n\n移项变号。\n',
-  );
-  await srv.stop();
-  checkpointAndCleanSqliteDir(sourceDir);
+  return materializeG7MinimalV3Fixture(sourceDir);
 }
 
 test('G7 (P1-3): v22-guard removes transitional package skips and blocks legacy/host_* back-reads across v2.2 server & web', () => {

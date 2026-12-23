@@ -82,7 +82,7 @@ export function migrateV3ToV22({
   const openSourceRo = (dbFile) => {
     const hasActiveWal = existsSync(`${dbFile}-wal`);
     const uri = `${pathToFileURL(dbFile).href}?mode=ro${hasActiveWal ? '' : '&immutable=1'}`;
-    const ro = new DatabaseSync(uri, { readOnly: true });
+    const ro = openBoundedSqlite(uri, { readOnly: true });
     ro.exec('PRAGMA cache_size = -4096');
     return ro;
   };
@@ -302,6 +302,12 @@ export function migrateV3ToV22({
     }
     if (dryRun && existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
   }
+}
+
+function openBoundedSqlite(dbPath, options) {
+  const db = options ? new DatabaseSync(dbPath, options) : new DatabaseSync(dbPath);
+  try { db.exec('PRAGMA cache_size = -2000;'); } catch {}
+  return db;
 }
 
 function parseCliArgs(argv) {

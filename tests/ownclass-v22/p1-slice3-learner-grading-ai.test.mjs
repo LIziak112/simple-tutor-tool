@@ -474,3 +474,61 @@ test('Slice 3: learner answering kernel, 4-layer ink + eraser tombstones, teache
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Slice 4 regression: student.lectures projects migrated/imported lecture entities with publicSlot topic without error', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'oc-v22-s4-lec-'));
+  const app = await listen(dataDir, { port: 0 });
+  try {
+    const setupRes = await postJson(`${app.url}/portal/mutate`, {
+      op: 'public.setupTeacher',
+      params: { loginName: 'teacher_lec', password: 'TeacherPass#2026' },
+    });
+    assert.equal(setupRes.status, 200);
+    const tHeaders = { cookie: cookieOf(setupRes), 'x-portal': 'teacher' };
+
+    const stuCreate = await postJson(
+      `${app.url}/portal/mutate`,
+      { op: 'teacher.createStudent', params: { displayName: '陈默', loginName: 'chenmo_lec' } },
+      tHeaders,
+    );
+    assert.equal(stuCreate.status, 200);
+
+    const lecMd = [
+      '---',
+      'kind: lecture',
+      'title: 一元二次不等式精讲',
+      'topic: 不等式',
+      '---',
+      '',
+      '# 一元二次不等式',
+      '',
+      '判别式 $\\Delta = b^2 - 4ac$。',
+    ].join('\n');
+    const impLec = await postJson(
+      `${app.url}/portal/mutate`,
+      { op: 'teacher.commitImport', params: { markdown: lecMd, filename: 'ineq-lecture.md' } },
+      tHeaders,
+    );
+    assert.equal(impLec.status, 200);
+
+    const stuLogin = await postJson(`${app.url}/space/session`, {
+      linkToken: stuCreate.json.data.student.linkToken,
+    });
+    assert.equal(stuLogin.status, 200);
+    const sHeaders = { cookie: cookieOf(stuLogin), 'x-portal': 'student' };
+
+    const lecQuery = await postJson(
+      `${app.url}/portal/query`,
+      { op: 'student.lectures', params: {} },
+      sHeaders,
+    );
+    assert.equal(lecQuery.status, 200);
+    assert.equal(lecQuery.json.ok, true);
+    assert.equal(lecQuery.json.data.lectures.length, 1);
+    assert.equal(lecQuery.json.data.lectures[0].title, '一元二次不等式精讲');
+    assert.equal(lecQuery.json.data.lectures[0].topic, '不等式');
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

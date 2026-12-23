@@ -4,14 +4,13 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { listen } from '../../apps/server/v22/server.mjs';
 import { readMigratedAdminIds, runHealthcheck } from '../../ops/healthcheck.mjs';
 import { exportBackupAsZip, runHotBackup, verifyBackupIntegrity } from '../../ops/hot-backup.mjs';
 import { migrateV3ToV22 } from '../../scripts/migrate-v3-to-v2_2.mjs';
-import { checkpointAndCleanSqliteDir, createV3TestServer } from '../harness/in-process-v3-server.mjs';
+import { materializeG8AcceptanceV3Fixture } from './fixtures/v3-golden-fixtures.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -227,152 +226,7 @@ test('G8 Real-Production Live Snapshot Migration Regressions: legacy V2 KV compa
   const srcDir = path.join(work, 'v3-src');
   const dstDir = path.join(work, 'v22-dst');
   try {
-    const v3 = createV3TestServer({
-      initialDataDir: srcDir,
-      secretKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
-    });
-    await v3.restart();
-
-    const cookieFrom = (res) => (res.headers.getSetCookie?.() ?? []).map((c) => c.split(';')[0]).join('; ');
-    const setupRes = await v3.fetch('/api/public/teacher/setup', {
-      method: 'POST',
-      headers: { 'x-portal': 'public', 'content-type': 'application/json' },
-      body: JSON.stringify({ loginName: 't_live', password: 'TeacherLivePass#2026' }),
-    });
-    assert.equal(setupRes.status, 201);
-    const tCookie = cookieFrom(setupRes);
-
-    const stuRes = await (await v3.fetch('/api/teacher/students', {
-      method: 'POST',
-      headers: { 'x-portal': 'teacher', 'content-type': 'application/json', cookie: tCookie },
-      body: JSON.stringify({ displayName: '王同学' }),
-    })).json();
-    const stuId = stuRes.data.student.id;
-    const stuLink = stuRes.data.linkToken;
-
-    const mdText = [
-      '---',
-      'kind: practice',
-      'unit: 实机图片与草稿测试卷',
-      'lecture: 第1讲',
-      'topic: 图片与草稿',
-      '---',
-      '',
-      '::::question{type=choice difficulty=1 knowledge="实机图片"}',
-      '看图 ![图](blobs/media/diagram.jpg) 与历史缺失图 ![缺](blobs/media/dangling_v2_missing.jpg)',
-      '',
-      '- [ ] 1',
-      '- [x] 2',
-      '::::',
-    ].join('\n');
-
-    const impRes = await (await v3.fetch('/api/teacher/import/commit', {
-      method: 'POST',
-      headers: { 'x-portal': 'teacher', 'content-type': 'application/json', cookie: tCookie },
-      body: JSON.stringify({ markdown: mdText }),
-    })).json();
-    const unitId = impRes.data.unitId;
-
-    const asgRes = await (await v3.fetch('/api/teacher/assignments', {
-      method: 'POST',
-      headers: { 'x-portal': 'teacher', 'content-type': 'application/json', cookie: tCookie },
-      body: JSON.stringify({ title: '第一周实机作业', unitIds: [unitId], studentIds: [stuId] }),
-    })).json();
-    assert.equal(asgRes.ok, true);
-    const asgId = asgRes.data.assignments[0].id;
-    const stuLoginRes = await v3.fetch(`/api/public/s/${encodeURIComponent(stuLink)}`, {
-      method: 'GET',
-      headers: { 'x-portal': 'public' },
-    });
-    assert.equal(stuLoginRes.status, 200);
-    const sCookie = cookieFrom(stuLoginRes);
-    const attRes = await v3.fetch(`/api/student/assignments/${asgId}/attempt`, {
-      method: 'POST',
-      headers: { 'x-portal': 'student', 'content-type': 'application/json', cookie: sCookie },
-      body: '{}',
-    });
-    assert.equal(attRes.status, 200);
-
-    await v3.stop();
-    checkpointAndCleanSqliteDir(srcDir);
-
-    fs.mkdirSync(path.join(srcDir, 'blobs', 'media'), { recursive: true });
-    fs.mkdirSync(path.join(srcDir, 'blobs', 'memos'), { recursive: true });
-    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
-    fs.writeFileSync(path.join(srcDir, 'blobs', 'media', 'diagram.jpg'), jpgBytes);
-
-    const voiceBytes = Buffer.from('FAKE_MP4_VOICE_MEMO_PAYLOAD_2026');
-    const voiceSha = createHash('sha256').update(voiceBytes).digest('hex');
-    fs.writeFileSync(path.join(srcDir, 'blobs', 'memos', `${voiceSha}.mp4`), voiceBytes);
-
-    const mainDb = new DatabaseSync(path.join(srcDir, 'ownclass.db'));
-    const runRow = mainDb.prepare('SELECT namespace_id, run_id, learner_opaque_id, spec_id, spec_version FROM runs LIMIT 1').get();
-    const specRow = mainDb.prepare('SELECT spec_json FROM compiled_specs WHERE namespace_id=? AND spec_id=? AND version=?').get(runRow.namespace_id, runRow.spec_id, runRow.spec_version);
-    const firstNodeId = JSON.parse(specRow.spec_json).nodes[0].nodeId;
-    const stuAcctRow = mainDb.prepare('SELECT student_id AS id FROM host_students WHERE namespace_id=? LIMIT 1').get(runRow.namespace_id);
-    const nowIso = '2026-12-20T00:00:00.000Z';
-
-    mainDb
-      .prepare('INSERT OR REPLACE INTO host_kv_prefs(namespace_id, scope_id, pref_key, value_json, updated_at) VALUES(?,?,?,?,?)')
-      .run(runRow.namespace_id, 'space', 'student_self_review_enabled', 'true', nowIso);
-    mainDb
-      .prepare('INSERT OR REPLACE INTO host_kv_prefs(namespace_id, scope_id, pref_key, value_json, updated_at) VALUES(?,?,?,?,?)')
-      .run(runRow.namespace_id, 'space', 'practice_feedback_policy', '"after_release"', nowIso);
-    mainDb
-      .prepare('INSERT OR REPLACE INTO host_kv_prefs(namespace_id, scope_id, pref_key, value_json, updated_at) VALUES(?,?,?,?,?)')
-      .run(runRow.namespace_id, 'z_null_override', 'practice_feedback', 'null', nowIso);
-    mainDb
-      .prepare('INSERT OR REPLACE INTO host_kv_prefs(namespace_id, scope_id, pref_key, value_json, updated_at) VALUES(?,?,?,?,?)')
-      .run(runRow.namespace_id, 't_live', 'personal_student_id', '"stu_personal_companion_01"', nowIso);
-    mainDb.exec(`
-      CREATE TABLE IF NOT EXISTS host_native_submission_scratch(
-        namespace_id TEXT NOT NULL,
-        run_id TEXT NOT NULL,
-        node_id TEXT NOT NULL,
-        operation_id TEXT NOT NULL,
-        command_hash TEXT NOT NULL,
-        scratch_json TEXT NOT NULL,
-        PRIMARY KEY(namespace_id, run_id, node_id, operation_id, command_hash)
-      );
-    `);
-    mainDb
-      .prepare('INSERT INTO host_native_submission_scratch VALUES(?,?,?,?,?,?)')
-      .run(runRow.namespace_id, runRow.run_id, firstNodeId, 'op_same', 'hash_a', '{"state":"draft"}');
-    mainDb
-      .prepare('INSERT INTO host_native_submission_scratch VALUES(?,?,?,?,?,?)')
-      .run(runRow.namespace_id, runRow.run_id, firstNodeId, 'op_same', 'hash_b', '{"state":"draft"}');
-
-    mainDb
-      .prepare('INSERT OR REPLACE INTO host_media_namespaces(namespace_id, filename, created_at) VALUES(?,?,?)')
-      .run(runRow.namespace_id, 'diagram.jpg', nowIso);
-    mainDb
-      .prepare('INSERT OR REPLACE INTO host_media_namespaces(namespace_id, filename, created_at) VALUES(?,?,?)')
-      .run(runRow.namespace_id, 'dangling_v2_missing.jpg', nowIso);
-
-    mainDb
-      .prepare('INSERT INTO host_memos(memo_id,namespace_id,owner_principal_id,run_id,node_id,content,tags_json,created_at,memo_seq,origin_erasure_seq) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(
-        'm_voice_1',
-        runRow.namespace_id,
-        stuAcctRow.id,
-        runRow.run_id,
-        firstNodeId,
-        '语音随手记笔记',
-        JSON.stringify({ tags: ['复习'], memoMedia: { kind: 'voice', sha256: voiceSha, format: 'mp4', durationMs: 4200 } }),
-        nowIso,
-        1,
-        0,
-      );
-    mainDb.close();
-
-    const annDb = new DatabaseSync(path.join(srcDir, 'ownclass.annotation.db'));
-    annDb
-      .prepare('INSERT INTO node_annotations(scope_key,namespace_id,learner_opaque_id,run_id,node_id,origin_erasure_seq,revision,payload_schema_version,draft_json,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(`${runRow.namespace_id}|${runRow.learner_opaque_id}|${runRow.run_id}|${firstNodeId}`, runRow.namespace_id, runRow.learner_opaque_id, runRow.run_id, firstNodeId, 0, 2, 1, '{"formal":true}', Date.parse(nowIso));
-    annDb
-      .prepare('INSERT INTO node_annotations(scope_key,namespace_id,learner_opaque_id,run_id,node_id,origin_erasure_seq,revision,payload_schema_version,draft_json,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(`${runRow.namespace_id}|${runRow.learner_opaque_id}|${runRow.run_id}|${firstNodeId}|scratch`, runRow.namespace_id, runRow.learner_opaque_id, runRow.run_id, firstNodeId, 0, 3, 1, '{"scratch":true}', Date.parse(nowIso));
-    annDb.close();
+    const { stuLink, runRow, voiceBytes } = materializeG8AcceptanceV3Fixture(srcDir);
 
     const report = migrateV3ToV22({ sourceDir: srcDir, targetDir: dstDir });
     assert.equal(

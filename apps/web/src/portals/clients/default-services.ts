@@ -14,9 +14,16 @@ const legacyHttp = createHttpRuntime(legacy);
 const legacyServices = createClientServices(legacyHttp);
 const v22Services = createV22ClientServices(legacyHttp);
 
+function isClientServiceKey(
+  obj: ClientServices,
+  key: PropertyKey,
+): key is keyof ClientServices {
+  return key in obj;
+}
+
 export const defaultClientServices: ClientServices = new Proxy(legacyServices, {
-  get(target, prop, receiver) {
+  get(target, prop) {
     const active = isV22Runtime() ? v22Services : target;
-    return Reflect.get(active, prop, receiver);
+    return isClientServiceKey(active, prop) ? active[prop] : undefined;
   },
 });

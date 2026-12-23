@@ -137,7 +137,7 @@ export function createLearnerReadonlyQueryHandler({
             id: toContractUuid(e.id),
             kind: (e.restrictedSlot?.kind ?? e.publicSlot?.kind) === 'lesson' ? 'lesson' : 'lecture',
             title: String(e.title),
-            topic: (e.restrictedSlot?.topic ?? ent.publicSlot?.topic) ? String(e.restrictedSlot?.topic ?? ent.publicSlot?.topic) : null,
+            topic: (e.restrictedSlot?.topic ?? e.publicSlot?.topic) ? String(e.restrictedSlot?.topic ?? e.publicSlot?.topic) : null,
             updatedAt: resolveIsoTimestamp(e.restrictedSlot?.updatedAt ?? e.publicSlot?.updatedAt),
           }));
         return { ok: true, data: { lectures, courses: [] } };

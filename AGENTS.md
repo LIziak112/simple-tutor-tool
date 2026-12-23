@@ -11,7 +11,7 @@
 ```text
 域四五层单向内核 → packages/ownclass-l4 → packages/ownclass-l3 → packages/ownclass-l2 → packages/ownclass-l1 → packages/ownclass-l0
 双库双池与工作台 → packages/authority-store/v22/storage.mjs / packages/workspace-shell / packages/kits/ink-kit / packages/better-sqlite3
-四端网关与适配器 → apps/server/v22/server.mjs / apps/server/v22/portal-routes.mjs / apps/web/src/v22/V22WorkspaceAdapter.tsx
+四端网关与适配器 → apps/server/v22/server.mjs / apps/server/v22/portal-routes.mjs / apps/web/src/portals/PortalHost.tsx / apps/web/src/portals/clients/v22-client-services.ts
 洗库与切流运维包 → scripts/migrate-v3-to-v2_2.mjs / ops/v22-cutover.mjs / ops/cutover-8787.sh
 ```
 
