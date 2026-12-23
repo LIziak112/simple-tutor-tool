@@ -1,0 +1,9 @@
+{
+  "releaseId": "20261223-6f0ccd0d",
+  "commit": "6f0ccd0ddaa17cf8d3a337ab58d087722f150e34",
+  "prodCommit": "bb96a12d4a4e81cec855b473b4700fde8fc71ecf",
+  "storageLayout": "v2.2-dual-db-dual-pool",
+  "webTreeSha256": "81a0a99ad007bd5ac5fb6f33d160cc8ff20de546f4aaa5284bbaeb8741a3d5c6",
+  "prebuiltTarSha256": "369a0ab4f4a103eabf0c297734f2167ff14c3b4a63fd249a19856077ba67b628",
+  "prebuiltTarBytes": 18707144
+}
