@@ -14,11 +14,27 @@ import { applyUpdatePackage } from './zip-and-patch.mjs';
 const OPS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(OPS_DIR, '..');
 
+function applyRuntimeOverrides(cfg, rest) {
+  const next = { ...cfg };
+  if (process.env.OWNCLASS_V22_DATA_DIR) next.dataDir = process.env.OWNCLASS_V22_DATA_DIR;
+  else if (process.env.OWNCLASS_DATA_DIR) next.dataDir = process.env.OWNCLASS_DATA_DIR;
+  if (process.env.HOST) next.host = process.env.HOST;
+  if (process.env.PORT && Number.isFinite(Number(process.env.PORT))) next.port = Number(process.env.PORT);
+
+  const dataIdx = rest.indexOf('--data');
+  if (dataIdx >= 0 && rest[dataIdx + 1]) next.dataDir = rest[dataIdx + 1];
+  const hostIdx = rest.indexOf('--host');
+  if (hostIdx >= 0 && rest[hostIdx + 1]) next.host = rest[hostIdx + 1];
+  const portIdx = rest.indexOf('--port');
+  if (portIdx >= 0 && rest[portIdx + 1]) next.port = Number(rest[portIdx + 1]);
+  return next;
+}
+
 async function main() {
   const [cmd = 'help', ...rest] = process.argv.slice(2);
   if (cmd === 'restore') return restoreBackupSnapshot();
 
-  const cfg = loadOpsConfig(PROJECT_ROOT);
+  const cfg = applyRuntimeOverrides(loadOpsConfig(PROJECT_ROOT), rest);
 
   if (cmd === 'panel') {
     const child = spawn(process.execPath, [path.join(OPS_DIR, 'ops-server.mjs'), ...rest], {
@@ -99,6 +115,15 @@ async function main() {
     return;
   }
 
+  if (cmd === 'cutover-v22') {
+    const child = spawn('/bin/sh', [path.join(OPS_DIR, 'cutover-8787.sh'), ...rest], {
+      cwd: PROJECT_ROOT,
+      stdio: 'inherit',
+    });
+    child.on('exit', (code) => process.exit(code ?? 0));
+    return;
+  }
+
   if (cmd === 'generate-cloud') {
     const gen = generateCloudDeployFiles(PROJECT_ROOT, cfg);
     console.log(`[OK] 已生成云端 systemd 与 crontab 部署配置至: ${gen.outputDir}`);
@@ -114,6 +139,7 @@ async function main() {
   node ops/cli.mjs list-backups                      查看所有热备份快照
   node ops/cli.mjs restore                         旧版恢复已停用，请使用教师端「设置 → 备份与恢复」
   node ops/cli.mjs apply-update <patch-or-zip>       导入 .patch 或增量 .zip 更新包（自动建立回滚点）
+  node ops/cli.mjs cutover-v22 [args...]             执行 :8787 v2.2 3x 磁盘预检、只读洗库、双站 Cookie 抽测与 1 分钟回滚切流
   node ops/cli.mjs generate-cloud                    生成 Linux 云端 systemd 与定时热备份 crontab 配置`);
 }
 

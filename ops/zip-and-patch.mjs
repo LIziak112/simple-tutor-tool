@@ -37,6 +37,7 @@ const PROTECTED_TOP_DIRS = new Set([
   'ops',
   'data',
   'data-v3',
+  'data-v22',
 ]);
 
 function sanitizeRelPath(rawPath) {

@@ -9,6 +9,9 @@
  *      v2.6 blind plugin verdict leak, and P0-2 arrival-order clobbering with minimal traces).
  */
 
+import { start as v22Start, step as v22Step } from '../packages/ownclass-l3/run.mjs';
+import { reduce as v22Reduce } from '../packages/ownclass-l3/flow.mjs';
+
 function runBfs({ name, initialStates, stepFn, checkInvariants }) {
   const visited = new Set();
   const queue = [];
@@ -584,6 +587,334 @@ for (const mut of ['rollback_tool_consumption_bug', 'nondeterministic_memory_id_
     process.exit(1);
   }
   console.log(`SELF-TEST CAUGHT ${mr.name} in ${mr.trace.length} steps: [${mr.trace.join(' -> ')}]`);
+}
+
+
+// ============================================================================
+// V22-3.1: 6-Rule Dual-Layer State Machine (Deadline Level Recompute & Revoke/Re-Release)
+// ============================================================================
+function verifyV22Rule31(mutant = 'none') {
+  const initialStates = [
+    {
+      run: v22Start(['auto', 'manual']),
+      releasedCount: 0,
+      unpublishedCount: 0,
+      extendedAfterPublish: false,
+      staleReleasedWithNullAuto: false,
+      manualErrataChecked: false,
+      lostManualRecheck: false,
+    },
+  ];
+
+  function applyStep(s, cmd) {
+    if (mutant === 'allow_extend_after_publish_bug' && cmd.type === 'extend' && s.run.phase === 'LOCKED_EXPIRED' && s.run.published) {
+      const nextRun = structuredClone(s.run);
+      nextRun.phase = 'IN_PROGRESS';
+      return {
+        ...s,
+        run: nextRun,
+        extendedAfterPublish: true,
+      };
+    }
+    const { state: nextRun, events } = v22Step(s.run, cmd);
+    if (mutant === 'errata_auto_keeps_released_stale_score_bug' && cmd.type === 'errata' && cmd.i === 0 && s.run.phase === 'RELEASED') {
+      nextRun.phase = 'RELEASED';
+      const idx = events.indexOf('Govern.RunUnpublished');
+      if (idx >= 0) events.splice(idx, 1);
+    }
+    if (mutant === 'manual_errata_drops_needs_recheck_bug' && cmd.type === 'errata' && cmd.i === 1 && s.run.slots[1].bp !== null) {
+      nextRun.slots[1].needs_human_recheck = false;
+    }
+    const nextReleasedCount = s.releasedCount + (events.includes('Govern.RunReleased') ? 1 : 0);
+    const nextUnpublishedCount = s.unpublishedCount + (events.includes('Govern.RunUnpublished') ? 1 : 0);
+    const manualErrataHit = cmd.type === 'errata' && cmd.i === 1 && s.run.slots[1].bp !== null;
+    return {
+      run: nextRun,
+      releasedCount: nextReleasedCount,
+      unpublishedCount: nextUnpublishedCount,
+      extendedAfterPublish: s.extendedAfterPublish || (cmd.type === 'extend' && s.run.published && nextRun.phase === 'IN_PROGRESS'),
+      staleReleasedWithNullAuto: nextRun.phase === 'RELEASED' && nextRun.slots.some((sl) => sl.bp === null),
+      manualErrataChecked: s.manualErrataChecked || manualErrataHit,
+      lostManualRecheck: s.lostManualRecheck || (manualErrataHit && !nextRun.slots[1].needs_human_recheck),
+    };
+  }
+
+  return runBfs({
+    name: `V22-3.1 (mutant=${mutant})`,
+    initialStates,
+    stepFn: (s) => {
+      const out = [];
+      const p = s.run.phase;
+      const [s0, s1] = s.run.slots;
+
+      if (p === 'NOT_STARTED') {
+        out.push({ action: 'begin', next: applyStep(s, { type: 'begin' }) });
+        out.push({ action: 'expire', next: applyStep(s, { type: 'expire' }) });
+      }
+      if (p === 'IN_PROGRESS') {
+        if (!s0.submitted) out.push({ action: 'attempt(auto)', next: applyStep(s, { type: 'attempt', i: 0 }) });
+        if (!s1.submitted) out.push({ action: 'attempt(manual)', next: applyStep(s, { type: 'attempt', i: 1 }) });
+        if ((s.run.exposure ?? 0) < 2) out.push({ action: 'hint', next: applyStep(s, { type: 'hint' }) });
+        out.push({ action: 'expire', next: applyStep(s, { type: 'expire' }) });
+        out.push({ action: 'seal', next: applyStep(s, { type: 'seal' }) });
+      }
+      if (p === 'LOCKED_EXPIRED') {
+        out.push({ action: 'extend_deadline_recompute', next: applyStep(s, { type: 'extend' }) });
+        out.push({ action: 'seal_from_expired', next: applyStep(s, { type: 'seal' }) });
+      }
+      if (!s.run.published) {
+        out.push({ action: 'publish_cohort', next: applyStep(s, { type: 'publish' }) });
+      }
+      if (p !== 'NOT_STARTED') {
+        if (s0.bp === null && s0.epoch <= 1) {
+          out.push({ action: `grade(auto,ep=${s0.epoch})`, next: applyStep(s, { type: 'grade', i: 0, epoch: s0.epoch, bp: 10000 }) });
+        }
+        if (s1.bp === null && s1.epoch <= 1) {
+          out.push({ action: `grade(manual,ep=${s1.epoch})`, next: applyStep(s, { type: 'grade', i: 1, epoch: s1.epoch, bp: 8000 }) });
+        }
+        if (s1.needs_human_recheck) {
+          out.push({ action: `confirm(manual,ep=${s1.epoch})`, next: applyStep(s, { type: 'confirm', i: 1, epoch: s1.epoch, bp: 9000 }) });
+        }
+      }
+      if (p === 'RELEASED') {
+        if (s0.epoch === 0) {
+          out.push({ action: 'errata(auto_withdraw_release)', next: applyStep(s, { type: 'errata', i: 0 }) });
+        }
+        if (s1.epoch === 0) {
+          out.push({ action: 'errata(manual_flag_recheck)', next: applyStep(s, { type: 'errata', i: 1 }) });
+        }
+      }
+      return out;
+    },
+    checkInvariants: (s) => {
+      if (s.extendedAfterPublish) {
+        return 'V22-3.1 VIOLATION: LOCKED_EXPIRED extended back to IN_PROGRESS after cohort answers were published';
+      }
+      if (s.staleReleasedWithNullAuto || (s.run.phase === 'RELEASED' && (!s.run.published || s.run.slots.some((x) => x.bp === null)))) {
+        return 'V22-3.1 VIOLATION: Run remained RELEASED while ungraded/invalidated slot existed';
+      }
+      if (s.lostManualRecheck) {
+        return 'V22-3.1 VIOLATION: errata on graded manual slot failed to set needs_human_recheck=true';
+      }
+      if (s.unpublishedCount > 0 && s.releasedCount === 0) {
+        return 'V22-3.1 VIOLATION: Govern.RunUnpublished emitted without prior Govern.RunReleased';
+      }
+      return null;
+    },
+  });
+}
+
+// ============================================================================
+// V22-3.2: Phase-1 Blind Anti-Leak Non-Interference (Restricted Slot, Graph, Closed-Book AI & O(1) Release)
+// ============================================================================
+function verifyV22Rule32(mutant = 'none') {
+  const initialStates = [];
+  for (const closedBook of [true, false]) {
+    initialStates.push({
+      closedBook,
+      phase: 'NOT_STARTED',
+      published: false,
+      slotUnlocked: false,
+      graded: false,
+      aiRequestedInExam: false,
+      aiAllowedInClosedBook: false,
+      secretA: { answer: 'x=2', scoreBp: 10000, concepts: ['linear_eq', 'transposition'] },
+      secretB: { answer: 'x=-7', scoreBp: 0, concepts: ['quadratic_eq', 'discriminant'] },
+    });
+  }
+
+  function projectStudentView(s, secret) {
+    const isReleased = s.phase === 'RELEASED';
+    const leakRestricted = mutant === 'v22_restricted_slot_leak';
+    const leakConcepts = mutant === 'v22_unreleased_concept_graph_leak';
+    return {
+      phase: s.phase,
+      publicStem: '2x + 1 = 5',
+      restrictedAnswer: leakRestricted ? secret.answer : undefined,
+      score: isReleased ? secret.scoreBp : undefined,
+      visibleConcepts: isReleased || s.slotUnlocked || leakConcepts ? secret.concepts : [],
+    };
+  }
+
+  return runBfs({
+    name: `V22-3.2 (mutant=${mutant})`,
+    initialStates,
+    stepFn: (s) => {
+      const out = [];
+      if (s.phase === 'NOT_STARTED') {
+        out.push({ action: 'begin', next: { ...s, phase: 'IN_PROGRESS' } });
+      }
+      if (s.phase === 'IN_PROGRESS') {
+        if (!s.aiRequestedInExam) {
+          const allowBypass = mutant === 'v22_closed_book_ai_bypass';
+          out.push({
+            action: 'request_ai_companion',
+            next: {
+              ...s,
+              aiRequestedInExam: true,
+              aiAllowedInClosedBook: s.closedBook ? allowBypass : true,
+            },
+          });
+        }
+        if (!s.closedBook && !s.slotUnlocked) {
+          out.push({ action: 'unlock_instant_practice_feedback', next: { ...s, slotUnlocked: true, graded: true } });
+        }
+        out.push({ action: 'expire', next: { ...s, phase: 'LOCKED_EXPIRED' } });
+        out.push({ action: 'seal', next: { ...s, phase: 'SUBMITTED_FROZEN' } });
+      }
+      if (s.phase === 'LOCKED_EXPIRED') {
+        out.push({ action: 'seal', next: { ...s, phase: 'SUBMITTED_FROZEN' } });
+      }
+      if (s.phase === 'SUBMITTED_FROZEN') {
+        if (!s.graded) out.push({ action: 'grade_all', next: { ...s, graded: true } });
+        if (!s.published) out.push({ action: 'publish', next: { ...s, published: true } });
+        if (s.graded && s.published) out.push({ action: 'release_o1', next: { ...s, phase: 'RELEASED' } });
+      }
+      return out;
+    },
+    checkInvariants: (s) => {
+      const vA = projectStudentView(s, s.secretA);
+      const vB = projectStudentView(s, s.secretB);
+      if (vA.restrictedAnswer !== undefined || vB.restrictedAnswer !== undefined) {
+        return 'V22-3.2 VIOLATION: restricted component slot leaked into student projection';
+      }
+      if (s.closedBook && s.aiRequestedInExam && s.aiAllowedInClosedBook) {
+        return 'V22-3.2 VIOLATION: AI companion allowed during active closed-book cohort run';
+      }
+      if (s.phase !== 'RELEASED' && !s.slotUnlocked) {
+        if (JSON.stringify(vA) !== JSON.stringify(vB)) {
+          return `V22-3.2 VIOLATION: pre-release student views distinguishable (${JSON.stringify(vA)} !== ${JSON.stringify(vB)})`;
+        }
+      }
+      return null;
+    },
+  });
+}
+
+// ============================================================================
+// V22-3.3: 4-Stage Out-of-Order Evaluation DAG Join Commutativity & Idempotence
+// ============================================================================
+function verifyV22Rule33(mutant = 'none') {
+  const WEIGHTS = [10000];
+  const CANONICAL_EVENTS = [
+    { i: 0, seq: 1 },
+    { i: 0, seq: 2, attempt: 1, epoch: 0, human: false, weight: 5, bp: 10000 },
+    { i: 0, seq: 3 },
+    { i: 0, seq: 4, attempt: 3, epoch: 0, human: false, weight: 5, bp: 2000 },
+    { i: 0, seq: 5, attempt: 3, epoch: 0, human: false, weight: 3, bp: 6000 },
+    { i: 0, seq: 6, attempt: 3, epoch: 0, human: true, weight: 9, bp: 8500, overrides: [4] },
+    { i: 0, seq: 7, attempt: 3, epoch: 0, human: false, weight: 3, bp: 1000 },
+  ];
+
+  function evalJoin(delivered, errataEpoch) {
+    if (mutant === 'v22_arrival_order_clobbers_authority_weight') {
+      const evals = delivered.filter((e) => e.attempt === 3 && (e.human || e.epoch >= errataEpoch));
+      const last = evals.at(-1);
+      return last
+        ? { status: 'EVALUATED', score: last.bp, needs_human_recheck: last.epoch < errataEpoch }
+        : { status: 'PENDING_EVAL', score: null, needs_human_recheck: false };
+    }
+    if (mutant === 'v22_stale_auto_epoch_survives_errata') {
+      const patched = delivered.map((e) => (e.attempt !== undefined ? { ...e, epoch: errataEpoch } : e));
+      return v22Reduce(WEIGHTS, [errataEpoch], patched, true);
+    }
+    const res = v22Reduce(WEIGHTS, [errataEpoch], delivered, true);
+    if (mutant === 'v22_human_stale_epoch_misses_recheck_flag') {
+      return { ...res, needs_human_recheck: false };
+    }
+    return res;
+  }
+
+  const expectedEpoch0 = v22Reduce(WEIGHTS, [0], CANONICAL_EVENTS, true);
+  const expectedEpoch1 = v22Reduce(WEIGHTS, [1], CANONICAL_EVENTS, true);
+  const expectedAutoOnlyEpoch1 = v22Reduce(WEIGHTS, [1], CANONICAL_EVENTS.slice(0, 5), true);
+
+  return runBfs({
+    name: `V22-3.3 (mutant=${mutant})`,
+    initialStates: [{ deliveredMask: 0, lastSeqDelivered: 0, dupReplayed: false, arrivalLog: [] }],
+    stepFn: (s) => {
+      const out = [];
+      for (let idx = 0; idx < CANONICAL_EVENTS.length; idx += 1) {
+        const bit = 1 << idx;
+        if ((s.deliveredMask & bit) === 0) {
+          if (idx === 5 && (s.deliveredMask & (1 << 3)) === 0) continue;
+          if (CANONICAL_EVENTS[idx].attempt === 1 && (s.deliveredMask & 1) === 0) continue;
+          if (CANONICAL_EVENTS[idx].attempt === 3 && (s.deliveredMask & (1 << 2)) === 0) continue;
+          out.push({
+            action: `deliver(seq=${CANONICAL_EVENTS[idx].seq})`,
+            next: {
+              deliveredMask: s.deliveredMask | bit,
+              lastSeqDelivered: CANONICAL_EVENTS[idx].seq,
+              dupReplayed: s.dupReplayed,
+              arrivalLog: [...s.arrivalLog, idx],
+            },
+          });
+        }
+      }
+      if (s.deliveredMask === (1 << CANONICAL_EVENTS.length) - 1 && !s.dupReplayed) {
+        out.push({
+          action: 'duplicate_replay(seq=4)',
+          next: { ...s, dupReplayed: true, arrivalLog: [...s.arrivalLog, 3] },
+        });
+      }
+      return out;
+    },
+    checkInvariants: (s) => {
+      const delivered = s.arrivalLog.map((i) => CANONICAL_EVENTS[i]);
+      const fullMask = (1 << CANONICAL_EVENTS.length) - 1;
+      const autoOnlyMask = (1 << 5) - 1;
+      if (s.deliveredMask === autoOnlyMask) {
+        const rErrataAuto = evalJoin(delivered, 1);
+        if (JSON.stringify(rErrataAuto) !== JSON.stringify(expectedAutoOnlyEpoch1) || rErrataAuto.status !== 'PENDING_EVAL') {
+          return `V22-3.3 VIOLATION: stale auto evaluation survived errata epoch=1 (${JSON.stringify(rErrataAuto)})`;
+        }
+      }
+      if (s.deliveredMask === fullMask) {
+        const r0 = evalJoin(delivered, 0);
+        if (JSON.stringify(r0) !== JSON.stringify(expectedEpoch0) || r0.score !== 8500) {
+          return `V22-3.3 VIOLATION: out-of-order/duplicate DAG join diverged at epoch=0 (${JSON.stringify(r0)})`;
+        }
+        const r1 = evalJoin(delivered, 1);
+        if (JSON.stringify(r1) !== JSON.stringify(expectedEpoch1) || !r1.needs_human_recheck || r1.score !== 8500) {
+          return `V22-3.3 VIOLATION: human evaluation across errata epoch=1 lost needs_human_recheck or score (${JSON.stringify(r1)})`;
+        }
+      }
+      return null;
+    },
+  });
+}
+
+for (const [fn, cleanLabel, mutants] of [
+  [
+    verifyV22Rule31,
+    'V22-3.1',
+    ['allow_extend_after_publish_bug', 'errata_auto_keeps_released_stale_score_bug', 'manual_errata_drops_needs_recheck_bug'],
+  ],
+  [
+    verifyV22Rule32,
+    'V22-3.2',
+    ['v22_restricted_slot_leak', 'v22_unreleased_concept_graph_leak', 'v22_closed_book_ai_bypass'],
+  ],
+  [
+    verifyV22Rule33,
+    'V22-3.3',
+    ['v22_arrival_order_clobbers_authority_weight', 'v22_stale_auto_epoch_survives_errata', 'v22_human_stale_epoch_misses_recheck_flag'],
+  ],
+]) {
+  const cleanRes = fn('none');
+  if (!cleanRes.ok) {
+    console.error(`FAILED ${cleanLabel}:`, cleanRes);
+    process.exit(1);
+  }
+  console.log(`PASS ${cleanRes.name}: ${cleanRes.statesExplored} reachable states, ${cleanRes.transitions} transitions, 0 counterexamples.`);
+  for (const mut of mutants) {
+    const mutRes = fn(mut);
+    if (mutRes.ok) {
+      console.error(`SELF-TEST FAILED: expected ${mut} to be caught!`);
+      process.exit(1);
+    }
+    console.log(`SELF-TEST CAUGHT ${mutRes.name} in ${mutRes.trace.length} steps: [${mutRes.trace.join(' -> ')}]`);
+  }
 }
 
 console.log('ALL FORMAL MODEL CHECKS & NEGATIVE SELF-TESTS PASSED.');

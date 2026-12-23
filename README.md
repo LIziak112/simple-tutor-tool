@@ -15,3 +15,5 @@
 - **日常秒级静态门禁**：`npm run gate:fast`
 - **收口构建与全量门禁**：`npm run build && npm run gate:all`
 - **无构建快跑核心单测与门禁自测**：`npm run test:unit:nobuild && npm run test:gates`
+- **单向只读流式洗库对账（`v3 -> v2.2`）**：`node scripts/migrate-v3-to-v2_2.mjs --source <v3-dir> --target <v22-dir> --report <report.json>`
+- **线上 `:8787` 切流预检与 1 分钟回滚入口**：`sh ops/cutover-8787.sh`（底层编排：`ops/v22-cutover.mjs`）

@@ -1,4 +1,4 @@
-import type { ArtifactRef, KernelCommand, OperationId } from '@learning-kernel/core';
+import type { ArtifactRef, KernelCommand, OperationId } from '@ownclass/l0';
 import type { ScopeKey } from './brands.js';
 
 /**

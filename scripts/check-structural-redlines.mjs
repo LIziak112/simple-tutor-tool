@@ -30,7 +30,7 @@ const HOLLOW_ATTEMPT_TARGETS = new Set([
 ]);
 
 const DB_COPY_ARG_RE =
-  /(?:\.db(?:\b|-)|\.sqlite[0-9]*\b|-wal\b|-shm\b|\b[A-Za-z0-9_$]*(?:db|database|sqlite|wal|shm|authorityPath|cognitivePath|annotationPath)[A-Za-z0-9_$]*\b)/i;
+  /(?:\.db(?:\b|-)|\.sqlite[0-9]*\b|-wal\b|-shm\b|\b[A-Za-z0-9_$]*(?:db|database|sqlite|wal|shm|workspacePath|authorityPath|cognitivePath|annotationPath|mediaPublicPath|artifactsPrincipalPath)[A-Za-z0-9_$]*\b)/i;
 
 const COMMENT_OR_STR_RE =
   /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g;

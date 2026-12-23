@@ -1,0 +1,1 @@
+{"name":"@ownclass/l0","version":"1.0.0","private":true,"type":"module","types":"./index.d.ts","main":"./registry.js","exports":{".":{"types":"./index.d.ts","default":"./registry.js"}}}

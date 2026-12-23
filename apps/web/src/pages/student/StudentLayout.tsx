@@ -17,6 +17,7 @@ import {
   useLogoutPersonal,
 } from "@/features/auth/personal-auth";
 import { useLogoutStudent, useStudentMe } from "@/features/auth/student-auth";
+import { V22OfflineRescueBanner } from "@/features/ink/V22OfflineRescueBanner";
 import { LearningContextEnvironment } from "@/features/learning-context/LearningContextEnvironment";
 import {
   MemoQuickCapture,
@@ -187,11 +188,14 @@ function StudentShellInner({
         </>
       }
       topAlertSlot={
-        logoutErrorMessage ? (
-          <p role="alert" className="px-4 pt-3 text-sm text-destructive md:px-7">
-            {logoutErrorMessage}
-          </p>
-        ) : null
+        <>
+          <V22OfflineRescueBanner principalId={me.id} spaceId={me.id} />
+          {logoutErrorMessage ? (
+            <p role="alert" className="px-4 pt-3 text-sm text-destructive md:px-7">
+              {logoutErrorMessage}
+            </p>
+          ) : null}
+        </>
       }
     >
       <Outlet key={me.id} />

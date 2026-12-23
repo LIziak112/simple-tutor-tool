@@ -86,6 +86,30 @@ async function resolveNodeSqliteDatabaseSync() {
 }
 
 export async function readMigratedAdminIds(projectRoot, absDataDir) {
+  const v22WsAbs = path.join(absDataDir, 'workspace.db');
+  if (fs.existsSync(v22WsAbs)) {
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      const { pathToFileURL } = await import('node:url');
+      const db = new DatabaseSync(v22WsAbs, { readOnly: true, timeout: 10000 });
+      try {
+        const hasAdminPrincipals = Boolean(
+          db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin_principals'").get(),
+        );
+        if (hasAdminPrincipals) {
+          return db.prepare('SELECT principal_id FROM admin_principals ORDER BY principal_id').all().map((r) => String(r.principal_id));
+        }
+        const hasLegacyTbl = Boolean(
+          db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_admins'").get(),
+        );
+        return hasLegacyTbl ? db.prepare('SELECT principal_id FROM instance_admins').all().map((r) => String(r.principal_id)) : [];
+      } finally {
+        db.close();
+      }
+    } catch {
+      return [];
+    }
+  }
   const mainDbAbs = path.join(absDataDir, 'ownclass.db');
   if (!fs.existsSync(mainDbAbs)) return [];
   const BetterSqlite3 = await resolveBetterSqlite3(projectRoot);
@@ -129,7 +153,13 @@ export async function readMigratedAdminIds(projectRoot, absDataDir) {
 }
 
 async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
-  const dbFiles = [
+  const isV22Layout = fs.existsSync(path.join(dataDir, 'workspace.db')) || fs.existsSync(path.join(dataDir, 'authority.db'));
+  const dbFiles = isV22Layout
+    ? [
+        { key: 'workspace', file: 'workspace.db', label: 'v2.2 域一至域四统一工作区库 (workspace.db)' },
+        { key: 'authority', file: 'authority.db', label: 'v2.2 域五单调合规与擦除账本库 (authority.db)' },
+      ]
+    : [
     { key: 'kernel', file: 'ownclass.db', label: '主业务与内核库 (ownclass.db)' },
     { key: 'authority', file: 'ownclass.authority.db', label: '权威序列与擦除账本 (authority.db)' },
     { key: 'annotation', file: 'ownclass.annotation.db', label: '批注存储库 (annotation.db)' },
@@ -185,6 +215,29 @@ async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
               .prepare("SELECT account_id AS id, username AS loginName, display_name AS displayName FROM host_accounts WHERE role='teacher' ORDER BY created_at ASC")
               .all()
               .map((t) => ({ ...t, isAdmin: adminSet.has(String(t.id)) }));
+          }
+        } else if (item.key === 'workspace') {
+          const hasTable = (name) =>
+            Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+          const cnt = (sql) => Number(db.prepare(sql).get()?.c ?? 0);
+          entityCounts = {
+            teachers: hasTable('memberships') ? cnt("SELECT COUNT(DISTINCT id) AS c FROM memberships WHERE role='teacher'") : 0,
+            students: hasTable('memberships') ? cnt("SELECT COUNT(DISTINCT id) AS c FROM memberships WHERE role='student'") : 0,
+            personal: hasTable('memberships') ? cnt("SELECT COUNT(DISTINCT id) AS c FROM memberships WHERE role='personal'") : 0,
+            entities: hasTable('entities') ? cnt("SELECT COUNT(*) AS c FROM entities WHERE lifecycle != 'deprecated'") : 0,
+            runs: hasTable('oc_runs') ? cnt('SELECT COUNT(*) AS c FROM oc_runs') : 0,
+            events: hasTable('causal_events') ? cnt('SELECT COUNT(*) AS c FROM causal_events') : 0,
+          };
+          const adminSet = new Set(
+            hasTable('admin_principals')
+              ? db.prepare('SELECT principal_id FROM admin_principals').all().map((r) => String(r.principal_id))
+              : [],
+          );
+          if (hasTable('memberships')) {
+            teachers = db
+              .prepare("SELECT DISTINCT id FROM memberships WHERE role IN ('teacher','personal') ORDER BY id ASC")
+              .all()
+              .map((t) => ({ id: String(t.id), loginName: String(t.id), displayName: String(t.id), isAdmin: adminSet.has(String(t.id)) }));
           }
         }
       } catch (err) {
@@ -323,9 +376,13 @@ export async function runHealthcheck(projectRoot, config) {
     addCheck('security', 'secret_key', '数据主密钥 (secret.key)', 'pass', '首次启动新数据目录时将自动生成 64 位高强度随机密钥');
   }
 
+  const isV22Layout = fs.existsSync(path.join(dataDir, 'workspace.db')) || fs.existsSync(path.join(dataDir, 'authority.db'));
   const { databases, entityCounts, teachers } = await inspectDatabasesWithSqlite(projectRoot, dataDir);
-  const blobStats = countTreeStats(path.join(dataDir, 'blobs'));
-  const sharedStats = countTreeStats(path.join(dataDir, 'shared'));
+  const blobStats = countTreeStats(path.join(dataDir, isV22Layout ? 'media_public' : 'blobs'));
+  const sharedStats = countTreeStats(path.join(dataDir, isV22Layout ? 'artifacts_principal' : 'shared'));
+  const dualPoolStats = isV22Layout
+    ? { mediaPublic: blobStats, artifactsPrincipal: sharedStats }
+    : null;
 
   const initializedDbs = databases.filter((d) => d.exists);
   if (initializedDbs.length === 0) {
@@ -344,7 +401,7 @@ export async function runHealthcheck(projectRoot, config) {
       'SQLite 四库完整性 (PRAGMA quick_check)',
       corrupt.length === 0 ? 'pass' : 'fail',
       corrupt.length === 0
-        ? `已初始化 ${initializedDbs.length}/4 个数据库，完整性检查通过`
+        ? `已初始化 ${initializedDbs.length}/${databases.length} 个数据库，完整性检查通过`
         : corrupt.map((c) => `${c.file}: ${c.quickCheck}`).join('；'),
     );
   }
@@ -416,10 +473,12 @@ export async function runHealthcheck(projectRoot, config) {
       diskFreeBytes,
     },
     checks,
+    storageLayout: isV22Layout ? 'v2.2-dual-db-dual-pool' : 'v3-four-db',
     databases,
     entityCounts,
     blobStats,
     sharedStats,
+    dualPoolStats,
     teachers,
     httpOnline: Boolean(healthProbe.reachable && healthProbe.ok),
   };

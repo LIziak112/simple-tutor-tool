@@ -4,7 +4,9 @@ import type { PortalId } from "@/features/runtime/portal-runtime";
 import { resolveTeacherLanding } from "@/features/students/teacher-landing";
 import { createHttpRuntime } from "./clients/http-runtime";
 import { createClientServices } from "./clients/services";
+import { createV22ClientServices } from "./clients/v22-client-services";
 import { createPortalRoutes } from "./routes";
+import { isV22Runtime } from "./runtime-mode";
 import { watchSubjectIdentity } from "./subject-identity";
 import { createSubjectScope } from "./subject-scope";
 /** 登录后落点读取明确属于刚提交的教师，不借已关闭的登录页旧port。 */
@@ -40,10 +42,11 @@ export async function teacherLandingAfterAuth(
   try {
     // 个人账号只指向自己的学习首页，不访问教师学生清单。
     if (teacher.accountKind === "personal") return routes.learning("home");
-    const landing = await resolveTeacherLanding(
-      routes,
-      createClientServices(createHttpRuntime(scope)),
-    );
+    const http = createHttpRuntime(scope);
+    const services = isV22Runtime()
+      ? createV22ClientServices(http)
+      : createClientServices(http);
+    const landing = await resolveTeacherLanding(routes, services);
     return confirmation.isCurrent() ? landing : fallback;
   } finally {
     confirmation.signal.removeEventListener("abort", abort);

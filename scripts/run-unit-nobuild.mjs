@@ -86,6 +86,7 @@ export function discoverUnitFiles(cwd, includeAll = false) {
     'tests/gates/workspace-direct-dependencies.test.mjs',
     'tests/benchmark-baseline.test.mjs',
     'tests/release/*.test.mjs',
+    'tests/ownclass-v22/*.test.mjs',
     'examples/**/*.test.mjs',
   ];
   if (includeAll) {
@@ -168,8 +169,9 @@ export async function runUnitNobuild(customOpts = {}) {
 
   const ordered = opts.order === 'reverse' ? [...allFiles].reverse() : allFiles;
   const channelA = ordered.filter((f) => f === ISOLATED_TSC_TEST);
-  const channelC = ordered.filter((f) => f !== ISOLATED_TSC_TEST && f.startsWith(SERVER_TEST_PREFIX));
-  const channelB = ordered.filter((f) => f !== ISOLATED_TSC_TEST && !f.startsWith(SERVER_TEST_PREFIX));
+  const isIsolatedServerOrV22 = (f) => f.startsWith(SERVER_TEST_PREFIX) || f.startsWith('tests/ownclass-v22/');
+  const channelC = ordered.filter((f) => f !== ISOLATED_TSC_TEST && isIsolatedServerOrV22(f));
+  const channelB = ordered.filter((f) => f !== ISOLATED_TSC_TEST && !isIsolatedServerOrV22(f));
   const activeChannelCount = [channelA, channelB, channelC].filter((c) => c.length > 0).length;
 
   const compileCacheDir =

@@ -170,6 +170,10 @@ export function installLiveTsHooks(opts = {}) {
               const cand = path.resolve(parentDir, stem + ext);
               if (fs.existsSync(cand)) return nextResolve(pathToFileURL(cand).href + specQuery, context);
             }
+            if (cleanSpec.endsWith('.mjs') && specQuery) {
+              const mjsCand = path.resolve(parentDir, cleanSpec);
+              if (fs.existsSync(mjsCand)) return nextResolve(pathToFileURL(mjsCand).href + specQuery, context);
+            }
           } else if (/\.(?:ts|tsx|mts)$/.test(cleanSpec)) {
             const cand = path.resolve(parentDir, cleanSpec);
             if (fs.existsSync(cand)) return nextResolve(pathToFileURL(cand).href + specQuery, context);
@@ -183,6 +187,13 @@ export function installLiveTsHooks(opts = {}) {
     },
     load(url, context, nextLoad) {
       const cleanUrl = url.split('?')[0];
+      if (cleanUrl.startsWith('file:') && cleanUrl.endsWith('.mjs')) {
+        const filePath = fileURLToPath(cleanUrl);
+        const relPosix = toRepoRelPosix(filePath);
+        if (activeOverlays.has(relPosix)) {
+          return { format: 'module', shortCircuit: true, source: activeOverlays.get(relPosix) };
+        }
+      }
       if (cleanUrl.startsWith('file:') && /\.(?:ts|tsx|mts)$/.test(cleanUrl) && !cleanUrl.endsWith('.d.ts')) {
         const filePath = fileURLToPath(cleanUrl);
         const relPosix = toRepoRelPosix(filePath);

@@ -36,7 +36,7 @@ var (
 		"KernelAttemptWorkspace": true,
 		"KernelAttemptHost":      true,
 	}
-	dbCopyArgReGo = regexp.MustCompile(`(?i)(?:\.db(?:\b|-)|\.sqlite[0-9]*\b|-wal\b|-shm\b|\b[A-Za-z0-9_$]*(?:db|database|sqlite|wal|shm|authorityPath|cognitivePath|annotationPath)[A-Za-z0-9_$]*\b)`)
+	dbCopyArgReGo = regexp.MustCompile(`(?i)(?:\.db(?:\b|-)|\.sqlite[0-9]*\b|-wal\b|-shm\b|\b[A-Za-z0-9_$]*(?:db|database|sqlite|wal|shm|workspacePath|authorityPath|cognitivePath|annotationPath|mediaPublicPath|artifactsPrincipalPath)[A-Za-z0-9_$]*\b)`)
 )
 
 type tokenSpanGo struct {

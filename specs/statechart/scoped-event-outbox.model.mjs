@@ -9,11 +9,24 @@ export const OUTBOX_COVERED_FILES = [
   'apps/web/src/portals/subject-scope.ts',
 ];
 
-const OWNER_A = Object.freeze({ origin: 'https://www.ownclass.top', studentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
-const OWNER_B = Object.freeze({ origin: 'https://www.ownclass.top', studentId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' });
+const PRINCIPAL_A = Object.freeze({
+  origin: 'https://www.ownclass.top:8787',
+  studentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+});
+const PRINCIPAL_B = Object.freeze({
+  origin: 'https://www.ownclass.top:8787',
+  studentId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+});
+const PRINCIPAL_A_PORT443 = Object.freeze({
+  origin: 'https://www.ownclass.top',
+  studentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+});
+const ENTITY_SCOPE_A = 'space_class_a:lec-1';
+const ENTITY_SCOPE_B = 'space_personal_p:lec-2';
+
 const GUARDED_GLOBALS = ['navigator', 'document', 'window', 'localStorage', 'setInterval', 'clearInterval'];
-const SAMPLE_FOCUS = Object.freeze({ type: 'lecture_section_focus', clientTs: 1_700_000_000_000, lectureId: 'lec-1', headingIndex: 0 });
-const SAMPLE_JUMP = Object.freeze({ type: 'lecture_toc_jump', clientTs: 1_700_000_000_000, lectureId: 'lec-1', headingIndex: 1 });
+const SAMPLE_FOCUS = Object.freeze({ type: 'lecture_section_focus', clientTs: 1_700_000_000_000, lectureId: ENTITY_SCOPE_A, headingIndex: 0 });
+const SAMPLE_JUMP = Object.freeze({ type: 'lecture_toc_jump', clientTs: 1_700_000_000_000, lectureId: ENTITY_SCOPE_A, headingIndex: 1 });
 
 function snapshotGlobalDescriptors() {
   return GUARDED_GLOBALS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
@@ -26,12 +39,12 @@ function restoreGlobalDescriptors(saved) {
   }
 }
 
-function setSyntheticDomEnv(online, visibility) {
+function setSyntheticDomEnv(online, visibility, origin = PRINCIPAL_A.origin) {
   const noop = () => {};
   const storageMap = new Map();
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: online, sendBeacon: () => true } });
   Object.defineProperty(globalThis, 'document', { configurable: true, value: { visibilityState: visibility, addEventListener: noop, removeEventListener: noop } });
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { origin: OWNER_A.origin }, addEventListener: noop, removeEventListener: noop } });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { origin }, addEventListener: noop, removeEventListener: noop } });
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
     value: {
@@ -97,7 +110,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
       name: 'scoped-event-outbox',
       coveredFiles: OUTBOX_COVERED_FILES,
       boundsNoteCn:
-        '单标签页下穷举登录态 ScopedEventOutboxClient 与无登录态 EventQueueCore 降级分支在断网暂存、切后台 sendBeacon、5xx 留仓、部分回执、跨学生/跨讲义隔离、会话关闭、403 撤权终态及在途上报卸载 dispose() 下的全部交错',
+        '单标签页下穷举 v2.2 登录态 ScopedEventOutboxClient 与无登录态 EventQueueCore 降级分支在断网暂存、切后台 sendBeacon、5xx 留仓、部分回执、跨 Principal / 跨 Space 实体 / 跨 :443 与 :8787 端口源隔离、主体作用域关闭、403 撤权终态及在途上报卸载 dispose() 下的全部交错',
       initialStates: () => [{
         online: true, visibility: 'visible', scopeClosed: false, storedBatches: 0,
         beaconSentUnacked: false, partialAckedOnce: false, isDeniedFlag: false, received403Or404: false,
@@ -114,14 +127,14 @@ export async function runScopedOutboxModelCheck(opts = {}) {
       nextSteps: async (v) => {
         if (isTerminalOrBroken(v)) return [];
         const out = [];
-        const mountScoped = (online, vis, fetchImpl, owner = OWNER_A, lectureId = 'lec-1', quietMount = false, customSend = undefined) => {
-          setSyntheticDomEnv(true, quietMount ? 'hidden' : vis);
+        const mountScoped = (online, vis, fetchImpl, owner = PRINCIPAL_A, lectureId = ENTITY_SCOPE_A, quietMount = false, customSend = undefined) => {
+          setSyntheticDomEnv(true, quietMount ? 'hidden' : vis, owner.origin);
           const st = createInspectableStore(v.storeEntriesJson);
           installEventStore(st);
           const scope = createSubjectScope({ type: 'student', id: owner.studentId }, fetchImpl);
           const { createEventQueue } = createTelemetryClient(createHttpRuntime(scope));
           const queue = createEventQueue({ scope: { kind: 'lecture', lectureId }, owner, beacon: () => true, ...(customSend ? { send: customSend } : {}) });
-          setSyntheticDomEnv(online, vis);
+          setSyntheticDomEnv(online, vis, owner.origin);
           return { st, scope, queue };
         };
 
@@ -135,7 +148,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
           const hBea = mountScoped(true, 'hidden', async (url) => {
             if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
             throw new Error('Unexpected HTTP deliver on hidden beacon path');
-          }, OWNER_A, 'lec-1', true);
+          }, PRINCIPAL_A, ENTITY_SCOPE_A, true);
           hBea.queue.track(SAMPLE_FOCUS);
           hBea.queue.track(SAMPLE_JUMP);
           await hBea.queue.flush();
@@ -144,7 +157,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
           const h5xx = mountScoped(true, 'visible', async (url) => {
             if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
             return new Response(JSON.stringify({ ok: false, error: 'INTERNAL', message: '502' }), { status: 502, headers: { 'content-type': 'application/json' } });
-          }, OWNER_A, 'lec-1', true);
+          }, PRINCIPAL_A, ENTITY_SCOPE_A, true);
           h5xx.queue.track(SAMPLE_FOCUS);
           h5xx.queue.track(SAMPLE_JUMP);
           await h5xx.queue.flush();
@@ -152,7 +165,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
 
           let releaseScoped = null;
           const scopedSentTypes = [];
-          const hScDisp = mountScoped(true, 'visible', async () => Response.json({ ok: true, data: {} }), OWNER_A, 'lec-1', false, async (events) => {
+          const hScDisp = mountScoped(true, 'visible', async () => Response.json({ ok: true, data: {} }), PRINCIPAL_A, ENTITY_SCOPE_A, false, async (events) => {
             scopedSentTypes.push(...events.map((e) => e.type));
             if (scopedSentTypes.length === 1) await new Promise((r) => { releaseScoped = r; });
           });
@@ -199,7 +212,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
               const body = JSON.parse(String(init?.body ?? '{}'));
               const partialIds = (body.delivery?.eventIds ?? []).slice(0, 1);
               return Response.json({ ok: true, data: { accepted: partialIds.length, acknowledgedIds: partialIds } });
-            }, OWNER_A, 'lec-1', true);
+            }, PRINCIPAL_A, ENTITY_SCOPE_A, true);
             await hPart.queue.flush();
             out.push({ action: 'flush_partial_ack', next: { ...v, visibility: 'visible', beaconSentUnacked: false, partialAckedOnce: true, storedBatches: hPart.st.totalCount(), droppedWithoutFullAck: hPart.st.totalCount() === 0, storeEntriesJson: hPart.st.serialize() } });
           }
@@ -208,26 +221,33 @@ export async function runScopedOutboxModelCheck(opts = {}) {
             if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
             const body = JSON.parse(String(init?.body ?? '{}'));
             return Response.json({ ok: true, data: { accepted: (body.delivery?.eventIds ?? []).length, acknowledgedIds: body.delivery?.eventIds ?? [] } });
-          }, OWNER_A, 'lec-1', true);
+          }, PRINCIPAL_A, ENTITY_SCOPE_A, true);
           await hFull.queue.flush();
           out.push({ action: 'flush_full_ack', next: { ...v, visibility: 'visible', beaconSentUnacked: false, partialAckedOnce: false, storedBatches: hFull.st.totalCount(), storeEntriesJson: hFull.st.serialize() } });
 
           let crossLeaked = false;
-          const hOtherStu = mountScoped(true, 'visible', async (url, init) => {
-            if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
-            crossLeaked = true;
-            const body = JSON.parse(String(init?.body ?? '{}'));
-            return Response.json({ ok: true, data: { accepted: 1, acknowledgedIds: body.delivery?.eventIds ?? [] } });
-          }, OWNER_B, 'lec-1', true);
-          await hOtherStu.queue.flush();
-          out.push({ action: 'probe_other_student_or_lecture', next: { ...v, leakedAcrossOwnerOrLecture: crossLeaked || hOtherStu.st.totalCount() !== v.storedBatches } });
+          for (const [probeOwner, probeEntity] of [
+            [PRINCIPAL_B, ENTITY_SCOPE_A],
+            [PRINCIPAL_A, ENTITY_SCOPE_B],
+            [PRINCIPAL_A_PORT443, ENTITY_SCOPE_A],
+          ]) {
+            const hProbe = mountScoped(true, 'visible', async (url, init) => {
+              if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
+              crossLeaked = true;
+              const body = JSON.parse(String(init?.body ?? '{}'));
+              return Response.json({ ok: true, data: { accepted: 1, acknowledgedIds: body.delivery?.eventIds ?? [] } });
+            }, probeOwner, probeEntity, true);
+            await hProbe.queue.flush();
+            if (hProbe.st.totalCount() !== v.storedBatches) crossLeaked = true;
+          }
+          out.push({ action: 'probe_other_student_or_lecture', next: { ...v, leakedAcrossOwnerOrLecture: crossLeaked } });
 
           let sentAfterClose = false;
           const hClose = mountScoped(true, 'visible', async (url) => {
             if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
             sentAfterClose = true;
             return Response.json({ ok: true, data: { accepted: 1, acknowledgedIds: [] } });
-          }, OWNER_A, 'lec-1', true);
+          }, PRINCIPAL_A, ENTITY_SCOPE_A, true);
           hClose.scope.close();
           await hClose.queue.flush().catch(() => {});
           out.push({ action: 'close_subject_scope', next: { ...v, scopeClosed: true, sentAfterScopeClosed: sentAfterClose } });
@@ -236,8 +256,8 @@ export async function runScopedOutboxModelCheck(opts = {}) {
           const h403 = mountScoped(true, 'visible', async (url) => {
             if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
             deliver403Calls += 1;
-            return new Response(JSON.stringify({ ok: false, error: 'FORBIDDEN', message: '课程权限已撤回' }), { status: 403, headers: { 'content-type': 'application/json' } });
-          }, OWNER_A, 'lec-1', true);
+            return new Response(JSON.stringify({ ok: false, error: 'FORBIDDEN', message: '空间权限已撤回' }), { status: 403, headers: { 'content-type': 'application/json' } });
+          }, PRINCIPAL_A, ENTITY_SCOPE_A, true);
           await h403.queue.flush();
           const deniedAfter403 = h403.queue.isDenied();
           const remainingAfter403 = h403.st.totalCount();

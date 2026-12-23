@@ -10,12 +10,16 @@ import {
 import { defaultClientServices } from "./clients/default-services";
 import { createHttpRuntime } from "./clients/http-runtime";
 import { createClientServices } from "./clients/services";
+import { createV22ClientServices } from "./clients/v22-client-services";
 import { portalCapabilitiesOf } from "./registry";
 import { createPortalRoutes } from "./routes";
+import { isV22Runtime } from "./runtime-mode";
 import { prefetchAuthenticatedStudent } from "./student-auth-prefetch";
 import { watchSubjectIdentity } from "./subject-identity";
 import { createSubjectScope } from "./subject-scope";
 import { teacherLandingAfterAuth } from "./teacher-auth-landing";
+
+export { isV22Runtime };
 
 const RESERVED_STUDENT_ROOT_SEGMENTS = new Set([
   "login",
@@ -69,6 +73,7 @@ export function PortalHost({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
   const cache = useQueryClient();
   const [identityEpoch, setIdentityEpoch] = useState(0);
+  const v22 = isV22Runtime();
   const portal: PortalId = pathname.startsWith("/p")
     ? "personal"
     : pathname.startsWith("/a")
@@ -122,8 +127,11 @@ export function PortalHost({ children }: { children: ReactNode }) {
     };
   }, [cache, scope]);
   const clients = useMemo(
-    () => createClientServices(createHttpRuntime(scope)),
-    [scope],
+    () =>
+      v22
+        ? createV22ClientServices(createHttpRuntime(scope))
+        : createClientServices(createHttpRuntime(scope)),
+    [scope, v22],
   );
   const routes = useMemo(() => createPortalRoutes(portal), [portal]);
   const accountKind = session.data?.accountKind;

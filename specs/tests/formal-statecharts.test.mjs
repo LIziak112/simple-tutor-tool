@@ -126,15 +126,15 @@ test('Engine pure unit: flat/hierarchy/regions projections, breaks vs mayBreak, 
   assert.match(bad4.errorMessage ?? '', /unreachable chart state/);
 });
 
-test('Subprocess CLI & SKILL.md sync lock: regression gate, zero-violation strict audit charts, exit=2, 18 real mutations, and 10-file SHA lock', (t) => {
+test('Subprocess CLI & SKILL.md sync lock: regression gate, zero-violation strict audit charts, exit=2, 19 real mutations, and 13-file SHA lock', (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-s4-test-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-  assert.equal(BUILTIN_SCRATCH_MUTATIONS.length, 18, 'Expected exact 18 built-in real-code mutations');
+  assert.equal(BUILTIN_SCRATCH_MUTATIONS.length, 19, 'Expected exact 19 built-in real-code mutations');
   assert.equal(
     new Set(BUILTIN_SCRATCH_MUTATIONS.map((m) => m.expectedBrokenInvariantId)).size,
-    16,
-    'All 16 invariants across 3 planes must be covered by built-in mutations',
+    17,
+    'All 17 invariants across 3 planes must be covered by built-in mutations',
   );
 
   // 1) --regression gate + <= 20 arrows + coveredFiles extraction in isolated child process
@@ -179,7 +179,7 @@ test('Subprocess CLI & SKILL.md sync lock: regression gate, zero-violation stric
   assert.equal(execCli(['recovery-coordinator', '--view', badViewPath]).status, 2);
 
   // 4) Representative real-code mutations across all 3 planes (including newly fixed invariants) fail with exit 1
-  for (const mutId of ['MUT-AI-1', 'MUT-AI-5A', 'MUT-REC-1', 'MUT-OUTBOX-4']) {
+  for (const mutId of ['MUT-AI-1', 'MUT-AI-5A', 'MUT-AI-8', 'MUT-REC-1', 'MUT-OUTBOX-4']) {
     const mut = BUILTIN_SCRATCH_MUTATIONS.find((m) => m.id === mutId);
     assert.ok(mut, `Missing built-in mutation ${mutId}`);
     const raw = fs.readFileSync(path.join(REPO_ROOT, mut.relFile), 'utf8');
@@ -204,10 +204,10 @@ test('Subprocess CLI & SKILL.md sync lock: regression gate, zero-violation stric
   for (const line of guardedSection.split('\n')) {
     if (!line.trim().startsWith('|') || line.includes('Production Files') || line.includes(':---')) continue;
     const cols = line.split('|').map((c) => c.trim());
-    for (const m of (cols[2] ?? '').matchAll(/`([^`]+\.ts)`/g)) skillFiles.add(m[1]);
+    for (const m of (cols[2] ?? '').matchAll(/`([^`]+\.(?:ts|mjs))`/g)) skillFiles.add(m[1]);
   }
   const modelUnion = [...new Set(regPayload.targets.flatMap((tgt) => tgt.coveredFiles))].sort();
-  assert.equal(modelUnion.length, 10, 'Expected exact 10 guarded production files across 3 models');
+  assert.equal(modelUnion.length, 13, 'Expected exact 13 guarded production files across 3 models');
   assert.deepEqual([...skillFiles].sort(), modelUnion, 'SKILL.md Guarded Production Code table must match 3 models coveredFiles 1:1');
   for (const rel of modelUnion) assert.ok(fs.existsSync(path.join(REPO_ROOT, rel)), `Missing guarded file: ${rel}`);
 

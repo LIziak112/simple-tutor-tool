@@ -6,7 +6,16 @@
 
 - **唯一架构基准**：一切架构迭代、表结构设计与门禁换代均以 [`docs/architecture/ownclass_v2.2.md`](docs/architecture/ownclass_v2.2.md)（五大正交宏域 + 域四 `L4 -> L3 -> L2 -> L1 -> L0` 严格单向分层 + 7 根永恒承重墙）为最高上位法；存量资产去留与防丢数迁移规则严格遵循 [`docs/architecture/v3_to_v2_2_triage_manifesto.md`](docs/architecture/v3_to_v2_2_triage_manifesto.md)。
 - **线上拓扑与反脚手架倒挂原则**：主站 `https://www.ownclass.top`（`443`）运行 V2 正式生产服；`https://www.ownclass.top:8787` 运行本仓当前 `v3` 测试基线。推进 `v2.2` 时严守**「承重墙先行 + 等价平替收口」**：净室构建 `v2.2` 原生底座（换底期冻结新功能、运行时零双写、零 `host_*` 旧表回读），门禁随新架构换代而绝不扭曲 `v2.2` 去迁就旧脚手架；待一次性单向洗库对账切流 `:8787` 后，整块物理删除下方待退役旧三平面包与 `host_*` 兼容层。
-- **当前存量 `v3` 目录流向（仅作切流前维护参照，待切流后按裁决清单退役）**：
+- **现行 `v2.2` 净室核心目录与切流运维入口**：
+
+```text
+域四五层单向内核 → packages/ownclass-l4 → packages/ownclass-l3 → packages/ownclass-l2 → packages/ownclass-l1 → packages/ownclass-l0
+双库双池与工作台 → packages/authority-store/v22/storage.mjs / packages/workspace-shell / packages/kits/ink-kit / packages/better-sqlite3
+四端网关与适配器 → apps/server/v22/server.mjs / apps/server/v22/portal-routes.mjs / apps/web/src/portals/PortalHost.tsx / apps/web/src/portals/clients/v22-client-services.ts
+洗库与切流运维包 → scripts/migrate-v3-to-v2_2.mjs / ops/v22-cutover.mjs / ops/cutover-8787.sh
+```
+
+- **当前存量 `v3` 目录流向（仅作切流对账黄金基准参照，待 `:8787` 开放新写后按裁决清单退役）**：
 
 ```text
 apps/server → packages/ownclass-plugins → packages/kernel-runtime → packages/kernel-core

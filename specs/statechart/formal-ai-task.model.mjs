@@ -10,6 +10,7 @@ export const FORMAL_AI_COVERED_FILES = [
   'apps/server/src/formal-ai-task-channels.ts',
   'apps/server/src/formal-ai-task-context.ts',
   'apps/server/src/ai-policy-service.ts',
+  'apps/server/v22/server.mjs',
   'packages/contract/src/student-ai.ts',
 ];
 
@@ -82,11 +83,13 @@ export async function runFormalAiModelCheck(opts = {}) {
   const prevSecret = process.env.OWNCLASS_SECRET_KEY;
   process.env.OWNCLASS_SECRET_KEY = prevSecret || 'formal-verifier-deterministic-secret-key-0123456789';
   const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-s4-ai-'));
+  const v22Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-s4-v22-ai-'));
 
   const [
     { FormalAiTaskService }, { formalAiTaskRecordSchema }, { encryptSecret, runIdToUuid },
     { ensureOuterSchema, ensureStageCSchema, setKvPref }, { ensureStudentAiSchema },
     { RestartableOwnClassKernel }, { SqliteAuthorityStore }, { SqliteCognitiveStore },
+    v22ServerMod, v22KernelMod,
   ] = await Promise.all([
     importRepoModule('apps/server/src/formal-ai-task-service.ts', bustKey),
     importRepoModule('apps/server/src/formal-ai-task-context.ts', bustKey),
@@ -96,6 +99,8 @@ export async function runFormalAiModelCheck(opts = {}) {
     importRepoModule('packages/ownclass-plugins/src/lifecycle/restartable-kernel.ts', bustKey),
     importRepoModule('packages/authority-store/src/authority-store.ts', bustKey),
     importRepoModule('packages/cognitive-core/src/cognitive-store.ts', bustKey),
+    importRepoModule('apps/server/v22/server.mjs', bustKey),
+    importRepoModule('packages/ownclass-l2/kernel.mjs', bustKey),
   ]);
 
   const BASE_MS = Date.parse('2026-12-05T10:00:00.000Z');
@@ -104,8 +109,72 @@ export async function runFormalAiModelCheck(opts = {}) {
   const handle = new RestartableOwnClassKernel({ databasePath: ':memory:', blobDir, clock });
   const authorityStore = new SqliteAuthorityStore(':memory:', () => nowMs);
   const cognitiveStore = new SqliteCognitiveStore(':memory:');
+  let v22Svc = null;
 
   try {
+    v22Svc = await v22ServerMod.listen(v22Dir, { trustProxy: false });
+    const v22Db = v22Svc.stores.workspace;
+    v22KernelMod.save(v22Db, 'LIB', 'q_v22_1', {
+      type: 'fill',
+      stemMd: '解方程 $2x + 1 = 5$',
+      answers: { kind: 'fill', blanks: [['2']] },
+    });
+    v22KernelMod.lock(v22Db, 'LIB', 'q_v22_1', 'SP_AI', 'LOCK_AI_1', [10000]);
+    v22Svc.core.create({ space: 'SP_AI', id: 'tch_v22', role: 'teacher' }, 'RUN_AI_1', 'stu_v22', 'LOCK_AI_1', 'q_v22_1', ['auto']);
+    await v22Svc.enroll('stu_v22', 'SP_AI', 'student', 'global-stu-pw', 'local-stu-cred');
+    const v22LoginRes = await fetch(`${v22Svc.url}/session`, {
+      method: 'POST',
+      body: JSON.stringify({ id: 'stu_v22', space: 'SP_AI', password: 'global-stu-pw', credential: 'local-stu-cred' }),
+    });
+    const v22Cookie = (v22LoginRes.headers.get('set-cookie') ?? '').split(';')[0];
+    await fetch(`${v22Svc.url}/write`, {
+      method: 'POST',
+      headers: { cookie: v22Cookie },
+      body: JSON.stringify({ run: 'RUN_AI_1', nonce: 'init_begin', command: { type: 'begin' } }),
+    });
+
+    async function verifyV22StagingProposalIsolation(tag) {
+      const countTable = (tbl) => v22Db.prepare(`SELECT count(*) AS n FROM ${tbl}`).get().n;
+      const beforeFacts = {
+        events: countTable('causal_events'),
+        entities: countTable('entities'),
+        edges: countTable('knowledge_edges'),
+        marks: countTable('oc_marks'),
+        staging: countTable('staging_proposals'),
+      };
+      const aiRes = await fetch(`${v22Svc.url}/ai`, {
+        method: 'POST',
+        headers: { cookie: v22Cookie },
+        body: JSON.stringify({ run: 'RUN_AI_1', suggestion: `AI生成评分细则与变式题提案:${tag}` }),
+      });
+      if (aiRes.status !== 200) {
+        return `POST /ai 返回非预期状态码 ${aiRes.status}`;
+      }
+      const aiPayload = await aiRes.json();
+      if (JSON.stringify(aiPayload).includes('"2"')) {
+        return 'POST /ai 响应泄露了保密槽标准答案';
+      }
+      const afterFacts = {
+        events: countTable('causal_events'),
+        entities: countTable('entities'),
+        edges: countTable('knowledge_edges'),
+        marks: countTable('oc_marks'),
+        staging: countTable('staging_proposals'),
+      };
+      if (afterFacts.staging !== beforeFacts.staging + 1) {
+        return `AI 生成物未写入 staging_proposals 暂存池 (before=${beforeFacts.staging}, after=${afterFacts.staging})`;
+      }
+      if (
+        afterFacts.events !== beforeFacts.events ||
+        afterFacts.entities !== beforeFacts.entities ||
+        afterFacts.edges !== beforeFacts.edges ||
+        afterFacts.marks !== beforeFacts.marks
+      ) {
+        return `AI 生成物未经人类确认直写了事实/实体表 (events:${beforeFacts.events}->${afterFacts.events}, entities:${beforeFacts.entities}->${afterFacts.entities}, edges:${beforeFacts.edges}->${afterFacts.edges}, marks:${beforeFacts.marks}->${afterFacts.marks})`;
+      }
+      return null;
+    }
+
     const db = handle.app.kernel.store.db;
     ensureOuterSchema(db);
     ensureStageCSchema(db);
@@ -169,7 +238,9 @@ export async function runFormalAiModelCheck(opts = {}) {
         assistantTurns: rec.messages.filter((m) => m.role === 'assistant').length,
         studentTurns: rec.messages.filter((m) => m.role === 'student').length,
         replyOpened: rec.task.replyDeliveredAt !== null, archived, retryCount: Math.min(rec.task.retryCount, 1),
-        leaseState, shareState, editedPending: Boolean(extras.editedPending), allowedActions: rec.task.allowedActions,
+        leaseState, shareState, editedPending: Boolean(extras.editedPending),
+        v22ProposalChecked: Boolean(extras.v22ProposalChecked),
+        allowedActions: rec.task.allowedActions,
         leakedAnswerBeforeOpenRelease: Boolean(base.leakedAnswerBeforeOpenRelease) || hasRestricted(rec.contextSnapshot),
         staleReplyOverwroteMessages: Boolean(base.staleReplyOverwroteMessages),
         crashAutoResentOutbound: Boolean(base.crashAutoResentOutbound),
@@ -179,6 +250,8 @@ export async function runFormalAiModelCheck(opts = {}) {
         downgradeResumePingPong: Boolean(base.downgradeResumePingPong),
         historyCorruptedByPendingEdit: Boolean(base.historyCorruptedByPendingEdit),
         historyCorruptedDetail: base.historyCorruptedDetail ?? null,
+        aiBypassedStagingProposal: Boolean(base.aiBypassedStagingProposal),
+        aiBypassDetail: base.aiBypassDetail ?? null,
         invalidArchiveState, rawRecordJson: JSON.stringify(rec),
         preDispatchRecordJson: extras.preDispatchRecordJson ?? null,
         activeLeaseToken: extras.activeLeaseToken ?? null, shareTicket, nowOffsetSec,
@@ -188,7 +261,7 @@ export async function runFormalAiModelCheck(opts = {}) {
     return await verifyAndCompileStatechart({
       name: 'formal-ai-task',
       coveredFiles: FORMAL_AI_COVERED_FILES,
-      boundsNoteCn: '单学习者单题下穷举 inapp / mcp / link 三通道、两阶段页内发送与中断恢复、10 分钟租约超时、最多 2 轮对话、待发提问编辑、1 次显式重试及 open_study -> guided_only 策略收紧交错',
+      boundsNoteCn: '单学习者单题下穷举 inapp / mcp / link 三通道、两阶段页内发送与中断恢复、10 分钟租约超时、最多 2 轮对话、待发提问编辑、1 次显式重试、open_study -> guided_only 策略收紧及 v2.2 AI 生成物必进 staging_proposals 禁直写事实交错',
       initialStates: async () => {
         const starts = [];
         for (const [idx, ch] of ['inapp', 'mcp', 'link'].entries()) {
@@ -205,10 +278,11 @@ export async function runFormalAiModelCheck(opts = {}) {
       },
       stateKey: (v) => JSON.stringify([
         v.channel, v.policyMode, v.status, v.modeAtSend, v.assistantTurns, v.studentTurns, v.replyOpened,
-        v.archived, v.retryCount, v.leaseState, v.shareState, v.status === 'created' ? v.editedPending : false, v.allowedActions,
+        v.archived, v.retryCount, v.leaseState, v.shareState, v.status === 'created' ? v.editedPending : false,
+        v.v22ProposalChecked, v.allowedActions,
         v.leakedAnswerBeforeOpenRelease, v.staleReplyOverwroteMessages, v.crashAutoResentOutbound,
         v.revokedOrClosedShareOpened, v.disallowedActionExecuted, v.advertisedDeadShareOnNonLink,
-        v.downgradeResumePingPong, v.historyCorruptedByPendingEdit, v.invalidArchiveState,
+        v.downgradeResumePingPong, v.historyCorruptedByPendingEdit, v.aiBypassedStagingProposal, v.invalidArchiveState,
       ]),
       invariants: formalAiInvariants,
       view,
@@ -216,7 +290,7 @@ export async function runFormalAiModelCheck(opts = {}) {
         if (
           v.leakedAnswerBeforeOpenRelease || v.staleReplyOverwroteMessages || v.crashAutoResentOutbound ||
           v.revokedOrClosedShareOpened || v.disallowedActionExecuted !== null || v.downgradeResumePingPong ||
-          v.historyCorruptedByPendingEdit || v.invalidArchiveState
+          v.historyCorruptedByPendingEdit || v.aiBypassedStagingProposal || v.invalidArchiveState
         ) return [];
         const out = [];
 
@@ -311,7 +385,20 @@ export async function runFormalAiModelCheck(opts = {}) {
         if (v.status === 'replied' && !v.archived) {
           if (!v.replyOpened) {
             const rec = restoreWorld(v);
-            try { await service.markReplyOpened(STUDENT_ACTOR, rec.task.id); out.push({ action: 'open_reply', next: snapshotWorld({}, v.policyMode, v.nowOffsetSec + 1) }); } catch { /* blocked */ }
+            try { await service.markReplyOpened(STUDENT_ACTOR, rec.task.id); out.push({ action: 'open_reply', next: snapshotWorld({}, v.policyMode, v.nowOffsetSec + 1, { v22ProposalChecked: v.v22ProposalChecked }) }); } catch { /* blocked */ }
+          }
+          if (v.replyOpened && !v.v22ProposalChecked && v.assistantTurns === 1) {
+            restoreWorld(v);
+            const bypassErr = await verifyV22StagingProposalIsolation(`${v.channel}_${v.assistantTurns}`);
+            out.push({
+              action: 'v22_ai_stage_proposal',
+              next: snapshotWorld(
+                { aiBypassedStagingProposal: bypassErr !== null, aiBypassDetail: bypassErr },
+                v.policyMode,
+                v.nowOffsetSec + 1,
+                { v22ProposalChecked: true },
+              ),
+            });
           }
           if (v.assistantTurns < 2 && v.studentTurns < 2) {
             const rec = restoreWorld(v);
@@ -342,7 +429,7 @@ export async function runFormalAiModelCheck(opts = {}) {
               restoreWorld(v);
               await service.applyQueueAction(STUDENT_ACTOR, rec.task.id, qAct);
             }
-            out.push({ action: `queue_${qAct}`, next: snapshotWorld({ disallowedActionExecuted, revokedOrClosedShareOpened, downgradeResumePingPong }, v.policyMode, v.nowOffsetSec + 1, { activeLeaseToken: qAct === 'archive' ? v.activeLeaseToken : null, shareTicket: v.shareTicket }) });
+            out.push({ action: `queue_${qAct}`, next: snapshotWorld({ disallowedActionExecuted, revokedOrClosedShareOpened, downgradeResumePingPong }, v.policyMode, v.nowOffsetSec + 1, { activeLeaseToken: qAct === 'archive' ? v.activeLeaseToken : null, shareTicket: v.shareTicket, v22ProposalChecked: v.v22ProposalChecked }) });
           } catch { /* expected 409/403 */ }
         }
         return out;
@@ -352,9 +439,11 @@ export async function runFormalAiModelCheck(opts = {}) {
     delete globalThis.__FORMAL_AI_PROVIDER_HOOK__;
     if (prevSecret === undefined) delete process.env.OWNCLASS_SECRET_KEY;
     else process.env.OWNCLASS_SECRET_KEY = prevSecret;
+    if (v22Svc) await v22Svc.close();
     cognitiveStore.close();
     authorityStore.close();
     handle.close();
     fs.rmSync(blobDir, { recursive: true, force: true });
+    fs.rmSync(v22Dir, { recursive: true, force: true });
   }
 }

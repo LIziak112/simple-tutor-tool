@@ -1,7 +1,7 @@
 /**
  * Built-in real-code single-point scratch mutations (`BUILTIN_SCRATCH_MUTATIONS`).
  *
- * Proves that every one of all 16 invariants across all 3 planes (`formal-ai-task`,
+ * Proves that every one of all 17 invariants across all 3 planes (`formal-ai-task`,
  * `recovery-coordinator`, `scoped-event-outbox`) is genuinely coupled to
  * unlocked production TypeScript code and fails when its guard is broken.
  */
@@ -141,6 +141,20 @@ export const BUILTIN_SCRATCH_MUTATIONS = Object.freeze([
     applyMutation: (src) =>
       applyPatchesOrThrow('MUT-AI-7', 'apps/server/src/formal-ai-task-service.ts', src, [
         ['if (record.messages.length > 1) {', 'if (false && record.messages.length > 1) {'],
+      ]),
+  },
+  {
+    id: 'MUT-AI-8',
+    target: 'formal-ai-task',
+    relFile: 'apps/server/v22/server.mjs',
+    expectedBrokenInvariantId: 'INV-AI-8',
+    descriptionCn: '破坏承重墙 #1 AI 提案隔离守卫：跳过 staging_proposals 暂存池直接向 L1 entities 写入未审生成物',
+    applyMutation: (src) =>
+      applyPatchesOrThrow('MUT-AI-8', 'apps/server/v22/server.mjs', src, [
+        [
+          "run('INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)', propKey, a.id, a.space, rid, body.suggestion);",
+          'run("INSERT INTO entities(space_id,id,rev,lifecycle,superseded_by) VALUES(?,?,\'rev_ai_bypass\',\'active\',NULL)", a.space, "ai_bypass_" + propKey.slice(0, 12));',
+        ],
       ]),
   },
   {

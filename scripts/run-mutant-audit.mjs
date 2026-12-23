@@ -71,6 +71,46 @@ const MUTANTS = [
     expected: 'EQUIVALENT',
     equivalentReason: '算术恒等变换：对任意整数 a,b，条件分支返回值与 b.runSeq - a.runSeq 完全等价，属于不可杀死的等价变异体。',
   },
+  {
+    id: 'M08_v22_3_1_extend_after_publish',
+    module: 'packages/ownclass-l3/run.mjs',
+    pattern: /if\(p==='LOCKED_EXPIRED'&&!state\.published\)state\.phase='IN_PROGRESS'/,
+    replace: "if(p==='LOCKED_EXPIRED')state.phase='IN_PROGRESS'",
+    testCmd: ['node', 'tests/ownclass-v22/g3/state.mjs', '.'],
+    expected: 'KILLED',
+  },
+  {
+    id: 'M09_v22_3_1_errata_withholds_unpublish',
+    module: 'packages/ownclass-l3/run.mjs',
+    pattern: /if\(p==='RELEASED'\)\{/,
+    replace: "if(false&&p==='RELEASED'){",
+    testCmd: ['node', 'tests/ownclass-v22/g3/six.mjs', '.'],
+    expected: 'KILLED',
+  },
+  {
+    id: 'M10_v22_3_2_view_leaks_unreleased_score',
+    module: 'packages/ownclass-l3/flow.mjs',
+    pattern: /if \(teacher \|\| row\.phase === 'RELEASED'\) \{/,
+    replace: "if (true || teacher || row.phase === 'RELEASED') {",
+    testCmd: ['node', 'tests/ownclass-v22/g3/disclosure.mjs', '.'],
+    expected: 'KILLED',
+  },
+  {
+    id: 'M11_v22_3_3_dag_stale_epoch_unfiltered',
+    module: 'packages/ownclass-l3/flow.mjs',
+    pattern: /if \(!e\.human && e\.epoch < epochs\[i\]\) continue;/,
+    replace: "if (false && !e.human && e.epoch < epochs[i]) continue;",
+    testCmd: ['node', 'tests/ownclass-v22/g3/flow.mjs', '.'],
+    expected: 'KILLED',
+  },
+  {
+    id: 'M12_v22_3_3_dag_authority_weight_ignored',
+    module: 'packages/ownclass-l3/flow.mjs',
+    pattern: /const win = \[\.\.\.frontier\.values\(\)\]\.sort\(\(a, b\) => b\.weight - a\.weight \|\| b\.seq - a\.seq\)\[0\];/,
+    replace: "const win = [...frontier.values()].sort((a, b) => b.seq - a.seq)[0];",
+    testCmd: ['node', 'specs/verify-models.mjs'],
+    expected: 'KILLED',
+  },
 ];
 
 const results = [];
@@ -102,7 +142,7 @@ const lines = [
   '| :--- | :--- | :--- | :--- |',
   ...results.map((r) => {
     const note = r.status === 'KILLED' ? `被 \`${r.testCmd.join(' ')}\` 杀死` : r.equivalentReason ?? '发现真实测试盲区';
-    return `| \`${r.id}\` | \`${r.module.replace('/dist/', '/src/').replace('.js', '.ts')}\` | **${r.status}** | ${note} |`;
+    return `| \`${r.id}\` | \`${r.module.includes('/dist/') ? r.module.replace('/dist/', '/src/').replace('.js', '.ts') : r.module}\` | **${r.status}** | ${note} |`;
   }),
   '',
   `- 总变异体：${results.length}（杀死 ${results.filter((r) => r.status === 'KILLED').length}，人工审计确认等价 ${results.filter((r) => r.status === 'SURVIVED_EQUIVALENT').length}，真实漏测 ${testGaps}）`,

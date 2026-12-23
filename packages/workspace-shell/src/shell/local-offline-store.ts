@@ -1,4 +1,4 @@
-import type { ActorOpaqueId, RunId } from '@learning-kernel/core';
+import type { ActorOpaqueId, RunId } from '@ownclass/l0';
 import type { ClientTombstoneSignal, ScopeKey } from '../core/index.js';
 
 export type OfflineSaveResult =

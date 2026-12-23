@@ -1,80 +1,62 @@
 ---
 name: verify-ownclass-statecharts
-description: Exhaustively verify OwnClass v3 three-plane live TypeScript state machines (FormalAiTaskService multi-channel leases/policies/followups, Plane 2 ProductRecoveryCoordinator fail-closed backup restore and erasure replay, and Web ScopedEventOutboxClient / EventQueueCore offline outbox) and compile plain-Chinese Mermaid statecharts. Trigger whenever modifying guarded AI task, authority recovery, or web event outbox files, or when auditing concurrency, retry, lease, recovery, or outbox bugs and model drift.
+description: Exhaustively verify OwnClass live state machines (AI companion tasks & v2.2 staging_proposals isolation INV-AI-1..8, dual-DB/dual-pool authority recovery & 4-scope erasure replay INV-REC-1..3, and Principal/Space/origin scoped offline event outbox INV-OUTBOX-1..5) and compile Chinese Mermaid statecharts. Trigger when editing guarded AI, authority-recovery, or web outbox files, or auditing concurrency, lease, staging-proposal, recovery, or outbox drift.
 ---
 
 # Verify OwnClass Statecharts
 
-Runs bounded exhaustive BFS directly against live unlocked TypeScript modules in this worktree and compiles plain-Chinese operator `flowchart TD` Mermaid statecharts and shortest counterexample reports.
-
 ## Sync Anchor
 
-- **sync_commit**: `356b066d980a627e9942a833fa9e27ffe6bb8590`
-
-## When to Use
-
-- Editing any file listed under **Guarded Production Code** or under `specs/statechart/`
-- Investigating multi-step ordering, retry, lease expiration, policy downgrade, multi-store backup rollback, or offline outbox bugs
-- Bringing formal models and views back into alignment after commits that skipped verification
+- **sync_commit**: `bb96a12d4a4e81cec855b473b4700fde8fc71ecf`
+- **Known findings baseline**: `specs/statechart/known-findings.json`
+- **Real-code scratch mutations (19 mutations / 17 invariants)**: `specs/statechart/mutations.mjs`
 
 ## Guarded Production Code
 
-| Target | Production Files | Guarded Entry Symbols | Invariants |
-| :--- | :--- | :--- | :--- |
-| `formal-ai-task` | `apps/server/src/formal-ai-task-service.ts`, `apps/server/src/formal-ai-task-channels.ts`, `apps/server/src/formal-ai-task-context.ts`, `apps/server/src/ai-policy-service.ts`, `packages/contract/src/student-ai.ts` | `FormalAiTaskService`, `consumeFormalAiInappTask`, `claimFormalAiMcpTaskUnlocked`, `submitFormalAiMcpReplyUnlocked`, `createFormalAiShareTicketUnlocked`, `openFormalAiShareTicket`, `revokeFormalAiShareTicketsUnlocked`, `assembleFormalAiContextSnapshot`, `contextForDispatch`, `requireUsableMode`, `allowedActionsForChannel`, `readStudentAiPolicy` | `INV-AI-1..4`, `INV-AI-5A`, `INV-AI-5B`, `INV-AI-6`, `INV-AI-7` |
-| `recovery-coordinator` | `packages/authority-store/src/recovery-coordinator.ts`, `packages/authority-store/src/authority-store.ts` | `ProductRecoveryCoordinator`, `SqliteAuthorityStore` | `INV-REC-1..3` |
-| `scoped-event-outbox` | `apps/web/src/lib/event-queue-core.ts`, `apps/web/src/portals/clients/scoped-event-outbox-client.ts`, `apps/web/src/portals/subject-scope.ts` | `createEventQueueCore`, `isDeniedError`, `createScopedEventOutboxClient`, `createSubjectScope` | `INV-OUTBOX-1..5` |
+| Target | Production Files | Invariants |
+| :--- | :--- | :--- |
+| `formal-ai-task` | `apps/server/src/formal-ai-task-service.ts`, `apps/server/src/formal-ai-task-channels.ts`, `apps/server/src/formal-ai-task-context.ts`, `apps/server/src/ai-policy-service.ts`, `apps/server/v22/server.mjs`, `packages/contract/src/student-ai.ts` | `INV-AI-1..4`, `INV-AI-5A`, `INV-AI-5B`, `INV-AI-6..8` |
+| `recovery-coordinator` | `packages/authority-store/src/recovery-coordinator.ts`, `packages/authority-store/src/authority-store.ts`, `packages/authority-store/v22/storage.mjs`, `apps/server/v22/replay.mjs` | `INV-REC-1..3` |
+| `scoped-event-outbox` | `apps/web/src/lib/event-queue-core.ts`, `apps/web/src/portals/clients/scoped-event-outbox-client.ts`, `apps/web/src/portals/subject-scope.ts` | `INV-OUTBOX-1..5` |
 
-## Scope and Out-of-Bounds
+## Bounds & Companion Verifier
 
-- **Verified bounds**: Single learner and question up to 2 turns, 1 explicit retry, 10-minute MCP lease expiration, `open_study` to `guided_only` tightening, 2 authoritative stores plus 1 rebuildable projection with/without erasure ledger, and single-tab online/offline/hidden/403/dispose outbox interleavings.
-- **Not covered here**: TLS socket transport, multi-tab IndexedDB lock contention, external LLM answer quality, and locked Plane 1 kernel invariants (`specs/verify-models.mjs` covers `INV-1..4` and `W-INV-1`).
+- **Bounds**: 1 learner/question, `<= 2` turns, `1` retry, 10-min MCP lease, `open_study -> guided_only` tightening, `v2.2` `/ai -> staging_proposals` isolation (`INV-AI-8`); `workspace + artifacts_principal` authoritative stores + `entity_facets` rebuildable projection with 4-scope erasures; single-tab online/offline/beacon/5xx/partial-ack/403/dispose interleavings across Principal, Space, and `:443/:8787` origins.
+- **Domain-3/4 pure kernel BFS (`3.1`, `3.2`, `3.3`, `INV-1..4`, `W-INV-1`)**: run `npm run gate:models` (`specs/verify-models.mjs`) and `node scripts/run-mutant-audit.mjs`.
 
 ## Commands
 
-Run CI regression gate (compares findings bi-directionally against `specs/statechart/known-findings.json`, exits `0` when matched):
-
 ```bash
+# Bidirectional CI regression gate against specs/statechart/known-findings.json
 npm run gate:statechart
-```
 
-Run strict audit across all 3 targets and write `chart.mmd` plus Chinese `report.md` into a scratch folder outside the checkout:
-
-```bash
+# Strict zero-violation BFS + Mermaid/report output (write outside checkout)
 npm run verify:statechart -- --out /tmp/ownclass-statecharts
-```
 
-Run a single target with an explicit `--view` module:
-
-```bash
+# Single target with custom view
 node --disable-warning=ExperimentalWarning --experimental-transform-types specs/statechart/cli.mjs recovery-coordinator --view specs/statechart/recovery-coordinator.view.mjs --out /tmp/ownclass-recovery-chart
-```
 
-Run all 18 built-in real-code scratch mutations (`specs/statechart/mutations.mjs`) to prove every one of all 16 invariants fails when its real `.ts` guard breaks:
-
-```bash
+# Prove all 19 built-in mutations break all 17 invariants against live source
 node --disable-warning=ExperimentalWarning --experimental-transform-types specs/statechart/cli.mjs --self-audit-mutations
 ```
 
-### Exit Codes and Reading Statecharts
+### Exit Codes
 
-- `0`: All invariants hold (or match `specs/statechart/known-findings.json` in `--regression` mode) and view soundness checks pass.
-- `1`: Invariant violation (or a resolved stale entry left in `specs/statechart/known-findings.json`). Inspect `<out>/<target>/report.md` and `<out>/<target>/chart.mmd` with the `/statechart` workflow: solid red `breaks` means every underlying model state in that box violates the rule; dashed amber `mayBreak` means a coarse view label merged clean and broken states (split `view.state(vars)` so `breaks` stays exact).
-- `2`: CLI usage error or view soundness error (partial step hiding, orphaned chart state, or hidden outgoing steps creating a false dead-end). Fix the `--view` module before trusting the chart.
+- `0`: Invariants hold (or match `specs/statechart/known-findings.json` in `--regression`) and view soundness passes.
+- `1`: Invariant violation or stale entry in `specs/statechart/known-findings.json`. Read `<out>/<target>/report.md` and `<out>/<target>/chart.mmd`: `breaks` = all underlying states in that chart node violate the invariant; `mayBreak` = coarse `view.state()` merged clean and broken states (split `view.state()` until `breaks` is exact).
+- `2`: Invalid CLI flag or view soundness error (partial step hiding, false dead-end, or unreachable chart state). Fix the `.view.mjs` module first.
 
-## Open Findings at Sync Commit
+## Upkeep Workflow
 
-Zero (`0`) open findings exist at `cd282d02f2becdbdf0c6b96ca60c3b4769a37b8f`. All 16 invariants across `formal-ai-task` (`8/8`), `recovery-coordinator` (`3/3`), and `scoped-event-outbox` (`5/5`) hold with `0` violations in both strict (`npm run verify:statechart`) and regression (`npm run gate:statechart`) modes, and all 6 previously caught findings (`F-AI-1..4`, `F-OUTBOX-1..2`) are resolved and locked by `18/18` real-code scratch mutations.
+1. Run `npm run verify:statechart -- --out /tmp/ownclass-statecharts` before editing anything and record baseline output.
+2. Diff guarded files from `sync_commit` (`git log <sync_commit>..HEAD --oneline -- <guarded_files>`) and classify each change: no effect, stale model/view, intentional promise change (cite code/doc/test evidence), or real bug.
+3. Update models/views from the code, never to force a pass. Do not weaken invariants or edit product code unless requested.
+4. Apply a 1-line scratch break to the real guarded `.ts`/`.mjs` file (or via `STATECHART_OVERLAY_JSON`), run `specs/statechart/cli.mjs`, confirm exit `1` with a `breaks` node, then revert.
+5. Split product/model commits from sync commits to satisfy `specs/tests/formal-statecharts.test.mjs`:
+   - Commit `C_prod` first (any guarded source or model change, removing fixed entries from `specs/statechart/known-findings.json`).
+   - Commit `C_sync` second updating `sync_commit` in this file and `syncCommit` in `specs/statechart/known-findings.json` to `C_prod`'s 40-char SHA.
 
-## Steps for Verifying Changes and Upkeep
+## Constraints
 
-1. **Run as-is first**: Execute `npm run verify:statechart -- --out /tmp/ownclass-statecharts` before editing models or views and record the baseline output.
-2. **Diff guarded files from `sync_commit`**: Inspect `git log <sync_commit>..HEAD --oneline -- <guarded_files>` and classify each change per `/maintain-formal-verification-skill` into one of four cases: no effect, model/harness stale, intentional promise change (requires commit/doc/test evidence), or broken promise (real code bug).
-3. **Update from code, never to force green**: Findings stay findings. Never weaken an invariant or hide a transition to make a broken property pass, and do not change product code unless the user asks.
-4. **Prove changes can still fail**: Apply a 1-line scratch break to the real `.ts` guard in your isolated worktree (or via `STATECHART_OVERLAY_JSON`), run `specs/statechart/cli.mjs`, confirm exit code `1` with a `breaks` state in `chart.mmd`, then revert the scratch break.
-5. **Advance `sync_commit` without circular SHA deadlock**: `sync_commit` always records the 40-char SHA of the latest ancestor commit that modified guarded production code (never the verification commit's own SHA). Keep product fixes and verification sync updates in separate commits: commit the product fix first (`C_prod`, removing resolved entries from `specs/statechart/known-findings.json`), then commit the skill/model sync update (`C_sync`) setting `sync_commit` to `C_prod`.
-
-## Gotchas
-
-- Never import `specs/statechart/live-ts-loader.mjs` in-process inside `specs/tests/*.test.mjs`; `scripts/run-unit-nobuild.mjs` runs `shared-unit` with `--test-isolation=none`, so unit tests must invoke `specs/statechart/cli.mjs` in a child process.
-- Keep visible arrows at `<= 20` per chart and disclose any hidden `null` actions in `report.md`.
+- Never import `specs/statechart/live-ts-loader.mjs` in-process inside `specs/tests/*.test.mjs` (`scripts/run-unit-nobuild.mjs` uses `--test-isolation=none`); spawn `specs/statechart/cli.mjs` in a child process.
+- Keep `visibleArrowCount <= 20` per chart; disclose hidden `null` steps in `report.md`.

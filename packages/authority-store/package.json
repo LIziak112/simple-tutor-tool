@@ -6,14 +6,15 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./v22": "./v22/storage.mjs",
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
   },
   "dependencies": {
-    "@learning-kernel/core": "2.7.0",
-    "zod": "^4.6.5"
+    "zod": "^4.6.5",
+    "@ownclass/l0": "1.0.0"
   },
   "peerDependencies": {
     "better-sqlite3": ">=9.0.0"

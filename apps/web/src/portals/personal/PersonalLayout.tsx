@@ -27,6 +27,7 @@ import {
   useTeacherMe,
 } from "@/features/auth/teacher-auth";
 import { usePersonalPair } from "@/features/auth/use-personal-pair";
+import { V22OfflineRescueBanner } from "@/features/ink/V22OfflineRescueBanner";
 import { useBindInkProfiles } from "@/features/ink/use-ink-profiles";
 import { LearningContextEnvironment } from "@/features/learning-context/LearningContextEnvironment";
 import {
@@ -315,11 +316,19 @@ function PersonalLayoutContent() {
         </>
       }
       topAlertSlot={
-        logout.isError ? (
-          <p role="alert" className="px-4 pt-3 text-sm text-destructive md:px-7">
-            {logout.error.message}
-          </p>
-        ) : null
+        <>
+          {view === "learning" && student.data ? (
+            <V22OfflineRescueBanner
+              principalId={student.data.id}
+              spaceId={`personal_${student.data.id}`}
+            />
+          ) : null}
+          {logout.isError ? (
+            <p role="alert" className="px-4 pt-3 text-sm text-destructive md:px-7">
+              {logout.error.message}
+            </p>
+          ) : null}
+        </>
       }
     >
       {content}

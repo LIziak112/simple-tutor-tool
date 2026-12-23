@@ -12,9 +12,9 @@ import type {
   PublicContentItem,
   RunId,
   SlotId,
-} from '@learning-kernel/core';
+} from '@ownclass/l0';
 
-/** Directly re-export native @learning-kernel/core branded types (zero TS2345 friction). */
+/** Directly re-export native @ownclass/l0 branded types (zero TS2345 friction). */
 export type {
   ActorOpaqueId,
   ArtifactRef,
