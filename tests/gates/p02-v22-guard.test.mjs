@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { checkStructuralRedlines } from '../../scripts/check-structural-redlines.mjs';
+import { contextBatches } from './fixtures/p02-v22-contexts.mjs';
 import {
   createV22Project, entryFiles, requiredSources, sourceFiles, writeSource,
 } from './fixtures/p02-v22-project.mjs';
@@ -284,6 +285,31 @@ test('Q01 两套门禁在同一最小工程上独立检查真实入口、旧包�
       assert.deepEqual(emitted.diagnostics, []);
       assert.equal(emitted.outputText.includes(sdk), kind === 'runtime', emitted.outputText);
       checkMutation('LEGACY', portal, input, kind, sdk);
+    });
+  }
+
+  for (const [title, ...batch] of contextBatches()) {
+    await t.test(title, async (t) => {
+      const originals = batch.map(({ file }) => [file, readFileSync(join(root, file))]);
+      try {
+        for (const { file, source } of batch) writeSource(root, file, source);
+        const report = scanBoth(bin, root);
+        assert.deepEqual(report.files.toSorted(), sourceFiles);
+        const issues = report.violations.map(({ fix, ...issue }) => issue);
+        let checked = 0;
+        for (const { file, cases } of batch) {
+          for (const { input, start, end, expected } of cases) {
+            const actual = issues.filter((v) => v.file === file && v.line >= start && v.line < end);
+            checked += actual.length;
+            await t.test(`${file}:${start} ${input.replace(/\s+/g, ' ')}`, () => assert.deepEqual(actual, expected));
+          }
+        }
+        assert.equal(checked, issues.length, '不得在样本以外产生额外诊断');
+        assert.equal(report.reason, issues[0]?.reason ?? '');
+      } finally {
+        for (const [file, original] of originals) writeSource(root, file, original);
+        checkBoth(bin, root);
+      }
     });
   }
 });

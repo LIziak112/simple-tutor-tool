@@ -256,69 +256,139 @@ func (tokens v22Tokens) typeClause(start, end int) bool {
 	return true
 }
 
-func (tokens v22Tokens) typeImport(i, end int) bool {
-	if tokens.at(i) == "require" {
-		return tokens.at(i-1) == "=" && tokens.at(i-3) == "type" && tokens.at(i-4) == "import"
+// 只沿当前表达式和它的外层声明回溯。跳过完整的兄弟成员、函数参数和泛型实参。
+func (tokens v22Tokens) typeImport(i int) bool {
+	word := tokens.at
+	if word(i) == "require" {
+		return word(i-1) == "=" && word(i-3) == "type" && word(i-4) == "import"
 	}
-	before := i - 1
-	if tokens.at(before) == "typeof" {
-		before--
+	pairs := map[string]string{")": "(", "]": "[", "}": "{", ">": "<"}
+	opener := func(j int) int {
+		close := word(j)
+		open := pairs[close]
+		if open == "" || close == ">" && word(j-1) == "=" {
+			return j
+		}
+		depth := 1
+		for k := j - 1; k >= 0; k-- {
+			if word(k) == close && !(close == ">" && word(k-1) == "=") {
+				depth++
+			}
+			if word(k) == open {
+				depth--
+				if depth == 0 {
+					return k
+				}
+			}
+		}
+		return j
 	}
-	prev := tokens.at(before)
-	if prev == "keyof" {
-		return true
-	}
-	// 类型别名和运行时表达式都可以有箭头和条件分支。跳过箭头，回到赋值左侧。
-	if prev == "=" || prev == "?" || prev == ">" && tokens.at(before-1) == "=" {
-		nested := 0
-		for j := before; j >= 0; j-- {
-			if tokens.at(j) == "}" || tokens.at(j) == ")" {
+	// 只有后面配对的 > 才能把当前引用放进类型参数。值比较里的 < 不跨语句生效。
+	generic := func(start int) bool {
+		depth, nested := 1, 0
+		for k := start + 1; k < len(tokens); k++ {
+			switch word(k) {
+			case "{", "[", "(":
 				nested++
-			}
-			if nested > 0 {
-				if tokens.at(j) == "{" || tokens.at(j) == "(" {
-					nested--
+			case "}", "]", ")":
+				nested--
+				if nested < 0 {
+					return false
 				}
-				continue
-			}
-			switch tokens.at(j) {
-			case "interface":
-				return true
-			case "const", "let", "var":
-				return tokens.at(j+2) == ":"
-			case "return", "throw", ";":
-				return false
-			case "=":
-				if tokens.at(j+1) == ">" {
-					continue
+			case ";":
+				if nested == 0 {
+					return false
 				}
-				name := j - 1
-				if tokens.at(name) == ">" {
-					for depth := 1; depth > 0 && name > 0; {
-						name--
-						switch tokens.at(name) {
-						case ">":
-							depth++
-						case "<":
-							depth--
-						}
+			case "<":
+				depth++
+			case ">":
+				if word(k-1) != "=" {
+					depth--
+					if depth == 0 {
+						return k > i
 					}
-					name--
 				}
-				return tokens.at(name-1) == "type"
 			}
 		}
 		return false
 	}
-	prop := tokens.at(end + 2)
-	if tokens.at(i-1) != "typeof" && (tokens.at(end+1) != "." || prop == "then" || prop == "catch" || prop == "finally") {
-		return false
+	container := func(j int) int {
+		for k := j - 1; k >= 0; k = opener(k) - 1 {
+			switch word(k) {
+			case "{", "[", "(":
+				return k
+			case "<":
+				if generic(k) {
+					return k
+				}
+			}
+		}
+		return -1
 	}
-	switch prev {
-	case ":", "<", ",", "|", "&", "[", "(", "as", "extends", "satisfies":
-		return true
+	var annotation, method, branch bool
+	for j := i - 1; j >= 0; j-- {
+		token := word(j)
+		switch token {
+		case ">":
+			if word(j-1) == "=" {
+				if word(j-2) != ")" {
+					return false
+				}
+				j--
+			} else {
+				j = opener(j)
+			}
+		case "=":
+			name := j - 1
+			if word(name) == ">" {
+				name = opener(name) - 1
+			}
+			return method || word(name-1) == "type" || word(container(j)) == "<"
+		case ":":
+			annotation = true
+			method = word(j-1) == ")"
+		case "|", "&", "?":
+			if word(j-1) == token {
+				return false
+			}
+			if token == "?" && word(j+1) != ":" && !(method && word(j+1) == "(") {
+				annotation, method, branch = false, false, true
+			}
+		case ",", ";":
+			j = container(j)
+			if j < 0 {
+				return annotation
+			}
+			j++
+		case "{", "(", "[":
+			if method || token == "(" && annotation {
+				return true
+			}
+			if token == "{" && (!annotation || word(j-1) == ")") {
+				return false
+			}
+			annotation = false
+		case "<":
+			if generic(j) {
+				return true
+			}
+		case "extends":
+			if branch {
+				return true
+			}
+		case "as", "satisfies":
+			if !branch {
+				return true
+			}
+		case "keyof", "implements", "interface", "class":
+			return true
+		case "function", "const", "let", "var", "return", "throw", "await", "yield", "default":
+			return annotation
+		default:
+			j = opener(j)
+		}
 	}
-	return false
+	return annotation
 }
 
 func (tokens v22Tokens) checkModules(file, src string, add v22Add) {
@@ -356,7 +426,7 @@ func (tokens v22Tokens) checkModules(file, src string, add v22Add) {
 				add("REVERSE", t.offset, strings.TrimSpace(src[tokens[i+1].offset+1:stop]), "runtime")
 				continue
 			}
-			isType = tokens.typeImport(i, end)
+			isType = tokens.typeImport(i)
 		} else {
 			if t.text == "require" {
 				continue
