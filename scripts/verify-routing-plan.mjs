@@ -63,6 +63,7 @@ const V22_SHARED_GLOBS = [
   'packages/{contract,grading,md-dsl}/{package,tsconfig}.json',
 ];
 const TEST_ROUTING_INPUTS = ['apps/web/vitest.config.ts', 'scripts/fast-build.mjs'];
+const NODE_TEST_REPORTER = 'scripts/node-test-reporter.mjs';
 const SQLITE_RUNTIME_GLOB = 'packages/better-sqlite3/{lib/index.js,package.json}';
 const TARGETED_GATE_ROUTES = [
   {
@@ -117,6 +118,7 @@ const UNIT_IMPACT_GLOBS = [
   'ops/cutover-8787.sh',
   'ops/{cli,healthcheck,hot-backup,zip-and-patch}.mjs',
   'scripts/run-unit-nobuild.mjs',
+  NODE_TEST_REPORTER,
   'skills/verify-ownclass-statecharts/**',
 ];
 
@@ -151,6 +153,7 @@ const GATE_IMPACT_GLOBS = [
   'scripts/file-size-*.mjs',
   'scripts/run-fast-guard.mjs',
   'scripts/run-unit-nobuild.mjs',
+  NODE_TEST_REPORTER,
   'scripts/run-vitest-all.mjs',
   'scripts/run-e2e-nobuild.mjs',
   'scripts/run-browser-suite.mjs',
@@ -406,6 +409,7 @@ export function planChangedVerification(changedFiles, opts = {}) {
       f.startsWith('tests/harness/') ||
       /^scripts\/migrate-[^/]+\.mjs$/.test(f) ||
       f === 'scripts/run-e2e-nobuild.mjs' ||
+      f === NODE_TEST_REPORTER ||
       ROOT_INFRA_FILES.has(f),
   );
   const rawTargetedE2e = files.filter((f) => /^tests\/e2e\/[^/]+\.test\.mjs$/.test(f) && !browserSet.has(f));

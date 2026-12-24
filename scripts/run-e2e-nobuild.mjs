@@ -6,8 +6,10 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { META_PREFIX, breakdown, emptyRecord, hasReportedFailure, passed, totals, validReport } from './node-test-reporter.mjs';
+
+export { default } from './node-test-reporter.mjs';
 
 export const BROWSER_OWNED_E2E_FILES = [
   'tests/e2e/production-web-serving.test.mjs',
@@ -16,7 +18,6 @@ export const BROWSER_OWNED_E2E_FILES = [
 ];
 
 const BROWSER_OWNED_SET = new Set(BROWSER_OWNED_E2E_FILES);
-const META_PREFIX = '__OC_BATCH_META__';
 
 // 长耗时迁移套件及因篡改全局 https.request/dns.lookup 而需独立进程隔离的套件
 const ISOLATED_HEAVY_FILES = new Set([
@@ -102,66 +103,6 @@ function resolveTargetFiles(cwd, explicitFiles) {
   return resolved;
 }
 
-function emptyRecord() {
-  return { tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0, todo: 0, suiteIssues: [], runnerError: '' };
-}
-
-function hasReportedFailure(rec) {
-  return rec.fail > 0 || rec.cancelled > 0 || rec.runnerError !== ''
-    || rec.suiteIssues.some((s) => s.status === 'failed' || s.status === 'cancelled');
-}
-
-function testOutcome(data) {
-  if (data.skip !== undefined) return 'skipped';
-  if (data.todo !== undefined) return 'todo';
-  if (data.details.passed) return 'pass';
-  const reason = data.details.error?.failureType;
-  return ['testAborted', 'cancelledByParent', 'testTimeoutFailure'].includes(reason) ? 'cancelled' : 'fail';
-}
-
-// 同步接收每个完成事件，避免测试清理阻塞事件循环后，已完成的用例还留在读取队列里。
-export default class FileReporter extends Transform {
-  #record = { ...emptyRecord(), complete: false };
-  #parents = new Set();
-
-  constructor() {
-    super({ writableObjectMode: true });
-    process.once('message', (message) => {
-      if (message === 'stop') process.send({ [META_PREFIX]: this.#record }, () => process.exit(1));
-    });
-    process.channel.unref();
-  }
-
-  _transform({ type, data }, encoding, done) {
-    const rec = this.#record;
-    let failure;
-    if (type === 'test:summary') {
-      const { tests, passed: pass, failed: fail, skipped, cancelled, todo } = data.counts;
-      Object.assign(rec, { tests, pass, fail, skipped, cancelled, todo, complete: true, ms: data.duration_ms });
-      if (data.success === false && !hasReportedFailure(rec)) rec.runnerError = 'Node 报告测试文件执行失败';
-    } else if (type === 'test:fail' && !data.details.type) {
-      rec.runnerError = data.details.error?.message || '测试钩子异常';
-    } else if (type === 'test:complete') {
-      // pass/fail 按声明顺序输出，前面的慢项会挡住已完成的并发子项。
-      this.#parents.add(data.parentId);
-      const status = testOutcome(data);
-      if (data.details.type === 'suite') {
-        if (status === 'pass' && this.#parents.has(data.testId)) return done();
-        const issue = status === 'pass' ? 'empty' : status === 'fail' ? 'failed' : status;
-        rec.suiteIssues.push({ name: data.name, status: issue });
-      } else {
-        rec.tests++;
-        rec[status]++;
-        if (status === 'fail') failure = `${data.name}: ${data.details.error?.message}`;
-      }
-    } else {
-      return done();
-    }
-    process.send({ [META_PREFIX]: rec, failure });
-    done();
-  }
-}
-
 function buildExecutionEnv(cwd) {
   const env = { ...process.env };
   delete env.OWNCLASS_SECRET_KEY;
@@ -198,7 +139,7 @@ function runFile(file, deadline, opts, childEnv, activeChildren, bail) {
       file,
     ];
     const child = spawn(process.execPath, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: childEnv });
-    let rec = { ...emptyRecord(), complete: false };
+    let rec = emptyRecord();
     const failures = [];
     let stdout = '';
     let stderr = '';
@@ -223,14 +164,7 @@ function runFile(file, deadline, opts, childEnv, activeChildren, bail) {
     child.on('message', (message) => {
       const next = message?.[META_PREFIX];
       if (next === undefined) return;
-      const counts = [next?.pass, next?.fail, next?.skipped, next?.cancelled, next?.todo];
-      if (!counts.every((n) => Number.isSafeInteger(n) && n >= 0)
-        || next.tests !== counts.reduce((sum, n) => sum + n, 0)
-        || typeof next.complete !== 'boolean' || typeof next.runnerError !== 'string'
-        || (next.ms !== undefined && !Number.isFinite(next.ms))
-        || (message.failure !== undefined && typeof message.failure !== 'string')
-        || !Array.isArray(next.suiteIssues) || !next.suiteIssues.every((s) =>
-          typeof s?.name === 'string' && typeof s.status === 'string')) {
+      if (!validReport(next, message.failure)) {
         runnerError = '测试报告损坏，用例计数或套件记录无效';
         return;
       }
@@ -253,7 +187,7 @@ function runFile(file, deadline, opts, childEnv, activeChildren, bail) {
         else if (!rec.fail) runnerError ||= '因其他用例失败中止';
       }
       result.runnerError = runnerError || rec.runnerError;
-      const ok = !result.runnerError && !rec.suiteIssues.length && rec.tests > 0 && rec.tests === rec.pass;
+      const ok = passed(result);
       const suites = rec.suiteIssues.map((s) => `suite ${s.status}: ${s.name}`);
       const detail = stopped || !complete ? failures : [];
       resolve({
@@ -325,7 +259,7 @@ export async function runE2eNobuild(customOpts = {}) {
               if (res.ok) process.stdout.write(`  ✔ [${idx}] ${res.file} (${res.pass} pass, ${res.ms}ms)\n`);
               else process.stderr.write(
                 `\n  ✖ [${idx}] ${res.file} failed (exit=${res.code}, ${res.ms}ms):\n` +
-                `[e2e:nobuild] file=${res.file} passed=${res.pass} failed=${res.fail} skipped=${res.skipped} cancelled=${res.cancelled} todo=${res.todo}\n` +
+                `[e2e:nobuild] file=${res.file} passed=${res.pass} ${breakdown(res)}\n` +
                 `${res.output}\n\n`,
               );
             }
@@ -343,18 +277,17 @@ export async function runE2eNobuild(customOpts = {}) {
   results.sort((a, b) => a.file.localeCompare(b.file));
   const failures = results.filter((r) => !r.ok);
   const passedFiles = results.length - failures.length;
-  const totalTests = results.reduce((acc, r) => acc + r.tests, 0);
-  const passedTests = results.reduce((acc, r) => acc + r.pass, 0);
-  const failedTests = results.reduce((acc, r) => acc + r.fail, 0);
-  const skippedTests = results.reduce((acc, r) => acc + r.skipped, 0);
-  const cancelledTests = results.reduce((acc, r) => acc + r.cancelled, 0);
-  const todoTests = results.reduce((acc, r) => acc + r.todo, 0);
+  const counts = totals(results);
+  const {
+    tests: totalTests, pass: passedTests, fail: failedTests,
+    skipped: skippedTests, cancelled: cancelledTests, todo: todoTests,
+  } = counts;
   const ok = !bailed && failures.length === 0 && results.length === totalFiles;
 
   if (!opts.quiet) {
     const mark = ok ? '✔' : '✖';
     const bailTag = bailed ? ' [BAILED]' : '';
-    process.stdout.write(`[e2e:nobuild] failed=${failedTests} skipped=${skippedTests} cancelled=${cancelledTests} todo=${todoTests}\n`);
+    process.stdout.write(`[e2e:nobuild] ${breakdown(counts)}\n`);
     process.stdout.write(
       `${mark} [e2e:nobuild]${bailTag} ${passedFiles}/${totalFiles} files passed (${passedTests}/${totalTests} tests, maxWorkers=${maxActiveWorkers}/${workerLimit}) in ${wallMs}ms\n`,
     );

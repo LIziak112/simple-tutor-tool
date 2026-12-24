@@ -1,44 +1,16 @@
 #!/usr/bin/env node
-// 普通单测和 TCK 共享进程，类型反例、服务端契约和 v2.2 用例按文件隔离。
+// 普通单测和 TCK 串行执行，服务端契约和 v2.2 可并发，类型反例单列。三组都按文件隔离。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { META_PREFIX, breakdown, emptyRecord, passed, totals, validReport } from './node-test-reporter.mjs';
 import { GATE_TEST_GLOB, UNIT_TEST_GLOBS, toPosix } from './verify-routing-plan.mjs';
 
 const ISOLATED_TSC_TEST = 'packages/workspace-shell/tests/negative-types.test.mjs';
 const SERVER_TEST_PREFIX = 'apps/server/test/';
-const SUMMARY_PREFIX = '__UNIT_CHANNEL_SUMMARY__:';
-
-const REPORTER_SRC = `
-export default async function* unitCounter(source) {
-  const passedFiles = new Set();
-  const failedFiles = new Set();
-  let pass = 0, fail = 0, tests = 0;
-  for await (const ev of source) {
-    if (ev.type === 'test:pass' && ev.data.details?.type !== 'suite') {
-      tests += 1;
-      pass += 1;
-      if (ev.data.file) passedFiles.add(ev.data.file);
-    } else if (ev.type === 'test:fail') {
-      if (ev.data.details?.type !== 'suite') {
-        tests += 1;
-        fail += 1;
-      }
-      if (ev.data.file) failedFiles.add(ev.data.file);
-    }
-  }
-  yield '\\n${SUMMARY_PREFIX}' + JSON.stringify({
-    passedFiles: [...passedFiles],
-    failedFiles: [...failedFiles],
-    tests,
-    pass,
-    fail,
-  }) + '\\n';
-}
-`;
-const REPORTER_URL = `data:text/javascript,${encodeURIComponent(REPORTER_SRC)}`;
+const REPORTER_PATH = fileURLToPath(new URL('./node-test-reporter.mjs', import.meta.url));
 
 function defaultUnitConcurrency() {
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
@@ -77,43 +49,38 @@ function defaultServerChannelConcurrency() {
   return Math.min(4, Math.max(1, Math.floor(cpus / 2)));
 }
 
-function runChannel(label, files, cwd, env, isolateNone, concurrency = 0) {
-  if (files.length === 0) {
-    return Promise.resolve({ label, code: 0, ms: 0, passedFiles: [], failedFiles: [], tests: 0, pass: 0, fail: 0, output: '' });
-  }
+function runChannel(files, cwd, env, concurrency = 1) {
+  if (!files.length) return Promise.resolve({ ms: 0, entries: [], output: '' });
+
   return new Promise((resolve) => {
     const t0 = performance.now();
-    const args = [
-      '--test',
-      ...(isolateNone ? ['--test-isolation=none'] : []),
-      ...(!isolateNone && concurrency > 0 ? [`--test-concurrency=${concurrency}`] : []),
-      '--test-reporter=spec',
-      '--test-reporter-destination=stdout',
-      `--test-reporter=${REPORTER_URL}`,
-      '--test-reporter-destination=stdout',
-      ...files,
-    ];
-    const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const args = [REPORTER_PATH, String(concurrency), ...files];
+    const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const reports = new Map();
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (c) => { stdout += c.toString(); });
-    child.stderr.on('data', (c) => { stderr += c.toString(); });
-    child.on('error', (err) => {
-      resolve({ label, code: 1, ms: Math.round(performance.now() - t0), passedFiles: [], failedFiles: files, tests: 0, pass: 0, fail: 1, output: err.message });
-    });
-    child.on('close', (code) => {
-      const ms = Math.round(performance.now() - t0);
-      let summary = { passedFiles: [], failedFiles: [], tests: 0, pass: 0, fail: 0 };
-      const cleanLines = [];
-      for (const line of stdout.split('\n')) {
-        if (line.startsWith(SUMMARY_PREFIX)) {
-          try { summary = JSON.parse(line.slice(SUMMARY_PREFIX.length)); } catch { /* ignore */ }
-        } else {
-          cleanLines.push(line);
-        }
+    let runnerError = '';
+    child.stdout.setEncoding('utf8').on('data', (c) => { stdout += c; });
+    child.stderr.setEncoding('utf8').on('data', (c) => { stderr += c; });
+    child.on('message', (message) => {
+      const rec = message?.[META_PREFIX];
+      if (rec === undefined) return;
+      if (!validReport(rec, message.failure) || !files.includes(rec.file) || reports.has(rec.file)) {
+        runnerError = '测试报告损坏，入口或计数无效';
+        return;
       }
-      const displayOut = `${cleanLines.join('\n').trim()}\n${stderr.trim()}`.trim();
-      resolve({ label, code: code ?? 1, ms, ...summary, output: displayOut });
+      reports.set(rec.file, rec);
+    });
+    child.once('error', (err) => { runnerError = err.message; });
+    child.once('close', (code, signal) => {
+      if (code !== 0) runnerError ||= `测试通道异常退出 (exit=${code}, signal=${signal})`;
+      const entries = files.map((file) => {
+        const { complete, ...rec } = reports.get(file) ?? emptyRecord();
+        if (runnerError) rec.runnerError = runnerError;
+        else if (!complete) rec.runnerError ||= '未收到测试文件汇总，入口为空或提前退出';
+        return { ...rec, file, ok: passed(rec) };
+      });
+      resolve({ ms: Math.round(performance.now() - t0), entries, output: [stdout, stderr].join('\n').trim() });
     });
   });
 }
@@ -126,6 +93,7 @@ export async function runUnitNobuild(customOpts = {}) {
     );
   }
   const opts = { ...parseUnitArgs([]), ...customOpts };
+  opts.cwd = path.resolve(opts.cwd);
   const allFiles = discoverUnitFiles(opts.cwd, opts.includeAll);
   if (allFiles.length === 0) {
     throw new Error(`[test:unit:nobuild] Matched 0 test files in ${opts.cwd}`);
@@ -143,57 +111,55 @@ export async function runUnitNobuild(customOpts = {}) {
   fs.mkdirSync(compileCacheDir, { recursive: true });
   const childEnv = { ...process.env, NODE_COMPILE_CACHE: compileCacheDir };
   delete childEnv.OWNCLASS_SECRET_KEY;
+  delete childEnv.NODE_TEST_CONTEXT;
+  delete childEnv.NODE_TEST_WORKER_ID;
 
   const t0 = performance.now();
   process.stdout.write(`[test:unit:nobuild] Running ${allFiles.length} test files (order=${opts.order}, channels=${activeChannelCount})...\n`);
 
   const serverConcurrency = Math.min(opts.concurrency, defaultServerChannelConcurrency());
-  let resA, resB, resC;
-  if (opts.concurrency <= 1) {
-    resB = await runChannel('shared-unit', channelB, opts.cwd, childEnv, true);
-    resC = await runChannel('server-contract', channelC, opts.cwd, childEnv, false, 1);
-    resA = await runChannel('tsc-negative', channelA, opts.cwd, childEnv, false);
-  } else {
-    [resA, resB, resC] = await Promise.all([
-      runChannel('tsc-negative', channelA, opts.cwd, childEnv, false),
-      runChannel('shared-unit', channelB, opts.cwd, childEnv, true),
-      runChannel('server-contract', channelC, opts.cwd, childEnv, false, serverConcurrency),
-    ]);
-  }
+  const shared = () => runChannel(channelB, opts.cwd, childEnv);
+  const server = () => runChannel(channelC, opts.cwd, childEnv, serverConcurrency);
+  const types = () => runChannel(channelA, opts.cwd, childEnv);
+  const channels = opts.concurrency <= 1
+    ? [await shared(), await server(), await types()]
+    : await Promise.all([shared(), server(), types()]);
 
-  for (const r of [resB, resC, resA]) {
-    if (r.output) process.stdout.write(`${r.output}\n`);
+  for (const result of channels) {
+    if (result.output) process.stdout.write(`${result.output}\n`);
   }
-
+  const [resB, resC, resA] = channels;
   const wallMs = Math.round(performance.now() - t0);
-  const passedFileSet = new Set([...resA.passedFiles, ...resB.passedFiles, ...resC.passedFiles]);
-  const failedFileSet = new Set([...resA.failedFiles, ...resB.failedFiles, ...resC.failedFiles]);
-  const totalPass = resA.pass + resB.pass + resC.pass;
-  const totalFail = resA.fail + resB.fail + resC.fail;
-  const totalTests = resA.tests + resB.tests + resC.tests;
-  const ok =
-    resA.code === 0 &&
-    resB.code === 0 &&
-    resC.code === 0 &&
-    totalFail === 0 &&
-    failedFileSet.size === 0 &&
-    passedFileSet.size === allFiles.length;
-
+  const entries = channels.flatMap((r) => r.entries);
+  const counts = totals(entries);
+  const passedFiles = entries.filter((row) => row.ok).length;
+  const ok = passedFiles === allFiles.length;
+  for (const row of entries) {
+    if (row.ok) continue;
+    process.stdout.write(`[test:unit:nobuild] file=${row.file} passed=${row.pass} ${breakdown(row)}\n`);
+    if (row.runnerError) process.stdout.write(`  ${row.file}: ${row.runnerError}\n`);
+    for (const issue of row.suiteIssues) process.stdout.write(`  suite ${issue.status}: ${issue.name}\n`);
+  }
+  process.stdout.write(`[test:unit:nobuild] ${breakdown(counts)}\n`);
   const statusWord = ok ? 'PASSED' : 'FAILED';
   process.stdout.write(
-    `[test:unit:nobuild] ${statusWord}: ${passedFileSet.size}/${allFiles.length} files, ${totalPass}/${totalTests} tests in ${wallMs}ms (shared=${resB.ms}ms, server=${resC.ms}ms, tsc=${resA.ms}ms)\n`,
+    `[test:unit:nobuild] ${statusWord}: ${passedFiles}/${allFiles.length} files, ${counts.pass}/${counts.tests} tests in ${wallMs}ms (shared=${resB.ms}ms, server=${resC.ms}ms, tsc=${resA.ms}ms)\n`,
   );
 
-  return { ok, wallMs, totalFiles: allFiles.length, passedFiles: passedFileSet.size, totalTests, totalPass, totalFail };
+  return {
+    ok, wallMs, totalFiles: allFiles.length, passedFiles, entries,
+    totalTests: counts.tests, totalPass: counts.pass, totalFail: counts.fail,
+    totalSkipped: counts.skipped, totalTodo: counts.todo, totalCancelled: counts.cancelled,
+  };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   try {
     const res = await runUnitNobuild(parseUnitArgs(process.argv.slice(2)));
-    process.exit(res.ok ? 0 : 1);
+    process.exitCode = res.ok ? 0 : 1;
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }

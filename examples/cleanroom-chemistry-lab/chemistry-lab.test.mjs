@@ -11,7 +11,7 @@ import { computeJcsDigest } from '../../packages/kernel-core/dist/jcs.js';
 import { DefaultGuard } from '../../packages/kernel-runtime/dist/guard.js';
 import { TransactionalKernelEngine } from '../../packages/kernel-runtime/dist/kernel-engine.js';
 import { V2RuntimeSubsystems } from '../../packages/kernel-runtime/dist/v2a-subsystems.js';
-import { runArtifactDriverTck, runEvaluatorDriverTck } from '../../tests/tck/driver-plugin-tck.test.mjs';
+import { runArtifactDriverTck, runEvaluatorDriverTck } from '../../tests/tck/driver-plugin-tck.mjs';
 
 const moleculeGraphDriver = {
   driverId: 'molecule-graph',
