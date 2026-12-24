@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listen, restoreWithAuthority } from '../apps/server/v22/server.mjs';
 import { cutoverLegacyAuthority } from '../packages/authority-store/v22/storage.mjs';
-import { claimMigrationDirectory, preflightMigrationPaths } from '../scripts/v22-migration-paths.mjs';
+import { claimMigrationDirectory, preflightMigrationPaths } from '../scripts/v22-migrator-paths.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 

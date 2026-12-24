@@ -8,7 +8,7 @@ import { openStores } from '../packages/authority-store/v22/storage.mjs';
 import { install } from '../packages/ownclass-l2/kernel.mjs';
 import { connect } from '../packages/ownclass-l3/flow.mjs';
 import { attachProjections } from '../packages/ownclass-l4/projections.mjs';
-import { preflightMigrationPaths, withMigrationWorkspace } from './v22-migration-paths.mjs';
+import { preflightMigrationPaths, withMigrationWorkspace } from './v22-migrator-paths.mjs';
 import { migrateAssetsCoursesAndMemos, migrateIdentitiesAndKvPrefs } from './v22-migrator-identities-assets.mjs';
 import {
   CANONICAL_16_KV_PREF_KEYS,

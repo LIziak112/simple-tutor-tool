@@ -6,9 +6,10 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import {
   claimMigrationDirectory, preflightMigrationPaths, withMigrationWorkspace,
-} from '../../scripts/v22-migration-paths.mjs';
+} from '../../scripts/v22-migrator-paths.mjs';
 
 function fixture(t, { withFiles = false } = {}) {
   const tmp = mkdtempDisposableSync(join(tmpdir(), 'oc-p04-paths-'));
@@ -67,6 +68,81 @@ function alias(root, target, link = join(root, 'alias')) {
   assert.equal(realpathSync(link), realpathSync(target));
   return link;
 }
+
+function observeRejection(root, run) {
+  const before = snapshot(root);
+  let code;
+  let callbackRan = false;
+  try {
+    run(() => {
+      callbackRan = true;
+      assert.fail('源目录含联接时禁止启动回调');
+    });
+  } catch (error) {
+    code = error.code;
+  }
+  return { code, callbackRan, unchanged: isDeepStrictEqual(snapshot(root), before) };
+}
+
+const sourceLinks = [
+  ['shared', 'targetDir', 'new'],
+  ['blobs', 'reportPath', 'check.json'],
+  ['blobs/media', 'tempDir', 'staging'],
+  ['blobs/attachments', 'backupDir', 'backup'],
+  ['blobs/memos', 'targetDir', 'new'],
+  ['archive/2025/term/assets', 'reportPath', 'check.json'],
+  ['archive/loop', null, '循环'],
+  ['archive/broken', null, '悬空'],
+];
+
+for (const [name, field, destination] of sourceLinks) {
+  for (const dryRun of [false, true]) {
+    test(`M16 ${dryRun ? '演练' : '正式'}拒绝源内联接 Source/${name}（${field ?? destination}），回调前保持原状`, t => {
+      const { root, paths } = fixture(t);
+      const assets = join(root, 'old-assets');
+      mkdirSync(assets);
+      writeFileSync(join(assets, 'keep.txt'), '旧资源');
+      writeFileSync(join(paths.sourceDir, 'keep.txt'), '源文件');
+      const link = join(paths.sourceDir, name);
+      mkdirSync(dirname(link), { recursive: true });
+      if (field) {
+        alias(root, assets, link);
+        paths[field] = join(assets, destination);
+      } else if (destination === '循环') {
+        alias(root, paths.sourceDir, link);
+      } else {
+        symlinkSync(join(root, 'missing'), link, process.platform === 'win32' ? 'junction' : 'dir');
+        assert.ok(lstatSync(link).isSymbolicLink());
+        assert.equal(existsSync(link), false);
+      }
+      const expected = { code: 'SOURCE_LINK_NOT_ALLOWED', callbackRan: false, unchanged: true };
+      const preflight = observeRejection(root, () => preflightMigrationPaths({ ...paths, dryRun }));
+      const workspace = observeRejection(root, build => withMigrationWorkspace({ ...paths, dryRun }, build));
+      assert.deepEqual({ preflight, workspace }, { preflight: expected, workspace: expected });
+    });
+  }
+}
+
+test('M16 源内同名真实目录与独立旧资源目录可共存，允许在独立目录下新建目标', t => {
+  const { root, paths } = fixture(t);
+  for (const [name] of sourceLinks) {
+    const dir = join(paths.sourceDir, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'keep.txt'), name);
+  }
+  const assets = join(root, 'old-assets');
+  mkdirSync(assets);
+  const keep = join(assets, 'keep.txt');
+  writeFileSync(keep, '旧资源');
+  paths.targetDir = join(assets, 'new');
+  const before = snapshot(paths.sourceDir);
+  const original = snapshot(keep);
+  check(root, paths);
+  assert.equal(withMigrationWorkspace(paths, stage).ok, true);
+  assert.equal(readFileSync(join(paths.targetDir, 'result.txt'), 'utf8'), '完整结果');
+  assert.deepEqual(snapshot(paths.sourceDir), before);
+  assert.deepEqual(snapshot(keep), original);
+});
 
 test('M16 空源目录与相邻同前缀新目标可用，默认临时目录不干扰同级路径', t => {
   const { root, paths: { sourceDir, targetDir } } = fixture(t);

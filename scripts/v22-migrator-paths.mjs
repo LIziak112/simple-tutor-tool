@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync,
+  closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, realpathSync,
   renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -56,6 +56,24 @@ function overlaps(a, b) {
     [b.requested, b.path].some(right => contains(left, right) || contains(right, left)));
 }
 
+function rejectSourceLinks(sourceDir) {
+  // 源内链接可能让同级输出落到旧资源中。逐批读目录项，只保留待查子目录。
+  const pending = [sourceDir];
+  while (pending.length) {
+    const path = pending.pop();
+    if (lstatSync(path).isSymbolicLink()) reject('SOURCE_LINK_NOT_ALLOWED', path);
+    const dir = opendirSync(path);
+    try {
+      for (let child = dir.readSync(); child; child = dir.readSync()) {
+        if (child.isSymbolicLink()) reject('SOURCE_LINK_NOT_ALLOWED', join(path, child.name));
+        if (child.isDirectory()) pending.push(join(path, child.name));
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+}
+
 export function preflightMigrationPaths({
   sourceDir, targetDir, reportPath = null, backupDir = null, tempDir = null, dryRun = false,
 } = {}) {
@@ -85,6 +103,7 @@ export function preflightMigrationPaths({
   if (report?.stat) reject('REPORT_ALREADY_EXISTS', report.path);
   if (backup?.stat) reject('BACKUP_ALREADY_EXISTS', backup.path);
   if (temp.stat) reject('TEMP_ALREADY_EXISTS', temp.path);
+  rejectSourceLinks(source.path);
   return Object.freeze({
     sourceDir: source.path,
     targetDir: target.path,
