@@ -14,6 +14,16 @@ import { diskTests, gateTests, testPoolIssues } from './fixtures/p02-test-invent
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const layerRoots = [0, 1, 2, 3, 4].map((n) => 'packages/ownclass-l' + n);
 const packageRoots = [...layerRoots, 'packages/authority-store/v22'];
+const storage = [
+  'tests/gates/erasure-ledger-parity.test.mjs',
+  'tests/gates/p02-v22-storage.test.mjs',
+  'tests/gates/sqlite-workspace-smoke.test.mjs',
+];
+const behavior = 'tests/gates/p03-mutant-behavior.test.mjs';
+const legacy = 'tests/gates/p03-mutant-legacy.test.mjs';
+const storageAndBehavior = [...storage, behavior].sort();
+const model = 'specs/verify-models.mjs';
+const oldRollup = 'packages/kernel-core/src/rollup-policy.ts';
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'oc-p02-routing-'));
@@ -139,21 +149,19 @@ test('Q02 新核心包的 TS 用例进入 Vitest 共享或隔离池，也能按�
 });
 
 test('Q02 增量命令在构建后执行双库检查，普通改动不扩大测试范围', async (t) => {
-  const dynamic = [
-    'tests/gates/erasure-ledger-parity.test.mjs',
-    'tests/gates/p02-v22-storage.test.mjs',
-    'tests/gates/sqlite-workspace-smoke.test.mjs',
-  ];
-  const all = [...dynamic, 'tests/gates/step0-gates-negative.test.mjs'];
+  const all = [...storageAndBehavior, legacy, 'tests/gates/step0-gates-negative.test.mjs'].sort();
   const unit = 'tests/ownclass-v22/g1/service.test.mjs';
   const server = 'apps/server/v22/server.mjs';
   const sources = [
-    server, 'apps/server/v22/portal-schema.mjs',
-    'packages/authority-store/v22/storage.mjs', 'packages/better-sqlite3/lib/index.js',
+    'packages/better-sqlite3/lib/index.js',
     'packages/ownclass-l2/kernel.mjs', 'packages/ownclass-l3/flow.mjs', 'packages/ownclass-l4/projections.mjs',
   ];
   const cases = [
-    ...sources.map((file) => [[file], dynamic]),
+    [[server], storage],
+    [['apps/server/v22/portal-schema.mjs'], storage],
+    [['packages/authority-store/v22/storage.mjs'], storage],
+    ...sources.map((file) => [[file], storageAndBehavior]),
+    [[model, oldRollup], [behavior, legacy]],
     [[server, 'scripts/audit-v22-erasure.mjs'], all],
     [['README.md'], []],
     [['apps/web/src/styles/theme.css'], []],
@@ -199,6 +207,95 @@ test('Q02 增量命令在构建后执行双库检查，普通改动不扩大测�
         assert.equal(readFileSync(join(cwd, unit + '.ran'), 'utf8'), 'ok');
       }
     });
+  }
+});
+
+test('Q02 普通和切片增量按实际消费方选门禁与单元池，混合变更只执行一次', async (t) => {
+  const all = gateTests(repo);
+  const routing = 'tests/gates/p02-test-routing.test.mjs';
+  const hygiene = 'tests/gates/test-harness-hygiene.test.mjs';
+  const flow = 'packages/ownclass-l3/flow.mjs';
+  const config = 'apps/web/vitest.config.ts';
+  const project = 'tests/gates/fixtures/p02-v22-project.mjs';
+  const unit = discoverUnitFiles(repo);
+  for (const name of [
+    'p01-v3-golden-source', 'p0-interrogate-regressions', 'p02-regression-integrity', 'v22-regression',
+    'p1-g7-ops-cutover', 'p1-g8-realmachine-acceptance', 'p04-migration-paths', 'p04-reconcile-import',
+  ]) assert.ok(unit.includes('tests/ownclass-v22/' + name + '.test.mjs'), name);
+
+  const single = (inputs, gates, runUnit = true) => inputs.map((input) => [[input], gates, runUnit]);
+  const cases = [
+    ...single([
+      'packages/ownclass-l1/assets.mjs', 'packages/ownclass-l1/zip.mjs', 'packages/ownclass-l2/kernel.mjs',
+      flow, 'packages/ownclass-l3/rollup.mjs', 'packages/ownclass-l3/run.mjs',
+      'packages/ownclass-l4/classifier.mjs', 'packages/ownclass-l4/projections.mjs',
+      'packages/better-sqlite3/lib/index.js', 'packages/contract/src/capability.ts',
+      'packages/grading/src/grade.ts', 'packages/md-dsl/src/v2/parse.ts',
+    ], storageAndBehavior),
+    ...single(['apps/server/v22/server.mjs', 'packages/authority-store/v22/storage.mjs'], storage),
+    ...single([model], [behavior]),
+    ...single([
+      oldRollup, 'packages/kernel-core/src/projection-policy.ts', 'packages/kernel-runtime/src/guard.ts',
+      'packages/kernel-runtime/src/kernel-engine.ts', 'packages/kernel-runtime/src/v2a-subsystems.ts',
+      'packages/kernel-runtime/src/kernel-lifecycle-ops.ts', 'packages/kernel-runtime/src/kernel-state-tables.ts',
+      'packages/kernel-runtime/src/write-lock.ts',
+    ], [legacy]),
+    ...single([config], [routing, hygiene], false),
+    ...single(['scripts/fast-build.mjs'], [routing, hygiene]),
+    ...single(['scripts/fast-typecheck.mjs'], [hygiene], false),
+    ...single([
+      'scripts/migrate-v3-to-v2_2.mjs', 'scripts/v22-migrator-paths.mjs', 'scripts/v22-migrator-protocols.mjs',
+      'scripts/v22-migrator-reconcile.mjs', 'scripts/v22-migrator-reconcile-import.mjs',
+    ], [hygiene]),
+    ...single([project, 'scripts/check-purity.mjs'], all),
+    ...single([
+      'scripts/mutant-assertion.mjs', 'scripts/mutant-targets.mjs', 'scripts/mutant-reporter.mjs',
+      'scripts/mutant-audit.mjs', 'scripts/run-mutant-audit.mjs', behavior, legacy,
+    ], all, false),
+    ...single([
+      'samples/qm/valid-04-七选五.md', 'samples/qm/valid-05-固定项排序.md',
+      'samples/v2/练习样例.md', 'samples/v2/讲义样例.md', 'tests/ownclass-v22/fixtures/v3-golden-bundle.json',
+      'ops/healthcheck.mjs', 'ops/hot-backup.mjs', 'ops/zip-and-patch.mjs', 'ops/cli.mjs', 'ops/cutover-8787.sh',
+      'packages/kernel-runtime/src/sqlite-store.ts', 'packages/kernel-runtime/src/schema.sql',
+    ], []),
+    [[flow, model, oldRollup, config, flow], [...storageAndBehavior, legacy, routing, hygiene].sort(), true],
+    [[oldRollup, project, flow, config], all, true],
+    ...single([
+      'samples/v2/练习推荐样例.md', 'packages/contract/src/capability.test.ts',
+      'apps/web/src/styles/theme.css', 'README.md',
+    ], [], false),
+  ];
+  for (const slice of [false, true]) {
+    for (const [files, expected, runUnit] of cases) {
+      await t.test((slice ? '--slice ' : '普通 ') + files.join(' + '), async () => {
+        const plan = planChangedVerification(files, { cwd: repo, slice });
+        const { nodes } = await buildChangedDagNodes(plan, { cwd: repo, concurrency: 2 });
+        assert.equal(plan.runTestGates, expected.length > 0);
+        if (plan.runTestGates) assert.deepEqual((plan.gateFiles ?? all).toSorted(), expected);
+        const gates = nodes.filter((node) => node.id === 'test:gates');
+        assert.equal(gates.length, expected.length ? 1 : 0);
+        if (gates.length) {
+          const [gate] = gates;
+          assert.deepEqual(gate.deps, ['fast-build']);
+          assert.equal(gate.cmd, process.execPath);
+          assert.equal(gate.args[0], '--test');
+          assert.deepEqual(gate.args.slice(1).sort(), expected);
+        }
+        assert.equal(plan.runUnit, runUnit);
+        const units = nodes.filter((node) => node.id === 'test:unit:nobuild');
+        assert.equal(units.length, runUnit ? 1 : 0);
+        if (runUnit) {
+          assert.deepEqual(units[0].deps, ['fast-build']);
+          assert.equal(units[0].args[0], join(repo, 'scripts/run-unit-nobuild.mjs'));
+        }
+        if (files.includes(model)) assert.ok(nodes.some((node) => node.id === 'gate:models'));
+        if (files.includes(config)) assert.ok(nodes.some((node) => node.id === 'test:vitest'));
+        if (files[0].startsWith('samples/')) assert.equal(plan.e2eMode, slice ? 'none' : 'all');
+        if (files[0].startsWith('ops/')) {
+          assert.deepEqual(plan.e2eFiles, ['tests/e2e/teacher-backup.test.mjs', 'tests/e2e/ops-hot-backup.test.mjs']);
+        }
+      });
+    }
   }
 });
 

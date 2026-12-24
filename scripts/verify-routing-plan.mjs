@@ -55,11 +55,44 @@ export const UNIT_TEST_GLOBS = [
 ];
 const MANAGED_MJS_TEST_GLOBS = [...UNIT_TEST_GLOBS, GATE_TEST_GLOB, 'tests/e2e/*.test.mjs'];
 const V22_PACKAGE_GLOBS = ['packages/ownclass-l[0-4]/**', 'packages/authority-store/v22/**'];
-const V22_STORAGE_GLOBS = ['apps/server/v22/**', ...V22_PACKAGE_GLOBS, 'packages/better-sqlite3/**'];
-const V22_STORAGE_GATES = [
-  'tests/gates/erasure-ledger-parity.test.mjs',
-  'tests/gates/p02-v22-storage.test.mjs',
-  'tests/gates/sqlite-workspace-smoke.test.mjs',
+const V22_MIGRATOR_GLOBS = ['scripts/migrate-v3-to-v2_2.mjs', 'scripts/v22-migrator-*.mjs'];
+const V22_SHARED_GLOBS = [
+  'packages/{contract,grading}/src/**/*.ts',
+  'packages/md-dsl/src/index.ts',
+  'packages/md-dsl/src/{v2,lint,spec}/**/*.ts',
+  'packages/{contract,grading,md-dsl}/{package,tsconfig}.json',
+];
+const TEST_ROUTING_INPUTS = ['apps/web/vitest.config.ts', 'scripts/fast-build.mjs'];
+const TARGETED_GATE_ROUTES = [
+  {
+    inputs: ['apps/server/v22/**', ...V22_PACKAGE_GLOBS, 'packages/better-sqlite3/**', ...V22_SHARED_GLOBS],
+    gates: [
+      'tests/gates/erasure-ledger-parity.test.mjs',
+      'tests/gates/p02-v22-storage.test.mjs',
+      'tests/gates/sqlite-workspace-smoke.test.mjs',
+    ],
+  },
+  {
+    inputs: [
+      ...V22_SHARED_GLOBS, 'packages/better-sqlite3/{lib/index.js,package.json}',
+      'packages/ownclass-l1/{assets,zip}.mjs', 'packages/ownclass-l2/kernel.mjs',
+      'packages/ownclass-l3/{flow,rollup,run}.mjs', 'packages/ownclass-l4/{classifier,projections}.mjs',
+      'specs/verify-models.mjs',
+    ],
+    gates: ['tests/gates/p03-mutant-behavior.test.mjs'],
+  },
+  {
+    inputs: [
+      'packages/kernel-core/src/*.ts', 'packages/{kernel-core,kernel-runtime}/{package,tsconfig}.json',
+      'packages/kernel-runtime/src/{guard,kernel-engine,kernel-lifecycle-ops,kernel-state-tables,v2a-subsystems,write-lock}.ts',
+    ],
+    gates: ['tests/gates/p03-mutant-legacy.test.mjs'],
+  },
+  { inputs: TEST_ROUTING_INPUTS, gates: ['tests/gates/p02-test-routing.test.mjs'] },
+  {
+    inputs: [...TEST_ROUTING_INPUTS, 'scripts/fast-typecheck.mjs', ...V22_MIGRATOR_GLOBS],
+    gates: ['tests/gates/test-harness-hygiene.test.mjs'],
+  },
 ];
 export const PACKAGE_VITEST_GLOBS = ['packages/{contract,md-dsl,grading}/src/**', ...V22_PACKAGE_GLOBS]
   .map((dir) => dir + '/*.{test,spec}.ts');
@@ -69,12 +102,18 @@ const UNIT_IMPACT_GLOBS = [
   ...UNIT_TEST_GLOBS,
   'tests/{auth,dst,recovery,redteam,shadow,tck,release,ownclass-v22}/**',
   'tests/harness/**',
-  'scripts/migrate-v3-to-v2_2.mjs',
-  'scripts/v22-migrator-*.mjs',
+  'tests/gates/fixtures/p02-v22-project.mjs',
+  'samples/qm/{valid-04-七选五,valid-05-固定项排序}.md',
+  'samples/v2/{练习样例,讲义样例}.md',
+  ...V22_MIGRATOR_GLOBS,
+  'scripts/check-purity.mjs',
+  'scripts/fast-build.mjs',
   'scripts/v22-guard.mjs',
   'scripts/v22-source-lexer.mjs',
   'tools/oc-guard/**',
   'ops/v22-*.mjs',
+  'ops/cutover-8787.sh',
+  'ops/{cli,healthcheck,hot-backup,zip-and-patch}.mjs',
   'scripts/run-unit-nobuild.mjs',
   'skills/verify-ownclass-statecharts/**',
 ];
@@ -308,7 +347,8 @@ export async function resolveE2eContract(cwd) {
 }
 
 export function planChangedVerification(changedFiles, opts = {}) {
-  const files = changedFiles.map((f) => (opts.cwd ? normalizeRepoRelPath(opts.cwd, f) : toPosix(f))).filter(Boolean);
+  const normalized = changedFiles.map((f) => (opts.cwd ? normalizeRepoRelPath(opts.cwd, f) : toPosix(f)));
+  const files = [...new Set(normalized.filter(Boolean))];
   const browserSet = new Set((opts.browserOwnedE2eFiles ?? DEFAULT_BROWSER_OWNED_E2E_FILES).map(toPosix));
   const rootExtGlobs = opts.rootExternalGlobs ?? FALLBACK_ROOT_EXTERNAL_GLOBS;
   const webExtGlobs = opts.webExternalGlobs ?? FALLBACK_WEB_EXTERNAL_GLOBS;
@@ -402,9 +442,17 @@ export function planChangedVerification(changedFiles, opts = {}) {
     wipTestPresent ||
     unmanagedTestHit ||
     files.some((f) => ROOT_INFRA_FILES.has(f) || matchesAnyGlob(f, GATE_IMPACT_GLOBS));
-  const storageHit = !gatesHit && files.some((f) =>
-    !isPkgOrSpecTestFile(f) && /\.(?:[cm]?[jt]sx?|sql|json)$/i.test(f) &&
-    !/\/(?:__tests__|tests?|fixtures?|dist)\//.test(f) && matchesAnyGlob(f, V22_STORAGE_GLOBS));
+  const targetedGates = new Set();
+  if (!gatesHit) {
+    const sources = files.filter((f) =>
+      !isPkgOrSpecTestFile(f) && /\.(?:[cm]?[jt]sx?|sql|json)$/i.test(f) &&
+      !/\/(?:__tests__|tests?|fixtures?|dist)\//.test(f));
+    for (const { inputs, gates } of TARGETED_GATE_ROUTES) {
+      if (sources.some((file) => matchesAnyGlob(file, inputs))) {
+        for (const gate of gates) targetedGates.add(gate);
+      }
+    }
+  }
 
   const browserMatchedFiles = files.filter((f) => matchesAnyGlob(f, BROWSER_IMPACT_GLOBS));
   const browserAffected = browserMatchedFiles.length > 0;
@@ -417,8 +465,8 @@ export function planChangedVerification(changedFiles, opts = {}) {
     runFastGuard: true,
     runFastBuild: true,
     runTypecheck,
-    runTestGates: gatesHit || storageHit,
-    gateFiles: storageHit ? [...V22_STORAGE_GATES] : undefined,
+    runTestGates: gatesHit || targetedGates.size > 0,
+    gateFiles: targetedGates.size ? [...targetedGates].sort() : undefined,
     runModels: kernelOrSpecsHit,
     runStatechart: statechartHit,
     runUnit: unitTestHit,
