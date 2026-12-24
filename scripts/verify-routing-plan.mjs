@@ -42,25 +42,41 @@ export const BROWSER_IMPACT_GLOBS = [
   'scripts/run-browser-suite.mjs',
 ];
 
-const UNIT_IMPACT_GLOBS = [
+export const GATE_TEST_GLOB = 'tests/gates/**/*.test.mjs';
+export const UNIT_TEST_GLOBS = [
   'apps/server/test/*.test.mjs',
   'packages/**/tests/*.test.mjs',
   'specs/tests/*.test.mjs',
-  'tests/{auth,dst,recovery,redteam,shadow,tck,release}/**',
+  'tests/{auth,dst,recovery,redteam,shadow,tck,release}/*.test.mjs',
+  'tests/tck/*.tck.mjs',
+  'tests/ownclass-v22/**/*.test.mjs',
   'tests/benchmark-baseline.test.mjs',
   'examples/**/*.test.mjs',
+];
+const MANAGED_MJS_TEST_GLOBS = [...UNIT_TEST_GLOBS, GATE_TEST_GLOB, 'tests/e2e/*.test.mjs'];
+const V22_PACKAGE_GLOBS = ['packages/ownclass-l[0-4]/**', 'packages/authority-store/v22/**'];
+const V22_STORAGE_GLOBS = ['apps/server/v22/**', ...V22_PACKAGE_GLOBS, 'packages/better-sqlite3/**'];
+const V22_STORAGE_GATES = [
+  'tests/gates/erasure-ledger-parity.test.mjs',
+  'tests/gates/p02-v22-storage.test.mjs',
+  'tests/gates/sqlite-workspace-smoke.test.mjs',
+];
+export const PACKAGE_VITEST_GLOBS = ['packages/{contract,md-dsl,grading}/src/**', ...V22_PACKAGE_GLOBS]
+  .map((dir) => dir + '/*.{test,spec}.ts');
+export const isPackageVitestFile = (file) => matchesAnyGlob(file, PACKAGE_VITEST_GLOBS);
+
+const UNIT_IMPACT_GLOBS = [
+  ...UNIT_TEST_GLOBS,
+  'tests/{auth,dst,recovery,redteam,shadow,tck,release,ownclass-v22}/**',
+  'tests/harness/**',
+  'scripts/migrate-v3-to-v2_2.mjs',
+  'scripts/v22-migrator-*.mjs',
+  'scripts/v22-guard.mjs',
+  'scripts/v22-source-lexer.mjs',
+  'tools/oc-guard/**',
+  'ops/v22-*.mjs',
   'scripts/run-unit-nobuild.mjs',
   'skills/verify-ownclass-statecharts/**',
-];
-
-const MANAGED_MJS_TEST_GLOBS = [
-  'apps/server/test/*.test.mjs',
-  'packages/**/tests/*.test.mjs',
-  'specs/tests/*.test.mjs',
-  'tests/{auth,dst,recovery,redteam,shadow,tck,release,gates,e2e}/*.test.mjs',
-  'tests/tck/*.tck.mjs',
-  'tests/benchmark-baseline.test.mjs',
-  'examples/**/*.test.mjs',
 ];
 
 export const STATECHART_IMPACT_GLOBS = [
@@ -85,8 +101,18 @@ const GATE_IMPACT_GLOBS = [
   'tests/harness/**',
   '.github/workflows/**',
   'scripts/check-*.mjs',
+  'scripts/v22-guard.mjs',
+  'scripts/v22-source-lexer.mjs',
+  'scripts/audit-v22-erasure.mjs',
+  'scripts/v22-erasure-*',
+  'scripts/mutant-*.mjs',
+  'scripts/run-mutant-audit.mjs',
   'scripts/file-size-*.mjs',
   'scripts/run-fast-guard.mjs',
+  'scripts/run-unit-nobuild.mjs',
+  'scripts/run-vitest-all.mjs',
+  'scripts/run-e2e-nobuild.mjs',
+  'scripts/run-browser-suite.mjs',
   'scripts/run-verify-pipeline.mjs',
   'scripts/verify-routing-plan.mjs',
   'scripts/prepare-worktree.mjs',
@@ -292,7 +318,7 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const isAnyTestFile = (f) => /\.(?:test|spec|tck)\.[cm]?[jt]sx?$/i.test(f);
   const isManagedTsVitestFile = (f) =>
     /^apps\/web\/src\/.*\.(?:test|spec)\.(?:ts|tsx)$/.test(f) ||
-    /^packages\/(?:contract|grading|md-dsl)\/src\/.*\.(?:test|spec)\.ts$/.test(f);
+    isPackageVitestFile(f);
   const isManagedMjsTestFile = (f) => matchesAnyGlob(f, MANAGED_MJS_TEST_GLOBS);
   const isPkgOrSpecTestFile = (f) => isAnyTestFile(f) || /^packages\/(?:kits\/[^/]+|[^/]+)\/tests\//.test(f);
   const isVitestCandidate = (f) =>
@@ -318,7 +344,7 @@ export function planChangedVerification(changedFiles, opts = {}) {
     rootExternalHit ||
     sharedVitestInfraHit ||
     dslDocOrKitHit ||
-    files.some((f) => isVitestCandidate(f) && /^packages\/(?:contract|grading|md-dsl)\//.test(f));
+    files.some((f) => isVitestCandidate(f) && (/^packages\/(?:contract|grading|md-dsl)\//.test(f) || matchesAnyGlob(f, V22_PACKAGE_GLOBS)));
   const webVitestHit =
     webExternalHit ||
     sharedVitestInfraHit ||
@@ -349,7 +375,9 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const broadE2eDeferred = Boolean(sliceMode && broadE2eHit && e2eMode !== 'all');
 
   const kernelOrSpecsHit = files.some(
-    (f) => (!isPkgOrSpecTestFile(f) && (f.startsWith('packages/kernel-core/') || f.startsWith('packages/kernel-runtime/'))) || f.startsWith('specs/'),
+    (f) => f.startsWith('specs/') || (!isPkgOrSpecTestFile(f) &&
+      (f.startsWith('packages/kernel-core/') || f.startsWith('packages/kernel-runtime/') ||
+        f.startsWith('apps/server/v22/') || matchesAnyGlob(f, V22_PACKAGE_GLOBS))),
   );
   const statechartHit = files.some((f) => matchesAnyGlob(f, STATECHART_IMPACT_GLOBS));
   const unitPkgSourceHit = files.some(
@@ -368,14 +396,15 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const wipTestPresent = files.some(
     (f) => isWipTestPath(f) && !deletedSet.has(f) && (opts.cwd ? fs.existsSync(path.join(opts.cwd, f)) : true),
   );
-  const unmanagedTsTestHit = files.some((f) => /\.(?:test|spec)\.[cm]?tsx?$/i.test(f) && !isManagedTsVitestFile(f));
-  const unmanagedMjsTestHit = files.some((f) => isMjsTestPath(f) && !isManagedMjsTestFile(f));
+  const unmanagedTestHit = files.some((f) => isAnyTestFile(f) && !isManagedTsVitestFile(f) && !isManagedMjsTestFile(f));
   const gatesHit =
     testDeleted ||
     wipTestPresent ||
-    unmanagedTsTestHit ||
-    unmanagedMjsTestHit ||
-    files.some((f) => matchesAnyGlob(f, GATE_IMPACT_GLOBS));
+    unmanagedTestHit ||
+    files.some((f) => ROOT_INFRA_FILES.has(f) || matchesAnyGlob(f, GATE_IMPACT_GLOBS));
+  const storageHit = !gatesHit && files.some((f) =>
+    !isPkgOrSpecTestFile(f) && /\.(?:[cm]?[jt]sx?|sql|json)$/i.test(f) &&
+    !/\/(?:__tests__|tests?|fixtures?|dist)\//.test(f) && matchesAnyGlob(f, V22_STORAGE_GLOBS));
 
   const browserMatchedFiles = files.filter((f) => matchesAnyGlob(f, BROWSER_IMPACT_GLOBS));
   const browserAffected = browserMatchedFiles.length > 0;
@@ -388,7 +417,8 @@ export function planChangedVerification(changedFiles, opts = {}) {
     runFastGuard: true,
     runFastBuild: true,
     runTypecheck,
-    runTestGates: gatesHit,
+    runTestGates: gatesHit || storageHit,
+    gateFiles: storageHit ? [...V22_STORAGE_GATES] : undefined,
     runModels: kernelOrSpecsHit,
     runStatechart: statechartHit,
     runUnit: unitTestHit,

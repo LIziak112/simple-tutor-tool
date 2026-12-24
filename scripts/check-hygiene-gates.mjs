@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isV22Path } from './v22-guard.mjs';
 import { checkDocAndMirrorHygiene } from './check-doc-hygiene.mjs';
 
 export const BARREL_INDEX_RE = /^index\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
-const CODE_FILE_RE = /\.(ts|tsx|mts|cts)$/;
+const CODE_FILE_RE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const DECLARATION_RE = /\.d\.[cm]?ts$/;
 const TEST_FILE_RE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 const TEST_SEG_RE = /(?:^|\/)(?:test|tests|__tests__|fixtures|__fixtures__|__mocks__|__snapshots__)(?:\/|$)/;
@@ -335,6 +336,7 @@ export function isAuthorizedPackageEntryIndex(relFile) {
 
 function isProductionTsSource(relFile, rawText) {
   if (!CODE_FILE_RE.test(relFile) || DECLARATION_RE.test(relFile)) return false;
+  if (/\.[cm]?jsx?$/.test(relFile) && !isV22Path(relFile)) return false;
   if (!/^(?:apps|packages)\//.test(relFile)) return false;
   if (TEST_FILE_RE.test(relFile) || TEST_SEG_RE.test(relFile)) return false;
   const head = rawText.split('\n', 5).join('\n');
@@ -744,7 +746,7 @@ export function checkHygieneGates(root) {
       continue;
     }
     const ext = path.posix.extname(relFile).toLowerCase();
-    if (!['.ts', '.tsx', '.mts', '.cts', '.html', '.css'].includes(ext)) continue;
+    if (!CODE_FILE_RE.test(relFile) && !['.html', '.css'].includes(ext)) continue;
 
     const absFile = path.join(root, relFile);
     let rawText = '';

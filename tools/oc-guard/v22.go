@@ -1,161 +1,580 @@
 package main
 
 import (
-	"errors"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
-func stripCommentsV22(raw []byte) []byte {
-	return []byte(stripCommentsPreserveColsGo(string(raw)))
+type v22Issue struct {
+	Reason      string `json:"reason"`
+	File        string `json:"file"`
+	Line        int    `json:"line"`
+	Column      int    `json:"column"`
+	Target      string `json:"target"`
+	Kind        string `json:"kind"`
+	ExitPackage string `json:"exitPackage"`
+	Fix         string `json:"fix"`
 }
 
-func checkV22(root string, only bool) {
-	base := filepath.Join(root, "packages")
-	_, gitErr := os.Stat(filepath.Join(root, ".git"))
-	requireNonEmpty := only || gitErr == nil
+type v22Report struct {
+	Reason     string     `json:"reason"`
+	Scanned    int        `json:"scanned"`
+	Files      []string   `json:"files"`
+	Manifests  []string   `json:"manifests"`
+	Violations []v22Issue `json:"violations"`
+}
 
-	if _, bErr := os.Stat(base); bErr != nil {
-		reason := ""
-		if requireNonEmpty {
-			reason = "EMPTY"
-		}
-		if only {
-			fmt.Fprintf(os.Stdout, "{\"reason\":%q,\"scanned\":0}\n", reason)
-		} else if reason != "" {
-			fmt.Fprintf(os.Stderr, "{\"reason\":%q,\"scanned\":0}\n", reason)
-		}
-		if reason != "" {
-			os.Exit(1)
-		}
-		return
+var v22Layers = []string{
+	"packages/ownclass-l0", "packages/ownclass-l1", "packages/ownclass-l2",
+	"packages/ownclass-l3", "packages/ownclass-l4",
+}
+
+// 门户和客户端必须分别有生产源码。扫描整个前端和共享包也能发现相邻目录里的旧调用。
+var v22Required = append(v22Layers,
+	"packages/authority-store/v22", "packages/workspace-shell/src", "packages/kits/ink-kit/src",
+	"apps/server/v22", "apps/web/src/portals", "apps/web/src/portals/clients", "apps/web/src/kernel",
+	"apps/web/src/features/ink", "apps/web/src/v22", "apps/web/src/App.tsx", "apps/web/src/main.tsx",
+)
+var v22Roots = append(v22Layers,
+	"packages/authority-store", "packages/workspace-shell", "packages/kits/ink-kit",
+	"packages/contract/src", "packages/grading/src", "packages/md-dsl/src",
+	"apps/server/v22", "apps/web/src",
+)
+
+var (
+	v22Ignored     = regexp.MustCompile(`^(?:node_modules|dist|build|coverage|tests?|__tests__|fixtures|__fixtures__|__mocks__|__snapshots__)$`)
+	v22TestFile    = regexp.MustCompile(`\.(?:test|spec)\.`)
+	v22Declaration = regexp.MustCompile(`\.d\.[cm]?ts$`)
+
+	v22ManifestKey = regexp.MustCompile(`"([^"\r\n]+)"\s*:`)
+	v22Legacy      = regexp.MustCompile(`(?:^|/)(?:@learning-kernel/|(?:v22-migrator-|migrate-v[23]-)[\w.-]+|(?:@ownclass/(?:plugins|web-sdk|authority-store-legacy)|kernel-core|kernel-runtime|ownclass-plugins|ownclass-web-sdk|annotation-store|cognitive-core|portal-compat-routes)(?:[./]|$))`)
+	v22Layer       = regexp.MustCompile(`(?:^|/)(?:@ownclass/l|ownclass-l)([0-4])(?:[./]|$)`)
+	v22Frontend    = regexp.MustCompile(`^(?:apps/web/|packages/(?:workspace-shell|kits/))`)
+	v22Persistence = regexp.MustCompile(`(?:^|/)(?:apps/server|@ownclass/server|authority-store|better-sqlite3|node:sqlite)(?:[./]|$)`)
+	v22UI          = regexp.MustCompile(`(?:^|/)(?:workspace-shell|ink-kit|apps/web)(?:[./]|$)`)
+)
+
+var v22Fixes = map[string]string{
+	"EMPTY":      "补齐该位置的生产源码，测试、声明和构建产物不能替代。",
+	"LEGACY":     "改用 v2.2 契约与适配器，移除旧包、旧路由或迁移器引用。",
+	"REVERSE":    "按 L4 到 L0 单向依赖，前端经服务端访问存储，动态导入使用固定路径。",
+	"HOST_TABLE": "只在独立迁移器读取旧表，运行时改读双库中的原生数据。",
+}
+
+var v22Owners = []struct {
+	pattern *regexp.Regexp
+	owner   string
+}{
+	{regexp.MustCompile(`(?i)teacher|grading`), "P10"},
+	{regexp.MustCompile(`(?i)mcp`), "P30"},
+	{regexp.MustCompile(`ai[-_]|AiCompanion`), "P31"},
+	{regexp.MustCompile(`(?i)ink|annotation|scratchpad|toolmount`), "P27"},
+	{regexp.MustCompile(`/portals/|/(?:App|main)\.tsx$`), "P23"},
+	{regexp.MustCompile(`/kernel/`), "P26"},
+}
+
+func v22ExitPackage(file, reason string) string {
+	if reason == "HOST_TABLE" {
+		return "P13"
 	}
+	if reason != "LEGACY" {
+		return ""
+	}
+	for _, item := range v22Owners {
+		if item.pattern.MatchString(file) {
+			return item.owner
+		}
+	}
+	return "UNASSIGNED"
+}
 
-	n := 0
-	allowed := regexp.MustCompile(`^(ownclass-l[0-4]|authority-store|workspace-shell)/`)
-	ext := regexp.MustCompile(`(\.[cm]?[jt]sx?|/package\.json)$`)
-	codeOnlyExt := regexp.MustCompile(`\.[cm]?[jt]sx?$`)
-	testSpecRe := regexp.MustCompile(`\.(test|spec)\.`)
-	legacy := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*(@learning-kernel/|kernel-core|ownclass-plugins|ownclass-web-sdk|@ownclass/(plugins|web-sdk|authority-store-legacy)|portal-compat-routes)`)
-	appsReverse := regexp.MustCompile(`[\x27"\x60](apps/|([^\x27"\x60\n]*/)?apps/)`)
-	shell := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*workspace-shell`)
-	layer := regexp.MustCompile(`^ownclass-l([0-4])/`)
-	ref := regexp.MustCompile(`[\x27"\x60][^\x27"\x60\n]*?(@ownclass/l|ownclass-l)([0-4])`)
-	dynImport := regexp.MustCompile(`\bimport\s*\(([^)]*)\)`)
-	cleanDynArg := regexp.MustCompile(`^\s*(\x27[^\x27\n]+\x27|"[^"\n]+"|\x60[^\x60${}\n]+\x60)\s*$`)
+func v22Dependency(file, spec string) string {
+	clean, _, _ := strings.Cut(strings.ReplaceAll(spec, "\\", "/"), "?")
+	clean, _, _ = strings.Cut(clean, "#")
+	target := path.Clean(clean)
+	if strings.HasPrefix(clean, ".") {
+		target = path.Join(path.Dir(file), clean)
+	}
+	if v22Legacy.MatchString(target) || v22Legacy.MatchString(clean) ||
+		strings.HasPrefix(target, "apps/server/src/") || strings.HasPrefix(target, "apps/server/dist/") {
+		return "LEGACY"
+	}
+	layer, to := v22Layer.FindStringSubmatch(file), v22Layer.FindStringSubmatch(target)
+	if layer != nil && (to != nil && to[1] > layer[1] || strings.Contains("/"+target, "/apps/") ||
+		v22UI.MatchString(target) || v22Persistence.MatchString(target)) {
+		return "REVERSE"
+	}
+	if v22Frontend.MatchString(file) && (v22Persistence.MatchString(target) || to != nil && to[1] > "0") {
+		return "REVERSE"
+	}
+	if strings.HasPrefix(file, "apps/server/v22/") && v22UI.MatchString(target) {
+		return "REVERSE"
+	}
+	return ""
+}
 
-	err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+// 只读当前声明的默认绑定、命名空间或具名列表，不越过无分号的下一条语句。
+func (tokens v22Tokens) fromIndex(i int) int {
+	if tokens.at(i) == "type" && tokens.at(i+1) != "from" && tokens.at(i+1) != "," {
+		i++
+	}
+	if tokens.at(i) != "*" && tokens.at(i) != "{" {
+		i++
+		if tokens.at(i) == "," {
+			i++
 		}
-		if path == base {
-			return nil
+	}
+	switch tokens.at(i) {
+	case "*":
+		if tokens.at(i+1) == "as" {
+			i += 3
+		} else {
+			i++
 		}
-		name := filepath.ToSlash(strings.TrimPrefix(path, base+string(os.PathSeparator)))
-		if d.IsDir() {
-			switch d.Name() {
-			case "node_modules", "tests", "dist":
-				return filepath.SkipDir
+	case "{":
+		for i < len(tokens) && tokens.at(i) != "}" {
+			i++
+		}
+		i++
+	}
+	if tokens.at(i) == "from" && v22Quoted(tokens.at(i+1)) {
+		return i
+	}
+	return -1
+}
+
+func (tokens v22Tokens) typeClause(start, end int) bool {
+	if tokens.at(start) == "type" {
+		return end > start+1 && tokens.at(start+1) != ","
+	}
+	if tokens.at(start) != "{" || end <= start+2 {
+		return false
+	}
+	for i := start + 1; i < end-1; i++ {
+		if tokens.at(i-1) != "{" && tokens.at(i-1) != "," {
+			continue
+		}
+		next := tokens.at(i + 1)
+		if tokens.at(i) != "type" || next == "as" || next == "," || next == "}" {
+			return false
+		}
+	}
+	return true
+}
+
+// 只沿当前表达式和它的外层声明回溯。跳过完整的兄弟成员、函数参数和泛型实参。
+func (tokens v22Tokens) typeImport(i int) bool {
+	word := tokens.at
+	if word(i) == "require" {
+		return word(i-1) == "=" && word(i-3) == "type" && word(i-4) == "import"
+	}
+	pairs := map[string]string{")": "(", "]": "[", "}": "{", ">": "<"}
+	opener := func(j int) int {
+		close := word(j)
+		open := pairs[close]
+		if open == "" || close == ">" && word(j-1) == "=" {
+			return j
+		}
+		depth := 1
+		for k := j - 1; k >= 0; k-- {
+			if word(k) == close && !(close == ">" && word(k-1) == "=") {
+				depth++
 			}
-			if !allowed.MatchString(name + "/") {
-				return filepath.SkipDir
+			if word(k) == open {
+				depth--
+				if depth == 0 {
+					return k
+				}
 			}
-			return nil
 		}
-		if !allowed.MatchString(name) || !ext.MatchString(name) {
-			return nil
-		}
-		b, e := os.ReadFile(path)
-		if e != nil {
-			return e
-		}
-		if !strings.HasSuffix(name, ".json") {
-			n++
-			b = stripCommentsV22(b)
-		}
-		if legacy.Match(b) {
-			return errors.New("LEGACY")
-		}
-		if m := layer.FindStringSubmatch(name); m != nil {
-			if !strings.HasSuffix(name, ".json") {
-				for _, dm := range dynImport.FindAllSubmatch(b, -1) {
-					if !cleanDynArg.Match(dm[1]) {
-						return errors.New("REVERSE")
+		return j
+	}
+	// 只有后面配对的 > 才能把当前引用放进类型参数。值比较里的 < 不跨语句生效。
+	generic := func(start int) bool {
+		depth, nested := 1, 0
+		constraint := false
+		for k := start + 1; k < len(tokens); k++ {
+			switch word(k) {
+			case "{", "[", "(":
+				nested++
+			case "}", "]", ")":
+				nested--
+				if nested < 0 {
+					return false
+				}
+			case ";":
+				if nested == 0 {
+					return false
+				}
+			case "extends":
+				if nested == 0 {
+					constraint = true
+				}
+			case "?":
+				if nested == 0 && !constraint && word(k+1) != ":" {
+					return false
+				}
+			case "<":
+				depth++
+			case ">":
+				if word(k-1) != "=" {
+					depth--
+					if depth == 0 {
+						return k > i
 					}
 				}
 			}
-			if appsReverse.Match(b) {
-				return errors.New("REVERSE")
-			}
-			if m[1] <= "2" && shell.Match(b) {
-				return errors.New("REVERSE")
-			}
-			for _, t := range ref.FindAllSubmatch(b, -1) {
-				if string(t[2]) > m[1] {
-					return errors.New("REVERSE")
+		}
+		return false
+	}
+	container := func(j int) int {
+		for k := j - 1; k >= 0; k = opener(k) - 1 {
+			switch word(k) {
+			case "{", "[", "(":
+				return k
+			case "<":
+				if generic(k) {
+					return k
 				}
 			}
 		}
-		return nil
-	})
+		return -1
+	}
+	moduleRef := word(i) == "import" || strings.HasPrefix(word(i), "`")
+	// 从条件的假分支回溯时，跳过整个真分支，其中 as 和 satisfies 只约束该分支。
+	question := func(colon int) int {
+		// 可选属性、形参和方法签名中的问号并不引入条件分支。
+		if word(colon-1) == "?" {
+			return -1
+		}
+		if word(colon-1) == ")" {
+			open := opener(colon - 1)
+			if word(open-1) == "?" && (word(open+1) == ")" || word(open+2) == ":" || word(open+2) == "?" && word(open+3) == ":") {
+				return -1
+			}
+		}
+		depth := 0
+		for k := colon - 1; k >= 0; k = opener(k) - 1 {
+			switch word(k) {
+			case ",", ";", "{", "[", "(":
+				return -1
+			case ":":
+				depth++
+			case "?":
+				if word(k-1) != "?" && word(k+1) != "?" && word(k+1) != "." {
+					if depth == 0 {
+						return k
+					}
+					depth--
+				}
+			}
+		}
+		return -1
+	}
+	var annotation, method, branch bool
+	for j := i - 1; j >= 0; j-- {
+		token := word(j)
+		switch token {
+		case ">":
+			if word(j-1) == "=" {
+				if word(j-2) != ")" {
+					return false
+				}
+				j--
+			} else {
+				j = opener(j)
+			}
+		case "=":
+			name := j - 1
+			if word(name) == ">" {
+				name = opener(name) - 1
+			}
+			return method || word(name-1) == "type" || word(container(j)) == "<"
+		case ":":
+			if moduleRef {
+				if start := question(j); start >= 0 {
+					j = start
+					annotation, method, branch = false, false, true
+					continue
+				}
+			}
+			annotation = true
+			method = word(j-1) == ")"
+		case "|", "&", "?":
+			if word(j-1) == token {
+				return false
+			}
+			if token == "?" && word(j+1) != ":" && !(method && word(j+1) == "(") {
+				annotation, method, branch = false, false, true
+			}
+		case "in":
+			// 映射键和计算属性同形，继续看外层声明以区分类型和值。
+			if moduleRef && word(j-2) == "[" {
+				open := j - 3
+				if word(open) == "readonly" {
+					open--
+				}
+				if word(open) == "+" || word(open) == "-" {
+					open--
+				}
+				if word(open) == "{" {
+					j = open
+				}
+			}
+		case ",", ";":
+			j = container(j)
+			if j < 0 {
+				return annotation
+			}
+			j++
+		case "{", "(", "[":
+			if method || token == "(" && annotation {
+				return true
+			}
+			if token == "{" && (!annotation || word(j-1) == ")") {
+				return false
+			}
+			annotation = false
+		case "<":
+			if generic(j) {
+				return true
+			}
+		case "extends":
+			if branch {
+				return true
+			}
+		case "as", "satisfies":
+			if !branch {
+				return true
+			}
+		case "keyof", "implements", "interface", "class":
+			return true
+		case "function", "const", "let", "var", "return", "throw", "await", "yield", "default":
+			return annotation
+		default:
+			j = opener(j)
+		}
+	}
+	return annotation
+}
 
-	if err == nil {
-		for _, appSub := range []string{"apps/server/v22", "apps/web/src/v22"} {
-			appDir := filepath.Join(root, filepath.FromSlash(appSub))
-			if _, sErr := os.Stat(appDir); sErr != nil {
+func (tokens v22Tokens) checkModules(file, src string, templates v22Templates, add v22Add, templateType func() bool) {
+	for i, t := range tokens {
+		if t.text[0] == '`' {
+			for _, expr := range templates[t.offset] {
+				// 插值可嵌在模板字面量类型里。只在遇到 import 时回溯，普通模板省去类型判断。
+				expr.tokens.checkModules(file, src, templates, add, func() bool {
+					return tokens.typeImport(i) || templateType != nil && templateType()
+				})
+			}
+		}
+		if t.text != "import" && t.text != "export" && t.text != "require" {
+			continue
+		}
+		j := i + 1
+		isType := false
+		if tokens.at(j) == "(" {
+			if t.text == "export" {
 				continue
 			}
-			err = filepath.WalkDir(appDir, func(path string, d fs.DirEntry, wErr error) error {
-				if wErr != nil {
-					return wErr
+			j++
+			depth, end := 1, j
+			for end < len(tokens) {
+				switch tokens.at(end) {
+				case "(":
+					depth++
+				case ")":
+					depth--
 				}
-				if d.IsDir() {
-					if path != appDir {
-						switch d.Name() {
-						case "node_modules", "tests", "dist":
-							return filepath.SkipDir
-						}
-					}
+				if depth == 0 {
+					break
+				}
+				end++
+			}
+			arg := tokens.at(j)
+			if !v22Quoted(arg) || (arg[0] == '`' && strings.Contains(arg, "${")) ||
+				(end != j+1 && tokens.at(j+1) != ",") {
+				stop := len(src)
+				if end < len(tokens) {
+					stop = tokens[end].offset
+				}
+				add("REVERSE", t.offset, strings.TrimSpace(src[tokens[i+1].offset+1:stop]), "runtime")
+				continue
+			}
+			isType = tokens.typeImport(i) || t.text == "import" && templateType != nil && templateType()
+		} else {
+			if t.text == "require" {
+				continue
+			}
+			if !v22Quoted(tokens.at(j)) {
+				j = tokens.fromIndex(j)
+				if j < 0 {
+					continue
+				}
+				isType = tokens.typeClause(i+1, j)
+				j++
+			}
+		}
+		literal := tokens.at(j)
+		if len(literal) < 2 {
+			continue
+		}
+		spec := literal[1 : len(literal)-1]
+		if strings.Contains(spec, "\\") {
+			spec = v22Strings{}.stringParts(tokens[j]).joined()
+		}
+		if reason := v22Dependency(file, spec); reason != "" {
+			kind := "runtime"
+			if isType {
+				kind = "type"
+			}
+			add(reason, tokens[j].offset+1, spec, kind)
+		}
+	}
+}
+
+func (r *v22Report) checkSource(file, src string) bool {
+	add := func(reason string, offset int, target, kind string) {
+		prefix := src[:offset]
+		line := strings.Count(prefix, "\n") + 1
+		column := utf8.RuneCountInString(prefix[strings.LastIndexByte(prefix, '\n')+1:]) + 1
+		r.Violations = append(r.Violations, v22Issue{reason, file, line, column, target, kind, v22ExitPackage(file, reason), v22Fixes[reason]})
+	}
+	if strings.HasSuffix(file, ".json") {
+		for _, m := range v22ManifestKey.FindAllStringSubmatchIndex(src, -1) {
+			spec := src[m[2]:m[3]]
+			if reason := v22Dependency(file, spec); reason != "" {
+				add(reason, m[2], spec, "manifest")
+			}
+		}
+		return false
+	}
+	return v22CheckScript(file, src, add)
+}
+
+func v22CheckScript(file, src string, add v22Add) bool {
+	jsx := strings.HasSuffix(file, ".tsx") || strings.HasSuffix(file, ".jsx")
+	var tokens v22Tokens
+	templates := v22Templates{}
+	templates.readCode(src, 0, jsx, &tokens, false)
+	tokens.checkModules(file, src, templates, add, nil)
+	// 表名含下划线，转义也可能产生下划线。只在整个文件都不可能提供时略过 SQL 检查。
+	for _, token := range tokens {
+		if v22Quoted(token.text) && strings.ContainsAny(token.text, "_\\") {
+			tokens.checkTables(add, v22Strings{map[string]v22Constant{}, templates}, map[v22Token]bool{})
+			break
+		}
+	}
+	return len(tokens) > 0
+}
+
+func isV22Path(file string) bool {
+	for _, dir := range v22Roots {
+		if strings.HasPrefix(file, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func scanV22(root string, requireNonEmpty bool) (v22Report, error) {
+	r := v22Report{Files: []string{}, Manifests: []string{}, Violations: []v22Issue{}}
+	covered := make(map[string]bool)
+	for _, dir := range v22Roots {
+		base := filepath.Join(root, dir)
+		err := filepath.WalkDir(base, func(file string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if file == base && os.IsNotExist(err) {
 					return nil
 				}
-				name := filepath.ToSlash(strings.TrimPrefix(path, appDir+string(os.PathSeparator)))
-				if !codeOnlyExt.MatchString(name) || testSpecRe.MatchString(name) {
-					return nil
-				}
-				b, rErr := os.ReadFile(path)
-				if rErr != nil {
-					return rErr
-				}
-				n++
-				b = stripCommentsV22(b)
-				if legacy.Match(b) {
-					return errors.New("LEGACY")
+				return err
+			}
+			if d.IsDir() {
+				if strings.HasPrefix(d.Name(), ".") || v22Ignored.MatchString(d.Name()) {
+					return filepath.SkipDir
 				}
 				return nil
-			})
+			}
+			if !d.Type().IsRegular() || strings.HasPrefix(d.Name(), ".") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, file)
 			if err != nil {
-				break
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if isCodePath(rel) && !v22TestFile.MatchString(d.Name()) {
+				r.Files = append(r.Files, rel)
+			} else if d.Name() == "package.json" {
+				r.Manifests = append(r.Manifests, rel)
+			} else {
+				return nil
+			}
+			data, err := os.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			hasCode := r.checkSource(rel, string(data))
+			if hasCode && !v22Declaration.MatchString(rel) {
+				for _, key := range v22Required {
+					if key == "apps/web/src/portals" && strings.HasPrefix(rel, key+"/clients/") {
+						continue
+					}
+					if hasPrefixSegment(rel, key) {
+						covered[key] = true
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return r, err
+		}
+	}
+	if requireNonEmpty {
+		for _, key := range v22Required {
+			if !covered[key] {
+				r.Violations = append(r.Violations, v22Issue{"EMPTY", key, 1, 1, key, "source", "", v22Fixes["EMPTY"]})
 			}
 		}
 	}
+	r.Scanned = len(r.Files)
+	sort.Strings(r.Files)
+	sort.Strings(r.Manifests)
+	sort.SliceStable(r.Violations, func(i, j int) bool {
+		a, b := r.Violations[i], r.Violations[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Column < b.Column
+	})
+	if len(r.Violations) > 0 {
+		r.Reason = r.Violations[0].Reason
+	}
+	return r, nil
+}
 
-	reason := ""
+func checkV22(root string) {
+	report, err := scanV22(root, true)
+	if err == nil {
+		err = json.NewEncoder(os.Stdout).Encode(report)
+	}
 	if err != nil {
-		reason = err.Error()
-	} else if n == 0 && requireNonEmpty {
-		reason = "EMPTY"
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
-
-	if only {
-		fmt.Fprintf(os.Stdout, "{\"reason\":%q,\"scanned\":%d}\n", reason, n)
-	} else if reason != "" {
-		fmt.Fprintf(os.Stderr, "{\"reason\":%q,\"scanned\":%d}\n", reason, n)
-	}
-	if reason != "" {
+	if report.Reason != "" {
 		os.Exit(1)
 	}
 }

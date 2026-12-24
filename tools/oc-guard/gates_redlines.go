@@ -32,11 +32,18 @@ var (
 		"window": true, "globalThis": true, "self": true, "visualViewport": true,
 	}
 	hollowAttemptTargetsGo = map[string]bool{
-		"KernelRunPage":          true,
-		"KernelAttemptWorkspace": true,
-		"KernelAttemptHost":      true,
+		"KernelRunPage":             true,
+		"KernelAttemptWorkspace":    true,
+		"KernelAttemptHost":         true,
+		"KernelStudentAttemptPage":  true,
+		"KernelAssignmentPage":      true,
+		"KernelStandalonePages":     true,
+		"KernelCorrectionWorkspace": true,
+		"PersonalLearningWorkspace": true,
+		"PortalHost":                true,
 	}
-	dbCopyArgReGo = regexp.MustCompile(`(?i)(?:\.db(?:\b|-)|\.sqlite[0-9]*\b|-wal\b|-shm\b|\b[A-Za-z0-9_$]*(?:db|database|sqlite|wal|shm|workspacePath|authorityPath|cognitivePath|annotationPath|mediaPublicPath|artifactsPrincipalPath)[A-Za-z0-9_$]*\b)`)
+	v22WorkspaceRe = regexp.MustCompile(`^apps/web/src/(?:kernel|portals|v22|features/ink)/`)
+	dbCopyArgReGo  = regexp.MustCompile(`(?i)(?:\.db(?:\b|-)|\.sqlite[0-9]*\b|-wal\b|-shm\b|\b[A-Za-z0-9_$]*(?:db|database|sqlite|wal|shm|workspacePath|authorityPath|cognitivePath|annotationPath|mediaPublicPath|artifactsPrincipalPath)[A-Za-z0-9_$]*\b)`)
 )
 
 type tokenSpanGo struct {
@@ -181,6 +188,33 @@ func snapFileExistsGo(snap *RepoSnapshot, rel string) bool {
 	}
 	_, err := os.Stat(filepath.Join(snap.Root, filepath.FromSlash(rel)))
 	return err == nil
+}
+
+func checkV22GatewayGo(snap *RepoSnapshot, violations *[]string) {
+	const server = "apps/server/v22/server.mjs"
+	const session = "packages/ownclass-l4/session.mjs"
+	const routes = "apps/server/v22/portal-routes.mjs"
+	read := func(rel string) string {
+		src, _ := readSnapText(snap, rel)
+		return stripCommentsPreserveLines(src)
+	}
+	main, guard, portal := read(server), read(session), read(routes)
+	if !regexp.MustCompile(`(?s)\bcreateServer\s*\(.*\btransport\s*\(\s*req\s*,`).MatchString(main) ||
+		!regexp.MustCompile(`\bfunction\s+resolveRequestActor\s*\([^)]*\)\s*\{[^;]*\btransport\s*\(\s*req\s*,`).MatchString(main) {
+		*violations = append(*violations, server+":1:1 [CSRF_ROUTE_BYPASS] Fix: 写请求和会话解析都必须执行 transport 来源校验。")
+	}
+	if !regexp.MustCompile(`\bfunction\s+handleRestRoute\s*\([^)]*\)\s*\{[^;]*\bresolveRequestActor\s*\(\s*req\s*\)`).MatchString(portal) {
+		*violations = append(*violations, routes+":1:1 [CSRF_ROUTE_BYPASS] Fix: 分发门户请求前先通过服务端解析请求人。")
+	}
+	if !regexp.MustCompile(`\bexport\s+function\s+transport\s*\(`).MatchString(guard) ||
+		!regexp.MustCompile(`\breq\.headers\.origin\s*!==[^;]*\breq\.headers\.host[^;]*\bthrow\b`).MatchString(guard) {
+		*violations = append(*violations, session+":1:1 [CSRF_ROUTE_BYPASS] Fix: 请求来源与主机不一致时必须拒绝请求。")
+	}
+	for _, match := range regexp.MustCompile(`['"](/[^'"]*)['"]`).FindAllStringSubmatch(guard, -1) {
+		if match[1] != "/mcp" {
+			*violations = append(*violations, session+":1:1 [CSRF_ROUTE_BYPASS] "+match[1]+". Fix: 新服务只允许统一的 /mcp 入口。")
+		}
+	}
 }
 
 func checkCsrfGatewayRedlineGo(snap *RepoSnapshot, violations *[]string) {
@@ -406,6 +440,9 @@ func scanRawBodyParseBypassGo(relFile string, rawText string, tokens []tsToken, 
 		tok := tokens[i]
 		if prev.kind == "punct" && (prev.val == "." || prev.val == "?.") &&
 			tok.kind == "ident" && rawBodyMethodsGo[tok.val] {
+			if strings.HasPrefix(relFile, "apps/server/v22/") && (i < 2 || tokens[i-2].val != "req" && tokens[i-2].val != "request" && tokens[i-2].val != "raw") {
+				continue
+			}
 			openParen := afterCallParenIndexGo(tokens, i+1)
 			if openParen >= 0 && openParen+1 < len(tokens) {
 				closeTok := tokens[openParen+1]
@@ -449,10 +486,16 @@ func isAllowedRouteInitFnNameGo(name string) bool {
 	return strings.HasPrefix(name, "mount") || isEnsureSchemaIdentGo(name)
 }
 
-func collectHotPathRouteSpansGo(tokens []tsToken) []tokenSpanGo {
+func collectHotPathRouteSpansGo(tokens []tsToken, v22 bool) []tokenSpanGo {
 	var spans []tokenSpanGo
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
+		if v22 && tok.val == "createServer" && i+1 < len(tokens) && tokens[i+1].val == "(" {
+			end := findMatchingTokenGo(tokens, i+1, "(", ")")
+			if end > i {
+				spans = append(spans, tokenSpanGo{start: i + 1, end: end})
+			}
+		}
 		if i > 0 && tok.kind == "ident" && routeRegMethodsGo[tok.val] &&
 			tokens[i-1].kind == "punct" && (tokens[i-1].val == "." || tokens[i-1].val == "?.") {
 			openParen := afterCallParenIndexGo(tokens, i+1)
@@ -465,7 +508,7 @@ func collectHotPathRouteSpansGo(tokens []tsToken) []tokenSpanGo {
 		}
 		if tok.kind == "ident" && tok.val == "function" && i+1 < len(tokens) && tokens[i+1].kind == "ident" {
 			fnName := tokens[i+1].val
-			if !isAllowedRouteInitFnNameGo(fnName) {
+			if !isAllowedRouteInitFnNameGo(fnName) && (!v22 || strings.HasPrefix(fnName, "handle")) {
 				openParam := afterCallParenIndexGo(tokens, i+2)
 				if openParam >= 0 {
 					if bodySpan, ok := findFunctionBodySpanAfterParamsGo(tokens, openParam); ok {
@@ -541,7 +584,7 @@ func collectHotPathRouteSpansGo(tokens []tsToken) []tokenSpanGo {
 }
 
 func scanHotPathSchemaInitGo(relFile string, rawText string, tokens []tsToken, lineStarts []int, violations *[]string) {
-	forbiddenSpans := collectHotPathRouteSpansGo(tokens)
+	forbiddenSpans := collectHotPathRouteSpansGo(tokens, strings.HasPrefix(relFile, "apps/server/v22/"))
 	if len(forbiddenSpans) == 0 {
 		return
 	}
@@ -572,6 +615,11 @@ func scanReadPathSyncMutationGo(relFile string, rawText string, tokens []tsToken
 
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
+		if tok.val == "function" && i+2 < len(tokens) && (tokens[i+1].val == "handleGet" || tokens[i+1].val == "handleBinaryGet") {
+			if span, ok := findFunctionBodySpanAfterParamsGo(tokens, i+2); ok {
+				getRouteSpans = append(getRouteSpans, span)
+			}
+		}
 		if tok.kind == "ident" && tok.val == "app" && i+3 < len(tokens) &&
 			tokens[i+1].kind == "punct" && tokens[i+1].val == "." &&
 			tokens[i+2].kind == "ident" && tokens[i+2].val == "get" {
@@ -597,7 +645,8 @@ func scanReadPathSyncMutationGo(relFile string, rawText string, tokens []tsToken
 	if len(getRouteSpans) == 0 && len(authorizeRunSpans) == 0 {
 		return
 	}
-	isRoutesFile := strings.HasSuffix(relFile, "-routes.ts")
+	v22 := strings.HasPrefix(relFile, "apps/server/v22/")
+	isRoutesFile := v22 || strings.HasSuffix(relFile, "-routes.ts")
 
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
@@ -605,7 +654,8 @@ func scanReadPathSyncMutationGo(relFile string, rawText string, tokens []tsToken
 			continue
 		}
 		isSyncOrResolve := tok.val == "withSynchronousPersistence" || tok.val == "resolveActorOpaqueId"
-		isExecCmd := isRoutesFile && tok.val == "executeCommand"
+		dbExec := tok.val == "exec" && i >= 2 && (tokens[i-2].val == "db" || tokens[i-2].val == "workspace" || tokens[i-2].val == "authority")
+		isExecCmd := isRoutesFile && tok.val == "executeCommand" || v22 && (dbExec || tok.val == "run" || tok.val == "append" || tok.val == "save" || tok.val == "submit")
 		if !isSyncOrResolve && !isExecCmd {
 			continue
 		}
@@ -736,8 +786,15 @@ func scanDirectWindowScrollListenerGo(relFile string, rawText string, tokens []t
 
 func runStructuralRedlines(snap *RepoSnapshot) []string {
 	var violations []string
-	checkCsrfGatewayRedlineGo(snap, &violations)
-	checkErasureRegistryExportRedlineGo(snap, &violations)
+	hasV22 := snapFileExistsGo(snap, "apps/server/v22/server.mjs")
+	erasure := newErasureTargets()
+	if hasV22 {
+		checkV22GatewayGo(snap, &violations)
+	}
+	if !hasV22 || snapFileExistsGo(snap, "apps/server/src") {
+		checkCsrfGatewayRedlineGo(snap, &violations)
+		checkErasureRegistryExportRedlineGo(snap, &violations)
+	}
 
 	for _, relFile := range snap.AllRels {
 		if hasDotPathSegment(relFile) || !isCodePath(relFile) || isDeclarationPathGo(relFile) {
@@ -763,13 +820,18 @@ func runStructuralRedlines(snap *RepoSnapshot) []string {
 		}
 
 		rawText, ok := readSnapText(snap, relFile)
+		if hasV22 && ok && erasureSource.MatchString(relFile) {
+			erasure.collect(relFile, stripCommentsPreserveLines(rawText))
+		}
 		if !ok || hasGeneratedMarkFirst5(rawText) {
 			continue
 		}
 
 		tokens, lineStarts := tokenizeTsGo(rawText)
 
-		if strings.HasPrefix(relFile, "apps/server/src/") &&
+		serverV22 := strings.HasPrefix(relFile, "apps/server/v22/")
+		workspace := v22WorkspaceRe.MatchString(relFile)
+		if serverV22 || strings.HasPrefix(relFile, "apps/server/src/") &&
 			strings.HasSuffix(relFile, ".ts") &&
 			relFile != "apps/server/src/http-boundary.ts" {
 			scanRawBodyParseBypassGo(relFile, rawText, tokens, lineStarts, &violations)
@@ -779,16 +841,15 @@ func runStructuralRedlines(snap *RepoSnapshot) []string {
 			scanRawDbCopyFileSyncGo(relFile, rawText, tokens, lineStarts, &violations)
 		}
 
-		if strings.HasPrefix(relFile, "apps/server/src/") && strings.HasSuffix(relFile, "-routes.ts") {
+		if serverV22 || strings.HasPrefix(relFile, "apps/server/src/") && strings.HasSuffix(relFile, "-routes.ts") {
 			scanHotPathSchemaInitGo(relFile, rawText, tokens, lineStarts, &violations)
 		}
 
-		if strings.HasPrefix(relFile, "apps/server/src/") && strings.HasSuffix(relFile, ".ts") {
+		if serverV22 || strings.HasPrefix(relFile, "apps/server/src/") && strings.HasSuffix(relFile, ".ts") {
 			scanReadPathSyncMutationGo(relFile, rawText, tokens, lineStarts, &violations)
 		}
 
-		if strings.HasPrefix(relFile, "apps/web/src/kernel/") &&
-			(strings.HasSuffix(relFile, ".ts") || strings.HasSuffix(relFile, ".tsx")) {
+		if workspace {
 			scanKernelLocalStorageWriteGo(relFile, rawText, tokens, lineStarts, &violations)
 		}
 
@@ -797,12 +858,13 @@ func runStructuralRedlines(snap *RepoSnapshot) []string {
 			scanCanvasGpuLeakGo(relFile, rawText, tokens, lineStarts, &violations)
 		}
 
-		if strings.HasPrefix(relFile, "apps/web/src/kernel/") &&
-			(strings.HasSuffix(relFile, ".ts") || strings.HasSuffix(relFile, ".tsx")) &&
-			relFile != "apps/web/src/kernel/block-host-scheduler.ts" {
+		if workspace && relFile != "apps/web/src/kernel/block-host-scheduler.ts" {
 			scanDirectWindowScrollListenerGo(relFile, rawText, tokens, lineStarts, &violations)
 		}
 	}
 
+	if hasV22 {
+		erasure.validate(snap.Root, &violations)
+	}
 	return violations
 }

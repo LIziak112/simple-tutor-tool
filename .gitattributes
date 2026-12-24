@@ -34,3 +34,14 @@
 
 # Exported schema is compared byte-for-byte with the generated JSON.
 /docs/dsl/schema/review-pack.json text eol=lf
+
+# 原稿清单与六组回归脚本均按结出后的原始字节校验。
+/tests/ownclass-v22/regression29.sha256 text eol=lf
+/tests/ownclass-v22/authority.sha256 text eol=lf
+/tests/ownclass-v22/stores.sha256 text eol=lf
+/tests/ownclass-v22/g1/*.mjs text eol=lf
+/tests/ownclass-v22/g2/*.mjs text eol=lf
+/tests/ownclass-v22/g3/*.mjs text eol=lf
+/tests/ownclass-v22/g4/*.mjs text eol=lf
+/tests/ownclass-v22/supplemental/*.mjs text eol=lf
+/tests/ownclass-v22/checks/*.mjs text eol=lf

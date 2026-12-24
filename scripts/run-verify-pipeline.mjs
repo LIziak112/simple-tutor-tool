@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   BROWSER_IMPACT_GLOBS,
   DEFAULT_BROWSER_OWNED_E2E_FILES,
+  GATE_TEST_GLOB,
   SERVER_RUNTIME_PREFIXES,
   STATECHART_IMPACT_GLOBS,
   WEB_ALLOWED_PACKAGE_PREFIXES,
@@ -154,8 +155,9 @@ async function assembleDagNodes(spec, opts) {
     makeNode('fast-build', 0, 1, budget.halfSlots, [], process.execPath, buildArgs),
   ];
   if (spec.runTestGates) {
-    const gateFiles = fs.globSync('tests/gates/*.test.mjs', { cwd: opts.cwd }).map(toPosix).sort();
-    if (gateFiles.length > 0) nodes.push(makeNode('test:gates', 1, 2, 1, ['fast-build'], process.execPath, ['--test', ...gateFiles]));
+    const gateFiles = spec.gateFiles ?? fs.globSync(GATE_TEST_GLOB, { cwd: opts.cwd }).map(toPosix).sort();
+    if (gateFiles.length === 0) throw new Error('[test:gates] 未找到门禁测试文件');
+    nodes.push(makeNode('test:gates', 1, 2, 1, ['fast-build'], process.execPath, ['--test', ...gateFiles]));
   }
   if (spec.runModels) nodes.push(makeNode('gate:models', 0, 3, 1, [], process.execPath, [path.join(opts.cwd, 'specs', 'verify-models.mjs')]));
   if (spec.runStatechart) {
@@ -457,7 +459,7 @@ export async function runVerifyPipeline(customOpts = {}) {
     const sliceSuffix = opts.slice ? ', slice=true' : '';
     process.stdout.write(`[verify-pipeline] mode=changed (${changeInfo.source}${sliceSuffix}): ${label}\n`);
     if (plan.broadE2eDeferred) {
-      process.stdout.write('[verify-pipeline] --slice active: deferred broad 64-file E2E sweep to final branch convergence (npm run verify)\n');
+      process.stdout.write('[verify-pipeline] --slice 已将全量服务端 E2E 延后至合入前执行 npm run verify\n');
     }
   }
   const { nodes } = await buildChangedDagNodes(plan, opts);

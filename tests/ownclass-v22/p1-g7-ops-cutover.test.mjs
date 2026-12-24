@@ -13,6 +13,7 @@ import { computeDirectoryBytes } from '../../ops/v22-cutover.mjs';
 import { createZipBuffer, previewUpdatePackage } from '../../ops/zip-and-patch.mjs';
 import { scan as scanV22Guard } from '../../scripts/v22-guard.mjs';
 import { materializeG7MinimalV3Fixture } from './fixtures/v3-golden-fixtures.mjs';
+import { createV22Project, sourceFiles } from '../gates/fixtures/p02-v22-project.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '../..');
@@ -24,19 +25,19 @@ async function buildMinimalV3Source(sourceDir) {
 
 test('G7 (P1-3): v22-guard removes transitional package skips and blocks legacy/host_* back-reads across v2.2 server & web', () => {
   const cleanRes = scanV22Guard(REPO_ROOT, { requireNonEmpty: true });
+  assert.deepEqual(cleanRes.violations, []);
   assert.equal(cleanRes.reason, '');
-  assert.ok(cleanRes.scanned >= 15);
+  for (const path of sourceFiles) assert.ok(cleanRes.files.includes(path), path);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-g7-guard-'));
   try {
-    fs.mkdirSync(path.join(tmpDir, 'packages', 'ownclass-l1'), { recursive: true });
+    createV22Project(tmpDir);
     fs.writeFileSync(
       path.join(tmpDir, 'packages', 'ownclass-l1', 'ok.mjs'),
       "// comment mentioning '@ownclass/web-sdk' must be stripped cleanly\nexport const x = 1;\n",
     );
     assert.equal(scanV22Guard(tmpDir, { requireNonEmpty: true }).reason, '');
 
-    fs.mkdirSync(path.join(tmpDir, 'apps', 'server', 'v22'), { recursive: true });
     fs.writeFileSync(
       path.join(tmpDir, 'apps', 'server', 'v22', 'bad.mjs'),
       "import '@ownclass/web-sdk';\n",

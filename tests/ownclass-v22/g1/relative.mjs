@@ -3,9 +3,11 @@ import {mkdtempSync,rmSync,mkdirSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {spawnSync,execFileSync} from 'node:child_process'
+import {createV22Project} from '../../gates/fixtures/p02-v22-project.mjs'
 const cwd=resolve(process.argv[2]), dir=mkdtempSync(join(tmpdir(),'g1-check-'))
 try{
-const bin=join(dir,'guard'),src=join(dir,'packages/ownclass-l2/src')
+createV22Project(dir)
+const bin=join(dir,process.platform==='win32'?'guard.exe':'guard'),src=join(dir,'packages/ownclass-l2/src')
 mkdirSync(src,{recursive:true})
 execFileSync('go',['build','-o',bin,'.'],{cwd:join(cwd,'tools/oc-guard')})
 for(const [name,expected] of [['@ownclass/l1',''],['@ownclass/workspace-shell','REVERSE'],['@ownclass/authority-store-legacy','LEGACY'],['../../ownclass-plugins/src/index.js','LEGACY'],['../../ownclass-web-sdk/src/index.js','LEGACY'],['../../kernel-core','LEGACY'],['../../ownclass-l3/index.js','REVERSE'],['@ownclass/l1','']]){

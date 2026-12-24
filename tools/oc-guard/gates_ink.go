@@ -8,7 +8,7 @@ import (
 )
 
 // ============================================================================
-// Gate 5: [INK-REDLINES]（21 个手写祖先容器 + --paper-surface 坐标与纸色锁）
+// 手写容器的祖先坐标与纸色检查。
 // ============================================================================
 
 var inkAncestorFiles = []string{
@@ -37,7 +37,8 @@ var inkAncestorFiles = []string{
 
 var (
 	jsxChildrenRe     = regexp.MustCompile(`\{\s*children\s*\}`)
-	jsxHostAnchorRe   = regexp.MustCompile(`<(?:KernelRunPage|KernelAttemptHost)\b`)
+	jsxHostAnchorRe   = regexp.MustCompile(`<(?:KernelRunPage|KernelAttemptHost|KernelAttemptWorkspace|KernelStudentAttemptPage|KernelAssignmentPage|KernelLessonOutlineFrame|KernelTeacherGradingWorkspace|KernelCorrectionWorkspace|KernelFormalInkWorkspace|KernelScratchpadSurface|PaperPresentation|PaperEditor|PersonalLearningWorkspace|PortalHost)\b`)
+	inkEntryRe        = regexp.MustCompile(`/(?:PortalHost|PaperEditor|App|KernelStandalonePages)\.tsx$`)
 	inlineStylePropRe = regexp.MustCompile(`\b(transform|translate|scale|rotate|perspective|filter|backdropFilter|WebkitBackdropFilter|contain|willChange)\s*:`)
 	quotedStylePropRe = regexp.MustCompile(`['"](transform|translate|scale|rotate|perspective|filter|backdrop-filter|-webkit-backdrop-filter|contain|will-change)['"]\s*:`)
 	domStyleAssignRe  = regexp.MustCompile(`\.style\s*\.\s*(transform|translate|scale|rotate|perspective|filter|backdropFilter|WebkitBackdropFilter|contain|willChange)\s*=`)
@@ -194,7 +195,7 @@ func maskNonAncestorJsxSubtrees(clean string) string {
 					selfClosing := clean[p] == '/'
 					closePos := k + 1
 					if selfClosing {
-						if tagName != "KernelRunPage" && tagName != "KernelAttemptHost" {
+						if !jsxHostAnchorRe.MatchString("<" + tagName) {
 							nonAncestorSpans = append(nonAncestorSpans, jsxElemSpan{
 								tagName:     tagName,
 								openStart:   i,
@@ -548,6 +549,7 @@ func stripCssComments(css string) string {
 func runInkRedlinesGate(snap *RepoSnapshot) GateResult {
 	var violations []string
 	checkedContainers := 0
+	checked := map[string]bool{}
 
 	for _, rel := range inkAncestorFiles {
 		rec, ok := snap.ByRel[rel]
@@ -558,7 +560,19 @@ func runInkRedlinesGate(snap *RepoSnapshot) GateResult {
 			continue
 		}
 		checkedContainers++
+		checked[rel] = true
 		violations = append(violations, scanAncestorTsx(rec)...)
+	}
+
+	for _, rec := range snap.CodeFiles {
+		rel := rec.RelPath
+		if checked[rel] || !strings.HasPrefix(rel, "apps/web/src/") || (!strings.HasSuffix(rel, ".tsx") && !strings.HasSuffix(rel, ".jsx")) || isTestOrFixturePath(rel) {
+			continue
+		}
+		if inkEntryRe.MatchString(rel) || jsxHostAnchorRe.MatchString(rec.Clean) {
+			checkedContainers++
+			violations = append(violations, scanAncestorTsx(rec)...)
+		}
 	}
 
 	var styleFiles []*FileRecord

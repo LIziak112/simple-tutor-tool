@@ -16,6 +16,7 @@ import {
 import { append, install, lock, save, submit } from '../../packages/ownclass-l2/kernel.mjs';
 import { connect } from '../../packages/ownclass-l3/flow.mjs';
 import { attachProjections } from '../../packages/ownclass-l4/projections.mjs';
+import { createV22Project } from '../gates/fixtures/p02-v22-project.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -185,7 +186,8 @@ test('Interrogate Track A #3, #4, #5, #7, #8, #9: SQLite public_shape whitespace
 test('Interrogate Track A #6: both Node and Go guards block backtick/concat dynamic imports, apps/* imports, and dynamic import("node:fs") in L0', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-int-a6-'));
   try {
-    const goBin = path.join(dir, 'oc-guard-probe');
+    createV22Project(dir);
+    const goBin = path.join(dir, process.platform === 'win32' ? 'oc-guard-probe.exe' : 'oc-guard-probe');
     execFileSync('go', ['build', '-o', goBin, '.'], { cwd: path.join(REPO_ROOT, 'tools/oc-guard') });
     const l0Dir = path.join(dir, 'packages/ownclass-l0');
     fs.mkdirSync(l0Dir, { recursive: true });

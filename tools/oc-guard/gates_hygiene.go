@@ -191,9 +191,7 @@ func isTestOrFixturePath(rel string) bool {
 }
 
 func isProductionTsPath(rel string) bool {
-	switch path.Ext(rel) {
-	case ".ts", ".tsx", ".mts", ".cts":
-	default:
+	if !isCodePath(rel) || (strings.Contains(path.Ext(rel), "js") && !isV22Path(rel)) {
 		return false
 	}
 	if strings.HasSuffix(rel, ".d.ts") || strings.HasSuffix(rel, ".d.mts") || strings.HasSuffix(rel, ".d.cts") {
@@ -1428,9 +1426,7 @@ func runHygieneGates(snap *RepoSnapshot) []string {
 			continue
 		}
 		ext := strings.ToLower(path.Ext(relFile))
-		switch ext {
-		case ".ts", ".tsx", ".mts", ".cts", ".html", ".css":
-		default:
+		if !isCodePath(relFile) && ext != ".html" && ext != ".css" {
 			continue
 		}
 		if (ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts") &&
