@@ -16,7 +16,8 @@ const CHROMIUM_BIN = [
   '/usr/bin/google-chrome',
 ].find((candidate) => Boolean(candidate && existsSync(candidate))) ?? '';
 
-async function launchChromiumCdp(userDataDir) {
+async function launchChromiumCdp(userDataDir, cleanup) {
+  const temp = mkdtempSync(join(userDataDir, 'tmp-'));
   const proc = spawn(
     CHROMIUM_BIN,
     [
@@ -31,44 +32,65 @@ async function launchChromiumCdp(userDataDir) {
       '--remote-debugging-port=0',
       'about:blank',
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TMP: temp, TEMP: temp, TMPDIR: temp } },
   );
 
-  const wsBrowserUrl = await new Promise((resolve, reject) => {
-    let stderr = '';
-    const timer = setTimeout(() => reject(new Error(`Chromium CDP startup timeout: ${stderr}`)), 15000);
-    const onData = (chunk) => {
-      stderr += chunk.toString();
-      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolve(m[1]);
-      }
-    };
-    proc.stderr.on('data', onData);
-    proc.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chromium exited early (${code}): ${stderr}`));
-    });
+  // 启动失败时进程可能已经关闭，先记下关闭事件再等待调试端口。
+  const closed = new Promise((resolve) => proc.once('close', resolve));
+  cleanup.push(async () => {
+    if (proc.pid && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+    await closed;
   });
 
-  const httpBase = wsBrowserUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '');
-  const listRes = await fetch(`${httpBase}/json/list`);
-  const targets = await listRes.json();
-  let pageTarget = targets.find((t) => t.type === 'page');
-  if (!pageTarget) {
-    const newRes = await fetch(`${httpBase}/json/new?about:blank`, { method: 'PUT' });
-    pageTarget = await newRes.json();
+  const pending = new Map();
+  const controller = new AbortController();
+  const { signal } = controller;
+  function disconnect(error) {
+    controller.abort(error);
+    for (const request of pending.values()) request.reject(signal.reason);
+    pending.clear();
+  }
+  let stderr = '';
+  proc.on('error', disconnect);
+  proc.once('exit', (code) => disconnect(new Error(`Chromium exited early (${code}): ${stderr}`)));
+  const timer = setTimeout(() => disconnect(new Error(`Chromium CDP startup timeout: ${stderr}`)), 15000);
+  let ws;
+  try {
+    const wsBrowserUrl = await new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      const onData = (chunk) => {
+        stderr += chunk.toString();
+        const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          proc.stderr.off('data', onData);
+          resolve(m[1]);
+        }
+      };
+      proc.stderr?.on('data', onData);
+    });
+
+    const httpBase = wsBrowserUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '');
+    const listRes = await fetch(`${httpBase}/json/list`, { signal });
+    const targets = await listRes.json();
+    let pageTarget = targets.find((t) => t.type === 'page');
+    if (!pageTarget) {
+      const newRes = await fetch(`${httpBase}/json/new?about:blank`, { method: 'PUT', signal });
+      pageTarget = await newRes.json();
+    }
+
+    signal.throwIfAborted();
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    cleanup.push(() => ws.close());
+    ws.addEventListener('error', (ev) => disconnect(ev.error ?? new Error('Chromium CDP connection failed')));
+    ws.addEventListener('close', (ev) => disconnect(new Error(`Chromium CDP closed (${ev.code}): ${ev.reason}`)));
+    await once(ws, 'open', { signal });
+  } catch (error) {
+    throw signal.reason ?? error;
+  } finally {
+    clearTimeout(timer);
   }
 
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', reject, { once: true });
-  });
-
   let nextId = 1;
-  const pending = new Map();
   const events = new EventEmitter();
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : ev.data.toString());
@@ -85,8 +107,14 @@ async function launchChromiumCdp(userDataDir) {
   function send(method, params = {}) {
     const id = nextId++;
     return new Promise((resolve, reject) => {
+      signal.throwIfAborted();
       pending.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ id, method, params }));
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -102,17 +130,7 @@ async function launchChromiumCdp(userDataDir) {
     return res.result?.value;
   }
 
-  async function close() {
-    try {
-      ws.close();
-    } catch {
-      // ignore
-    }
-    proc.kill('SIGKILL');
-    await new Promise((r) => proc.once('close', r));
-  }
-
-  return { send, evaluate, close, events };
+  return { send, evaluate, events };
 }
 
 async function verifySaveOrder({ cdp, drawStrokes, readServer, waitUntil, afterReload, endpoint }) {
@@ -206,32 +224,38 @@ test(
   'G5 (P1-1): Real Chromium zero logical-coordinate drift across zoom/DPR, tablet rotation, and reload on all 4 handwriting containers + cross-port :443/:8787 Cookie isolation',
   { skip: !CHROMIUM_BIN ? 'No Chromium/Chrome binary installed' : false },
   async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'oc-v22-g5-chromium-'));
-    const profileDir = mkdtempSync(join(tmpdir(), 'oc-v22-chrome-prof-'));
-    const svc = await listen(dir, { trustProxy: false, enableInkBench: true });
-    await svc.enrollPersonal('chrome_user', 'chrome_pw_123456');
-
-    // Simulated `:443` OwnClass V2 production server on same host `127.0.0.1`, different port
-    const v2Server = createServer((req, res) => {
-      if (req.url === '/v2-login') {
-        res.setHeader('Set-Cookie', [
-          'tutor_session=v2_live_teacher_sid; Path=/; HttpOnly; SameSite=Lax',
-          'tutor_student_session=v2_live_student_sid; Path=/; HttpOnly; SameSite=Lax',
-        ]);
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end('<!doctype html><title>V2 Main</title><p id="v2-ok">ok</p>');
-        return;
-      }
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ cookie: req.headers.cookie ?? '' }));
-    });
-    v2Server.listen(0, '127.0.0.1');
-    await once(v2Server, 'listening');
-    const v2Url = `http://www.ownclass.top:${v2Server.address().port}`;
-    const v22HostUrl = svc.url.replace('127.0.0.1', 'www.ownclass.top');
-
-    const cdp = await launchChromiumCdp(profileDir);
+    const cleanup = [];
+    const failures = [];
     try {
+      const dir = mkdtempSync(join(tmpdir(), 'oc-v22-g5-chromium-'));
+      cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+      const profileDir = mkdtempSync(join(tmpdir(), 'oc-v22-chrome-prof-'));
+      cleanup.push(() => rmSync(profileDir, { recursive: true, force: true }));
+      const svc = await listen(dir, { trustProxy: false, enableInkBench: true });
+      cleanup.push(() => svc.close());
+      await svc.enrollPersonal('chrome_user', 'chrome_pw_123456');
+
+      // 在同一回环地址的另一个端口模拟 V2 主站。
+      const v2Server = createServer((req, res) => {
+        if (req.url === '/v2-login') {
+          res.setHeader('Set-Cookie', [
+            'tutor_session=v2_live_teacher_sid; Path=/; HttpOnly; SameSite=Lax',
+            'tutor_student_session=v2_live_student_sid; Path=/; HttpOnly; SameSite=Lax',
+          ]);
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.end('<!doctype html><title>V2 Main</title><p id="v2-ok">ok</p>');
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ cookie: req.headers.cookie ?? '' }));
+      });
+      v2Server.listen(0, '127.0.0.1');
+      await once(v2Server, 'listening');
+      cleanup.push(() => v2Server[Symbol.asyncDispose]());
+      const v2Url = `http://www.ownclass.top:${v2Server.address().port}`;
+      const v22HostUrl = svc.url.replace('127.0.0.1', 'www.ownclass.top');
+
+      const cdp = await launchChromiumCdp(profileDir, cleanup);
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
       await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -432,12 +456,18 @@ test(
         cdp, drawStrokes, readServer, waitUntil, afterReload, endpoint: v22HostUrl + '/v22/bench-state',
       });
       assert.deepEqual(await reload(), recovered, '保存失败恢复后刷新仍应保留全部笔迹');
+    } catch (error) {
+      failures.push(error);
     } finally {
-      await cdp.close();
-      await new Promise((done) => v2Server.close(done));
-      await svc.close();
-      rmSync(profileDir, { recursive: true, force: true });
-      rmSync(dir, { recursive: true, force: true });
+      for (const release of cleanup.reverse()) {
+        try {
+          await release();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, failures[0].message, { cause: failures[0] });
   },
 );
