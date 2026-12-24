@@ -119,6 +119,68 @@ const localControls = [
   }],
 ];
 
+const projectedNames = [
+  [keys, `${catalog} name=(SELECT '${keys}' AS tag)`],
+  [keys, `${catalog} name=(SELECT '${keys}' tag)`],
+  [keys, `${catalog} name=(SELECT 'host_' || 'memo_client_keys' AS tag)`],
+  [keys, `${catalog} name IN (SELECT CAST('${keys}' AS TEXT) [tag])`],
+  [keys, `SELECT name AS n FROM sqlite_schema WHERE n='${keys}'`],
+  [keys, `SELECT s.tbl_name n FROM main.sqlite_schema s WHERE '${keys}'=n`],
+  [keys, 'SELECT s.name AS [table_name] FROM sqlite_schema s WHERE [table_name]=:name', { name: keys }],
+  [keys, `SELECT type AS name FROM sqlite_schema WHERE name='${keys}'`],
+];
+
+const preparedStatements = [
+  [keys, (db) => {
+    const stmt = db.prepare('SELECT name FROM sqlite_schema WHERE name=?'), name = 'host_memo_client_keys';
+    return stmt.get(name);
+  }],
+  [keys, (db) => {
+    const name = 'host_memo_client_keys', stmt = db.prepare('SELECT name FROM sqlite_schema WHERE name=?');
+    return stmt.get(name);
+  }],
+  [keys, (db) => {
+    const store = { db };
+    const stmt = store.db.prepare('SELECT name FROM sqlite_schema WHERE name=?');
+    return stmt.get('host_memo_client_keys');
+  }],
+  [keys, (db) => {
+    const store = { persist: { db } };
+    const stmt = (store.persist.db.prepare('SELECT name FROM sqlite_schema WHERE name=?'));
+    return stmt.get('host_memo_client_keys');
+  }],
+  [keys, (db) => {
+    const stmt = db.prepare('SELECT name FROM sqlite_schema WHERE name=?');
+    const read = stmt;
+    return read.get('host_memo_client_keys');
+  }],
+  [keys, (db) => {
+    const H = 'host_memo_client_keys';
+    const stmt = db.prepare('SELECT name FROM sqlite_schema WHERE name=:v');
+    return stmt.get({ '\x76': H });
+  }],
+  [keys, (db) => db.prepare('SELECT name FROM sqlite_schema WHERE name=@name')
+    .get({ '@na\u006de': 'host_memo_client_keys' })],
+];
+
+const aliasControls = [
+  [null, `SELECT name AS type FROM sqlite_schema WHERE type='${keys}' OR name='fresh'`],
+  [null, `SELECT f.name n FROM fresh f JOIN sqlite_schema s ON s.name='fresh' WHERE n='${keys}'`],
+  [null, `SELECT name FROM fresh WHERE name=(SELECT 'host_' || 'memo_client_keys' AS tag)`],
+  [null, `${catalog} name='fresh' AND (SELECT '${keys}' AS tag) IS NOT NULL`],
+  [null, (db) => {
+    const stmt = db.prepare('SELECT label FROM fresh WHERE name=?'), name = 'host_memo_client_keys';
+    return stmt.get(name);
+  }],
+  [null, (db) => {
+    const store = { db };
+    const stmt = store.db.prepare('SELECT label FROM fresh WHERE name=?');
+    return stmt.get('host_memo_client_keys');
+  }],
+  [null, (db) => db.prepare('SELECT name FROM sqlite_schema WHERE name=:table AND :value IS NOT NULL')
+    .get({ 'ta\u0062le': 'fresh', 'va\x6cue': 'host_memo_client_keys' })],
+];
+
 const bindings = [
   [keys, (db) => db.prepare('SELECT name FROM main.sqlite_schema AS s WHERE s.tbl_name=:target')
     .all({ target: 'host_memo_client_keys' })],
@@ -219,6 +281,54 @@ function sqlSample(db, [target, query, ...args], i) {
   return { input, marks: [{ offset, target, kind: 'sql' }] };
 }
 
+function argumentFiles(db, target) {
+  const sql = target ? 'SELECT name FROM sqlite_schema WHERE name=?' : 'SELECT name FROM fresh WHERE name=?';
+  function emit(input) {
+    const result = ts.transpileModule(input, {
+      fileName: 'bindings.ts', reportDiagnostics: true,
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    });
+    assert.deepEqual(result.diagnostics, [], input);
+    return result.outputText;
+  }
+  function sample(i, query, annotation) {
+    const checked = sqlSample(db, [target, query], i);
+    const runtime = checked.input.replace('db.prepare(sql)', `db.prepare('${sql}')`);
+    assert.notEqual(runtime, checked.input);
+    const input = annotation ? runtime.replace(...annotation) : runtime;
+    if (annotation) {
+      assert.notEqual(input, runtime);
+      assert.equal(emit(input), emit(runtime), input);
+    }
+    return { input, marks: checked.marks.map((mark) => ({ ...mark, offset: input.indexOf(mark.target) })) };
+  }
+  return [
+    sourceFile('apps/web/src/portals/clients/v22-client-services.ts', [
+      sample(0, (db) => {
+        const name = 'host_memo_client_keys';
+        const stmt = db.prepare(sql);
+        return stmt.get(name);
+      }, ["'host_memo_client_keys'", "'host_memo_client_keys' as const"]),
+      sample(1, (db) => {
+        const names = ['host_memo_client_keys'];
+        const stmt = db.prepare(sql);
+        return stmt.get(names);
+      }, ['const names =', 'const names: string[] =']),
+    ]),
+    sourceFile('apps/server/v22/server.mjs', [
+      sample(2, (db) => {
+        const stmt = db.prepare(sql);
+        return stmt.get((['host_memo_client_keys']));
+      }),
+      sample(3, (db) => {
+        const name = 'host_memo_client_keys';
+        const stmt = db.prepare(sql);
+        return stmt.get(...([name]));
+      }),
+    ]),
+  ];
+}
+
 const sdk = '@ownclass/web-sdk';
 const load = `import('${sdk}')`;
 const spec = `${load}.PublicRunSpec`;
@@ -256,6 +366,19 @@ const expressions = [
   `declare function use<A, B>(): B; export const values = use<number, readonly ${spec}[]>();`,
   `items.map((a: number): unknown => ${load});`,
   `function f(): void { ${load}; }`,
+];
+
+const templateImports = [
+  `(await ${load}).default({})`,
+  `JSON.stringify({sdk:await ${load}})`,
+  `(await ${load}).default({key:'value'})`,
+  `${load}.then(m=>{return m.default})`,
+].map((expr, i) => `export const A${i || ''} = async () => \`result \${${expr}}\`;`);
+const afterText = `export const A = () => <p>Don't click</p>;export const B=()=>${load}`;
+const comparison = `export const A = {v:0};const B = A.v < 5 ? ${load} : A.v > 10 ? null : 5`;
+const pageText = [
+  `export const A = () => <p>${load}</p>;`,
+  `export const B = () => \`result \${JSON.stringify({sdk:"${load}"})}\`;`,
 ];
 
 const escapedImports = [
@@ -299,7 +422,8 @@ function typeScriptSample(input) {
 
 function moduleSample(input, expectedModule) {
   const marks = moduleMarks('portal.tsx', input, expectedModule);
-  assert.ok(marks.length, input);
+  if (expectedModule === null) assert.deepEqual(marks, [], input);
+  else assert.ok(marks.length, input);
   const result = ts.transpileModule(input, {
     fileName: 'portal.tsx', reportDiagnostics: true,
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
@@ -343,6 +467,7 @@ export function contextBatches() {
       CREATE TABLE fresh(owner TEXT, seq INTEGER, label TEXT, name TEXT, host_status TEXT);
       INSERT INTO fresh VALUES ('${owner}',39,'included','${keys}','fresh'), ('${owner}',40,'excluded','${sequences}','ready');
     `);
+    const tsxFile = (inputs) => sourceFile('apps/web/src/portals/PortalHost.tsx', inputs.map(typeScriptSample));
     const sqlFile = (rows) => sourceFile('apps/server/v22/server.mjs', rows.map((row, i) => sqlSample(db, row, i)));
     return [
       ['SQLite 普通值和局部同名遮蔽', sqlFile(controls)],
@@ -352,9 +477,21 @@ export function contextBatches() {
       ['SQLite 目录条件中的固定文本', sqlFile(fixedText)],
       ['SQLite 局部声明遮蔽和业务值', sqlFile(localControls)],
       ['SQLite 字面量转义和局部语句绑定', sqlFile(localQueries)],
+      ['SQLite 同名原列与普通值参数', sqlFile(aliasControls)],
+      ['SQLite 常量子查询与结果列别名', sqlFile(projectedNames)],
+      ['SQLite 连续声明、多级属性和转义参数名', sqlFile(preparedStatements)],
+      ['SQLite 类型标注和括号数组只绑定普通值', ...argumentFiles(db, null)],
+      ['SQLite 类型标注和括号数组绑定旧表', ...argumentFiles(db, keys)],
       ['SQLite 目录与限定列的等值和模式比较', sqlFile(comparisons)],
       ['SQLite 参数调序、复用与命名对象', sqlFile(bindings)],
       ['SQLite 直接表读取和表元数据', sqlFile(directReads)],
+      ['TSX 页面文案中的导入示例', sourceFile('apps/web/src/portals/PortalHost.tsx',
+        pageText.map((input) => moduleSample(input, null)))],
+      ['TSX 模板内含对象和回调', tsxFile(templateImports)],
+      // 撇号会影响后续词法分析，分别扫描有无尾随字符串的完整文件。
+      ['TSX 撇号后直接导入', tsxFile([afterText])],
+      ['TSX 撇号后导入再声明字符串', tsxFile([afterText + "; export const C='plain'"])],
+      ['TSX 比较符与嵌套三元表达式', tsxFile([comparison])],
       ['TypeScript 转义后指向其他包',
         sourceFile('apps/web/src/portals/PortalHost.tsx',
           escapedControls.map((input) => moduleSample(input, '@ownclass/web_sdk')))],

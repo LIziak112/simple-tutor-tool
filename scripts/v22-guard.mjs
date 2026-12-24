@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { interpolation, quoted, templateEnd, tokenize } from './v22-source-lexer.mjs';
 
 const layers = Array.from({ length: 5 }, (_, i) => 'packages/ownclass-l' + i);
 const required = [
@@ -28,31 +29,6 @@ const roots = [
 const ignored = /^(?:node_modules|dist|build|coverage|tests?|__tests__|fixtures|__fixtures__|__mocks__|__snapshots__)$/;
 const source = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const testFile = /\.(?:test|spec)\./;
-// 保留原文偏移，注释、正则和普通字符串中的 import 不构成依赖。
-const jsToken = /\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|[\p{L}\p{M}\p{N}\p{Pc}$\u200c\u200d]+|\S/gu;
-const quoted = /^['"\x60]/;
-const interpolation = /\\(?:u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\})|x[\da-fA-F]{2}|\r\n|[\s\S])|\$\{([^{}]*)\}/g;
-const regexPrefix = /^(?:[=(!,:\[|&?{};*%^~+-]|return|typeof|instanceof|in|of|void|delete|throw|new|case|yield|await|else|do)$/;
-const regexLiteral = /\/(?:\\.|[^\r\n/\\\[]|\[(?:\\.|[^\r\n\\\]])*\])+\/[\w$]*/y;
-
-function tokenize(src) {
-  const tokens = [];
-  const lexer = new RegExp(jsToken);
-  for (let m; (m = lexer.exec(src)); ) {
-    let text = m[0];
-    if (text.startsWith('//') || text.startsWith('/*')) continue;
-    if (text === '/' && (!tokens.length || regexPrefix.test(tokens.at(-1).text))) {
-      regexLiteral.lastIndex = m.index;
-      if (regexLiteral.test(src)) {
-        text = '//';
-        lexer.lastIndex = regexLiteral.lastIndex;
-      }
-    }
-    tokens.push({ text, offset: m.index });
-  }
-  return tokens;
-}
-
 const legacy = /(?:^|\/)(?:@learning-kernel\/|(?:v22-migrator-|migrate-v[23]-)[\w.-]+|(?:@ownclass\/(?:plugins|web-sdk|authority-store-legacy)|kernel-core|kernel-runtime|ownclass-plugins|ownclass-web-sdk|annotation-store|cognitive-core|portal-compat-routes)(?:[./]|$))/;
 const layerRef = /(?:^|\/)(?:@ownclass\/l|ownclass-l)([0-4])(?:[./]|$)/;
 const frontend = /^(?:apps\/web\/|packages\/(?:workspace-shell|kits\/))/;
@@ -139,11 +115,14 @@ function typeImport(tokens, i) {
   const generic = (start) => {
     let depth = 1;
     let nested = 0;
+    let constraint = false;
     for (let k = start + 1; k < tokens.length; k++) {
       const token = word(k);
       if (/^[{[(]$/.test(token)) nested++;
       if (/^[}\])]$/.test(token) && --nested < 0) break;
       if (token === ';' && !nested) break;
+      if (!nested && token === 'extends') constraint = true;
+      if (!nested && token === '?' && !constraint && word(k + 1) !== ':') return false;
       if (token === '<') depth++;
       if (token === '>' && word(k - 1) !== '=' && --depth === 0) return k > i;
     }
@@ -327,17 +306,28 @@ function argumentRanges(tokens, open) {
   return ranges;
 }
 
-function readBindings(tokens, open, constants) {
+// 括号和简单的 TS 断言不会改变绑定值，无论它来自声明、整个参数还是展开项。
+function valueRange(tokens, pairs, start, end) {
+  while (end - start >= 2) {
+    if (tokens[end - 2].text === 'as') end -= 2;
+    else if (tokens[start].text === '(' && pairs[start] === end - 1) { start++; end--; }
+    else break;
+  }
+  return [start, end];
+}
+
+function readBindings(tokens, open, constants, pairs) {
   const word = (i) => tokens[i]?.text;
   const ranges = argumentRanges(tokens, open);
   const bindings = [];
   const object = word(open) === '{';
   for (let [start, end] of ranges) {
     let key = '';
+    const firstArg = start === open + 1;
     if (object) {
       const first = word(start);
       if (!first) continue;
-      key = quoted.test(first) ? first.slice(1, -1) : first;
+      key = quoted.test(first) ? stringParts(tokens[start], constants).map((part) => part.text).join('') : first;
       if (first === '[') {
         const field = stringExpression(tokens, start + 1, constants);
         if (word(field.next) !== ']') continue;
@@ -346,23 +336,21 @@ function readBindings(tokens, open, constants) {
       }
       if (word(start + 1) === ':') start += 2;
       else if (end !== start + 1) continue;
-    } else if (word(start) === '.' && word(start + 1) === '.' && word(start + 2) === '.') {
-      const array = start + 3;
-      if (word(array) === '[') bindings.push(...readBindings(tokens, array, constants));
-      else if (end === array + 1 && constants.get(word(array))?.group) bindings.push(...constants.get(word(array)).group);
-      else break;
-      continue;
-    } else if (start === open + 1) {
+    }
+    const spread = !object && word(start) === '.' && word(start + 1) === '.' && word(start + 2) === '.';
+    [start, end] = valueRange(tokens, pairs, spread ? start + 3 : start, end);
+    if (!object && (spread || firstArg)) {
       const first = word(start);
       const group = end === start + 1 ? constants.get(first)?.group : undefined;
-      if (first === '{' || (ranges.length === 1 && first === '[')) {
-        bindings.push(...readBindings(tokens, start, constants));
+      if (pairs[start] === end - 1 && (first === '{' || ((spread || ranges.length === 1) && first === '['))) {
+        bindings.push(...readBindings(tokens, start, constants, pairs));
         continue;
       }
       if (group) {
         bindings.push(...group);
         continue;
       }
+      if (spread) break;
     }
     const { parts, next } = stringExpression(tokens, start, constants);
     const value = next === end && parts.length ? { name: parts.map((part) => part.text).join(''), offset: parts[0].offset } : null;
@@ -371,10 +359,15 @@ function readBindings(tokens, open, constants) {
   return bindings;
 }
 
-function boundNames(tokens, after, constants) {
+function boundNames(tokens, after, constants, pairs) {
   const word = (i) => tokens[i]?.text;
+  while (word(after + 1) === ')') {
+    const before = pairs[after + 1] - 1;
+    if (before >= 0 && !/^(?:return|await|[=(,:[!>])$/.test(word(before))) break;
+    after++;
+  }
   while (word(after + 1) === '.' && word(after + 3) === '(') {
-    if (/^(?:get|all|iterate|bind|run)$/.test(word(after + 2))) return readBindings(tokens, after + 3, constants);
+    if (/^(?:get|all|iterate|bind|run)$/.test(word(after + 2))) return readBindings(tokens, after + 3, constants, pairs);
     if (!/^(?:raw|pluck)$/.test(word(after + 2))) break;
     after += word(after + 4) === ')' ? 4 : 5;
   }
@@ -427,6 +420,17 @@ function sqlGroups(sql, bindings) {
   return root;
 }
 
+// 选择列表与纯常量子查询共用一个投影解析器。表达式整体有效时，末尾名称才是隐式别名。
+function projection(items) {
+  const last = items.at(-1);
+  if (items.at(-2)?.key === 'as') {
+    return { field: operand(items.slice(0, -2)), alias: last.name.toLowerCase() };
+  }
+  const field = operand(items);
+  if (field || items.length < 2 || last.items || last.slot) return { field };
+  return { field: operand(items.slice(0, -1)), alias: last.name.toLowerCase() };
+}
+
 // 只合并可确定的文本。比较仍指向第一段非空字面量或绑定值。
 function operand(items) {
   let end = items.length;
@@ -436,7 +440,8 @@ function operand(items) {
   if (!end) return;
   items = items.slice(0, end);
   if (items[0].key === 'select') {
-    const value = operand(items.slice(1));
+    const start = /^(?:distinct|all)$/.test(items[1]?.key) ? 2 : 1;
+    const { field: value } = projection(items.slice(start));
     if (value?.key === "'" || value?.slot) return value;
     return;
   }
@@ -468,11 +473,21 @@ function operand(items) {
 
 function columnInCatalog(token, scope) {
   if (!token || token.key === "'" || token.slot) return false;
+  const name = token.name.toLowerCase();
   for (let current = scope; current; current = current.parent) {
-    const sources = current.sources.filter((source) => !token.qualifier || source.alias === token.qualifier);
-    if (sources.length) {
-      return sources.some(({ columns }) => columns.find((c) => c.name === token.name.toLowerCase())?.catalog);
+    let matched = false;
+    for (const source of current.sources) {
+      if (token.qualifier && source.alias !== token.qualifier) continue;
+      matched = true;
+      const column = source.columns.find((c) => c.name === name);
+      if (column) return column.catalog;
     }
+    // SQLite 在 WHERE 和 ON 中先查原列，找不到时才查本层结果别名。
+    if (!token.qualifier) {
+      const projected = current.projection?.find((c) => c.name === name);
+      if (projected) return projected.catalog;
+    }
+    if (matched) return false;
   }
   return false;
 }
@@ -487,12 +502,7 @@ function projectedColumns(items, scope) {
     if (i !== items.length && key !== ',' && key !== 'from') continue;
     const expr = items.slice(first, i);
     first = i + 1;
-    let label;
-    if (expr.at(-2)?.key === 'as') {
-      label = expr.pop().name;
-      expr.pop();
-    } else if (expr.length > 1 && !operand(expr) && !expr.at(-1).items) label = expr.pop().name;
-    const field = operand(expr);
+    const { field, alias: label } = projection(expr);
     if (field?.key === '*') {
       for (const { alias, columns: fields } of scope.sources) {
         if (!field.qualifier || field.qualifier === alias) columns.push(...fields);
@@ -665,8 +675,10 @@ function checkSql(parts, call, bindings, report) {
         found(table);
         columns = [];
         if (catalogName.test(origin)) {
-          columns.push({ name: 'name', catalog: true });
-          if (origin !== 'pragma_table_list') columns.push({ name: 'tbl_name', catalog: true });
+          const fields = origin === 'pragma_table_list'
+            ? ['schema', 'name', 'type', 'ncol', 'wr', 'strict']
+            : ['type', 'name', 'tbl_name', 'rootpage', 'sql'];
+          columns = fields.map((name) => ({ name, catalog: name === 'name' || name === 'tbl_name' }));
         }
         if (origin.startsWith('pragma_') && tablePragma.test(origin.slice(7)) && key(j + 1) === '(') {
           const args = items[j + 1].items;
@@ -677,18 +689,105 @@ function checkSql(parts, call, bindings, report) {
       }
       if (source) scope.sources.push({ alias: named ? name(alias) : origin, columns });
     }
+    scope.projection = projectedColumns(items, scope);
     checkComparisons(items, scope, found);
     for (let i = 0; i < items.length; i++) {
       if (items[i].items && !consumed.has(i)) query(items[i].items, scope, hidden);
     }
-    return groupFrom ? scope.sources : [{ alias: '', columns: projectedColumns(items, scope) }];
+    return groupFrom ? scope.sources : [{ alias: '', columns: scope.projection }];
   }
   query(words, null, new Map());
 }
 
+// 先配对定界符，声明列表中的逗号才不会和调用参数、数组元素、对象属性混淆。
+function groupPairs(tokens) {
+  const pairs = new Int32Array(tokens.length);
+  const stack = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const text = tokens[i].text;
+    if (/^[[({]$/.test(text)) stack.push(i);
+    if (/^[)\]}]$/.test(text) && stack.length) {
+      const start = stack.pop();
+      pairs[start] = i;
+      pairs[i] = start;
+    }
+  }
+  return pairs;
+}
+
+function declarationsAt(tokens, pairs, i, declarations) {
+  const word = (j) => tokens[j]?.text;
+  const stable = word(i) === 'const';
+  let j = i + 1;
+  while (j < tokens.length) {
+    const name = word(j++);
+    if (word(j) === ':') {
+      let angles = 0;
+      for (j++; j < tokens.length; j++) {
+        if (word(j) === '<') angles++;
+        if (word(j) === '>' && word(j - 1) !== '=') angles--;
+        if ((!angles && word(j) === ',') || word(j) === ';' || (word(j) === '=' && word(j + 1) !== '>')) break;
+        if (pairs[j] > j) j = pairs[j];
+      }
+    }
+    if (word(j) !== '=') break;
+    const start = ++j;
+    while (j < tokens.length && !/^(?:[,;)\]}]|let|var|return|export)$/.test(word(j))) {
+      if (word(j) === 'const' && word(j - 1) !== 'as') break;
+      if (j > start && /^[\p{L}_$]/u.test(word(j)) && word(j) !== 'as' && word(j - 1) !== 'as' &&
+          (/^[)\]}]/.test(word(j - 1)) || quoted.test(word(j - 1)))) break;
+      j = pairs[j] > j ? pairs[j] + 1 : j + 1;
+    }
+    declarations.set(start, { name, end: j, stable });
+    if (word(j) !== ',') break;
+    j++;
+  }
+}
+
+function localValue(tokens, pairs, start, end, constants) {
+  const word = (i) => tokens[i]?.text;
+  [start, end] = valueRange(tokens, pairs, start, end);
+  if (end === start + 1 && constants.has(word(start))) return constants.get(word(start));
+  if ((word(start) === '[' || word(start) === '{') && pairs[start] === end - 1) {
+    return { group: readBindings(tokens, start, constants, pairs) };
+  }
+  if (word(end - 1) === ')') {
+    let open = pairs[end - 1];
+    while (open > start && /^(?:raw|pluck)$/.test(word(open - 1)) && word(open - 2) === '.' && word(open - 3) === ')') {
+      end = open - 2;
+      open = pairs[end - 1];
+    }
+    if (open >= start + 3 && word(open - 1) === 'prepare' && word(open - 2) === '.') {
+      for (let i = start; i < open - 2; i++) {
+        if (!/^(?:[\p{L}\p{M}\p{N}\p{Pc}$]+|[().])$/u.test(word(i))) return;
+      }
+      const sql = stringExpression(tokens, open + 1, constants);
+      if (sql.next === end - 1) return { statement: sql.parts };
+    }
+  }
+  const value = stringExpression(tokens, start, constants);
+  if (value.next === end && end > start) return value.parts;
+}
+
+// 新函数的同名形参会遮蔽外层常量。函数体内的运行时参数不作静态推断。
+function childScope(tokens, pairs, i, constants) {
+  const scope = new Map(constants);
+  const word = (j) => tokens[j]?.text;
+  const arrow = word(i - 1) === '>' && word(i - 2) === '=';
+  const last = i - (arrow ? 3 : 1);
+  if (word(last) === ')') {
+    const open = pairs[last];
+    if (arrow || word(open - 1) === 'function' || word(open - 2) === 'function') {
+      for (const [arg] of argumentRanges(tokens, open)) scope.delete(word(arg));
+    }
+  } else if (arrow) scope.delete(word(last));
+  return scope;
+}
+
 function checkTables(tokens, add) {
   const scopes = [new Map()];
-  let nextDeclaration = -1;
+  const declared = new Map();
+  const pairs = groupPairs(tokens);
   const reported = new Set();
   const report = (offset, name) => {
     const key = offset + '/' + name;
@@ -700,35 +799,24 @@ function checkTables(tokens, add) {
   for (let i = 0; i < tokens.length; i++) {
     if (word(i) === '}' && scopes.length > 1) scopes.pop();
     const constants = scopes.at(-1);
-    let declaration;
-    if (word(i - 1) === '=') {
-      const name = word(i - 3) === ':' ? i - 4 : i - 2;
-      if (word(name - 1) === 'const' || name === nextDeclaration) {
-        declaration = word(name);
-        constants.delete(declaration);
-        if (word(i) === '{' || word(i) === '[') {
-          constants.set(declaration, { group: readBindings(tokens, i, constants) });
-        } else if (word(i + 1) === '.' && word(i + 2) === 'prepare' && word(i + 3) === '(') {
-          const sql = stringExpression(tokens, i + 4, constants);
-          if (word(sql.next) === ')' && word(sql.next + 1) !== '.') constants.set(declaration, { statement: sql.parts });
-        }
-      }
+    if (word(i) === 'const' || word(i) === 'let' || word(i) === 'var') declarationsAt(tokens, pairs, i, declared);
+    const declaration = declared.get(i);
+    if (declaration) {
+      constants.delete(declaration.name);
+      const value = declaration.stable && localValue(tokens, pairs, i, declaration.end, constants);
+      if (value) constants.set(declaration.name, value);
     }
-    if (word(i) === '{') scopes.push(new Map(constants));
-    if (word(i + 1) === '.' && word(i - 1) !== '.') {
+    if (word(i) === '{') scopes.push(childScope(tokens, pairs, i, constants));
+    if ((word(i + 1) === '.' || word(i + 1) === ')') && word(i - 1) !== '.') {
       const statement = constants.get(word(i))?.statement;
-      if (statement) checkSql(statement, 'prepare', boundNames(tokens, i, constants), report);
+      if (statement) checkSql(statement, 'prepare', boundNames(tokens, i, constants, pairs), report);
     }
     const call = word(i - 1) === '(' && /^(?:table|query|prepare|exec|pragma)$/.test(word(i - 2)) ? word(i - 2) : '';
     if (!declaration && !call && !quoted.test(word(i)) && word(i + 1) !== '+') continue;
     const { parts, next } = stringExpression(tokens, i, constants);
     if (next === i) continue;
     i = next - 1;
-    if (declaration) {
-      constants.set(declaration, parts);
-      if (word(i + 1) === ',') nextDeclaration = i + 2;
-    }
-    const bindings = call && word(i + 1) === ')' ? boundNames(tokens, i + 1, constants) : [];
+    const bindings = call && word(i + 1) === ')' ? boundNames(tokens, i + 1, constants, pairs) : [];
     checkSql(parts, call, bindings, report);
   }
 }
@@ -741,17 +829,17 @@ function checkSource(file, src, add) {
     }
     return false;
   }
-  const tokens = tokenize(src);
+  const jsx = /\.[jt]sx$/.test(file);
+  const tokens = tokenize(src, jsx);
   checkModules(file, src, tokens, add);
   if (/host_|\\[ux]|\+|\$\{|(?:sqlite|pragma)_/i.test(src)) checkTables(tokens, add);
   // 模板的文本和表达式分开检查，表达式中仍可能调用 require 或执行查询。
   for (const token of tokens) {
     if (token.text[0] !== '\x60' || !/import|require|host_/i.test(token.text)) continue;
-    for (const match of token.text.matchAll(interpolation)) {
-      if (!match[1]) continue;
-      const base = token.offset + match.index + 2;
-      checkSource(file, match[1], (reason, offset, target, kind) => add(reason, base + offset, target, kind));
-    }
+    templateEnd(token.text, 0, jsx, (start, end) => {
+      const base = token.offset + start;
+      checkSource(file, token.text.slice(start, end), (reason, offset, target, kind) => add(reason, base + offset, target, kind));
+    });
   }
   return tokens.length > 0;
 }

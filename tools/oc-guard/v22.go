@@ -9,10 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -124,126 +121,6 @@ func v22Dependency(file, spec string) string {
 	return ""
 }
 
-// token 和拼接后的字符串片段都记录原始字节偏移，列号在输出时统一换算成字符数。
-type v22Token struct {
-	text   string
-	offset int
-}
-
-type v22Tokens []v22Token
-
-func (tokens v22Tokens) at(i int) string {
-	if i < 0 || i >= len(tokens) {
-		return ""
-	}
-	return tokens[i].text
-}
-
-type v22Add func(reason string, offset int, target, kind string)
-
-var (
-	v22Literal      = regexp.MustCompile(`^(?://[^\r\n\x{2028}\x{2029}]*|/\*[\s\S]*?\*/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60)`)
-	v22RegexLiteral = regexp.MustCompile(`^/(?:\\.|[^\r\n/\\\[]|\[(?:\\.|[^\r\n\\\]])*\])+/[\w$]*`)
-	v22RegexPrefix  = regexp.MustCompile(`^(?:[=(!,:\[|&?{};*%^~+-]|return|typeof|instanceof|in|of|void|delete|throw|new|case|yield|await|else|do)$`)
-)
-
-// 静态模块路径和 SQL 文本共用字面量解码，调用方仍使用原文偏移。
-func v22DecodeEscape(raw string) string {
-	code := raw[1:]
-	switch code {
-	case "\n", "\r", "\r\n", "\u2028", "\u2029":
-		return ""
-	case "0":
-		return "\x00"
-	case "b":
-		return "\b"
-	case "f":
-		return "\f"
-	case "n":
-		return "\n"
-	case "r":
-		return "\r"
-	case "t":
-		return "\t"
-	case "v":
-		return "\v"
-	}
-	if len(code) == 11 && code[0] == 'u' && code[5] == '\\' {
-		hi, _ := strconv.ParseUint(code[1:5], 16, 16)
-		lo, _ := strconv.ParseUint(code[7:], 16, 16)
-		return string(utf16.DecodeRune(rune(hi), rune(lo)))
-	}
-	if len(code) > 1 && (code[0] == 'x' || code[0] == 'u') {
-		point, err := strconv.ParseUint(strings.Trim(code[1:], "{}"), 16, 32)
-		if err == nil && point <= utf8.MaxRune {
-			return string(rune(point))
-		}
-	}
-	return code
-}
-
-func v22Quoted(s string) bool {
-	return len(s) > 0 && (s[0] == '\'' || s[0] == '"' || s[0] == '`')
-}
-
-func v22WordSize(s string) int {
-	if isIdentByte(s[0]) {
-		return 1
-	}
-	if s[0] < utf8.RuneSelf {
-		return 0
-	}
-	ch, size := utf8.DecodeRuneInString(s)
-	if unicode.IsLetter(ch) || unicode.IsNumber(ch) || unicode.IsMark(ch) || unicode.Is(unicode.Pc, ch) || ch == '\u200c' || ch == '\u200d' {
-		return size
-	}
-	return 0
-}
-
-// 保留原文偏移，注释、正则和普通字符串中的 import 不构成依赖。
-func v22Tokenize(src string) v22Tokens {
-	var tokens v22Tokens
-	for i := 0; i < len(src); {
-		start := i
-		if isWsByte(src[i]) {
-			i++
-			continue
-		}
-		if src[i] == '/' || src[i] == '\'' || src[i] == '"' || src[i] == '`' {
-			if text := v22Literal.FindString(src[i:]); text != "" {
-				i += len(text)
-				if !strings.HasPrefix(text, "//") && !strings.HasPrefix(text, "/*") {
-					tokens = append(tokens, v22Token{text, start})
-				}
-				continue
-			}
-			if src[i] == '/' && (len(tokens) == 0 || v22RegexPrefix.MatchString(tokens.at(len(tokens)-1))) {
-				if literal := v22RegexLiteral.FindString(src[i:]); literal != "" {
-					i += len(literal)
-					tokens = append(tokens, v22Token{"//", start})
-					continue
-				}
-			}
-		}
-		for i < len(src) {
-			n := v22WordSize(src[i:])
-			if n == 0 {
-				break
-			}
-			i += n
-		}
-		if i == start {
-			ch, n := utf8.DecodeRuneInString(src[i:])
-			i += n
-			if unicode.Is(unicode.Z, ch) || ch == '\ufeff' {
-				continue
-			}
-		}
-		tokens = append(tokens, v22Token{src[start:i], start})
-	}
-	return tokens
-}
-
 // 只读当前声明的默认绑定、命名空间或具名列表，不越过无分号的下一条语句。
 func (tokens v22Tokens) fromIndex(i int) int {
 	if tokens.at(i) == "type" && tokens.at(i+1) != "from" && tokens.at(i+1) != "," {
@@ -323,6 +200,7 @@ func (tokens v22Tokens) typeImport(i int) bool {
 	// 只有后面配对的 > 才能把当前引用放进类型参数。值比较里的 < 不跨语句生效。
 	generic := func(start int) bool {
 		depth, nested := 1, 0
+		constraint := false
 		for k := start + 1; k < len(tokens); k++ {
 			switch word(k) {
 			case "{", "[", "(":
@@ -334,6 +212,14 @@ func (tokens v22Tokens) typeImport(i int) bool {
 				}
 			case ";":
 				if nested == 0 {
+					return false
+				}
+			case "extends":
+				if nested == 0 {
+					constraint = true
+				}
+			case "?":
+				if nested == 0 && !constraint && word(k+1) != ":" {
 					return false
 				}
 			case "<":
@@ -514,12 +400,22 @@ func (r *v22Report) checkSource(file, src string) bool {
 	return v22CheckScript(file, src, add)
 }
 
+func v22MayContainSQL(src string) bool {
+	if strings.Contains(src, "+") || strings.Contains(src, "${") || strings.Contains(src, "\\u") || strings.Contains(src, "\\x") {
+		return true
+	}
+	lower := strings.ToLower(src)
+	return strings.Contains(lower, "host_") || strings.Contains(lower, "sqlite_") || strings.Contains(lower, "pragma_")
+}
+
 var v22EmbeddedCode = regexp.MustCompile(`(?i)import|require|host_`)
 
 func v22CheckScript(file, src string, add v22Add) bool {
-	tokens := v22Tokenize(src)
+	jsx := strings.HasSuffix(file, ".tsx") || strings.HasSuffix(file, ".jsx")
+	var tokens v22Tokens
+	v22ReadCode(src, 0, jsx, &tokens, false)
 	tokens.checkModules(file, src, add)
-	if v22SQLSource.MatchString(src) {
+	if v22MayContainSQL(src) {
 		tokens.checkTables(add)
 	}
 	// 模板的文本和表达式分开检查，表达式中仍可能调用 require 或执行查询。
@@ -527,15 +423,12 @@ func v22CheckScript(file, src string, add v22Add) bool {
 		if token.text[0] != '`' || !v22EmbeddedCode.MatchString(token.text) {
 			continue
 		}
-		for _, m := range v22Interpolation.FindAllStringSubmatchIndex(token.text, -1) {
-			if m[2] < 0 || m[2] == m[3] {
-				continue
-			}
-			base := token.offset + m[2]
-			v22CheckScript(file, token.text[m[2]:m[3]], func(reason string, offset int, target, kind string) {
+		v22TemplateEnd(token.text, 0, jsx, func(start, end int) {
+			base := token.offset + start
+			v22CheckScript(file, token.text[start:end], func(reason string, offset int, target, kind string) {
 				add(reason, base+offset, target, kind)
 			})
-		}
+		})
 	}
 	return len(tokens) > 0
 }

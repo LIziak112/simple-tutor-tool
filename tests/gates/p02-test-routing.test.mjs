@@ -221,6 +221,7 @@ test('Q02 源码改动实际触发新服务、前端和门禁各自的增量验�
   }
   for (const file of [
     'scripts/v22-guard.mjs', 'tools/oc-guard/v22.go', 'scripts/audit-v22-erasure.mjs',
+    'scripts/v22-source-lexer.mjs', 'tools/oc-guard/v22_lexer.go', 'tools/oc-guard/v22_bindings.go',
     'scripts/v22-erasure-policy.json', 'scripts/v22-erasure-rules.mjs', 'tools/oc-guard/v22_erasure.go',
     'scripts/mutant-audit.mjs', 'scripts/mutant-reporter.mjs',
     'scripts/mutant-targets.mjs', 'scripts/mutant-runner.mjs', 'scripts/run-mutant-audit.mjs',
