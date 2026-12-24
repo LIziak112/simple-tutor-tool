@@ -4,11 +4,10 @@ import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
-const reporter = new URL('./mutant-reporter.mjs', import.meta.url).href;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const reason = error => ({ code: error.code, message: error.message });
 
-function classify({ testName, assertion }, { cases, summary }, processResult) {
+function classify({ testName, assertion }, { cases, summary }, processResult, registration) {
   const { exitCode, signal, stderr } = processResult;
   const tests = cases.filter(c => !c.suite);
   const matches = tests.filter(c => c.name === testName);
@@ -30,21 +29,28 @@ function classify({ testName, assertion }, { cases, summary }, processResult) {
   if (matches.length !== 1) return result('NOT_FOUND');
   if (target.skipped) return result('SKIPPED');
   if (failures.some(c => c !== target)) return result('UNRELATED_FAILURE');
+  if (registration && (target.file !== registration.file || target.line !== registration.line ||
+      target.column !== registration.column || target.nesting !== registration.nesting)) {
+    return result(target.failed ? 'UNRELATED_FAILURE' : 'NOT_FOUND');
+  }
+  const proofs = target.diagnostics.filter(message => message === assertion.message).length;
   if (target.failed) {
     const { error } = target;
     if (exitCode !== 1 || summary.counts.failed !== 1 || error?.type !== 'testCodeFailure' ||
-        !error.assertion || error.code !== assertion.code ||
-        error.message.split('\n', 1)[0] !== assertion.message) return result('UNRELATED_FAILURE');
+        !error.assertion || error.code !== assertion.code || !error.matchesMessage ||
+        proofs !== 0) return result('UNRELATED_FAILURE');
     evidence.assertions = 1;
     return result('ASSERTION_FAILED');
   }
   if (exitCode !== 0) return result('UNRELATED_FAILURE');
-  evidence.assertions = target.diagnostics.filter(message => message === assertion.message).length;
+  evidence.assertions = proofs;
   return result(evidence.assertions === 1 ? 'PASS' : 'NOT_FOUND');
 }
 
-function runProbe({ root, timeoutMs }, target) {
+function runProbe({ root, timeoutMs }, target, registration) {
   const [executable, ...args] = target.testCmd;
+  const reporter = new URL('./mutant-reporter.mjs', import.meta.url);
+  reporter.searchParams.set('message', target.assertion.message);
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const start = performance.now();
@@ -73,12 +79,12 @@ function runProbe({ root, timeoutMs }, target) {
   if (child.output[3]) {
     try {
       events = JSON.parse(child.output[3]);
-      return classify(target, events, evidence);
+      return classify(target, events, evidence, registration);
     } catch (error) {
       return { ...evidence, status: 'REPORT_ERROR', error: reason(error) };
     }
   }
-  return classify(target, events, evidence);
+  return classify(target, events, evidence, registration);
 }
 
 function checkTarget({ root, writeSource, timeoutMs }, target, result) {
@@ -102,13 +108,14 @@ function checkTarget({ root, writeSource, timeoutMs }, target, result) {
   const changed = Buffer.from(source.replace(new RegExp(pattern), target.replace));
   if (original.equals(changed)) return 'TARGET_MISMATCH';
   result.mutantSha256 = digest(changed);
-  const run = () => runProbe({ root, timeoutMs }, target);
+  const run = registration => runProbe({ root, timeoutMs }, target, registration);
   result.baseline = run();
   if (result.baseline.status !== 'PASS') return 'BASELINE_FAILED';
+  const [registration] = result.baseline.matchedCases;
   try {
     writeSource(file, changed);
     if (!readFileSync(file).equals(changed)) throw new Error('写入后的字节与预期变异不符');
-    result.mutant = run();
+    result.mutant = run(registration);
   } catch (error) {
     result.error = reason(error);
   } finally {
@@ -117,7 +124,7 @@ function checkTarget({ root, writeSource, timeoutMs }, target, result) {
     result.restored = result.restoredSha256 === result.originalSha256;
   }
   if (!result.restored) return 'RESTORE_ERROR';
-  result.recovery = run();
+  result.recovery = run(registration);
   if (result.recovery.status !== 'PASS') return 'RECOVERY_FAILED';
   if (!result.mutant) return 'WRITE_ERROR';
   if (result.mutant.status === 'ASSERTION_FAILED') {

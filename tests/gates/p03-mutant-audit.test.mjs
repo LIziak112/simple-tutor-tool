@@ -61,8 +61,23 @@ test('仅在基线与恢复都命中断言、单点变异触发目标断言时�
   assert.deepEqual(history(), [clean, changed, clean]);
 });
 
+for (const mode of ['exact', 'native-diff']) {
+  test(`精确断言 ${mode} 在变异后失败，原生差异和空行不影响识别`, async t => {
+    const { root, history } = project(t, `always:${mode}`);
+    const { exitCode, results } = await runAudit({ root, targets: [target()] });
+    assert.equal(exitCode, 0);
+    assert.partialDeepStrictEqual(results[0], {
+      status: 'KILLED', baseline: pass, mutant: killed, recovery: pass, restored: true,
+    });
+    assert.deepEqual(history(), [clean, changed, clean]);
+  });
+}
+
+const unrelated = ['extra-line', 'blank-line', 'fake-diff', 'extra-line-with-diff', 'after-proof'];
+
 for (const [mode, status, matched] of [
   ['wrong', 'ASSERTION_FAILED', 1],
+  ...unrelated.map(mode => [mode, 'UNRELATED_FAILURE', 1]),
   ['zero', 'NOT_FOUND', 0],
   ['other-name', 'NOT_FOUND', 0],
   ['duplicate', 'NOT_FOUND', 2],
@@ -122,6 +137,8 @@ for (const [mode, status] of [
   ['other-case', 'UNRELATED_FAILURE'],
   ['other-assertion', 'UNRELATED_FAILURE'],
   ['other-error', 'UNRELATED_FAILURE'],
+  ['moved', 'UNRELATED_FAILURE'],
+  ...unrelated.map(mode => [mode, 'UNRELATED_FAILURE']),
   ['load', 'LOAD_ERROR'],
   ['exit', 'ABNORMAL_EXIT'],
   ['signal', 'ABNORMAL_EXIT'],
@@ -129,7 +146,7 @@ for (const [mode, status] of [
 ]) {
   test(`变异后的 ${mode} 归为 ${status}，恢复后重新核对原断言`, async t => {
     const { root, history } = project(t, `mutant:${mode}`);
-    const changeCount = ['other-case', 'duplicate', 'other-name'].includes(mode);
+    const changeCount = ['other-case', 'duplicate', 'other-name', 'after-proof'].includes(mode);
     const { results, exitCode } = await runAudit({
       root, targets: [target(changeCount ? uncovered : {})], timeoutMs: mode === 'timeout' ? 2000 : 10_000,
     });
@@ -177,6 +194,22 @@ test('原始字节已还原但复跑失败时，目标断言失败也不能算�
   });
   assert.deepEqual(history(), [clean, changed, clean]);
 });
+
+for (const mode of [...unrelated, 'moved']) {
+  test(`恢复后 ${mode} 不能证明原断言通过`, async t => {
+    const { root, history } = project(t, `recovery:${mode}`);
+    const { results, exitCode } = await runAudit({ root, targets: [target()] });
+    assert.equal(exitCode, 1);
+    assert.partialDeepStrictEqual(results[0], {
+      status: 'RECOVERY_FAILED', baseline: pass, mutant: killed, restored: true,
+      recovery: {
+        status: mode === 'moved' ? 'NOT_FOUND' : 'UNRELATED_FAILURE',
+        exitCode: mode === 'moved' ? 0 : 1, tests: 1, matched: 1,
+      },
+    });
+    assert.deepEqual(history(), [clean, changed, clean]);
+  });
+}
 
 const equivalent = {
   replace: 'score = 1 + 1', expected: 'EQUIVALENT', equivalentReason: '常量 1 + 1 与 2 的值及类型相同',
