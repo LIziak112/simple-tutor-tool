@@ -10,7 +10,7 @@ import {
   OwnClassObjectiveGradingDriver,
   readableInkPngSize,
 } from '../dist/index.js';
-import { runArtifactDriverTck, runEvaluatorDriverTck } from '../../../tests/tck/driver-plugin-tck.test.mjs';
+import { runArtifactDriverTck, runEvaluatorDriverTck } from '../../../tests/tck/driver-plugin-tck.mjs';
 
 const SAMPLE_MD = `---
 kind: practice

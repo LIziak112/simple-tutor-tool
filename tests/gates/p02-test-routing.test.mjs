@@ -246,7 +246,7 @@ test('Q02 增量命令在构建后执行双库检查，普通改动不扩大测�
       execFileSync(gate.cmd, gate.args, { cwd, env });
       for (const file of expected) assert.equal(readFileSync(join(cwd, file + '.ran'), 'utf8'), 'ok');
       if (files.length === 1 && files[0] === server) {
-        for (const script of ['run-unit-nobuild.mjs', 'verify-routing-plan.mjs', 'fast-build.mjs']) {
+        for (const script of ['run-unit-nobuild.mjs', 'node-test-reporter.mjs', 'verify-routing-plan.mjs', 'fast-build.mjs']) {
           write('scripts/' + script, readFileSync(join(repo, 'scripts', script)));
         }
         assert.equal(unitNode.cmd, process.execPath);
@@ -256,6 +256,37 @@ test('Q02 增量命令在构建后执行双库检查，普通改动不扩大测�
         execFileSync(unitNode.cmd, unitNode.args, { cwd, env });
         assert.equal(readFileSync(join(cwd, unit + '.ran'), 'utf8'), 'ok');
       }
+    });
+  }
+});
+
+test('Q02 只改共享报告器时选全门和单元，切片只延后完整服务端 E2E', async (t) => {
+  const { cwd, write } = fixture(t);
+  const reporter = 'scripts/node-test-reporter.mjs';
+  const gates = ['tests/gates/one.test.mjs', 'tests/gates/sub/two.test.mjs'];
+  const unit = 'scripts/run-unit-nobuild.mjs';
+  const e2e = 'scripts/run-e2e-nobuild.mjs';
+  for (const file of [reporter, ...gates, unit, 'tests/auth/unit.test.mjs', e2e, 'tests/e2e/example.test.mjs']) write(file);
+  for (const slice of [false, true]) {
+    await t.test(slice ? '切片' : '普通', async () => {
+      const plan = planChangedVerification([reporter], { cwd, slice });
+      const { nodes } = await buildChangedDagNodes(plan, { cwd, concurrency: 2 });
+      const commands = (id) => nodes.filter((node) => node.id === id).map((node) => node.args);
+      const runs = commands('test:e2e:nobuild');
+      assert.deepEqual({
+        gates: commands('test:gates'),
+        unit: commands('test:unit:nobuild').map((args) => args[0]),
+        e2e: runs.map((args) => args[0]),
+        mode: plan.e2eMode,
+        deferred: plan.broadE2eDeferred,
+      }, {
+        gates: [['--test', ...gates]],
+        unit: [join(cwd, unit)],
+        e2e: slice ? [] : [join(cwd, e2e)],
+        mode: slice ? 'none' : 'all',
+        deferred: slice,
+      });
+      if (!slice) assert.ok(!runs[0].some((arg) => arg.startsWith('--files=')));
     });
   }
 });
