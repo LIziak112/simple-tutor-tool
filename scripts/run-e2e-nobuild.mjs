@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 export const BROWSER_OWNED_E2E_FILES = [
@@ -118,16 +119,21 @@ function testOutcome(data) {
   return ['testAborted', 'cancelledByParent', 'testTimeoutFailure'].includes(reason) ? 'cancelled' : 'fail';
 }
 
-// 报告器直接在测试文件进程内消费原生事件。每条失败详情只传一次，
-// 早停时等最后一份快照和先前消息按序发出，再退出。
-export default async function* fileReporter(source) {
-  const rec = { ...emptyRecord(), complete: false };
-  const parents = new Set();
-  process.once('message', (message) => {
-    if (message === 'stop') process.send({ [META_PREFIX]: rec }, () => process.exit(1));
-  });
-  process.channel.unref();
-  for await (const { type, data } of source) {
+// 同步接收每个完成事件，避免测试清理阻塞事件循环后，已完成的用例还留在读取队列里。
+export default class FileReporter extends Transform {
+  #record = { ...emptyRecord(), complete: false };
+  #parents = new Set();
+
+  constructor() {
+    super({ writableObjectMode: true });
+    process.once('message', (message) => {
+      if (message === 'stop') process.send({ [META_PREFIX]: this.#record }, () => process.exit(1));
+    });
+    process.channel.unref();
+  }
+
+  _transform({ type, data }, encoding, done) {
+    const rec = this.#record;
     let failure;
     if (type === 'test:summary') {
       const { tests, passed: pass, failed: fail, skipped, cancelled, todo } = data.counts;
@@ -137,10 +143,10 @@ export default async function* fileReporter(source) {
       rec.runnerError = data.details.error?.message || '测试钩子异常';
     } else if (type === 'test:complete') {
       // pass/fail 按声明顺序输出，前面的慢项会挡住已完成的并发子项。
-      parents.add(data.parentId);
+      this.#parents.add(data.parentId);
       const status = testOutcome(data);
       if (data.details.type === 'suite') {
-        if (status === 'pass' && parents.has(data.testId)) continue;
+        if (status === 'pass' && this.#parents.has(data.testId)) return done();
         const issue = status === 'pass' ? 'empty' : status === 'fail' ? 'failed' : status;
         rec.suiteIssues.push({ name: data.name, status: issue });
       } else {
@@ -149,9 +155,10 @@ export default async function* fileReporter(source) {
         if (status === 'fail') failure = `${data.name}: ${data.details.error?.message}`;
       }
     } else {
-      continue;
+      return done();
     }
     process.send({ [META_PREFIX]: rec, failure });
+    done();
   }
 }
 

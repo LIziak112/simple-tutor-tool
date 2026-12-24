@@ -585,3 +585,46 @@ test('Q02 测试通过后出现未捕获的异步异常，即使退出码为零�
     checkHealthy();
   }
 });
+
+test('Q02 同步清理阻塞时，超时和 --bail 都保留此前五项结果及三条断言诊断', (t) => {
+  const { cwd, write, api } = fixture(t);
+  const steps = join(cwd, 'steps');
+  function run(broken, bail) {
+    writeFileSync(steps, '');
+    write(sample, trace + `
+      test('warm', async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        mark('w');
+      });
+      for (const id of 'ABCD') {
+        test(id, () => {
+          mark(id);
+          if (${broken} && id !== 'B') assert.fail('REV_' + id);
+        });
+      }
+      test.after(() => {
+        mark('[');
+        if (${broken}) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12_000);
+        mark(']');
+      });
+    `);
+    const result = api([sample], { bail, timeoutMs: 5_000 });
+    assert.equal(readFileSync(steps, 'utf8'), broken ? 'wABCD[' : 'wABCD[]');
+    return result;
+  }
+
+  const timedOut = run(true, false);
+  const bailed = run(true, true);
+  const restored = run(false, true);
+  assert.equal(restored.bailed, false);
+  assertCounts(restored, { [sample]: { pass: 5 } });
+  assert.equal(timedOut.bailed, false);
+  assert.equal(timedOut.results[0].code, 124);
+  for (const result of [timedOut, bailed]) {
+    assertCounts(result, { [sample]: { pass: 2, fail: 3 } });
+    const reasons = result.failures[0].output.match(/\bREV_[A-D]\b/g);
+    assert.deepEqual(new Set(reasons), new Set(['REV_A', 'REV_C', 'REV_D']));
+  }
+  assert.equal(bailed.bailed, true);
+  assert.notEqual(bailed.results[0].code, 124);
+});
