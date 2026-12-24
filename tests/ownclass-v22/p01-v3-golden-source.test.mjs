@@ -18,6 +18,84 @@ function sha256(file) {
   return createHash('sha256').update(text).digest('hex');
 }
 
+function verifySnapshot(snapshot) {
+  // 纯旧版 d8655f2e 两次生成的归一化读数。只核业务快照，生成脚本另按本次源文件复核。
+  const actual = createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+  assert.equal(actual, '90df90e727ab25a05f1a7ed2ddcecbe212c71788b8d5268dcb133c881f9420c1',
+    '纯旧版快照摘要');
+}
+
+function verifyNoCredentials(value) {
+  const secret = /(?:cookie|authorization|session(?:id|key)?|password(?:hash|salt)?|secret(?:key)?|invitecode|token|apikey|credential)$/i;
+  JSON.stringify(value, (name, item) => {
+    assert.doesNotMatch(name.replaceAll('_', ''), secret, '快照含凭证字段');
+    return item;
+  });
+}
+
+function verifyDisclosure(exam) {
+  const controlled = /^(?:answers?|correctAnswer|solution(?:Md)?|hints|distractor|autoCorrect|finalCorrect|verdictFields|assets)$/;
+  for (const [name, { student }] of Object.entries(exam)) {
+    if (name === 'unopened') continue;
+    JSON.stringify(student.publicItems, (key, item) => {
+      assert.doesNotMatch(key, controlled, '公开题面不得夹带受控字段');
+      return item;
+    });
+    if (['unsure', 'answered', 'changed', 'sealed'].includes(name)) {
+      assert.equal(student.record.answersReleased, false);
+      assert.equal(student.record.resultCounts, null, '未放榜结果统计为空');
+      assert.equal(student.record.score, null);
+      assert.equal(Object.hasOwn(student.view, 'summary'), false, '未放榜不发总评');
+      for (const node of Object.values(student.view.nodes)) {
+        assert.equal(Object.hasOwn(node, 'feedback'), false, '未放榜不发逐题反馈');
+      }
+      assert.equal(Object.hasOwn(student, 'orderingReferences'), false, '未放榜时无排序参考答案');
+      assert.equal(Object.hasOwn(student, 'historicalReview'), false);
+    }
+  }
+  const { record } = exam.sealed.student;
+  assert.deepEqual([record.wrongCount, record.unansweredCount], [null, null]);
+  assert.deepEqual(exam.released.student.record.resultCounts, {
+    correctCount: 0, totalCount: 2, pendingCount: 0, pendingSelfReviewCount: 2, wrongCount: 0, unansweredCount: 0,
+  });
+}
+
+function deliveryAt(student, index) {
+  const { nodeId } = student.questionFacts[index];
+  return student.view.nodes[nodeId].attempts[0].deliveries[0];
+}
+
+function verifyDeliveries(exam) {
+  const ids = new Set();
+  for (const [name, { student, teacher }] of Object.entries(exam)) {
+    if (name === 'unopened') continue;
+    const { view, record } = student;
+    assert.equal(student.originErasureSeq, 1, '试卷删除水位');
+    assert.equal(view.runId, record.runId);
+    assert.equal(teacher.assignment.roster[0].runId, record.runId);
+    assert.equal(view.runCompleted, record.submittedAt !== null);
+    for (const [i, { nodeId, slots }] of student.spec.nodes.entries()) {
+      const node = view.nodes[nodeId];
+      assert.equal(node.nodeId, nodeId);
+      assert.equal(node.attempts.length, view.runCompleted ? 1 : 0);
+      if (!view.runCompleted) continue;
+      const [attempt] = node.attempts;
+      assert.equal(attempt.deliveries.length, 1);
+      const delivery = deliveryAt(student, i);
+      assert.equal(delivery.runId, record.runId, '交付所属试卷');
+      assert.equal(delivery.nodeId, nodeId, '交付所属题目');
+      assert.equal(delivery.attemptId, attempt.attemptId, '交付所属尝试');
+      assert.equal(delivery.actorOpaqueId, student.learnerOpaqueId, '交付所属学生');
+      assert.equal(delivery.isPostReveal, false);
+      assert.ok(delivery.factId && !ids.has(delivery.factId), '交付标识唯一');
+      ids.add(delivery.factId);
+      assert.deepEqual(slots.map(slot => slot.slotId), ['response']);
+      assert.deepEqual(delivery.entries.map(entry => [entry.slotId, entry.payload.kind]),
+        [['response', 'scalar']], '原卷交付槽位');
+    }
+  }
+}
+
 function verifyProvenance({ baseline, v3, source, sourceSha256, inputs, generator, normalization }) {
   assert.equal(baseline, '6f0ccd0ddaa17cf8d3a337ab58d087722f150e34');
   assert.equal(v3, 'd8655f2eff4b322d7e663d9f9f852a7f3472c551');
@@ -31,7 +109,8 @@ function verifyProvenance({ baseline, v3, source, sourceSha256, inputs, generato
     assert.equal(input.sha256, INPUTS[input.path], `旧版语料摘要 ${input.path}`);
     assert.equal(sha256(input.path), input.sha256, `本地语料 ${input.path}`);
   }
-  const scripts = ['source-v3.mjs', 'source-v3-exam.mjs', 'source-v3-http.mjs'].map(name => `tests/ownclass-v22/fixtures/${name}`);
+  const scripts = ['source-v3.mjs', 'source-v3-exam.mjs', 'source-v3-http.mjs', 'source-v3-ids.mjs']
+    .map(name => `tests/ownclass-v22/fixtures/${name}`);
   assert.deepEqual(generator.map(file => file.path).sort(), scripts.sort(), '旧版生成器清单');
   for (const file of generator) assert.equal(file.sha256, sha256(file.path), `生成器摘要 ${file.path}`);
 }
@@ -69,6 +148,14 @@ function verifyAccounts({ classes, personal, ink }) {
     const [record] = scope.records;
     const unit = library.units.find(row => row.title === '练习四');
     assert.equal(scope.roster[0].id, student.id);
+    const roster = scope.roster.map(row => [row.id, row.displayName, row.archived]);
+    assert.deepEqual(course.teacher.members.map(row => [row.studentId, row.displayName, row.archived]),
+      roster, '同名学生课程成员归属');
+    assert.deepEqual(course.progress.members.map(row => [row.studentId, row.displayName, row.archived]),
+      roster, '课程进度成员归属');
+    assert.equal(course.progress.courseId, course.teacher.id);
+    assert.deepEqual(course.student.items.map(item => [item.id, item.refId]),
+      course.teacher.items.filter(item => item.visible).map(item => [item.id, item.refId]));
     assert.deepEqual(library.folders.map(folder => folder.name), [name + '题库']);
     assert.equal(unit.folderId, library.folders[0].id);
     assert.deepEqual(unit.questions.map(row => row.detail.id), PRACTICE_IDS, '练习原题次序');
@@ -211,8 +298,6 @@ function verifyRelease({ sealed, released, selfReviewed, manualGraded }) {
   const after = released.student;
   assert.deepEqual([before.record.answersReleased, before.record.score, before.record.pendingCount,
     before.record.pendingSelfReviewCount], [false, null, null, null], '未放榜时成绩和待判数为空');
-  assert.equal(Object.hasOwn(before, 'orderingReferences'), false, '未放榜时无排序参考答案');
-  assert.equal(Object.hasOwn(before, 'historicalReview'), false);
   assert.deepEqual(before.publicItems.map(({ publicPayload }) => [
     publicPayload.sortableCount,
     publicPayload.orderingItems.filter(item => item.fixedPosition).map(item => [item.id, item.fixedPosition]),
@@ -256,7 +341,29 @@ function verifyMultiSlot({ student, teacher }) {
   assert.deepEqual(questions[8].answer, { kind: 'final', finalAnswer: '' }, '交付空字符串保持原状');
   assert.equal(scoreAuto, 80);
   assert.deepEqual([questions[0].finalCorrect, questions[4].finalCorrect, questions[6].finalCorrect], [null, null, true]);
-  assert.equal(student.questionFacts[6].inkState, 'frozen');
+  const [material, matching] = student.publicItems;
+  assert.deepEqual(material.publicPayload.slots.map(slot => [slot.id, slot.order]),
+    [['slot-1', 0], ['slot-2', 1], ['slot-3', 2], ['slot-4', 3], ['slot-5', 4]], '七选五材料槽序');
+  assert.equal(material.publicPayload.id, 'mat-1');
+  assert.deepEqual(student.spec.nodes[0].materialRefs, [{ itemId: material.itemId, version: material.version }]);
+  assert.deepEqual(matching.publicPayload.materialRefs, [{ material: 'mat-1' }, { material: 'mat-1', slots: 'slot-1..slot-5' }]);
+  assert.deepEqual(matching.publicPayload.matchingOptions.options.map(o => o.id),
+    ['opt-1', 'opt-2', 'opt-3', 'opt-4', 'opt-5', 'opt-6', 'opt-7']);
+  const answers = questions.map((_, i) => deliveryAt(student, i).entries[0].payload.value);
+  assert.deepEqual(JSON.parse(answers[0]), questions[0].answer, '学生七选五交付各槽');
+  assert.deepEqual(JSON.parse(answers[4]), questions[4].answer, '学生三空交付顺序');
+  assert.deepEqual(JSON.parse(answers[5]), { kind: 'fill', values: ['-3'] }, '学生单空交付');
+  assert.deepEqual([answers[1], answers[2], answers[3], ...answers.slice(6)], ['正确', 'A', 'A,C', '-3', '1.4', '']);
+  const fact = student.questionFacts[6];
+  const delivery = deliveryAt(student, 6);
+  assert.deepEqual([fact.inkState, questions[6].inkState], ['frozen', 'frozen']);
+  assert.equal(fact.ink.inkId, questions[6].ink.inkId, '师生正式墨迹标识');
+  assert.deepEqual(fact.ink, questions[6].ink, '师生正式墨迹引用');
+  const documentUrl = `/api/kernel/artifacts/ownclass.ink/artifact-1/1?runId=${delivery.runId}&nodeId=${delivery.nodeId}`;
+  assert.equal(fact.ink.documentUrl, documentUrl, '墨迹文档所属交付');
+  assert.equal(fact.ink.pngUrl, documentUrl + '&format=png');
+  assert.deepEqual([fact.ink.inkId, fact.ink.width, fact.ink.height, student.ink.generatedFromRevision],
+    ['ink-1', 1000, 400, 1]);
   assert.deepEqual(teacher.ink, student.ink, '师生看到同一份正式笔迹');
   assert.deepEqual(student.ink.representation.strokes, [{
     id: 'exam_formal_1', tool: 'pen', color: '#0f4c81', weight: 3,
@@ -272,10 +379,10 @@ test('P01 · 从空环境两次采样，独立复核旧版业务读数', async t
   const { snapshot, provenance } = first;
   const { exam } = snapshot;
   await t.test('输入语料和生成器可追溯', () => verifyProvenance(provenance));
-  await t.test('旧快照不保留登录凭证', () => {
-    const privateField = /"(?:cookie|authorization|sessionId|password|secretKey|inviteCode|linkToken|token)":/i;
-    assert.equal(privateField.test(JSON.stringify(first)), false);
-  });
+  await t.test('旧快照不保留登录凭证', () => verifyNoCredentials(first));
+  await t.test('公开题面和放榜授权', () => verifyDisclosure(exam));
+  await t.test('旧卷交付归属和删除水位', () => verifyDeliveries(exam));
+  await t.test('整份业务快照与纯旧版读数一致', () => verifySnapshot(snapshot));
   await t.test('同名跨班、双侧个人、正式课程与手写', () => verifyAccounts(snapshot));
   await t.test('逐卷核对原题、主体和节点', () => verifyScenes(exam));
   await t.test('仅存疑、实际首答、首次改答和草稿纸', () => verifyDrafts(exam));
@@ -283,6 +390,52 @@ test('P01 · 从空环境两次采样，独立复核旧版业务读数', async t
   await t.test('多槽配对、填空、正式手写和混合卷读数', () => verifyMultiSlot(exam.multiSlot));
 
   const corruptions = [
+    ['纯旧版快照摘要', snapshot, verifySnapshot, s => { s.personal.teacher.createdAt = '2000-01-01T00:00:00.000Z'; }],
+    ['快照含凭证字段', snapshot, verifyNoCredentials, s => { s.personal.teacher.personalInviteCode = 'synthetic'; }],
+    ['同名学生课程成员归属', snapshot, verifyAccounts, s => {
+      const [a, b] = s.classes.map(room => room.course.teacher.members[0]);
+      [a.studentId, b.studentId] = [b.studentId, a.studentId];
+    }],
+    ['课程进度成员归属', snapshot, verifyAccounts, s => {
+      s.classes[0].course.progress.members[0].studentId = s.classes[1].student.id;
+    }],
+    ['公开题面不得夹带受控字段', exam, verifyDisclosure, e => {
+      e.sealed.student.publicItems[0].publicPayload.answers = FIRST_ORDER;
+    }],
+    ['未放榜结果统计为空', exam, verifyDisclosure, e => {
+      e.sealed.student.record.resultCounts = e.released.student.record.resultCounts;
+    }],
+    ['未放榜不发总评', exam, verifyDisclosure, e => { e.sealed.student.view.summary = e.released.student.view.summary; }],
+    ['未放榜不发逐题反馈', exam, verifyDisclosure, e => {
+      const s = e.sealed.student;
+      s.view.nodes[s.questionFacts[0].nodeId].feedback = { assets: { answer: FIRST_ORDER } };
+    }],
+    ['试卷删除水位', exam, verifyDeliveries, e => { e.sealed.student.originErasureSeq = 0; }],
+    ['交付所属试卷', exam, verifyDeliveries, e => { deliveryAt(e.multiSlot.student, 0).runId = e.sealed.student.runId; }],
+    ['交付所属题目', exam, verifyDeliveries, e => {
+      deliveryAt(e.multiSlot.student, 4).nodeId = e.multiSlot.student.questionFacts[5].nodeId;
+    }],
+    ['交付所属尝试', exam, verifyDeliveries, e => { deliveryAt(e.sealed.student, 0).attemptId = 'wrong'; }],
+    ['交付所属学生', exam, verifyDeliveries, e => { deliveryAt(e.released.student, 0).actorOpaqueId = 'wrong'; }],
+    ['原卷交付槽位', exam, verifyDeliveries, e => { deliveryAt(e.multiSlot.student, 0).entries[0].slotId = 'wrong'; }],
+    ['学生三空交付顺序', exam.multiSlot, verifyMultiSlot, m => {
+      const { payload } = deliveryAt(m.student, 4).entries[0];
+      const answer = JSON.parse(payload.value);
+      answer.values.reverse();
+      payload.value = JSON.stringify(answer);
+    }],
+    ['学生七选五交付各槽', exam.multiSlot, verifyMultiSlot, m => {
+      const { payload } = deliveryAt(m.student, 0).entries[0];
+      const answer = JSON.parse(payload.value);
+      delete answer.pairs['slot-2'];
+      payload.value = JSON.stringify(answer);
+    }],
+    ['师生正式墨迹标识', exam.multiSlot, verifyMultiSlot, m => { m.student.questionFacts[6].ink.inkId = 'missing'; }],
+    ['墨迹文档所属交付', exam.multiSlot, verifyMultiSlot, m => {
+      for (const row of [m.student.questionFacts[6], m.teacher.paper.questions[6]]) {
+        row.ink.documentUrl = row.ink.documentUrl.replace(/nodeId=[^&]+/, 'nodeId=wrong');
+      }
+    }],
     ['旧版语料摘要', provenance, verifyProvenance, p => { p.inputs[0].sha256 = '0'.repeat(64); }],
     ['生成器摘要', provenance, verifyProvenance, p => { p.generator[1].sha256 = 'f'.repeat(64); }],
     ['两班样本齐全', snapshot, verifyAccounts, s => { s.classes.length = 0; }],
@@ -298,7 +451,7 @@ test('P01 · 从空环境两次采样，独立复核旧版业务读数', async t
     ['题目版本归属', exam, verifyScenes, e => { e.sealed.student.questionFacts[1].questionRevisionId = 'wrong'; }],
     ['首答修改数和旧空值', exam, verifyDrafts, e => { e.unsure.student.questionFacts[1].changeCount = 0; }],
     ['排序交付原序', exam, verifyRelease, e => { e.released.teacher.paper.questions[0].answer.sequence.reverse(); }],
-    ['未放榜时无排序参考答案', exam, verifyRelease, e => { e.sealed.student.orderingReferences = {}; }],
+    ['未放榜时无排序参考答案', exam, verifyDisclosure, e => { e.sealed.student.orderingReferences = {}; }],
     ['三空原答顺序', exam.multiSlot, verifyMultiSlot, m => { m.teacher.paper.questions[4].answer.values.reverse(); }],
     ['七选五原答各槽', exam.multiSlot, verifyMultiSlot, m => { delete m.teacher.paper.questions[0].answer.pairs['slot-2']; }],
   ];
@@ -314,4 +467,6 @@ test('P01 · 从空环境两次采样，独立复核旧版业务读数', async t
   const second = await captureV3Baseline();
   assert.notEqual(second.snapshot, first.snapshot, '两次运行不应共用同一结果');
   assert.deepEqual(second, expected, '两次独立采样的来源和字段应完全一致');
+  const { verifyRawNormalization } = await import('./fixtures/verify-source-v3-normalization.mjs');
+  await verifyRawNormalization(t, snapshot);
 });

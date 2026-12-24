@@ -2,14 +2,14 @@
 
 ## 从空目录取样
 
-在已安装依赖的隔离副本根目录使用 Node.js 24。旧端基准为 `d8655f2eff4b322d7e663d9f9f852a7f3472c551`，整改起点为 `6f0ccd0ddaa17cf8d3a337ab58d087722f150e34`。在两个固定提交的独立副本中，将本目录三个 `source-v3*.mjs` 采样文件放在相同相对路径，分别构建并运行。两个提交的权威存储实现有差异，各副本应使用自己的构建产物。
+在已安装依赖的隔离副本根目录使用 Node.js 24。旧端基准为 `d8655f2eff4b322d7e663d9f9f852a7f3472c551`，整改起点为 `6f0ccd0ddaa17cf8d3a337ab58d087722f150e34`。在两个固定提交的独立副本中，将本目录四个 `source-v3*.mjs` 采样文件放在相同相对路径，分别构建并运行。两个提交的权威存储实现有差异，各副本应使用自己的构建产物。
 
 ```sh
 npm run build
 node --input-type=module -e "import {captureV3Baseline} from './tests/ownclass-v22/fixtures/source-v3.mjs'; import {createHash} from 'node:crypto'; console.log(createHash('sha256').update(JSON.stringify(await captureV3Baseline())).digest('hex'))"
 ```
 
-在含 P01 验收文件的副本上运行定向测试。它核对源码与语料，重新采样两次，逐字段比对并逐项验证反例。
+在含 P01 验收文件的副本上运行定向测试。它核对源码与语料，完整采样两次并逐字段比对。另取一批原始读数，在替换标识前构造反例。
 
 ```sh
 node --test tests/ownclass-v22/p01-v3-golden-source.test.mjs
@@ -24,7 +24,9 @@ node --test tests/ownclass-v22/p01-v3-golden-source.test.mjs
 - `provenance` 记录双提交、旧入口、生成器和四份 Markdown 输入。读文本时统一将 CRLF 转成 LF，导入和计算文件摘要使用相同字节。
 - `snapshot.classes` 保存两个班同名学生的独立名册、题库、课程、进度与作答。`snapshot.personal` 同时保存个人会话和学管两侧的本人信息。`snapshot.ink` 保留题干圈画、师生各自读出的正式笔迹和下载 PNG 的摘要。
 - `snapshot.exam` 包含未开卷、仅存疑、首答、改答、已交未放、到期已放、自评、人工批改及混合卷。试卷和课程用不同库，标识只在各自库内关联。
-- 课程按教师和资源原键分配别名，试卷按首次出现的原键分配别名。引用、复合修订号、笔迹 URL 和含随机标识的交付摘要沿用对应别名。文件摘要保留原值。保留空值、缺项、数组顺序、笔画坐标和压力。讲义按导入顺序逐篇读取，试卷节点字典按原卷题序排列。
+- [`normalizeCourses`](./source-v3.mjs) 按教师与资源原键分配别名，[`normalizeExamScenes`](./source-v3-exam.mjs) 按试卷中各类原键的出现顺序分配别名。两个函数都只处理读数副本中指定的标识字段和关联引用。标题、题干、备注、答案即使与原键或别名同文也保留原值。
+- [引用校验](./source-v3-ids.mjs) 拒绝原键与别名重叠、重复登记、跨班错绑、师生笔迹不一致和无法归属的字典键。遇到冲突会抛出 `V3_REFERENCE_ERROR` 并标明字段。复合修订号和笔迹 URL 先核对场次与题目，再替换对应标识。
+- 交付摘要含随机标识，按原值分配别名。文件摘要、空值、缺项、数组顺序、笔画坐标和压力保留原值。讲义按导入顺序逐篇读取，试卷节点字典按原卷题序排列。
 - 名册只提取合成身份、备注、归档和学习进度。会话、登录链接、口令、邀请码和测试密钥都不写入快照。教师原题和学生可见内容分开核对，不能把教师读数交给学生端。
 
 ## 跨工作包对照

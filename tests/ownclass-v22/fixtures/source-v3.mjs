@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createV3TestServer } from '../../harness/in-process-v3-server.mjs';
 import { createClassroom, createPersonal, enroll, sampleMarkdown as readFixtureText } from './source-v3-http.mjs';
+import { createReferences, normalizeInkUrls, requireReference } from './source-v3-ids.mjs';
 import { captureExamScenes } from './source-v3-exam.mjs';
 
 const practice = 'samples/v2/练习样例.md';
@@ -17,7 +18,7 @@ function provenance() {
     v3: 'd8655f2eff4b322d7e663d9f9f852a7f3472c551',
     source,
     sourceSha256: fingerprint(source).sha256,
-    generator: ['source-v3.mjs', 'source-v3-http.mjs', 'source-v3-exam.mjs']
+    generator: ['source-v3.mjs', 'source-v3-http.mjs', 'source-v3-exam.mjs', 'source-v3-ids.mjs']
       .map(file => fingerprint('tests/ownclass-v22/fixtures/' + file)),
     inputs: ['samples/qm/valid-04-七选五.md', ordering, practice, lecture].map(fingerprint),
     normalization: {
@@ -170,46 +171,123 @@ async function readInk({ student, teacher }, attempt) {
   };
 }
 
-// 名册和课程引用同一张别名表，两个班同名也不能合并为一个学生。
-function normalizeCourses(classes, personal, ink) {
-  const aliases = new Map();
-  const remember = (id, alias) => {
-    if (id && !aliases.has(id)) aliases.set(id, alias);
-  };
-  for (const room of [...classes, personal]) {
-    const owner = room.teacher.loginName;
-    remember(room.teacher.id, owner + '/teacher');
-    remember(room.bootstrap.namespaceId, owner + '/namespace');
-    room.roster.forEach((student, i) => remember(student.id, owner + '/student/' + i));
-    room.library.folders.forEach((folder, i) => remember(folder.id, owner + '/folder/' + i));
-    room.library.lectures.forEach((doc, i) => remember(doc.id, owner + '/lecture/' + i));
-    room.library.units.forEach((unit, i) => {
-      remember(unit.id, owner + '/unit/' + i);
-      remember(unit.specId, owner + '/spec/' + i);
-      remember(unit.specVersion, owner + '/version/' + i);
-    });
-    remember(room.course.teacher.id, owner + '/course');
-    room.course.teacher.items.forEach((item, i) => remember(item.id, owner + '/item/' + i));
-    remember(room.spec.specId, owner + '/course-spec');
-    remember(room.attempt.attemptId, owner + '/attempt');
-    room.attempt.questions.forEach((row, i) => {
-      remember(row.responseId, owner + '/response/' + i);
-      if (row.ink) {
-        remember(row.ink.inkId, owner + '/ink/' + i);
-        remember(row.ink.documentUrl.split('/')[5], owner + '/artifact/' + i);
-      }
-    });
+function normalizeCatalog({ library, course, student, attempt }, define, link) {
+  for (const [i, folder] of library.folders.entries()) folder.id = define('folder', folder.id, i);
+  for (const [i, doc] of library.lectures.entries()) doc.id = define('lecture', doc.id, i);
+  for (const [i, unit] of library.units.entries()) {
+    unit.id = define('unit', unit.id, i);
+    unit.specId = define('spec', unit.specId, i);
+    unit.specVersion = define('version', unit.specVersion, i);
+    unit.folderId = link('folder', unit.folderId, 'library.units.folderId');
+    for (const { detail } of unit.questions) {
+      detail.unitId = link('unit', detail.unitId, 'questions.detail.unitId', unit.id);
+    }
   }
-  const resolve = value => aliases.get(value) ?? value;
-  return JSON.parse(JSON.stringify({ classes, personal, ink }, (key, value) => {
-    if (typeof value === 'string' && key === 'questionRevisionId') {
-      return value.replace(/\d+\.\d+\.\d+$/, resolve);
+
+  attempt.unitId = link('unit', attempt.unitId, 'attempt.unitId');
+  const { teacher, progress, studentLecture } = course;
+  teacher.id = define('course', teacher.id);
+  course.student.id = link('course', course.student.id, 'course.student.id', teacher.id);
+  progress.courseId = link('course', progress.courseId, 'progress.courseId', teacher.id);
+  for (const [i, item] of teacher.items.entries()) {
+    item.id = define('item', item.id, i);
+    item.refId = link(item.kind, item.refId, 'teacher.items.refId');
+  }
+  for (const item of course.student.items) {
+    item.id = link('item', item.id, 'student.items.id');
+    const source = teacher.items.find(row => row.id === item.id);
+    item.refId = link(item.kind, item.refId, 'student.items.refId', source.refId);
+  }
+  if (studentLecture) {
+    studentLecture.id = link('lecture', studentLecture.id, 'studentLecture.id');
+    studentLecture.courseId = link('course', studentLecture.courseId, 'studentLecture.courseId', teacher.id);
+  }
+  for (const member of teacher.members) {
+    member.studentId = link('student', member.studentId, 'teacher.members.studentId');
+  }
+  requireReference(teacher.members.length === progress.members.length, 'progress.members.studentId');
+  for (const [i, member] of progress.members.entries()) {
+    member.studentId = link('student', member.studentId, 'progress.members.studentId', teacher.members[i].studentId);
+  }
+  for (const unit of progress.units) {
+    unit.unitId = link('unit', unit.unitId, 'progress.units.unitId');
+  }
+  for (const cell of progress.cells) {
+    cell.studentId = link('student', cell.studentId, 'progress.cells.studentId', student.id);
+    cell.unitId = link('unit', cell.unitId, 'progress.cells.unitId', attempt.unitId);
+    for (const row of cell.history) {
+      row.attemptId = link('attempt', row.attemptId, 'history.attemptId', attempt.attemptId);
     }
-    if (typeof value === 'string' && (key === 'documentUrl' || key === 'pngUrl')) {
-      return value.replace(/ink_[a-f0-9]+/g, id => encodeURIComponent(resolve(id)));
+  }
+}
+
+function normalizeCourseAttempt({ student, library, records, attempt, spec }, define, link) {
+  attempt.courseId = link('course', attempt.courseId, 'attempt.courseId');
+  attempt.studentId = link('student', attempt.studentId, 'attempt.studentId', student.id);
+  const unit = library.units.find(row => row.id === attempt.unitId);
+  const rawVersion = spec.version;
+  spec.specId = define('course-spec', spec.specId);
+  spec.version = link('version', rawVersion, 'spec.version', unit.specVersion);
+  for (const record of records) {
+    requireReference(record.runId === attempt.runId, 'records.runId');
+    record.courseId = link('course', record.courseId, 'records.courseId', attempt.courseId);
+    record.unitId = link('unit', record.unitId, 'records.unitId', attempt.unitId);
+    record.attemptId = link('attempt', record.attemptId, 'records.attemptId', attempt.attemptId);
+  }
+  requireReference(spec.nodes.length === attempt.questions.length, 'attempt.questions');
+  for (const [i, row] of attempt.questions.entries()) {
+    const node = spec.nodes[i];
+    requireReference(row.questionId === node.nodeId, 'attempt.questions.questionId');
+    const header = `${attempt.runId}:${node.nodeId}:${node.slots[0].itemRef.itemId}@`;
+    requireReference(row.publicQuestion.questionRevisionId === header + rawVersion, 'publicQuestion.questionRevisionId');
+    row.publicQuestion.questionRevisionId = header + spec.version;
+    for (const { itemRef } of node.slots) {
+      itemRef.version = link('version', itemRef.version, 'itemRef.version', spec.version);
     }
-    return resolve(value);
-  }));
+    row.unitId = link('unit', row.unitId, 'attempt.questions.unitId', attempt.unitId);
+    if (row.responseId !== null) row.responseId = define('response', row.responseId, i);
+    if (row.ink) {
+      row.ink.inkId = define('ink', row.ink.inkId, i);
+      normalizeInkUrls(row.ink, attempt.runId, row.questionId, row.questionId, id => define('artifact', id, i));
+    }
+  }
+}
+
+export function normalizeCourses(raw) {
+  const result = structuredClone(raw);
+  const { classes, personal, ink } = result;
+  const ids = createReferences();
+  for (const room of [...classes, personal]) {
+    const { teacher, student, roster, pair, bootstrap, attempt } = room;
+    const scope = kind => teacher.loginName + '/' + kind;
+    const define = (kind, key, i) => ids.define(scope(kind), key, kind,
+      i === undefined ? scope(kind) : `${scope(kind)}/${i}`);
+    const link = (kind, key, field, expected) => ids.resolve(scope(kind), key, field, expected);
+    teacher.id = define('teacher', teacher.id);
+    bootstrap.namespaceId = define('namespace', bootstrap.namespaceId);
+    for (const [i, member] of roster.entries()) member.id = define('student', member.id, i);
+    student.id = link('student', student.id, 'student.id');
+    bootstrap.principalId = link('student', bootstrap.principalId, 'bootstrap.principalId', student.id);
+    if (pair) {
+      pair.teacher.id = link('teacher', pair.teacher.id, 'pair.teacher.id', teacher.id);
+      pair.student.id = link('student', pair.student.id, 'pair.student.id', student.id);
+    }
+    attempt.attemptId = define('attempt', attempt.attemptId);
+    normalizeCatalog(room, define, link);
+    normalizeCourseAttempt(room, define, link);
+    if (attempt.runId === ink.runId) {
+      const question = attempt.questions.find(row => row.questionId === ink.questionId);
+      requireReference(question?.ink, 'ink.questionId');
+      ink.attemptId = link('attempt', ink.attemptId, 'ink.attemptId', attempt.attemptId);
+      ink.studentId = link('student', ink.studentId, 'ink.studentId', student.id);
+      ink.unitId = link('unit', ink.unitId, 'ink.unitId', attempt.unitId);
+      for (const doc of [ink.teacher, ink.student]) {
+        doc.inkId = link('ink', doc.inkId, 'ink.inkId', question.ink.inkId);
+      }
+    }
+  }
+  requireReference(classes.some(room => room.attempt.runId === ink.runId), 'ink.runId');
+  return result;
 }
 
 export async function seedCourseScenes(srv) {
@@ -227,14 +305,14 @@ export async function seedCourseScenes(srv) {
   return { a, b, self };
 }
 
-async function captureCourses() {
+export async function captureRawCourses() {
   const srv = createV3TestServer({ prefix: 'ownclass-v3-courses-', initialTime, useBlankTemplate: false });
   try {
     await srv.restart();
     const { a, b, self } = await seedCourseScenes(srv);
     await srv.restart();
     const classes = [await readCourse(a), await readCourse(b)];
-    return normalizeCourses(classes, await readCourse(self), await readInk(a, classes[0].attempt));
+    return { classes, personal: await readCourse(self), ink: await readInk(a, classes[0].attempt) };
   } finally {
     await srv.dispose();
   }
@@ -242,7 +320,7 @@ async function captureCourses() {
 
 export async function captureV3Baseline() {
   const origin = provenance();
-  const courses = await captureCourses();
+  const courses = normalizeCourses(await captureRawCourses());
   const exam = await captureExamScenes();
   return { provenance: origin, snapshot: { ...courses, exam } };
 }

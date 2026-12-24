@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createV3TestServer } from '../../harness/in-process-v3-server.mjs';
+import { createReferences, normalizeInkUrls, requireReference } from './source-v3-ids.mjs';
 import { createClassroom, sampleMarkdown } from './source-v3-http.mjs';
 
 const initialTime = '2026-11-27T12:00:00.000Z';
@@ -171,68 +172,142 @@ async function readExamScenes({ student, teacher }, assignments) {
       scene.teacher.ink = await teacher.data(teacherInk.documentUrl);
     }
   }
-  return normalizeExamScenes(scenes);
+  return scenes;
 }
 
-// 所有作业共用一张别名表。相同母题、同一交付及同一张笔迹必须在师生两端继续指向同一值。
-function normalizeExamScenes(scenes) {
-  const aliases = new Map();
-  const counts = new Map();
-  function remember(kind, id) {
-    if (!id || aliases.has(id)) return;
-    const index = (counts.get(kind) ?? 0) + 1;
-    counts.set(kind, index);
-    aliases.set(id, `${kind}-${index}`);
+function nodeDictionary(value, nodes, field) {
+  const entries = [];
+  for (const [id, alias] of nodes) {
+    if (Object.hasOwn(value, id)) entries.push([alias, value[id]]);
   }
-  const nodeOrder = new Map();
+  requireReference(entries.length === Object.keys(value).length, field);
+  return Object.fromEntries(entries);
+}
+
+function normalizeNodeView(view, runId, nodeId, nodeAlias, ids) {
+  requireReference(view?.nodeId === nodeId, 'view.nodes.nodeId');
+  view.nodeId = nodeAlias;
+  for (const attempt of view.attempts) {
+    for (const delivery of attempt.deliveries) {
+      requireReference(delivery.runId === runId, 'deliveries.runId');
+      requireReference(delivery.nodeId === nodeId, 'deliveries.nodeId');
+      requireReference(delivery.attemptId === attempt.attemptId, 'deliveries.attemptId');
+      delivery.nodeId = nodeAlias;
+      delivery.operationId = ids.define('operation', delivery.operationId, 'deliveries.operationId');
+      delivery.payloadHash = ids.shared('payload', delivery.payloadHash, 'deliveries.payloadHash');
+    }
+  }
+}
+
+function normalizeExamInk(fact, row, ids, runId, nodeId) {
+  requireReference(fact.ink?.inkId === row.ink?.inkId, 'teacher.paper.questions.ink.inkId');
+  if (!fact.ink) return;
+  requireReference(fact.ink.documentUrl === row.ink.documentUrl, 'teacher.paper.questions.ink.documentUrl');
+  const inkId = ids.define('ink', fact.ink.inkId, 'ink.inkId');
+  for (const ink of [fact.ink, row.ink]) {
+    ink.inkId = inkId;
+    normalizeInkUrls(ink, runId, nodeId, fact.nodeId, id => ids.shared('artifact', id, 'ink.documentUrl'));
+  }
+}
+
+function normalizePaper(student, paper, ids) {
+  const { runId, spec, questionFacts, reviewFacts } = student;
+  const items = new Map();
+  for (const item of student.publicItems) {
+    items.set(item.itemId, item);
+    item.namespaceId = ids.resolve('namespace', item.namespaceId, 'publicItems.namespaceId', student.namespaceId);
+    item.itemId = ids.define('item', item.itemId, 'publicItems.itemId');
+  }
+  const count = spec.nodes.length;
+  requireReference([paper.questions, questionFacts, reviewFacts].every(rows => rows.length === count), 'spec.nodes');
+  const nodes = new Map();
+  for (const [i, node] of spec.nodes.entries()) {
+    const nodeId = node.nodeId;
+    const fact = questionFacts[i];
+    const review = reviewFacts[i];
+    const row = paper.questions[i];
+    requireReference(fact.nodeId === nodeId && review.nodeId === nodeId && row.questionId === nodeId, 'questionFacts.nodeId');
+    node.nodeId = ids.define('node', nodeId, 'spec.nodes.nodeId');
+    nodes.set(nodeId, node.nodeId);
+    fact.nodeId = review.nodeId = row.questionId = node.nodeId;
+    fact.questionKey = ids.shared('source', fact.questionKey, 'questionFacts.questionKey');
+    review.questionKey = ids.resolve('source', review.questionKey, 'reviewFacts.questionKey', fact.questionKey);
+    if (row.responseId !== null) row.responseId = ids.define('response', row.responseId, 'questions.responseId');
+    requireReference(fact.scratchEvidence?.versionId === row.scratchEvidence?.versionId, 'scratchEvidence.versionId');
+    if (fact.scratchEvidence?.versionId) {
+      const alias = ids.shared('scratch', fact.scratchEvidence.versionId, 'scratchEvidence.versionId');
+      fact.scratchEvidence.versionId = row.scratchEvidence.versionId = alias;
+    }
+
+    const ref = node.slots[0].itemRef;
+    requireReference(items.get(ref.itemId)?.publicPayload.id === fact.questionId, 'spec.nodes.itemRef.itemId');
+    const rawRevision = `${runId}:${nodeId}:${ref.itemId}@${ref.version}`;
+    requireReference(fact.questionRevisionId === rawRevision && row.publicQuestion.questionRevisionId === rawRevision,
+      'questionRevisionId');
+    for (const target of [...node.materialRefs, ...node.slots.map(slot => slot.itemRef)]) {
+      const item = items.get(target.itemId);
+      requireReference(item && item.version === target.version, 'spec.nodes.itemRef');
+      target.itemId = item.itemId;
+    }
+    const revision = `${runId}:${node.nodeId}:${ref.itemId}@${ref.version}`;
+    fact.questionRevisionId = row.publicQuestion.questionRevisionId = revision;
+    normalizeExamInk(fact, row, ids, runId, nodeId);
+    normalizeNodeView(student.view.nodes[nodeId], runId, nodeId, node.nodeId, ids);
+  }
+  student.view.nodes = nodeDictionary(student.view.nodes, nodes, 'view.nodes');
+  for (const field of ['historicalReview', 'orderingReferences']) {
+    if (student[field]) student[field] = nodeDictionary(student[field], nodes, field);
+  }
+}
+
+export function normalizeExamScenes(raw) {
+  const scenes = structuredClone(raw);
+  const ids = createReferences();
   for (const { student, teacher } of Object.values(scenes)) {
-    remember('assignment', student.assignment.id);
-    for (const unit of student.assignment.units) remember('unit', unit.id);
-    for (const member of teacher.assignment.roster) remember('student', member.studentId);
+    const original = student.assignment.id;
+    const assignment = ids.define('assignment', original, 'student.assignment.id');
+    student.assignment.id = assignment;
+    teacher.assignment.id = ids.resolve('assignment', teacher.assignment.id, 'teacher.assignment.id', assignment);
+    const { units, roster } = teacher.assignment;
+    requireReference(units.length === student.assignment.units.length, 'assignment.units');
+    for (const [i, unit] of student.assignment.units.entries()) {
+      unit.id = ids.shared('unit', unit.id, 'assignment.units.id');
+      units[i].unitId = ids.resolve('unit', units[i].unitId, 'assignment.units.unitId', unit.id);
+    }
+    for (const member of roster) {
+      member.studentId = ids.shared('student', member.studentId, 'roster.studentId');
+    }
     if (!student.record) continue;
-    remember('namespace', student.namespaceId);
-    remember('attempt', student.record.attemptId);
-    for (const item of student.publicItems) remember('item', item.itemId);
-    for (const fact of student.questionFacts) {
-      remember('source', fact.questionKey);
-      remember('scratch', fact.scratchEvidence?.versionId);
-      if (fact.ink) {
-        remember('ink', fact.ink.inkId);
-        remember('artifact', fact.ink.documentUrl.split('/')[5]);
+    const { record, spec } = student;
+    const { paper } = teacher;
+    const member = roster.find(row => row.attemptId === record.attemptId);
+    requireReference(member && student.runId === record.runId && paper.runId === record.runId, 'roster.attemptId');
+    record.assignmentId = ids.resolve('assignment', record.assignmentId, 'record.assignmentId', assignment);
+    paper.assignmentId = ids.resolve('assignment', paper.assignmentId, 'paper.assignmentId', assignment);
+    record.attemptId = ids.define('attempt', record.attemptId, 'record.attemptId');
+    member.attemptId = record.attemptId;
+    paper.attemptId = ids.resolve('attempt', paper.attemptId, 'paper.attemptId', record.attemptId);
+    paper.studentId = ids.resolve('student', paper.studentId, 'paper.studentId', member.studentId);
+    student.principalId = ids.resolve('student', student.principalId, 'student.principalId', member.studentId);
+    student.namespaceId = ids.shared('namespace', student.namespaceId, 'student.namespaceId');
+    requireReference(spec.specId.startsWith(`assignment_${original}_`), 'spec.specId');
+    spec.specId = spec.specId.replace(`assignment_${original}_`, `assignment_${assignment}_`);
+    let offset = 0;
+    for (const unit of units) {
+      const end = offset + unit.questionCount;
+      requireReference(Number.isSafeInteger(end) && end >= offset && end <= paper.questions.length, 'assignment.units.questionCount');
+      for (const row of paper.questions.slice(offset, end)) {
+        row.unitId = ids.resolve('unit', row.unitId, 'paper.questions.unitId', unit.unitId);
       }
+      offset = end;
     }
-    for (const row of teacher.paper.questions) remember('response', row.responseId);
-    for (const { nodeId } of student.spec.nodes) {
-      nodeOrder.set(nodeId, nodeOrder.size);
-      remember('node', nodeId);
-      for (const attempt of student.view.nodes[nodeId].attempts ?? []) {
-        for (const delivery of attempt.deliveries) {
-          remember('operation', delivery.operationId);
-          remember('payload', delivery.payloadHash);
-        }
-      }
-    }
+    requireReference(offset === paper.questions.length, 'paper.questions.unitId');
+    normalizePaper(student, paper, ids);
   }
-
-  const resolve = id => aliases.get(id) ?? id;
-  const compound = new Set(['specId', 'questionRevisionId', 'documentUrl', 'pngUrl']);
-  function visit(value, field) {
-    if (typeof value === 'string' && compound.has(field)) {
-      return value.replace(/(?:an|aq|ink)_[a-f0-9]+|[a-f0-9-]{36}/g, resolve);
-    }
-    if (Array.isArray(value)) return value.map(entry => visit(entry));
-    if (!value || typeof value !== 'object') return resolve(value);
-    const entries = Object.entries(value);
-    // 旧端字典按含随机作业标识的节点键排序。仅字典按原卷题序恢复，作答、交付与笔迹数组不排序。
-    if (entries.every(([key]) => nodeOrder.has(key))) {
-      entries.sort(([left], [right]) => nodeOrder.get(left) - nodeOrder.get(right));
-    }
-    return Object.fromEntries(entries.map(([key, item]) => [resolve(key), visit(item, key)]));
-  }
-  return visit(scenes);
+  return scenes;
 }
 
-export async function captureExamScenes() {
+export async function captureRawExamScenes() {
   const srv = createV3TestServer({ prefix: 'ownclass-v3-exam-', initialTime, useBlankTemplate: false });
   try {
     await srv.restart();
@@ -243,4 +318,8 @@ export async function captureExamScenes() {
   } finally {
     await srv.dispose();
   }
+}
+
+export async function captureExamScenes() {
+  return normalizeExamScenes(await captureRawExamScenes());
 }
