@@ -159,7 +159,7 @@ async function assembleDagNodes(spec, opts) {
     if (gateFiles.length === 0) throw new Error('[test:gates] 未找到门禁测试文件');
     nodes.push(makeNode('test:gates', 1, 2, 1, ['fast-build'], process.execPath, ['--test', ...gateFiles]));
   }
-  if (spec.runModels) nodes.push(makeNode('gate:models', 0, 3, 1, [], process.execPath, [path.join(opts.cwd, 'specs', 'verify-models.mjs')]));
+  if (spec.runModels) nodes.push(makeNode('gate:models', 1, 3, 1, ['fast-build'], process.execPath, [path.join(opts.cwd, 'specs', 'verify-models.mjs')]));
   if (spec.runStatechart) {
     nodes.push(
       makeNode('gate:statechart', 0, 4, 1, [], process.execPath, [
