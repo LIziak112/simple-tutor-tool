@@ -7,12 +7,13 @@ import fs, {
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { migrateV3ToV22 } from '../../scripts/migrate-v3-to-v2_2.mjs';
+import { reconcileImport } from '../../scripts/v22-migrator-reconcile-import.mjs';
 import { snapshotDirectory } from './fixtures/p04-directory-snapshot.mjs';
 import { materializeTierAGoldenV3Fixture } from './fixtures/v3-golden-fixtures.mjs';
 
@@ -180,8 +181,16 @@ test('M01 无主体的禁用记录在旧版会被静默漏登，演练和正式�
   }
 });
 
-function runCli(options) {
+function runCli(options, trigger) {
+  const preload = trigger && `
+    import { DatabaseSync } from 'node:sqlite';
+    import { sep } from 'node:path';
+    const prefix = ${JSON.stringify(join(dirname(options.targetDir), '.oc-v22-'))};
+    DatabaseSync.prototype.exec = (${faultingExec})(DatabaseSync.prototype.exec, prefix,
+      ${JSON.stringify(trigger)}, (...proof) => { process.stderr.write(JSON.stringify({ proof }) + '\\n'); });
+  `;
   const result = spawnSync(process.execPath, [
+    ...(preload ? ['--import', 'data:text/javascript,' + encodeURIComponent(preload)] : []),
     '--disable-warning=ExperimentalWarning', join(import.meta.dirname, '../../scripts/migrate-v3-to-v2_2.mjs'),
     '--source', options.sourceDir, '--target', options.targetDir, '--report', options.reportPath,
     ...(options.dryRun ? ['--dry-run'] : []),
@@ -272,16 +281,15 @@ for (const dryRun of [true, false]) {
   });
 }
 
-test('M01 复制后同字节数的图片被替换，禁止发布目标和报告，正常复制后恢复', t => {
-  const source = sample(t);
+function rejectReplacement(t, source, target, original) {
   const options = paths(source, 'damaged');
   let changed = 0;
   const copy = fs.copyFileSync;
   const replacement = t.mock.method(fs, 'copyFileSync', (from, to, ...args) => {
     const result = copy(from, to, ...args);
-    if (to.startsWith(options.tempDir + sep) && to.endsWith(join('media_public', source.digest))) {
+    if (to.startsWith(options.tempDir + sep) && to.endsWith(join(target.pool, target.path))) {
       const bytes = readFileSync(to);
-      assert.deepEqual(bytes, source.media);
+      assert.deepEqual(bytes, original);
       bytes[0] ^= 1;
       writeFileSync(to, bytes);
       changed++;
@@ -290,17 +298,21 @@ test('M01 复制后同字节数的图片被替换，禁止发布目标和报告�
   });
   syncBuiltinESMExports();
   try {
-    rejectsImport(source, options, 'FILE_MISMATCH', issue =>
-      issue.target?.pool === 'media_public' && issue.target.path === source.digest);
+    rejectsImport(source, options, 'FILE_MISMATCH', issue => isDeepStrictEqual(issue.target, target));
     assert.equal(changed, 1, '须实际替换已复制的暂存文件');
   } finally {
     replacement.mock.restore();
     syncBuiltinESMExports();
   }
+}
+
+test('M01 复制后同字节数的图片被替换，禁止发布目标和报告，正常复制后恢复', t => {
+  const source = sample(t);
+  rejectReplacement(t, source, { pool: 'media_public', path: source.digest }, source.media);
   verifyImport(source, paths(source, 'restored'));
 });
 
-test('M01 已删随手记和活跃记录共用图片，只为活跃记录保留私有文件', t => {
+function sharedMemoSample(t) {
   const source = sample(t);
   const file = join(source.sourceDir, 'ownclass.db');
   const image = 'memo_sketch_1.png';
@@ -318,6 +330,15 @@ test('M01 已删随手记和活跃记录共用图片，只为活跃记录保留�
   assert.deepEqual(rows(file, `SELECT m.memo_id,k.state FROM host_memos m
     LEFT JOIN host_memo_client_keys k USING(memo_id) WHERE instr(m.content,?)>0 ORDER BY m.memo_id`, image),
   [{ memo_id: active, state: null }, { memo_id: deleted, state: 'deleted' }]);
+  const bytes = readFileSync(join(source.sourceDir, 'blobs', 'memos', image));
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const space = 'personal_' + owner;
+  const privateKey = id => createHash('sha256').update(`${space}:${owner}:memo:${id}:${image}\0${digest}`).digest('hex');
+  return { source, image, deleted, bytes, owner, space, keep: privateKey(active), remove: privateKey(deleted) };
+}
+
+test('M01 已删随手记和活跃记录共用图片，只为活跃记录保留私有文件', t => {
+  const { source, image, deleted, bytes, owner, space, keep, remove } = sharedMemoSample(t);
   const trial = paths(source, 'trial', true);
   verifyImport(source, trial);
   const tombstone = {
@@ -331,12 +352,6 @@ test('M01 已删随手记和活跃记录共用图片，只为活跃记录保留�
   const db = join(actual.targetDir, 'workspace.db');
   assert.deepEqual(rows(db, "SELECT * FROM migration_pk_manifest WHERE source_table='host_memos' AND source_pk=?", deleted),
     [tombstone]);
-  const bytes = readFileSync(join(source.sourceDir, 'blobs', 'memos', image));
-  const digest = createHash('sha256').update(bytes).digest('hex');
-  const space = 'personal_' + owner;
-  const privateKey = id => createHash('sha256').update(`${space}:${owner}:memo:${id}:${image}\0${digest}`).digest('hex');
-  const keep = privateKey(active);
-  const remove = privateKey(deleted);
   assert.deepEqual(rows(db, 'SELECT key,id,space FROM private_files WHERE key IN (?,?)', keep, remove),
     [{ key: keep, id: owner, space }]);
   const pool = join(actual.targetDir, 'artifacts_principal', owner);
@@ -350,21 +365,53 @@ test('M01 已删随手记和活跃记录共用图片，只为活跃记录保留�
   ]));
 });
 
+test('M01 同图的随手记已有删除记录，仍须拒绝活跃私有文件被等长替换', t => {
+  const { source, owner, keep, bytes } = sharedMemoSample(t);
+  verifyImport(source, paths(source, 'control'));
+  rejectReplacement(t, source, { pool: 'artifacts_principal', path: owner + '/' + keep }, bytes);
+  verifyImport(source, paths(source, 'restored'));
+});
+
+test('M01 同图的随手记已有删除记录，仍须拒绝活跃私有文件缺少库行', t => {
+  const { source, keep, image } = sharedMemoSample(t);
+  verifyImport(source, paths(source, 'control'));
+  const options = paths(source, 'damaged');
+  const injected = [];
+  const hook = injectFault(t, options, `private_files WHEN NEW.key='${keep}'
+    BEGIN
+      DELETE FROM private_files WHERE key=NEW.key;
+      SELECT mark_p04_fault(changes());
+    END;`, changed => injected.push(changed));
+  try {
+    rejectsImport(source, options, 'TARGET_MISSING', issue =>
+      isDeepStrictEqual(issue.source, { pool: 'blobs', path: 'memos/' + image }) &&
+      isDeepStrictEqual(issue.target, { db: 'workspace.db', table: 'private_files', pk: [keep] }));
+  } finally {
+    hook.mock.restore();
+    assert.deepEqual(injected, [1]);
+    verifyImport(source, paths(source, 'restored'));
+  }
+});
+
 // 仅在新建暂存库内注入写入故障。触发器随连接销毁，不依赖导入器的映射函数。
 function injectFault(t, options, trigger, mark) {
-  const exec = DatabaseSync.prototype.exec;
+  const exec = faultingExec(DatabaseSync.prototype.exec, options.tempDir + sep, trigger, mark);
+  return t.mock.method(DatabaseSync.prototype, 'exec', exec);
+}
+
+function faultingExec(exec, prefix, trigger, mark) {
   let armed = false;
-  return t.mock.method(DatabaseSync.prototype, 'exec', function (statement) {
+  return function (statement) {
     const result = exec.call(this, statement);
     const file = this.location();
-    if (!armed && file?.startsWith(options.tempDir + sep) && file.endsWith(sep + 'workspace.db') &&
+    if (!armed && file?.startsWith(prefix) && file.endsWith(sep + 'workspace.db') &&
         this.prepare("SELECT 1 FROM sqlite_schema WHERE name='migration_pk_manifest'").get()) {
-      this.function('mark_p04_fault', mark);
+      this.function('mark_p04_fault', { varargs: true }, mark);
       exec.call(this, `CREATE TEMP TRIGGER p04_fault AFTER INSERT ON ${trigger}`);
       armed = true;
     }
     return result;
-  });
+  };
 }
 
 for (const [name, code, sql] of [
@@ -482,3 +529,198 @@ for (const [name, kind, table, mutation] of [
     }
   });
 }
+
+const approvedMissing = 'absent-\uFFFD.png';
+const mappedImage = '插图-\uFFFD.png';
+const mappedPath = 'media/' + mappedImage;
+const privateMarker = 'p04-private-payload';
+
+function manifestFixture(t) {
+  const source = sample(t);
+  const space = source.spaces[0];
+  const missingPk = JSON.stringify([space, approvedMissing]);
+  const assetId = [space, mappedImage, source.digest.slice(0, 12)].join(':');
+  const asset = { db: 'workspace.db', table: 'media_public_assets', pk: [assetId] };
+  assert.equal(existsSync(join(source.sourceDir, 'blobs', 'media', approvedMissing)), false);
+  writeFileSync(join(source.sourceDir, 'blobs', mappedPath), source.media, { flag: 'wx' });
+  for (const filename of [approvedMissing, mappedImage]) {
+    changeSource(source, "INSERT INTO host_media_namespaces(namespace_id,filename,created_at) VALUES(?,?,'2026-12-05')",
+      space, filename);
+  }
+  function verify(name) {
+    const options = paths(source, name);
+    const result = runCli(options);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(snapshotDirectory(source.sourceDir), source.before);
+    const report = JSON.parse(readFileSync(options.reportPath, 'utf8'));
+    assert.equal(report.integrity.reconciliation.differenceCount, 0);
+    assert.equal(report.integrity.reconciliation.complete, false);
+    assert.equal(JSON.parse(result.stdout).totalManifestRows, report.pkMappings.length);
+    const db = join(options.targetDir, 'workspace.db');
+    const where = "WHERE source_db='ownclass.db' AND source_table='host_media_namespaces' AND source_pk=?";
+    assert.deepEqual(rows(db, `SELECT target_table,target_pk=source_pk AS same,transform_kind
+      FROM migration_pk_manifest ${where}`, missingPk), [{
+      target_table: '__quarantined__', same: 1, transform_kind: 'QUARANTINED:' + missingReason,
+    }]);
+    assert.deepEqual(rows(db, `SELECT reason FROM migration_quarantine_audit ${where}`, missingPk), [{ reason: missingReason }]);
+    assert.deepEqual(rows(db, 'SELECT action FROM migration_file_manifest WHERE source_path=?', mappedPath), [{ action: 'map' }]);
+    const keys = rows(db, 'SELECT target_key FROM migration_file_targets WHERE source_path=?', mappedPath);
+    assert.equal(keys.length, 2);
+    assert.deepEqual(new Set(keys.map(row => row.target_key)), new Set([
+      JSON.stringify(asset), JSON.stringify({ pool: 'media_public', path: source.digest }),
+    ]));
+    assert.deepEqual(readFileSync(join(options.targetDir, 'media_public', source.digest)), source.media);
+    return options;
+  }
+  function reject(trigger, proof, ...locations) {
+    verify('control');
+    const previous = readdirSync(source.root).sort();
+    try {
+      const result = runCli(paths(source, 'damaged'), trigger);
+      assert.deepEqual(snapshotDirectory(source.sourceDir), source.before);
+      const [injection, ...diagnostic] = result.stderr.trim().split('\n');
+      assert.deepEqual(JSON.parse(injection), { proof }, '临时触发器必须命中指定的物理记录');
+      assert.equal(result.status, 1, result.stdout);
+      assert.equal(result.stdout, '');
+      const error = JSON.parse(diagnostic.join('\n'));
+      assert.equal(error.code, 'BIDIRECTIONAL_MANIFEST_DIFF');
+      assert.ok(!error.message.includes(privateMarker));
+      assert.ok(!error.message.toLowerCase().includes(Buffer.from(privateMarker).toString('hex')));
+      const { issues } = JSON.parse(error.message.slice(error.code.length + 2));
+      for (const locate of locations) assert.ok(issues.some(locate), error.message);
+      assert.deepEqual(readdirSync(source.root).sort(), previous, '失败不发布目标、暂存目录和报告');
+    } finally {
+      verify('restored');
+    }
+  }
+  return { source, asset, missingPk, verify, reject };
+}
+
+for (const [table, column, replace] of [
+  ['migration_pk_manifest', 'target_pk', true],
+  ['migration_pk_manifest', 'source_pk', true],
+  ['migration_pk_manifest', 'source_db', false],
+  ['migration_pk_manifest', 'source_table', false],
+  ['migration_pk_manifest', 'target_table', false],
+  ['migration_pk_manifest', 'transform_kind', false],
+  ['migration_quarantine_audit', 'source_pk', true],
+  ['migration_quarantine_audit', 'source_db', false],
+  ['migration_quarantine_audit', 'source_table', false],
+  ['migration_quarantine_audit', 'reason', false],
+  ['migration_file_manifest', 'action', false],
+  ['migration_file_targets', 'target_key', true],
+]) {
+  test(`M01 命令行核对 ${table}.${column} 原文，坏字节阻止发布，恢复合法中文和替换字符后成功`, t => {
+    const { missingPk, reject } = manifestFixture(t);
+    const select = table.startsWith('migration_file_') ? `NEW.source_path='${mappedPath}'` :
+      `NEW.source_table='host_media_namespaces' AND NEW.source_pk='${missingPk}'`;
+    const value = replace
+      ? `CAST(replace(NEW.${column},char(65533),CAST(X'FF' AS TEXT)) AS TEXT)`
+      : `CAST('${privateMarker}'||X'FF' AS TEXT)`;
+    const check = replace
+      ? `hex(${column})=replace(hex(NEW.${column}),'EFBFBD','FF')`
+      : `hex(${column})=hex('${privateMarker}')||'FF'`;
+    const edge = table === 'migration_file_targets' ? " AND json_extract(NEW.target_key,'$.table')='media_public_assets'" : '';
+    reject(`${table} WHEN ${select}${edge}
+      BEGIN
+        UPDATE ${table} SET ${column}=${value} WHERE rowid=NEW.rowid;
+        SELECT mark_p04_fault(changes(), typeof(${column}), ${column}=NEW.${column}, ${check})
+          FROM ${table} WHERE rowid=NEW.rowid;
+      END;`, [1, 'text', 0, 1], issue => {
+      const target = issue.target;
+      if (issue.code !== 'TEXT_NOT_LOSSLESS' || issue.column !== column || target?.db !== 'workspace.db' ||
+          target.table !== table || !Array.isArray(target.pk) || !target.pk.length) return false;
+      if (table === 'migration_quarantine_audit') return Number.isSafeInteger(target.pk[0]) && target.pk[0] > 0;
+      if (table.startsWith('migration_file_')) return target.pk[0] === mappedPath &&
+        !JSON.stringify(target.pk).includes('media_public_assets');
+      return (column === 'source_db' || target.pk[0] === 'ownclass.db') &&
+        (column === 'source_table' || target.pk[1] === 'host_media_namespaces') &&
+        (column === 'source_pk' || target.pk[2] === missingPk);
+    });
+  });
+}
+
+test('M01 文件清单和关系的同一路径损坏后外键仍成立，命令行分别报告两表的坏文本', t => {
+  const { reject } = manifestFixture(t);
+  const damaged = "CAST(replace(NEW.source_path,char(65533),CAST(X'FF' AS TEXT)) AS TEXT)";
+  const location = table => issue => issue.code === 'TEXT_NOT_LOSSLESS' && issue.column === 'source_path' &&
+    issue.target?.db === 'workspace.db' && issue.target.table === table && Array.isArray(issue.target.pk);
+  reject(`migration_file_targets WHEN NEW.source_path='${mappedPath}'
+      AND json_extract(NEW.target_key,'$.table')='media_public_assets'
+    BEGIN
+      UPDATE migration_file_manifest SET source_path=${damaged} WHERE source_path=NEW.source_path;
+      UPDATE migration_file_targets SET source_path=${damaged} WHERE source_path=NEW.source_path;
+      SELECT mark_p04_fault(changes(), (SELECT count(*) FROM migration_file_manifest WHERE source_path=${damaged}),
+        hex(${damaged})=replace(hex(NEW.source_path),'EFBFBD','FF'));
+    END;`, [2, 1, 1], location('migration_file_manifest'), location('migration_file_targets'));
+});
+
+for (const [name, code, statement] of [
+  ['漏登业务引用', 'MAPPING_MISMATCH', 'DELETE FROM migration_file_targets WHERE rowid=NEW.rowid;'],
+  ['重排字段重复登记同一引用', 'MAPPING_DUPLICATE', `INSERT INTO migration_file_targets
+    VALUES(NEW.source_path,json_object('pk',json_extract(NEW.target_key,'$.pk'),'db','workspace.db','table','media_public_assets'));`],
+  ['含损坏的 JSON 文本', 'DISPOSITION_INVALID', `UPDATE migration_file_targets
+    SET target_key='{${privateMarker}' WHERE rowid=NEW.rowid;`],
+  ['键含多余字段', 'DISPOSITION_INVALID', `UPDATE migration_file_targets
+    SET target_key=json_set(NEW.target_key,'$.payload','${privateMarker}') WHERE rowid=NEW.rowid;`],
+  ['键含重复字段', 'DISPOSITION_INVALID', `UPDATE migration_file_targets
+    SET target_key='{"db":"${privateMarker}",'||substr(NEW.target_key,2) WHERE rowid=NEW.rowid;`],
+  ['无对应旧文件', 'SOURCE_UNKNOWN', `INSERT INTO migration_file_manifest VALUES('media/no-source.png','map');
+    INSERT INTO migration_file_targets VALUES('media/no-source.png',NEW.target_key);`],
+]) {
+  test(`M01 文件关系${name}时命令行按来源定位并拒绝发布，恢复后成功`, t => {
+    const { asset, reject } = manifestFixture(t);
+    const path = code === 'SOURCE_UNKNOWN' ? 'media/no-source.png' : mappedPath;
+    reject(`migration_file_targets WHEN NEW.source_path='${mappedPath}'
+        AND json_extract(NEW.target_key,'$.table')='media_public_assets'
+      BEGIN
+        ${statement}
+        SELECT mark_p04_fault(changes());
+      END;`, [1], issue => issue.code === code && isDeepStrictEqual(issue.source, { pool: 'blobs', path }) &&
+      (!code.startsWith('MAPPING_') || isDeepStrictEqual(issue.target, asset)));
+  });
+}
+
+// 正式入口在对账前已做外键检查。这里只改本次合成的成品库，核实独立对账也能发现没有父行的关系。
+test('M01 独立核对从文件关系反查不在清单的来源，读后源和目标不变，移除孤立关系后通过', t => {
+  const { source, asset, verify } = manifestFixture(t);
+  const { targetDir } = verify('control');
+  const workspace = join(targetDir, 'workspace.db');
+  const path = 'media/unlisted.png';
+  function check() {
+    const before = snapshotDirectory(targetDir);
+    try {
+      using stack = new DisposableStack();
+      const databases = new Map();
+      for (const name of ['ownclass.db', 'ownclass.authority.db', 'ownclass.annotation.db', 'ownclass.cognitive.db']) {
+        const uri = pathToFileURL(join(source.sourceDir, name)).href + '?mode=ro&immutable=1';
+        databases.set(name, stack.use(new DatabaseSync(uri, { readOnly: true })));
+      }
+      return reconcileImport({ source: { dir: source.sourceDir, databases }, workDir: targetDir, dryRun: false });
+    } finally {
+      assert.deepEqual(snapshotDirectory(source.sourceDir), source.before);
+      assert.deepEqual(snapshotDirectory(targetDir), before);
+    }
+  }
+  assert.equal(check().differenceCount, 0);
+  {
+    using db = new DatabaseSync(workspace, { enableForeignKeyConstraints: false });
+    assert.equal(db.prepare('INSERT INTO migration_file_targets VALUES(?,?)').run(path, JSON.stringify(asset)).changes, 1);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all().map(row => row.table), ['migration_file_targets']);
+  }
+  try {
+    assert.throws(check, error => {
+      assert.equal(error.code, 'BIDIRECTIONAL_MANIFEST_DIFF');
+      assert.ok(error.issues.some(issue => issue.code === 'SOURCE_UNKNOWN' &&
+        isDeepStrictEqual(issue.source, { pool: 'blobs', path })), error.message);
+      return true;
+    });
+  } finally {
+    {
+      using db = new DatabaseSync(workspace);
+      assert.equal(db.prepare('DELETE FROM migration_file_targets WHERE source_path=?').run(path).changes, 1);
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    }
+    assert.equal(check().differenceCount, 0);
+  }
+});

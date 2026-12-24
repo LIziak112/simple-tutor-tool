@@ -153,6 +153,10 @@ export function* rows({ databases }, { db, table }) {
         if (!bytes.equals(values[i + names.length])) invalidText.push(name);
       }
     }
-    yield { key: { db, table, pk: keys.map(name => row[name]) }, row, invalidText };
+    // 坏键不能用解码后的替换字符冒充合法来源。用原始键列的摘要定位，不回显损坏的内容。
+    const pk = keys.map(name => invalidText.includes(name)
+      ? 'sha256:' + createHash('sha256').update(values[names.length + names.indexOf(name)]).digest('hex')
+      : row[name]);
+    yield { key: { db, table, pk }, row, invalidText };
   }
 }

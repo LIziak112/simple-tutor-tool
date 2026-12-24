@@ -56,11 +56,14 @@ function buildIndex(index, issue) {
 
   function addSource(key, rule) {
     const source = encode(key);
-    if (!validDisposition(rule)) {
+    const valid = validDisposition(rule);
+    if (!original.run(source, valid ? rule.action : null, valid ? rule.reason ?? null : null).changes) {
+      issue('SOURCE_DUPLICATE', source);
+    }
+    if (!valid) {
       issue('DISPOSITION_INVALID', source);
       return;
     }
-    if (!original.run(source, rule.action, rule.reason ?? null).changes) issue('SOURCE_DUPLICATE', source);
     for (const { key, content } of rule.targets) {
       const target = encode(key);
       const hash = key.pool ? content : digest(content);
@@ -70,6 +73,10 @@ function buildIndex(index, issue) {
 
   function register(item) {
     const source = encode(item.source);
+    if (item.missingParent) {
+      issue('SOURCE_UNKNOWN', source);
+      return;
+    }
     if (!validDisposition(item)) {
       issue('DISPOSITION_INVALID', source);
       return;
@@ -81,7 +88,7 @@ function buildIndex(index, issue) {
     }
     for (const key of item.targets) {
       const target = encode(key);
-      if (!link.run(source, target).changes) issue('MAPPING_MISMATCH', source, target);
+      if (!link.run(source, target).changes) issue('MAPPING_DUPLICATE', source, target);
     }
   }
 
