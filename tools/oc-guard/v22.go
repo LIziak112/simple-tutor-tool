@@ -257,35 +257,64 @@ func (tokens v22Tokens) typeClause(start, end int) bool {
 }
 
 func (tokens v22Tokens) typeImport(i, end int) bool {
-	// require 总会执行。只有 TS 类型位置的 import() 可以随类型一起擦除。
-	if tokens.at(i) != "import" {
-		return false
+	if tokens.at(i) == "require" {
+		return tokens.at(i-1) == "=" && tokens.at(i-3) == "type" && tokens.at(i-4) == "import"
 	}
 	before := i - 1
 	if tokens.at(before) == "typeof" {
 		before--
 	}
-	if tokens.at(before) == "=" {
-		for j := before - 1; j >= 0; j-- {
-			switch tokens.at(j) {
-			case "const", "let", "var", ";", "=":
-				return false
-			case "type":
-				if j < before-1 {
-					return true
+	prev := tokens.at(before)
+	if prev == "keyof" {
+		return true
+	}
+	// 类型别名和运行时表达式都可以有箭头和条件分支。跳过箭头，回到赋值左侧。
+	if prev == "=" || prev == "?" || prev == ">" && tokens.at(before-1) == "=" {
+		nested := 0
+		for j := before; j >= 0; j-- {
+			if tokens.at(j) == "}" || tokens.at(j) == ")" {
+				nested++
+			}
+			if nested > 0 {
+				if tokens.at(j) == "{" || tokens.at(j) == "(" {
+					nested--
 				}
+				continue
+			}
+			switch tokens.at(j) {
+			case "interface":
+				return true
+			case "const", "let", "var":
+				return tokens.at(j+2) == ":"
+			case "return", "throw", ";":
+				return false
+			case "=":
+				if tokens.at(j+1) == ">" {
+					continue
+				}
+				name := j - 1
+				if tokens.at(name) == ">" {
+					for depth := 1; depth > 0 && name > 0; {
+						name--
+						switch tokens.at(name) {
+						case ">":
+							depth++
+						case "<":
+							depth--
+						}
+					}
+					name--
+				}
+				return tokens.at(name-1) == "type"
 			}
 		}
 		return false
 	}
-	if tokens.at(i-1) == "typeof" {
-		return true
-	}
 	prop := tokens.at(end + 2)
-	if tokens.at(end+1) != "." || prop == "then" || prop == "catch" || prop == "finally" {
+	if tokens.at(i-1) != "typeof" && (tokens.at(end+1) != "." || prop == "then" || prop == "catch" || prop == "finally") {
 		return false
 	}
-	switch tokens.at(before) {
+	switch prev {
 	case ":", "<", ",", "|", "&", "[", "(", "as", "extends", "satisfies":
 		return true
 	}

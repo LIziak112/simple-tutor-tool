@@ -3,8 +3,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { globSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { checkStructuralRedlines } from '../../scripts/check-structural-redlines.mjs';
 import {
   createV22Project, entryFiles, requiredSources, sourceFiles, writeSource,
 } from './fixtures/p02-v22-project.mjs';
@@ -48,12 +51,18 @@ function checkBoth(bin, root, expected) {
   return report.violations[0];
 }
 
-test('Q01 两套门禁在同一最小工程上独立检查真实入口、旧包、旧表和分层', async (t) => {
+function prepareGuard(t) {
   const tmp = mkdtempSync(join(tmpdir(), 'oc-p02-guard-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   const bin = join(tmp, process.platform === 'win32' ? 'oc-guard.exe' : 'oc-guard');
   execFileSync('go', ['build', '-buildvcs=false', '-o', bin, '.'], { cwd: new URL('tools/oc-guard/', repo) });
+  const root = join(tmp, 'project');
+  createV22Project(root);
+  return { bin, root };
+}
 
+test('Q01 两套门禁在同一最小工程上独立检查真实入口、旧包、旧表和分层', async (t) => {
+  const { bin, root } = prepareGuard(t);
   await t.test('真实项目中的两套扫描清单一致，含所有生产入口，存量违规逐项保留', () => {
     const cwd = fileURLToPath(repo);
     const dirs = Object.keys(requiredSources).filter((d) => !d.startsWith('apps/web/')).concat('apps/web/src');
@@ -68,8 +77,6 @@ test('Q01 两套门禁在同一最小工程上独立检查真实入口、旧包�
     t.diagnostic(`独立列出 ${production.length} 个生产源文件，双栈报告 ${report.violations.length} 处违规`);
   });
 
-  const root = join(tmp, 'project');
-  createV22Project(root);
   for (const dir of Object.keys(requiredSources)) {
     for (const ignored of ['probe.test.ts', 'probe.spec.tsx', '__tests__/helper.js', 'dist/bundle.js']) {
       writeSource(root, `${dir}/${ignored}`, "import '@ownclass/web-sdk';\n");
@@ -169,21 +176,228 @@ test('Q01 两套门禁在同一最小工程上独立检查真实入口、旧包�
       mutations.push(['REVERSE', `${dir}/${requiredSources[dir]}`, `import '@ownclass/l${to}';`]);
     }
   }
-  for (const [reason, file, input, kind, expectedTarget] of mutations) {
-    await t.test(`${file} ${input}`, () => {
-      const original = readFileSync(join(root, file));
-      writeSource(root, file, input + '\n');
-      try {
-        const issue = checkBoth(bin, root, reason && { reason, file });
-        if (kind) {
-          const target = expectedTarget ?? input.split("'")[1];
-          assert.deepEqual([issue.target, issue.kind, issue.line, issue.column], [target, kind, 1, input.indexOf(target) + 1]);
-          if (kind === 'sql') assert.equal(issue.exitPackage, 'P13');
-        }
-      } finally {
-        writeSource(root, file, original);
+  function checkMutation(reason, file, input, kind, target = input.split("'")[1], anchor = target) {
+    const original = readFileSync(join(root, file));
+    writeSource(root, file, input + '\n');
+    try {
+      const issue = checkBoth(bin, root, reason && { reason, file });
+      if (kind) {
+        assert.ok(input.includes(anchor), input);
+        const lines = input.slice(0, input.indexOf(anchor)).split('\n');
+        assert.deepEqual([issue.target, issue.kind, issue.line, issue.column],
+          [target, kind, lines.length, lines.at(-1).length + 1]);
+        if (kind === 'sql') assert.equal(issue.exitPackage, 'P13');
+        if (reason === 'LEGACY' && file === portal) assert.equal(issue.exitPackage, 'P23');
       }
+    } finally {
+      writeSource(root, file, original);
       checkBoth(bin, root);
+    }
+  }
+  for (const mutation of mutations) {
+    const [, file, input] = mutation;
+    await t.test(`${file} ${input}`, () => checkMutation(...mutation));
+  }
+
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE host_students(id TEXT PRIMARY KEY);
+    INSERT INTO host_students VALUES ('legacy');
+    CREATE TABLE fresh(id TEXT, host_status TEXT);
+    INSERT INTO fresh VALUES ('new', 'ok');
+    CREATE TABLE people(id TEXT);
+    INSERT INTO people VALUES ('person');
+  `);
+  // 同一段函数交给 SQLite 执行和两套门禁扫描。拼接表名定位到首段字面量。
+  const queries = [
+    ['模板中拼接本地常量', (db) => {
+      const prefix = 'host_';
+      return db.prepare(`SELECT id FROM ${prefix + 'students'}`).all();
+    }, ['legacy'], 'host_'],
+    ['模板中拼接字面量', (db) => db.prepare(`SELECT id FROM ${'host_' + 'students'}`).all(),
+      ['legacy'], 'host_'],
+    ['目录按表名列表筛选', (db) => db.prepare(
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('host_students','nothing')"
+    ).all(), ['host_students'], 'host_students'],
+    ['目录按排序规则比较表名', (db) => db.prepare(
+      "SELECT name FROM sqlite_schema WHERE name COLLATE NOCASE = 'host_students'"
+    ).all(), ['host_students'], 'host_students'],
+    ['目录第二个绑定值是旧表', (db) => db.prepare(
+      'SELECT name FROM sqlite_schema WHERE name IN (?,?)'
+    ).all('nothing', 'host_students'), ['host_students'], 'host_students'],
+    ['目录用括号包住表名列', (db) => db.prepare(
+      "SELECT s.name FROM sqlite_schema s WHERE (s.name) IN ('host_students')"
+    ).all(), ['host_students'], 'host_students'],
+    ['目录用括号包住表名常量', (db) => db.prepare(
+      "SELECT s.name FROM sqlite_schema s WHERE s.name = ('host_students')"
+    ).all(), ['host_students'], 'host_students'],
+    ['目录用括号包住两个绑定参数', (db) => db.prepare(
+      'SELECT s.name FROM sqlite_schema s WHERE s.name IN ((?), (?))'
+    ).all('fresh', 'host_students'), ['fresh', 'host_students'], 'host_students'],
+    ['目录只筛选新表', (db) => db.prepare(
+      'SELECT name FROM sqlite_schema WHERE name IN (?,?)'
+    ).all('nothing', 'fresh'), ['fresh']],
+    ['普通列按列表筛选', (db) => db.prepare("SELECT id FROM people WHERE id IN ('host_students','person')").all(),
+      ['person']],
+    ['普通列绑定旧表同名的值', (db) => db.prepare('SELECT id FROM people WHERE id IN (?,?)').all('person', 'host_students'),
+      ['person']],
+    ['普通列比较不同值', (db) => db.prepare("SELECT id FROM fresh WHERE host_status IS DISTINCT FROM 'host_status'").all(),
+      ['new']],
+    ['普通列判断相等', (db) => db.prepare("SELECT host_status IS NOT DISTINCT FROM 'host_status' FROM fresh").all(),
+      [0]],
+    ['拼接结果只作查询值', (db) => db.prepare(`SELECT id FROM fresh WHERE id <> '${'host_' + 'students'}'`).all(),
+      ['new']],
+    ['旧表只在注释和示例文案中出现', (db) => db.prepare(
+      "SELECT '示例 SELECT * FROM host_students' FROM fresh /* JOIN host_students */"
+    ).all(), ['示例 SELECT * FROM host_students']],
+  ];
+  for (const [title, query, rows, anchor] of queries) {
+    await t.test(`SQLite ${title}`, () => {
+      assert.deepEqual(query(db).map((row) => Object.values(row)[0]).sort(), rows);
+      const input = `export const query = ${query};`;
+      if (anchor) checkMutation('HOST_TABLE', server, input, 'sql', 'host_students', anchor);
+      else checkMutation(null, server, input);
     });
+  }
+
+  const sdk = '@ownclass/web-sdk';
+  for (const [kind, input] of [
+    ['type', "export type 拉取 = () => import('@ownclass/web-sdk').PublicRunSpec;"],
+    ['type', "export type 键 = keyof import('@ownclass/web-sdk').PublicRunSpec;"],
+    ['type', "export type 条件<T> = T extends string ? import('@ownclass/web-sdk').PublicRunSpec : never;"],
+    ['type', "import type 旧端 = require('@ownclass/web-sdk'); export type 试卷 = 旧端.PublicRunSpec;"],
+    ['type', "type T<X> = X extends { name: string } ? import('@ownclass/web-sdk').Foo : never;"],
+    ['type', "type T = { cb: () => import('@ownclass/web-sdk').Foo };"],
+    ['type', "interface T { cb: () => import('@ownclass/web-sdk').Foo }"],
+    ['type', "declare const cb: (n: number) => import('@ownclass/web-sdk').Foo;"],
+    ['runtime', "export const 拉取 = () => import('@ownclass/web-sdk').then(旧端 => 旧端.createClient());"],
+    ['runtime', "export const 创建 = () => require('@ownclass/web-sdk').createClient();"],
+    ['runtime', "const x = { cb: () => import('@ownclass/web-sdk').then(m => m.default) };"],
+    ['runtime', "const y = { cb: () => import('@ownclass/web-sdk') };"],
+  ]) {
+    await t.test(`TypeScript ${input}`, () => {
+      const emitted = ts.transpileModule(input, {
+        fileName: portal, reportDiagnostics: true,
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+      });
+      assert.deepEqual(emitted.diagnostics, []);
+      assert.equal(emitted.outputText.includes(sdk), kind === 'runtime', emitted.outputText);
+      checkMutation('LEGACY', portal, input, kind, sdk);
+    });
+  }
+});
+
+test('Q02 两套静态门禁按库和外键列核对擦除登记', async (t) => {
+  const { bin, root } = prepareGuard(t);
+  writeSource(root, 'apps/server/v22/server.mjs',
+    'function resolveRequestActor(req) { transport(req, {}) } createServer(req => transport(req, {}));');
+  writeSource(root, 'apps/server/v22/portal-routes.mjs', 'function handleRestRoute(req) { resolveRequestActor(req) }');
+  writeSource(root, 'packages/ownclass-l4/session.mjs',
+    'export function transport(req) { if (req.headers.origin !== req.headers.host) throw Error() }');
+  const schema = `
+    CREATE TABLE principals(id TEXT PRIMARY KEY, badge TEXT UNIQUE);
+    CREATE TABLE admin_principals(principal_id TEXT PRIMARY KEY REFERENCES principals(id));
+    INSERT INTO principals VALUES ('p1', 'blue');
+    INSERT INTO admin_principals VALUES ('p1');
+  `;
+  const locations = [
+    ['workspace', 'apps/server/v22', 'PURGE_ROWS'],
+    ['authority', 'packages/authority-store/v22', 'RETAIN_AUTHORITY'],
+  ];
+  const policyFile = 'scripts/v22-erasure-policy.json';
+  const { events, pools } = JSON.parse(readFileSync(new URL(policyFile, repo), 'utf8'));
+  const columns = {};
+  for (const [store, dir, action] of locations) {
+    // 被引用的表放在排序靠后的文件中，避免扫描顺序掩盖跨文件漏检。
+    writeSource(root, `${dir}/z-schema.mjs`, 'db.exec(`' + schema + '`);');
+    columns[`${store}.principals.id`] = { action, reason: '合成主体表' };
+    columns[`${store}.admin_principals.principal_id`] = { action, reason: '合成管理成员表' };
+  }
+  writeSource(root, policyFile, JSON.stringify({ columns, events, pools }));
+  function checkColumns(expected) {
+    const nodeIssues = checkStructuralRedlines(root);
+    const go = spawnSync(bin, ['--fast-hook', '--root', root], { encoding: 'utf8' });
+    assert.ifError(go.error);
+    assert.equal(go.signal, null);
+    assert.equal(go.status, expected.length ? 1 : 0, go.stderr);
+    const goIssues = [...go.stderr.matchAll(/^\s*-\s+(.+)$/gm)].map(([, issue]) => issue);
+    for (const issues of [nodeIssues, goIssues]) {
+      assert.deepEqual(issues.map((issue) => {
+        const hit = issue.match(/\[UNREGISTERED_ERASURE_COLUMN\] (\S+)\. Fix:/);
+        assert.ok(hit, issue);
+        return hit[1];
+      }).sort(), expected);
+    }
+  }
+  checkColumns([]);
+  const probes = [
+    ['直接引用主体', `
+      CREATE TABLE inbox(recipient TEXT REFERENCES principals(id));
+      INSERT INTO inbox VALUES ('p1');
+    `, ['inbox.recipient']],
+    ['通过管理成员引用主体', `
+      CREATE TABLE inbox(recipient TEXT REFERENCES admin_principals(principal_id));
+      INSERT INTO inbox VALUES ('p1');
+    `, ['inbox.recipient']],
+    ['多级外键、隐式主键和列名大小写', `
+      CREATE TABLE z_relay(ticket TEXT PRIMARY KEY REFERENCES ADMIN_PRINCIPALS);
+      CREATE TABLE inbox(Recipient TEXT, FOREIGN KEY(recipient) REFERENCES z_relay(TICKET));
+      INSERT INTO z_relay VALUES ('p1');
+      INSERT INTO inbox VALUES ('p1');
+    `, ['inbox.Recipient', 'z_relay.ticket']],
+    ['按复合主键顺序匹配主体列', `
+      CREATE TABLE pairs(principal_id TEXT REFERENCES principals(id), tag TEXT, PRIMARY KEY(tag, principal_id));
+      CREATE TABLE inbox(category TEXT, recipient TEXT, FOREIGN KEY(category, recipient) REFERENCES pairs);
+      INSERT INTO pairs VALUES ('p1', 'red');
+      INSERT INTO inbox VALUES ('red', 'p1');
+    `, ['inbox.recipient', 'pairs.principal_id']],
+    ['普通唯一列和角色说明不代表主体', `
+      CREATE TABLE inbox(recipient TEXT REFERENCES principals(badge), grader_id TEXT, actor_role TEXT, member_count INTEGER);
+      INSERT INTO inbox(recipient) VALUES ('blue');
+    `, []],
+    ['主体列别名保留原拼写', `
+      CREATE TABLE samples(member_id TEXT, authorId TEXT, REVIEWER_ID TEXT, AcToR_OpAqUe_iD TEXT);
+      INSERT INTO samples VALUES ('p1', 'p1', 'p1', 'p1');
+    `, ['samples.AcToR_OpAqUe_iD', 'samples.REVIEWER_ID', 'samples.authorId', 'samples.member_id']],
+    ['循环外键引用主体', `
+      CREATE TABLE relay(code TEXT PRIMARY KEY REFERENCES circle(code));
+      CREATE TABLE circle(code TEXT PRIMARY KEY REFERENCES relay(code) REFERENCES principals(id));
+      INSERT INTO relay VALUES ('p1');
+      INSERT INTO circle VALUES ('p1');
+    `, ['circle.code', 'relay.code']],
+    ['循环外键引用普通列', `
+      CREATE TABLE relay(code TEXT PRIMARY KEY REFERENCES circle(code));
+      CREATE TABLE circle(code TEXT PRIMARY KEY REFERENCES relay(code) REFERENCES principals(badge));
+      INSERT INTO relay VALUES ('blue');
+      INSERT INTO circle VALUES ('blue');
+    `, []],
+    ['表改名后使用新表名', `
+      CREATE TABLE orig(dest TEXT REFERENCES admin_principals);
+      ALTER TABLE orig RENAME TO decisions;
+      INSERT INTO decisions VALUES ('p1');
+    `, ['decisions.dest']],
+    ['追加的外键列', `
+      CREATE TABLE flags(rank TEXT PRIMARY KEY);
+      ALTER TABLE flags ADD COLUMN who TEXT REFERENCES admin_principals;
+      INSERT INTO flags VALUES ('red', 'p1');
+    `, ['flags.who']],
+  ];
+  for (const [store, dir] of locations) {
+    for (const [title, sql, refs] of probes) {
+      await t.test(`${store} ${title}`, () => {
+        using db = new DatabaseSync(':memory:');
+        db.exec(`PRAGMA foreign_keys=ON; ${schema} BEGIN; PRAGMA defer_foreign_keys=ON; ${sql} COMMIT;`);
+        assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+        const file = `${dir}/a-probe.mjs`;
+        writeSource(root, file, 'db.exec(`' + sql + '`);');
+        try {
+          checkColumns(refs.map((ref) => `${store}.${ref}`));
+        } finally {
+          unlinkSync(join(root, file));
+          checkColumns([]);
+        }
+      });
+    }
   }
 });

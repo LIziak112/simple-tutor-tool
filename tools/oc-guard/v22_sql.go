@@ -21,6 +21,12 @@ func (constants v22Strings) stringParts(t v22Token) v22Tokens {
 	if !v22Quoted(text) {
 		return constants[text]
 	}
+	if !strings.ContainsAny(text, "\\$") {
+		if len(text) <= 2 {
+			return v22Tokens{}
+		}
+		return v22Tokens{{text[1 : len(text)-1], t.offset + 1}}
+	}
 	parts := v22Tokens{}
 	start := 1
 	for _, m := range v22Interpolation.FindAllStringSubmatchIndex(text, -1) {
@@ -44,14 +50,11 @@ func (constants v22Strings) stringParts(t v22Token) v22Tokens {
 			parts = append(parts, v22Token{esc, at})
 		} else {
 			expr := v22Tokenize(text[m[2]:m[3]])
-			key := ""
-			if len(expr) == 1 {
-				key = expr.at(0)
+			for j := range expr {
+				expr[j].offset += t.offset + m[2]
 			}
-			if value, ok := constants[key]; ok {
+			if value, next := constants.stringExpression(expr, 0); next == len(expr) && next > 0 {
 				parts = append(parts, value...)
-			} else if v22Quoted(key) && len(key) >= 2 {
-				parts = append(parts, v22Token{key[1 : len(key)-1], at + expr[0].offset + 3})
 			} else {
 				parts = append(parts, v22Token{"?", at})
 			}
@@ -64,8 +67,35 @@ func (constants v22Strings) stringParts(t v22Token) v22Tokens {
 	return parts
 }
 
+// 常量声明、模板表达式和调用参数共用同一套拼接规则。遇到未知值即停止。
+func (constants v22Strings) stringExpression(tokens v22Tokens, start int) (v22Tokens, int) {
+	parts, next := v22Tokens{}, start
+	for i := start; i < len(tokens); i = next + 1 {
+		if tokens.at(i) == "(" {
+			group, end := constants.stringExpression(tokens, i+1)
+			if end == i+1 || tokens.at(end) != ")" {
+				break
+			}
+			parts = append(parts, group...)
+			i = end
+		} else {
+			value := constants.stringParts(tokens[i])
+			if value == nil {
+				break
+			}
+			parts = append(parts, value...)
+		}
+		next = i + 1
+		if tokens.at(next) != "+" {
+			break
+		}
+	}
+	return parts, next
+}
+
 type v22SQLScope struct {
-	from, catalog, ddl bool
+	from, list, ddl bool
+	catalog         map[string]bool
 }
 
 // 只把同一条 prepare(...).get(...) 等调用里的位置参数与问号配对。
@@ -79,16 +109,21 @@ func (tokens v22Tokens) boundNames(after int, constants v22Strings) v22Tokens {
 		return nil
 	}
 	var names v22Tokens
-	for j := after + 4; j < len(tokens) && tokens.at(j) != ")"; j += 2 {
-		if tokens.at(j+1) != "," && tokens.at(j+1) != ")" {
+	for j := after + 4; j < len(tokens) && tokens.at(j) != ")"; j++ {
+		parts, next := constants.stringExpression(tokens, j)
+		if next == j {
+			next++
+		}
+		j = next
+		if tokens.at(j) != "," && tokens.at(j) != ")" {
 			return nil
 		}
 		var name v22Token
-		if parts := constants.stringParts(tokens[j]); len(parts) > 0 {
+		if len(parts) > 0 {
 			name = v22Token{parts.joined(), parts[0].offset}
 		}
 		names = append(names, name)
-		if tokens.at(j+1) == ")" {
+		if tokens.at(j) == ")" {
 			break
 		}
 	}
@@ -118,6 +153,9 @@ func (parts v22Tokens) checkSQL(tableArgument bool, bindings v22Tokens, report f
 		name, key, offset := raw, strings.ToLower(raw), m[0]
 		if len(raw) >= 2 && (v22Quoted(raw) || raw[0] == '[') {
 			name, key, offset = raw[1:len(raw)-1], "", offset+1
+			if raw[0] == '\'' {
+				key = "'"
+			}
 		}
 		words = append(words, v22Token{name, offset})
 		keys = append(keys, key)
@@ -130,6 +168,9 @@ func (parts v22Tokens) checkSQL(tableArgument bool, bindings v22Tokens, report f
 	}
 	parameter := 0
 	found := func(i int) {
+		for key(i) == "(" {
+			i++
+		}
 		if key(i) == "?" {
 			if name := bindings.at(parameter); v22TableName.MatchString(name) {
 				report(bindings[parameter].offset, name)
@@ -156,7 +197,26 @@ func (parts v22Tokens) checkSQL(tableArgument bool, bindings v22Tokens, report f
 	// 每层括号有自己的 FROM 列表。函数参数、子查询和 ORDER BY 的逗号不会开始下一张表。
 	var parents []v22SQLScope
 	var scope v22SQLScope
+	catalogColumn := func(i int) bool {
+		if scope.catalog == nil {
+			return false
+		}
+		for key(i) == ")" || key(i-1) == "collate" {
+			if key(i) == ")" {
+				i--
+			} else {
+				i -= 2
+			}
+		}
+		if key(i) == "'" || !strings.EqualFold(words.at(i), "name") && !strings.EqualFold(words.at(i), "tbl_name") {
+			return false
+		}
+		return key(i-1) != "." || scope.catalog[strings.ToLower(words.at(i-2))]
+	}
 	for i, word := range keys {
+		if scope.list && (key(i-1) == "(" || key(i-1) == ",") {
+			found(i)
+		}
 		if word == "?" {
 			parameter++
 		}
@@ -164,7 +224,11 @@ func (parts v22Tokens) checkSQL(tableArgument bool, bindings v22Tokens, report f
 		case "(":
 			parents = append(parents, scope)
 			prev := key(i - 1)
-			scope = v22SQLScope{catalog: scope.catalog, from: scope.from && (prev == "from" || prev == "join" || prev == ",")}
+			scope = v22SQLScope{
+				catalog: scope.catalog,
+				list:    prev == "in" && catalogColumn(i-2),
+				from:    scope.from && (prev == "from" || prev == "join" || prev == ","),
+			}
 			continue
 		case ")":
 			scope = v22SQLScope{}
@@ -178,17 +242,22 @@ func (parts v22Tokens) checkSQL(tableArgument bool, bindings v22Tokens, report f
 		case "where", "group", "having", "window", "order", "limit", "returning", "set", "values", "union", "except", "intersect":
 			scope.from = false
 		case "from":
+			if key(i-1) == "distinct" && (key(i-2) == "is" || key(i-2) == "not" && key(i-3) == "is") {
+				continue
+			}
 			scope.from = true
 		case "index", "trigger":
 			scope.ddl = true
 		}
-		if scope.catalog && (strings.EqualFold(words.at(i), "name") || strings.EqualFold(words.at(i), "tbl_name")) &&
-			(key(i+1) == "=" || key(i+1) == "is") {
-			if key(i+2) == "=" {
-				found(i + 3)
-			} else {
-				found(i + 2)
+		if (word == "=" || word == "is") && catalogColumn(i-1) {
+			j := i + 1
+			if key(j) == "=" || key(j) == "not" {
+				j++
 			}
+			if key(j) == "distinct" && key(j+1) == "from" {
+				j += 2
+			}
+			found(j)
 		}
 		switch word {
 		case "pragma_table_info", "pragma_table_xinfo", "table_info", "table_xinfo":
@@ -221,7 +290,17 @@ func (parts v22Tokens) checkSQL(tableArgument bool, bindings v22Tokens, report f
 			j += 2
 		}
 		if v22Catalog.MatchString(words.at(j)) {
-			scope.catalog = true
+			if scope.catalog == nil {
+				scope.catalog = map[string]bool{}
+			}
+			scope.catalog[strings.ToLower(words.at(j))] = true
+			alias := j + 1
+			if key(alias) == "as" {
+				alias++
+			}
+			if alias < len(words) {
+				scope.catalog[strings.ToLower(words.at(alias))] = true
+			}
 		}
 		found(j)
 	}
@@ -271,21 +350,13 @@ func (tokens v22Tokens) checkTables(add v22Add) {
 		if declaration == "" && !tableArgument && !v22Quoted(tokens.at(i)) && tokens.at(i+1) != "+" {
 			continue
 		}
-		parts := constants.stringParts(tokens[i])
-		if parts == nil {
+		parts, next := constants.stringExpression(tokens, i)
+		if next == i {
 			continue
 		}
-		value := append(v22Tokens{}, parts...)
-		for tokens.at(i+1) == "+" && i+2 < len(tokens) {
-			more := constants.stringParts(tokens[i+2])
-			if more == nil {
-				break
-			}
-			value = append(value, more...)
-			i += 2
-		}
+		i = next - 1
 		if declaration != "" {
-			constants[declaration] = value
+			constants[declaration] = parts
 			if tokens.at(i+1) == "," {
 				nextDeclaration = i + 2
 			}
@@ -294,6 +365,6 @@ func (tokens v22Tokens) checkTables(add v22Add) {
 		if tableArgument {
 			bindings = tokens.boundNames(i+1, constants)
 		}
-		value.checkSQL(tableArgument, bindings, report)
+		parts.checkSQL(tableArgument, bindings, report)
 	}
 }

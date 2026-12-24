@@ -119,18 +119,40 @@ function typeClause(tokens, start, end) {
 }
 
 function typeImport(tokens, i, end) {
-  // require 总会执行。只有 TS 类型位置的 import() 可以随类型一起擦除。
-  if (tokens[i].text !== 'import') return false;
-  const before = tokens[i - 1]?.text === 'typeof' ? i - 2 : i - 1;
-  const prev = tokens[before]?.text;
-  if (prev === '=') {
-    for (let j = before - 1; j >= 0 && !/^(?:const|let|var|;|=)$/.test(tokens[j].text); j--) {
-      if (tokens[j].text === 'type' && j < before - 1) return true;
+  const word = (j) => tokens[j]?.text;
+  if (word(i) === 'require') {
+    return word(i - 1) === '=' && word(i - 3) === 'type' && word(i - 4) === 'import';
+  }
+  const before = word(i - 1) === 'typeof' ? i - 2 : i - 1;
+  const prev = word(before);
+  if (prev === 'keyof') return true;
+  // 类型别名和运行时表达式都可以有箭头和条件分支。跳过箭头，回到赋值左侧。
+  if (prev === '=' || prev === '?' || (prev === '>' && word(before - 1) === '=')) {
+    let nested = 0;
+    for (let j = before; j >= 0; j--) {
+      if (word(j) === '}' || word(j) === ')') nested++;
+      if (nested) {
+        if (word(j) === '{' || word(j) === '(') nested--;
+        continue;
+      }
+      if (word(j) === 'interface') return true;
+      if (/^(?:const|let|var)$/.test(word(j))) return word(j + 2) === ':';
+      if (/^(?:return|throw|;)$/.test(word(j))) return false;
+      if (word(j) !== '=' || word(j + 1) === '>') continue;
+      let name = j - 1;
+      if (word(name) === '>') {
+        let depth = 1;
+        while (depth && --name >= 0) {
+          if (word(name) === '>') depth++;
+          if (word(name) === '<') depth--;
+        }
+        name--;
+      }
+      return word(name - 1) === 'type';
     }
     return false;
   }
-  if (tokens[i - 1]?.text === 'typeof') return true;
-  if (tokens[end + 1]?.text !== '.' || /^(then|catch|finally)$/.test(tokens[end + 2]?.text)) return false;
+  if (word(i - 1) !== 'typeof' && (word(end + 1) !== '.' || /^(then|catch|finally)$/.test(word(end + 2)))) return false;
   return /^(?:[:<,|&\[(]|as|extends|satisfies)$/.test(prev);
 }
 
@@ -176,6 +198,7 @@ function checkModules(file, src, tokens, add) {
 function stringParts(token, constants) {
   const { text, offset } = token;
   if (!quoted.test(text)) return constants.get(text);
+  if (!/\\|\$\{/.test(text)) return text.length > 2 ? [{ text: text.slice(1, -1), offset: offset + 1 }] : [];
   const parts = [];
   let start = 1;
   for (const match of text.matchAll(interpolation)) {
@@ -187,16 +210,36 @@ function stringParts(token, constants) {
       parts.push({ text: ({ n: '\n', t: '\t', r: '\r' })[raw[1]] ?? raw[1], offset: at });
     } else {
       const expr = tokenize(binding);
-      const key = expr.length === 1 ? expr[0].text : '';
-      const value = constants.get(key);
-      if (value) parts.push(...value);
-      else if (quoted.test(key)) parts.push({ text: key.slice(1, -1), offset: at + expr[0].offset + 3 });
+      for (const token of expr) token.offset += at + 2;
+      const value = stringExpression(expr, 0, constants);
+      if (value.next === expr.length && value.next) parts.push(...value.parts);
       else parts.push({ text: '?', offset: at });
     }
     start = match.index + raw.length;
   }
   if (start < text.length - 1) parts.push({ text: text.slice(start, -1), offset: offset + start });
   return parts;
+}
+
+// 常量声明、模板表达式和调用参数共用同一套拼接规则。遇到未知值即停止。
+function stringExpression(tokens, start, constants) {
+  const parts = [];
+  let next = start;
+  for (let i = start; i < tokens.length; i = next + 1) {
+    if (tokens[i].text === '(') {
+      const group = stringExpression(tokens, i + 1, constants);
+      if (group.next === i + 1 || tokens[group.next]?.text !== ')') break;
+      parts.push(...group.parts);
+      i = group.next;
+    } else {
+      const value = stringParts(tokens[i], constants);
+      if (!value) break;
+      parts.push(...value);
+    }
+    next = i + 1;
+    if (tokens[next]?.text !== '+') break;
+  }
+  return { parts, next };
 }
 
 const sqlToken = /--[^\n\r]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]*\]|[\p{L}\p{M}\p{N}\p{Pc}$]+|\S/gu;
@@ -209,11 +252,12 @@ function boundNames(tokens, after, constants) {
   if (word(after) !== ')' || word(after + 1) !== '.' || word(after + 3) !== '(' ||
       !/^(?:get|all|iterate|bind|run)$/.test(word(after + 2))) return [];
   const names = [];
-  for (let j = after + 4; j < tokens.length && word(j) !== ')'; j += 2) {
-    if (word(j + 1) !== ',' && word(j + 1) !== ')') return [];
-    const parts = stringParts(tokens[j], constants);
-    names.push(parts?.length ? { name: parts.map((part) => part.text).join(''), offset: parts[0].offset } : null);
-    if (word(j + 1) === ')') break;
+  for (let j = after + 4; j < tokens.length && word(j) !== ')'; j++) {
+    const { parts, next } = stringExpression(tokens, j, constants);
+    j = next === j ? j + 1 : next;
+    if (word(j) !== ',' && word(j) !== ')') return [];
+    names.push(parts.length ? { name: parts.map((part) => part.text).join(''), offset: parts[0].offset } : null);
+    if (word(j) === ')') break;
   }
   return names;
 }
@@ -226,11 +270,12 @@ function checkSql(parts, tableArgument, bindings, report) {
     if (raw.startsWith('--') || raw.startsWith('/*')) continue;
     const quotedName = /^['"\x60\[]/.test(raw);
     const name = quotedName ? raw.slice(1, -1) : raw;
-    words.push({ key: quotedName ? '' : raw.toLowerCase(), name, offset: index + Number(quotedName) });
+    words.push({ key: raw[0] === "'" ? "'" : quotedName ? '' : raw.toLowerCase(), name, offset: index + Number(quotedName) });
   }
   const key = (i) => words[i]?.key;
   let parameter = 0;
   const found = (i) => {
+    while (key(i) === '(') i++;
     if (key(i) === '?') {
       const value = bindings[parameter];
       if (value && tableName.test(value.name)) report(value.offset, value.name);
@@ -248,12 +293,23 @@ function checkSql(parts, tableArgument, bindings, report) {
   // 每层括号有自己的 FROM 列表。函数参数、子查询和 ORDER BY 的逗号不会开始下一张表。
   const parents = [];
   let scope = {};
+  const catalogColumn = (i) => {
+    if (!scope.catalog) return false;
+    while (key(i) === ')' || key(i - 1) === 'collate') i -= key(i) === ')' ? 1 : 2;
+    if (key(i) === "'" || !/^(?:name|tbl_name)$/i.test(words[i]?.name)) return false;
+    return key(i - 1) !== '.' || scope.catalog.has(words[i - 2]?.name.toLowerCase());
+  };
   for (let i = 0; i < words.length; i++) {
     const word = key(i);
+    if (scope.list && (key(i - 1) === '(' || key(i - 1) === ',')) found(i);
     if (word === '?') parameter++;
     if (word === '(') {
       parents.push(scope);
-      scope = { catalog: scope.catalog, from: scope.from && /^(?:from|join|,)$/.test(key(i - 1)) };
+      scope = {
+        catalog: scope.catalog,
+        list: key(i - 1) === 'in' && catalogColumn(i - 2),
+        from: scope.from && /^(?:from|join|,)$/.test(key(i - 1)),
+      };
       continue;
     }
     if (word === ')') {
@@ -262,10 +318,16 @@ function checkSql(parts, tableArgument, bindings, report) {
     }
     if (word === ';' || word === 'select') scope = {};
     if (endFrom.test(word)) scope.from = false;
-    if (word === 'from') scope.from = true;
+    if (word === 'from') {
+      if (key(i - 1) === 'distinct' && (key(i - 2) === 'is' || (key(i - 2) === 'not' && key(i - 3) === 'is'))) continue;
+      scope.from = true;
+    }
     if (word === 'index' || word === 'trigger') scope.ddl = true;
-    if (scope.catalog && /^(?:name|tbl_name)$/i.test(words[i].name) && /^(?:=|is)$/.test(key(i + 1))) {
-      found(i + (key(i + 2) === '=' ? 3 : 2));
+    if ((word === '=' || word === 'is') && catalogColumn(i - 1)) {
+      let j = i + 1;
+      if (key(j) === '=' || key(j) === 'not') j++;
+      if (key(j) === 'distinct' && key(j + 1) === 'from') j += 2;
+      found(j);
     }
     if (/^(?:pragma_)?table_x?info$/.test(word) && key(i + 1) === '(') found(i + 2);
     if (!/^(?:from|join|into|update|references|table)$/.test(word) &&
@@ -276,7 +338,12 @@ function checkSql(parts, tableArgument, bindings, report) {
     if (key(j) === 'or') j += 2;
     while (key(j) === '(') j++;
     if (key(j + 1) === '.') j += 2;
-    if (/^sqlite_(?:temp_)?(?:master|schema)$/i.test(words[j]?.name)) scope.catalog = true;
+    if (/^sqlite_(?:temp_)?(?:master|schema)$/i.test(words[j]?.name)) {
+      scope.catalog ??= new Set();
+      scope.catalog.add(words[j].name.toLowerCase());
+      const alias = key(j + 1) === 'as' ? j + 2 : j + 1;
+      if (words[alias]) scope.catalog.add(words[alias].name.toLowerCase());
+    }
     found(j);
   }
 }
@@ -306,21 +373,15 @@ function checkTables(tokens, add) {
     }
     const tableArgument = word(i - 1) === '(' && /^(?:table|query|prepare|exec)$/.test(word(i - 2));
     if (!declaration && !tableArgument && !quoted.test(word(i)) && word(i + 1) !== '+') continue;
-    const parts = stringParts(tokens[i], constants);
-    if (!parts) continue;
-    const value = [...parts];
-    while (word(i + 1) === '+' && tokens[i + 2]) {
-      const more = stringParts(tokens[i + 2], constants);
-      if (!more) break;
-      value.push(...more);
-      i += 2;
-    }
+    const { parts, next } = stringExpression(tokens, i, constants);
+    if (next === i) continue;
+    i = next - 1;
     if (declaration) {
-      constants.set(declaration, value);
+      constants.set(declaration, parts);
       if (word(i + 1) === ',') nextDeclaration = i + 2;
     }
     const bindings = tableArgument ? boundNames(tokens, i + 1, constants) : [];
-    checkSql(value, tableArgument, bindings, report);
+    checkSql(parts, tableArgument, bindings, report);
   }
 }
 
