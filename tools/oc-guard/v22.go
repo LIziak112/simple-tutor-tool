@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -144,6 +146,41 @@ var (
 	v22RegexLiteral = regexp.MustCompile(`^/(?:\\.|[^\r\n/\\\[]|\[(?:\\.|[^\r\n\\\]])*\])+/[\w$]*`)
 	v22RegexPrefix  = regexp.MustCompile(`^(?:[=(!,:\[|&?{};*%^~+-]|return|typeof|instanceof|in|of|void|delete|throw|new|case|yield|await|else|do)$`)
 )
+
+// 静态模块路径和 SQL 文本共用字面量解码，调用方仍使用原文偏移。
+func v22DecodeEscape(raw string) string {
+	code := raw[1:]
+	switch code {
+	case "\n", "\r", "\r\n", "\u2028", "\u2029":
+		return ""
+	case "0":
+		return "\x00"
+	case "b":
+		return "\b"
+	case "f":
+		return "\f"
+	case "n":
+		return "\n"
+	case "r":
+		return "\r"
+	case "t":
+		return "\t"
+	case "v":
+		return "\v"
+	}
+	if len(code) == 11 && code[0] == 'u' && code[5] == '\\' {
+		hi, _ := strconv.ParseUint(code[1:5], 16, 16)
+		lo, _ := strconv.ParseUint(code[7:], 16, 16)
+		return string(utf16.DecodeRune(rune(hi), rune(lo)))
+	}
+	if len(code) > 1 && (code[0] == 'x' || code[0] == 'u') {
+		point, err := strconv.ParseUint(strings.Trim(code[1:], "{}"), 16, 32)
+		if err == nil && point <= utf8.MaxRune {
+			return string(rune(point))
+		}
+	}
+	return code
+}
 
 func v22Quoted(s string) bool {
 	return len(s) > 0 && (s[0] == '\'' || s[0] == '"' || s[0] == '`')
@@ -445,6 +482,9 @@ func (tokens v22Tokens) checkModules(file, src string, add v22Add) {
 			continue
 		}
 		spec := literal[1 : len(literal)-1]
+		if strings.Contains(spec, "\\") {
+			spec = v22Strings{}.stringParts(tokens[j]).joined()
+		}
 		if reason := v22Dependency(file, spec); reason != "" {
 			kind := "runtime"
 			if isType {

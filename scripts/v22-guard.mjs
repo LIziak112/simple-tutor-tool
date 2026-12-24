@@ -31,7 +31,7 @@ const testFile = /\.(?:test|spec)\./;
 // 保留原文偏移，注释、正则和普通字符串中的 import 不构成依赖。
 const jsToken = /\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|[\p{L}\p{M}\p{N}\p{Pc}$\u200c\u200d]+|\S/gu;
 const quoted = /^['"\x60]/;
-const interpolation = /\\[\s\S]|\$\{([^{}]*)\}/g;
+const interpolation = /\\(?:u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\})|x[\da-fA-F]{2}|\r\n|[\s\S])|\$\{([^{}]*)\}/g;
 const regexPrefix = /^(?:[=(!,:\[|&?{};*%^~+-]|return|typeof|instanceof|in|of|void|delete|throw|new|case|yield|await|else|do)$/;
 const regexLiteral = /\/(?:\\.|[^\r\n/\\\[]|\[(?:\\.|[^\r\n\\\]])*\])+\/[\w$]*/y;
 
@@ -229,10 +229,25 @@ function checkModules(file, src, tokens, add) {
         j++;
       }
     }
-    const spec = tokens[j].text.slice(1, -1);
+    const raw = tokens[j].text;
+    const spec = raw.includes('\\') ? stringParts(tokens[j], new Map()).map((part) => part.text).join('') : raw.slice(1, -1);
     const reason = dependency(file, spec);
     if (reason) add(reason, tokens[j].offset + 1, spec, isType ? 'type' : 'runtime');
   }
+}
+
+// 静态模块路径和 SQL 文本共用字面量解码，调用方仍使用原文偏移。
+function decodeEscape(raw) {
+  const code = raw.slice(1);
+  if (/^[\n\r\u2028\u2029]/.test(code)) return '';
+  if (code.length === 11 && code[0] === 'u' && code[5] === '\\') {
+    return String.fromCharCode(parseInt(code.slice(1, 5), 16), parseInt(code.slice(7), 16));
+  }
+  if (code.length > 1 && (code[0] === 'x' || code[0] === 'u')) {
+    const point = parseInt(code[1] === '{' ? code.slice(2, -1) : code.slice(1), 16);
+    if (point <= 0x10ffff) return String.fromCodePoint(point);
+  }
+  return ({ 0: '\0', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' })[code] ?? code;
 }
 
 // 每段字符串带着源码位置。拼接、插值后，诊断仍指向写下表名的地方。
@@ -251,7 +266,8 @@ function stringParts(token, constants) {
     if (match.index > start) parts.push({ text: text.slice(start, match.index), offset: offset + start });
     const at = offset + match.index;
     if (binding === undefined) {
-      parts.push({ text: ({ n: '\n', t: '\t', r: '\r' })[raw[1]] ?? raw[1], offset: at });
+      const decoded = decodeEscape(raw);
+      if (decoded) parts.push({ text: decoded, offset: at });
     } else {
       const expr = tokenize(binding);
       for (const token of expr) token.offset += at + 2;
@@ -286,12 +302,13 @@ function stringExpression(tokens, start, constants) {
   return { parts, next };
 }
 
-const sqlToken = /--[^\n\r]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]*\]|\?\d*|[:@$][\p{L}\p{M}\p{N}\p{Pc}$]+|[\p{L}\p{M}\p{N}\p{Pc}$]+|==|\S/gu;
+const sqlToken = /--[^\n\r]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]*\]|\?\d*|[:@$][\p{L}\p{M}\p{N}\p{Pc}$]+|[\p{L}\p{M}\p{N}\p{Pc}$]+|\|\||==|\S/gu;
 const tableName = /^host_\w*\??$/i;
 const tablePragma = /^(?:table_info|table_xinfo|table_list|index_list|foreign_key_list|foreign_key_check|integrity_check|quick_check)$/;
 const catalogName = /^(?:sqlite_(?:temp_)?(?:master|schema)|pragma_table_list)$/;
 const endFrom = /^(?:where|group|having|window|order|limit|returning|set|values|union|except|intersect)$/;
 const afterTable = /^(?:join|left|right|inner|outer|full|cross|natural|on|using|indexed|not|,|;|\()$/;
+const expressionStart = /^(?:select|distinct|all|where|having|on|and|or|not|when|then|else|case|by|returning)$/;
 
 // 仅展开这次调用的实参。对象的键保留原始大小写，未知表达式仍占用参数位置。
 function argumentRanges(tokens, open) {
@@ -329,6 +346,12 @@ function readBindings(tokens, open, constants) {
       }
       if (word(start + 1) === ':') start += 2;
       else if (end !== start + 1) continue;
+    } else if (word(start) === '.' && word(start + 1) === '.' && word(start + 2) === '.') {
+      const array = start + 3;
+      if (word(array) === '[') bindings.push(...readBindings(tokens, array, constants));
+      else if (end === array + 1 && constants.get(word(array))?.group) bindings.push(...constants.get(word(array)).group);
+      else break;
+      continue;
     } else if (start === open + 1) {
       const first = word(start);
       const group = end === start + 1 ? constants.get(first)?.group : undefined;
@@ -350,7 +373,7 @@ function readBindings(tokens, open, constants) {
 
 function boundNames(tokens, after, constants) {
   const word = (i) => tokens[i]?.text;
-  while (word(after) === ')' && word(after + 1) === '.' && word(after + 3) === '(') {
+  while (word(after + 1) === '.' && word(after + 3) === '(') {
     if (/^(?:get|all|iterate|bind|run)$/.test(word(after + 2))) return readBindings(tokens, after + 3, constants);
     if (!/^(?:raw|pluck)$/.test(word(after + 2))) break;
     after += word(after + 4) === ')' ? 4 : 5;
@@ -404,27 +427,82 @@ function sqlGroups(sql, bindings) {
   return root;
 }
 
-// 仅剥去包住整个操作数的括号和排序规则。保留列的限定名，不把普通列当成字符串值。
+// 只合并可确定的文本。比较仍指向第一段非空字面量或绑定值。
 function operand(items) {
   let end = items.length;
   while (items[end - 2]?.key === 'collate') end -= 2;
   if (end === 1 && items[0].items) return operand(items[0].items);
   if (end === 1) return items[0];
+  if (!end) return;
+  items = items.slice(0, end);
+  if (items[0].key === 'select') {
+    const value = operand(items.slice(1));
+    if (value?.key === "'" || value?.slot) return value;
+    return;
+  }
+  if (items.some((word) => word.key === '||')) {
+    let first;
+    let name = '';
+    let start = 0;
+    for (let i = 0; i <= end; i++) {
+      if (i < end && items[i].key !== '||') continue;
+      const part = operand(items.slice(start, i));
+      const text = part?.key === "'" ? part.name : part?.value?.name;
+      if (text === undefined) return;
+      if (text && !first) first = part;
+      name += text;
+      start = i + 1;
+    }
+    if (first?.slot) return { ...first, value: { ...first.value, name } };
+    if (first) return { ...first, name };
+    return;
+  }
+  if (end === 2 && items[0].key === 'cast') {
+    const args = items[1].items;
+    if (args?.at(-2)?.key === 'as' && args.at(-1).key === 'text') return operand(args.slice(0, -2));
+  }
   if ((end === 3 || end === 5) && items[end - 2].key === '.') {
     return { ...items[end - 1], qualifier: items[end - 3].name.toLowerCase() };
   }
 }
 
 function columnInCatalog(token, scope) {
-  if (!token || token.key === "'" || !/^(?:name|tbl_name)$/i.test(token.name)) return false;
-  const matches = (source) => catalogName.test(source) && (source !== 'pragma_table_list' || token.name.toLowerCase() === 'name');
+  if (!token || token.key === "'" || token.slot) return false;
   for (let current = scope; current; current = current.parent) {
-    const { sources } = current;
-    if (token.qualifier) {
-      if (sources.has(token.qualifier)) return matches(sources.get(token.qualifier));
-    } else if (sources.size) return [...sources.values()].some(matches);
+    const sources = current.sources.filter((source) => !token.qualifier || source.alias === token.qualifier);
+    if (sources.length) {
+      return sources.some(({ columns }) => columns.find((c) => c.name === token.name.toLowerCase())?.catalog);
+    }
   }
   return false;
+}
+
+// 括号表组保留原表的可见名称，SELECT 子查询只暴露明确投影的列。
+function projectedColumns(items, scope) {
+  const columns = [];
+  if (items[0]?.key !== 'select') return columns;
+  let first = /^(?:distinct|all)$/.test(items[1]?.key) ? 2 : 1;
+  for (let i = first; i <= items.length; i++) {
+    const key = items[i]?.key;
+    if (i !== items.length && key !== ',' && key !== 'from') continue;
+    const expr = items.slice(first, i);
+    first = i + 1;
+    let label;
+    if (expr.at(-2)?.key === 'as') {
+      label = expr.pop().name;
+      expr.pop();
+    } else if (expr.length > 1 && !operand(expr) && !expr.at(-1).items) label = expr.pop().name;
+    const field = operand(expr);
+    if (field?.key === '*') {
+      for (const { alias, columns: fields } of scope.sources) {
+        if (!field.qualifier || field.qualifier === alias) columns.push(...fields);
+      }
+    } else {
+      columns.push({ name: (label ?? field?.name ?? '').toLowerCase(), catalog: columnInCatalog(field, scope) });
+    }
+    if (key === 'from') break;
+  }
+  return columns;
 }
 
 function checkComparisons(words, scope, found) {
@@ -437,9 +515,16 @@ function checkComparisons(words, scope, found) {
     if (!/^(?:=|==|is|in|like|glob)$/.test(op)) continue;
     let left = i - 1;
     if (key(left) === 'not') left--;
-    while (key(left - 1) === 'collate') left -= 2;
-    const start = key(left - 1) === '.' ? left - 2 : left;
-    if (start < 0 || key(start - 1) === '|') continue;
+    let start = left;
+    while (start >= 0) {
+      while (key(start - 1) === 'collate' || key(start - 1) === '.') start -= 2;
+      // 函数调用的参数括号不能独立作比较值。由 operand 决定整个调用能否静态求值。
+      if (key(start) === '(' && start > 0 && !expressionStart.test(key(start - 1)) &&
+          (!key(start - 1) || /^[\p{L}_]/u.test(key(start - 1)))) start--;
+      if (key(start - 1) !== '||') break;
+      start -= 2;
+    }
+    if (start < 0) continue;
     const a = operand(words.slice(start, left + 1));
     if (op === 'in') {
       if (!words[i + 1]?.items || !columnInCatalog(a, scope)) continue;
@@ -456,9 +541,14 @@ function checkComparisons(words, scope, found) {
     let right = i + 1;
     if (op === 'is' && key(right) === 'not') right++;
     if (op === 'is' && key(right) === 'distinct' && key(right + 1) === 'from') right += 2;
-    let end = right + 1;
-    while (key(end) === '.') end += 2;
-    if (key(end) === '|') continue;
+    let end = right;
+    do {
+      if (key(end) === 'cast' && key(end + 1) === '(') end++;
+      end++;
+      while (key(end) === '.' || key(end) === 'collate') end += 2;
+      if (key(end) !== '||') break;
+      end++;
+    } while (end < words.length);
     const b = operand(words.slice(right, end));
     if (columnInCatalog(a, scope)) literal(b);
     if (columnInCatalog(b, scope)) literal(a);
@@ -467,7 +557,7 @@ function checkComparisons(words, scope, found) {
 
 function checkSql(parts, call, bindings, report) {
   const sql = parts.map((part) => part.text).join('');
-  if (!/host_/i.test(sql) && (!bindings.length || !/(?:pragma|sqlite)_/i.test(sql))) return;
+  if (!/host_/i.test(sql) && ((!bindings.length && !sql.includes('||')) || !/(?:pragma|sqlite)_/i.test(sql))) return;
   const found = (token) => {
     if (token?.slot) {
       const { value } = token;
@@ -496,28 +586,30 @@ function checkSql(parts, call, bindings, report) {
           first = j + 1;
         }
       }
-      return;
+      return [];
     }
     if (key(0) === 'with') {
       const bodies = [];
-      hidden = new Set(hidden);
+      hidden = new Map(hidden);
       let i = key(1) === 'recursive' ? 2 : 1;
       while (i < items.length) {
         const cte = name(i++);
-        if (key(i) === '(') i++;
+        const fields = key(i) === '(' ? items[i++].items.filter((w) => w.key !== ',') : [];
         if (key(i++) !== 'as') break;
         if (key(i) === 'not') i++;
         if (key(i) === 'materialized') i++;
         if (key(i) !== '(') break;
-        hidden.add(cte);
-        bodies.push(items[i++].items);
+        hidden.set(cte, []);
+        bodies.push({ cte, fields, body: items[i++].items });
         if (key(i) !== ',') break;
         i++;
       }
       if (bodies.length) {
-        for (const body of bodies) query(body, parent, hidden);
-        query(items.slice(i), parent, hidden);
-        return;
+        for (const { cte, fields, body } of bodies) {
+          const columns = query(body, parent, hidden)[0]?.columns ?? [];
+          hidden.set(cte, columns.map((column, j) => fields[j] ? { ...column, name: fields[j].name.toLowerCase() } : column));
+        }
+        return query(items.slice(i), parent, hidden);
       }
     }
     if (key(0) === 'pragma' || (!parent && call === 'pragma')) {
@@ -528,8 +620,8 @@ function checkSql(parts, call, bindings, report) {
         else if (key(i + 1) === '(') found(operand(items[i + 1].items));
       }
     }
-    const scope = { sources: new Map(), parent };
-    const joined = new Set();
+    const scope = { sources: [], parent };
+    const consumed = new Set();
     let from = groupFrom;
     let ddl = false;
     for (let i = groupFrom ? -1 : 0; i < items.length; i++) {
@@ -537,7 +629,7 @@ function checkSql(parts, call, bindings, report) {
       if (/^(?:union|except|intersect)$/.test(word)) {
         query(items.slice(0, i), parent, hidden);
         query(items.slice(i + 1), parent, hidden);
-        return;
+        return [];
       }
       if (endFrom.test(word)) from = false;
       if (word === 'from') {
@@ -554,35 +646,44 @@ function checkSql(parts, call, bindings, report) {
       if (qualified) j += 2;
       const table = items[j];
       if (!table) continue;
-      let origin = name(j);
-      let local = !qualified && (source || word === 'in') && hidden.has(origin);
+      let alias = j + (key(j + 1) === '(' ? 2 : 1);
+      if (key(alias) === 'as') alias++;
+      const named = items[alias] && !endFrom.test(key(alias)) && !afterTable.test(key(alias));
       if (table.items) {
         if (!source) continue;
-        if (!/^(?:select|with|values)$/.test(table.items[0]?.key)) joined.add(j);
-        const inner = operand(table.items);
-        origin = inner?.name.toLowerCase() ?? '';
-        local = !inner?.qualifier && hidden.has(origin);
-      } else if (!local) {
+        consumed.add(j);
+        const group = !/^(?:select|with|values)$/.test(table.items[0]?.key);
+        const nested = query(table.items, group ? scope : parent, hidden, group);
+        // 单表外层命名会替换内层别名，连接组外层命名仍保留各个成员。
+        if (!named || nested.length > 1) scope.sources.push(...nested);
+        if (named) scope.sources.push({ alias: name(alias), columns: nested.flatMap((rel) => rel.columns) });
+        continue;
+      }
+      const origin = name(j);
+      let columns = !qualified && (source || word === 'in') ? hidden.get(origin) : undefined;
+      if (!columns) {
         found(table);
-        if (name(j).startsWith('pragma_') && tablePragma.test(name(j).slice(7)) && key(j + 1) === '(') {
+        columns = [];
+        if (catalogName.test(origin)) {
+          columns.push({ name: 'name', catalog: true });
+          if (origin !== 'pragma_table_list') columns.push({ name: 'tbl_name', catalog: true });
+        }
+        if (origin.startsWith('pragma_') && tablePragma.test(origin.slice(7)) && key(j + 1) === '(') {
           const args = items[j + 1].items;
           const comma = args.findIndex((arg) => arg.key === ',');
           const arg = operand(comma < 0 ? args : args.slice(0, comma));
           if (arg?.key === "'" || arg?.slot) found(arg);
         }
       }
-      if (!source) continue;
-      let alias = j + (key(j + 1) === '(' ? 2 : 1);
-      if (key(alias) === 'as') alias++;
-      const named = items[alias] && !endFrom.test(key(alias)) && !afterTable.test(key(alias));
-      scope.sources.set(named ? name(alias) : origin, local ? '' : origin);
+      if (source) scope.sources.push({ alias: named ? name(alias) : origin, columns });
     }
     checkComparisons(items, scope, found);
     for (let i = 0; i < items.length; i++) {
-      if (items[i].items) query(items[i].items, scope, hidden, joined.has(i));
+      if (items[i].items && !consumed.has(i)) query(items[i].items, scope, hidden);
     }
+    return groupFrom ? scope.sources : [{ alias: '', columns: projectedColumns(items, scope) }];
   }
-  query(words, null, new Set());
+  query(words, null, new Map());
 }
 
 function checkTables(tokens, add) {
@@ -607,10 +708,17 @@ function checkTables(tokens, add) {
         constants.delete(declaration);
         if (word(i) === '{' || word(i) === '[') {
           constants.set(declaration, { group: readBindings(tokens, i, constants) });
+        } else if (word(i + 1) === '.' && word(i + 2) === 'prepare' && word(i + 3) === '(') {
+          const sql = stringExpression(tokens, i + 4, constants);
+          if (word(sql.next) === ')' && word(sql.next + 1) !== '.') constants.set(declaration, { statement: sql.parts });
         }
       }
     }
     if (word(i) === '{') scopes.push(new Map(constants));
+    if (word(i + 1) === '.' && word(i - 1) !== '.') {
+      const statement = constants.get(word(i))?.statement;
+      if (statement) checkSql(statement, 'prepare', boundNames(tokens, i, constants), report);
+    }
     const call = word(i - 1) === '(' && /^(?:table|query|prepare|exec|pragma)$/.test(word(i - 2)) ? word(i - 2) : '';
     if (!declaration && !call && !quoted.test(word(i)) && word(i + 1) !== '+') continue;
     const { parts, next } = stringExpression(tokens, i, constants);
@@ -620,7 +728,7 @@ function checkTables(tokens, add) {
       constants.set(declaration, parts);
       if (word(i + 1) === ',') nextDeclaration = i + 2;
     }
-    const bindings = call ? boundNames(tokens, i + 1, constants) : [];
+    const bindings = call && word(i + 1) === ')' ? boundNames(tokens, i + 1, constants) : [];
     checkSql(parts, call, bindings, report);
   }
 }
@@ -635,7 +743,7 @@ function checkSource(file, src, add) {
   }
   const tokens = tokenize(src);
   checkModules(file, src, tokens, add);
-  if (/host_|\+|\$\{/i.test(src)) checkTables(tokens, add);
+  if (/host_|\\[ux]|\+|\$\{|(?:sqlite|pragma)_/i.test(src)) checkTables(tokens, add);
   // 模板的文本和表达式分开检查，表达式中仍可能调用 require 或执行查询。
   for (const token of tokens) {
     if (token.text[0] !== '\x60' || !/import|require|host_/i.test(token.text)) continue;

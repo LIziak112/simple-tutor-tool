@@ -7,14 +7,16 @@ import (
 )
 
 var (
-	v22SQLSource     = regexp.MustCompile(`(?i)host_|\+|\$\{`)
-	v22Interpolation = regexp.MustCompile(`\\[\s\S]|\$\{([^{}]*)\}`)
-	v22SQLToken      = regexp.MustCompile(`--[^\n\r]*|/\*[\s\S]*?(?:\*/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]*\]|\?\d*|[:@$][\p{L}\p{M}\p{N}\p{Pc}$]+|[\p{L}\p{M}\p{N}\p{Pc}$]+|==|[^\s\v\p{Z}\x{feff}]`)
-	v22TableName     = regexp.MustCompile(`(?i)^host_[a-z0-9_]*\??$`)
-	v22Catalog       = regexp.MustCompile(`^(?:sqlite_(?:temp_)?(?:master|schema)|pragma_table_list)$`)
-	v22TablePragma   = regexp.MustCompile(`^(?:table_info|table_xinfo|table_list|index_list|foreign_key_list|foreign_key_check|integrity_check|quick_check)$`)
-	v22EndFrom       = regexp.MustCompile(`^(?:where|group|having|window|order|limit|returning|set|values|union|except|intersect)$`)
-	v22AfterTable    = regexp.MustCompile(`^(?:join|left|right|inner|outer|full|cross|natural|on|using|indexed|not|,|;|\()$`)
+	v22SQLSource       = regexp.MustCompile(`(?i)host_|\\[ux]|\+|\$\{|(?:sqlite|pragma)_`)
+	v22Interpolation   = regexp.MustCompile(`\\(?:u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\})|x[\da-fA-F]{2}|\r\n|[\s\S])|\$\{([^{}]*)\}`)
+	v22SQLToken        = regexp.MustCompile(`--[^\n\r]*|/\*[\s\S]*?(?:\*/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]*\]|\?\d*|[:@$][\p{L}\p{M}\p{N}\p{Pc}$]+|[\p{L}\p{M}\p{N}\p{Pc}$]+|\|\||==|[^\s\v\p{Z}\x{feff}]`)
+	v22TableName       = regexp.MustCompile(`(?i)^host_[a-z0-9_]*\??$`)
+	v22Catalog         = regexp.MustCompile(`^(?:sqlite_(?:temp_)?(?:master|schema)|pragma_table_list)$`)
+	v22TablePragma     = regexp.MustCompile(`^(?:table_info|table_xinfo|table_list|index_list|foreign_key_list|foreign_key_check|integrity_check|quick_check)$`)
+	v22EndFrom         = regexp.MustCompile(`^(?:where|group|having|window|order|limit|returning|set|values|union|except|intersect)$`)
+	v22AfterTable      = regexp.MustCompile(`^(?:join|left|right|inner|outer|full|cross|natural|on|using|indexed|not|,|;|\()$`)
+	v22ExpressionStart = regexp.MustCompile(`^(?:select|distinct|all|where|having|on|and|or|not|when|then|else|case|by|returning)$`)
+	v22FunctionName    = regexp.MustCompile(`^(?:[\p{L}_]|$)`)
 )
 
 type v22Binding struct {
@@ -23,8 +25,9 @@ type v22Binding struct {
 }
 
 type v22Constant struct {
-	parts v22Tokens
-	group []v22Binding
+	parts     v22Tokens
+	group     []v22Binding
+	statement v22Tokens
 }
 
 type v22Strings map[string]v22Constant
@@ -52,16 +55,9 @@ func (constants v22Strings) stringParts(t v22Token) v22Tokens {
 		}
 		at := t.offset + m[0]
 		if m[2] < 0 {
-			esc := text[m[0]+1 : m[1]]
-			switch esc {
-			case "n":
-				esc = "\n"
-			case "r":
-				esc = "\r"
-			case "t":
-				esc = "\t"
+			if esc := v22DecodeEscape(text[m[0]:m[1]]); esc != "" {
+				parts = append(parts, v22Token{esc, at})
 			}
-			parts = append(parts, v22Token{esc, at})
 		} else {
 			expr := v22Tokenize(text[m[2]:m[3]])
 			for j := range expr {
@@ -172,6 +168,16 @@ func (tokens v22Tokens) readBindings(open int, constants v22Strings) []v22Bindin
 			} else if end != start+1 {
 				continue
 			}
+		} else if word(start) == "." && word(start+1) == "." && word(start+2) == "." {
+			array := start + 3
+			if word(array) == "[" {
+				bindings = append(bindings, tokens.readBindings(array, constants)...)
+			} else if group := constants[word(array)].group; end == array+1 && group != nil {
+				bindings = append(bindings, group...)
+			} else {
+				break
+			}
+			continue
 		} else if start == open+1 {
 			if first == "{" || len(ranges) == 1 && first == "[" {
 				bindings = append(bindings, tokens.readBindings(start, constants)...)
@@ -193,7 +199,7 @@ func (tokens v22Tokens) readBindings(open int, constants v22Strings) []v22Bindin
 
 func (tokens v22Tokens) boundNames(after int, constants v22Strings) []v22Binding {
 	word := tokens.at
-	for word(after) == ")" && word(after+1) == "." && word(after+3) == "(" {
+	for word(after+1) == "." && word(after+3) == "(" {
 		switch word(after + 2) {
 		case "get", "all", "iterate", "bind", "run":
 			return tokens.readBindings(after+3, constants)
@@ -303,16 +309,37 @@ func v22SQLGroups(sql string, bindings []v22Binding) v22SQL {
 	return root
 }
 
-// 仅剥去包住整个操作数的括号和排序规则。保留列的限定名，不把普通列当成字符串值。
+// 只合并可确定的文本。比较仍指向第一段非空字面量或绑定值。
 func (words v22SQL) operand() *v22SQLWord {
 	for words.key(len(words)-2) == "collate" {
 		words = words[:len(words)-2]
+	}
+	if len(words) == 0 {
+		return nil
 	}
 	if len(words) == 1 {
 		if words[0].items != nil {
 			return words[0].items.operand()
 		}
 		return words[0]
+	}
+	if words.key(0) == "select" {
+		value := words[1:].operand()
+		if value != nil && (value.key == "'" || value.slot != 0) {
+			return value
+		}
+		return nil
+	}
+	for _, word := range words {
+		if word.key == "||" {
+			return words.concat()
+		}
+	}
+	if len(words) == 2 && words.key(0) == "cast" {
+		args := words[1].items
+		if args.key(len(args)-2) == "as" && args.key(len(args)-1) == "text" {
+			return args[:len(args)-2].operand()
+		}
 	}
 	if end := len(words); (end == 3 || end == 5) && words.key(end-2) == "." {
 		token := *words[end-1]
@@ -322,37 +349,127 @@ func (words v22SQL) operand() *v22SQLWord {
 	return nil
 }
 
+func (words v22SQL) concat() *v22SQLWord {
+	var first *v22SQLWord
+	var name strings.Builder
+	start := 0
+	for i := 0; i <= len(words); i++ {
+		if i < len(words) && words.key(i) != "||" {
+			continue
+		}
+		part := words[start:i].operand()
+		if part == nil {
+			return nil
+		}
+		text := part.name
+		if part.key != "'" {
+			if part.value.text == "" {
+				return nil
+			}
+			text = part.value.text
+		}
+		if first == nil && text != "" {
+			first = part
+		}
+		name.WriteString(text)
+		start = i + 1
+	}
+	if first == nil {
+		return nil
+	}
+	result := *first
+	if first.slot != 0 {
+		result.value.text = name.String()
+	} else {
+		result.name = name.String()
+	}
+	return &result
+}
+
+type v22Column struct {
+	name    string
+	catalog bool
+}
+
+type v22Relation struct {
+	alias   string
+	columns []v22Column
+}
+
 type v22SQLScope struct {
 	parent  *v22SQLScope
-	sources map[string]string
+	sources []v22Relation
 }
 
 func (scope *v22SQLScope) columnInCatalog(token *v22SQLWord) bool {
-	if token == nil || token.key == "'" {
+	if token == nil || token.key == "'" || token.slot != 0 {
 		return false
-	}
-	column := strings.ToLower(token.name)
-	if column != "name" && column != "tbl_name" {
-		return false
-	}
-	matches := func(source string) bool {
-		return v22Catalog.MatchString(source) && (source != "pragma_table_list" || column == "name")
 	}
 	for current := scope; current != nil; current = current.parent {
-		if token.qualifier != "" {
-			if source, ok := current.sources[token.qualifier]; ok {
-				return matches(source)
+		matched := false
+		for _, source := range current.sources {
+			if token.qualifier != "" && token.qualifier != source.alias {
+				continue
 			}
-		} else if len(current.sources) > 0 {
-			for _, source := range current.sources {
-				if matches(source) {
-					return true
+			matched = true
+			for _, column := range source.columns {
+				if column.name == strings.ToLower(token.name) {
+					if column.catalog {
+						return true
+					}
+					break
 				}
 			}
+		}
+		if matched {
 			return false
 		}
 	}
 	return false
+}
+
+// 括号表组保留原表的可见名称，SELECT 子查询只暴露明确投影的列。
+func (words v22SQL) projectedColumns(scope *v22SQLScope) []v22Column {
+	var columns []v22Column
+	if words.key(0) != "select" {
+		return nil
+	}
+	first := 1
+	if words.key(1) == "distinct" || words.key(1) == "all" {
+		first++
+	}
+	for i := first; i <= len(words); i++ {
+		if i < len(words) && words.key(i) != "," && words.key(i) != "from" {
+			continue
+		}
+		expr := words[first:i]
+		first = i + 1
+		label := ""
+		if n := len(expr); expr.key(n-2) == "as" {
+			label = expr.name(n - 1)
+			expr = expr[:n-2]
+		} else if n > 1 && expr.operand() == nil && expr[n-1].items == nil {
+			label = expr.name(n - 1)
+			expr = expr[:n-1]
+		}
+		field := expr.operand()
+		if field != nil && field.key == "*" {
+			for _, source := range scope.sources {
+				if field.qualifier == "" || field.qualifier == source.alias {
+					columns = append(columns, source.columns...)
+				}
+			}
+		} else {
+			if label == "" && field != nil {
+				label = strings.ToLower(field.name)
+			}
+			columns = append(columns, v22Column{label, scope.columnInCatalog(field)})
+		}
+		if words.key(i) == "from" {
+			break
+		}
+	}
+	return columns
 }
 
 type v22SQLMatch func(*v22SQLWord)
@@ -376,14 +493,21 @@ func (words v22SQL) checkComparisons(scope *v22SQLScope, found v22SQLMatch) {
 		if key(left) == "not" {
 			left--
 		}
-		for key(left-1) == "collate" {
-			left -= 2
-		}
 		start := left
-		if key(left-1) == "." {
+		for start >= 0 {
+			for key(start-1) == "collate" || key(start-1) == "." {
+				start -= 2
+			}
+			// 函数调用的参数括号不能独立作比较值。由 operand 决定整个调用能否静态求值。
+			if key(start) == "(" && start > 0 && !v22ExpressionStart.MatchString(key(start-1)) && v22FunctionName.MatchString(key(start-1)) {
+				start--
+			}
+			if key(start-1) != "||" {
+				break
+			}
 			start -= 2
 		}
-		if start < 0 || key(start-1) == "|" {
+		if start < 0 {
 			continue
 		}
 		a := words[start : left+1].operand()
@@ -408,11 +532,21 @@ func (words v22SQL) checkComparisons(scope *v22SQLScope, found v22SQLMatch) {
 		if op == "is" && key(right) == "distinct" && key(right+1) == "from" {
 			right += 2
 		}
-		end := right + 1
-		for key(end) == "." {
-			end += 2
+		end := right
+		for end < len(words) {
+			if key(end) == "cast" && key(end+1) == "(" {
+				end++
+			}
+			end++
+			for key(end) == "." || key(end) == "collate" {
+				end += 2
+			}
+			if key(end) != "||" {
+				break
+			}
+			end++
 		}
-		if end > len(words) || key(end) == "|" {
+		if end > len(words) {
 			continue
 		}
 		b := words[right:end].operand()
@@ -426,21 +560,32 @@ func (words v22SQL) checkComparisons(scope *v22SQLScope, found v22SQLMatch) {
 }
 
 // CTE 的列名和查询体都用括号包裹。先登记所有局部名称，限定库名的访问仍直达物理表。
-func (words v22SQL) withClauses(hidden map[string]bool) (map[string]bool, []v22SQL, v22SQL) {
-	local := map[string]bool{}
-	for name := range hidden {
-		local[name] = true
+type v22CTE struct {
+	name   string
+	fields []string
+	words  v22SQL
+}
+
+func (words v22SQL) withClauses(hidden map[string][]v22Column) (map[string][]v22Column, []v22CTE, v22SQL) {
+	local := map[string][]v22Column{}
+	for name, columns := range hidden {
+		local[name] = columns
 	}
 	key := words.key
 	i := 1
 	if key(i) == "recursive" {
 		i++
 	}
-	var bodies []v22SQL
+	var bodies []v22CTE
 	for i < len(words) {
-		cte := words.name(i)
+		cte := v22CTE{name: words.name(i)}
 		i++
 		if key(i) == "(" {
+			for _, field := range words[i].items {
+				if field.key != "," {
+					cte.fields = append(cte.fields, strings.ToLower(field.name))
+				}
+			}
 			i++
 		}
 		if key(i) != "as" {
@@ -456,8 +601,9 @@ func (words v22SQL) withClauses(hidden map[string]bool) (map[string]bool, []v22S
 		if key(i) != "(" {
 			break
 		}
-		local[cte] = true
-		bodies = append(bodies, words[i].items)
+		local[cte.name] = nil
+		cte.words = words[i].items
+		bodies = append(bodies, cte)
 		i++
 		if key(i) != "," {
 			break
@@ -485,8 +631,8 @@ func (words v22SQL) pragma(found v22SQLMatch) {
 	}
 }
 
-// 递归处理括号，但只让当前查询的 FROM、JOIN 和同名 CTE 影响本层。先收全来源再判断投影和条件。
-func (words v22SQL) query(parent *v22SQLScope, hidden map[string]bool, groupFrom bool, found v22SQLMatch) {
+// 递归处理括号。先收全当前层的来源，再判断投影和条件。
+func (words v22SQL) query(parent *v22SQLScope, hidden map[string][]v22Column, groupFrom bool, found v22SQLMatch) []v22Relation {
 	key, name := words.key, words.name
 	first := 0
 	for i, w := range words {
@@ -499,23 +645,30 @@ func (words v22SQL) query(parent *v22SQLScope, hidden map[string]bool, groupFrom
 	}
 	if first > 0 {
 		words[first:].query(parent, hidden, false, found)
-		return
+		return nil
 	}
 	if key(0) == "with" {
 		local, bodies, main := words.withClauses(hidden)
 		if len(bodies) > 0 {
 			for _, body := range bodies {
-				body.query(parent, local, false, found)
+				if result := body.words.query(parent, local, false, found); len(result) > 0 {
+					columns := result[0].columns
+					for j := range columns {
+						if j < len(body.fields) {
+							columns[j].name = body.fields[j]
+						}
+					}
+					local[body.name] = columns
+				}
 			}
-			main.query(parent, local, false, found)
-			return
+			return main.query(parent, local, false, found)
 		}
 	}
 	if key(0) == "pragma" {
 		words.pragma(found)
 	}
-	scope := &v22SQLScope{parent: parent, sources: map[string]string{}}
-	joined := map[int]bool{}
+	scope := &v22SQLScope{parent: parent}
+	consumed := map[int]bool{}
 	from, ddl := groupFrom, false
 	start := 0
 	if groupFrom {
@@ -530,7 +683,7 @@ func (words v22SQL) query(parent *v22SQLScope, hidden map[string]bool, groupFrom
 		case "union", "except", "intersect":
 			words[:i].query(parent, hidden, false, found)
 			words[i+1:].query(parent, hidden, false, found)
-			return
+			return nil
 		case "from":
 			if key(i-1) == "distinct" && (key(i-2) == "is" || key(i-2) == "not" && key(i-3) == "is") {
 				continue
@@ -566,24 +719,49 @@ func (words v22SQL) query(parent *v22SQLScope, hidden map[string]bool, groupFrom
 			continue
 		}
 		table := words[j]
-		origin := name(j)
-		local := !qualified && (source || word == "in") && hidden[origin]
+		alias := j + 1
+		if key(alias) == "(" {
+			alias++
+		}
+		if key(alias) == "as" {
+			alias++
+		}
+		named := alias < len(words) && !v22EndFrom.MatchString(key(alias)) && !v22AfterTable.MatchString(key(alias))
 		if table.items != nil {
 			if !source {
 				continue
 			}
+			consumed[j] = true
+			group, outer := true, scope
 			switch table.items.key(0) {
 			case "select", "with", "values":
-			default:
-				joined[j] = true
+				group, outer = false, parent
 			}
-			origin = ""
-			if inner := table.items.operand(); inner != nil {
-				origin = strings.ToLower(inner.name)
-				local = inner.qualifier == "" && hidden[origin]
+			nested := table.items.query(outer, hidden, group, found)
+			// 单表外层命名会替换内层别名，连接组外层命名仍保留各个成员。
+			if !named || len(nested) > 1 {
+				scope.sources = append(scope.sources, nested...)
 			}
-		} else if !local {
+			if named {
+				relation := v22Relation{alias: name(alias)}
+				for _, rel := range nested {
+					relation.columns = append(relation.columns, rel.columns...)
+				}
+				scope.sources = append(scope.sources, relation)
+			}
+			continue
+		}
+		origin := name(j)
+		columns, local := hidden[origin]
+		if !local || qualified || !source && word != "in" {
 			found(table)
+			columns = nil
+			if v22Catalog.MatchString(origin) {
+				columns = []v22Column{{"name", true}}
+				if origin != "pragma_table_list" {
+					columns = append(columns, v22Column{"tbl_name", true})
+				}
+			}
 			if strings.HasPrefix(origin, "pragma_") && v22TablePragma.MatchString(origin[7:]) && key(j+1) == "(" {
 				args := words[j+1].items
 				for k, arg := range args {
@@ -595,37 +773,29 @@ func (words v22SQL) query(parent *v22SQLScope, hidden map[string]bool, groupFrom
 				found.literal(args.operand())
 			}
 		}
-		if !source {
-			continue
+		if source {
+			if named {
+				origin = name(alias)
+			}
+			scope.sources = append(scope.sources, v22Relation{origin, columns})
 		}
-		alias := j + 1
-		if key(alias) == "(" {
-			alias++
-		}
-		if key(alias) == "as" {
-			alias++
-		}
-		label := origin
-		if alias < len(words) && !v22EndFrom.MatchString(key(alias)) && !v22AfterTable.MatchString(key(alias)) {
-			label = name(alias)
-		}
-		if local {
-			origin = ""
-		}
-		scope.sources[label] = origin
 	}
 	words.checkComparisons(scope, found)
 	for i, token := range words {
-		if token.items != nil {
-			token.items.query(scope, hidden, joined[i], found)
+		if token.items != nil && !consumed[i] {
+			token.items.query(scope, hidden, false, found)
 		}
 	}
+	if groupFrom {
+		return scope.sources
+	}
+	return []v22Relation{{columns: words.projectedColumns(scope)}}
 }
 
 func (parts v22Tokens) checkSQL(call string, bindings []v22Binding, report func(int, string)) {
 	sql := parts.joined()
 	lower := strings.ToLower(sql)
-	if !strings.Contains(lower, "host_") && (len(bindings) == 0 || !strings.Contains(lower, "pragma_") && !strings.Contains(lower, "sqlite_")) {
+	if !strings.Contains(lower, "host_") && (len(bindings) == 0 && !strings.Contains(sql, "||") || !strings.Contains(lower, "pragma_") && !strings.Contains(lower, "sqlite_")) {
 		return
 	}
 	found := func(token *v22SQLWord) {
@@ -687,6 +857,11 @@ func (tokens v22Tokens) checkTables(add v22Add) {
 				delete(constants, declaration)
 				if tokens.at(i) == "{" || tokens.at(i) == "[" {
 					constants[declaration] = v22Constant{group: tokens.readBindings(i, constants)}
+				} else if tokens.at(i+1) == "." && tokens.at(i+2) == "prepare" && tokens.at(i+3) == "(" {
+					sql, next := constants.stringExpression(tokens, i+4)
+					if tokens.at(next) == ")" && tokens.at(next+1) != "." {
+						constants[declaration] = v22Constant{statement: sql}
+					}
 				}
 			}
 		}
@@ -696,6 +871,11 @@ func (tokens v22Tokens) checkTables(add v22Add) {
 				child[k] = v
 			}
 			scopes = append(scopes, child)
+		}
+		if tokens.at(i+1) == "." && tokens.at(i-1) != "." {
+			if sql := constants[tokens.at(i)].statement; sql != nil {
+				sql.checkSQL("prepare", tokens.boundNames(i, constants), report)
+			}
 		}
 		call := ""
 		switch tokens.at(i - 2) {
@@ -719,7 +899,7 @@ func (tokens v22Tokens) checkTables(add v22Add) {
 			}
 		}
 		var bindings []v22Binding
-		if call != "" {
+		if call != "" && tokens.at(i+1) == ")" {
 			bindings = tokens.boundNames(i+1, constants)
 		}
 		parts.checkSQL(call, bindings, report)

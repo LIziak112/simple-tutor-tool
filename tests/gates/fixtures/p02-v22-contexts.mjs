@@ -24,6 +24,101 @@ const comparisons = [
   [sequences, `SELECT name FROM pragma_table_list WHERE name='${sequences}'`],
 ];
 
+const groupedCatalog = [
+  ...[
+    '(sqlite_schema AS s)',
+    '(main.sqlite_schema AS s) JOIN fresh f',
+    '(((main.sqlite_schema AS s)))',
+    '(sqlite_schema) AS s',
+    '(main.sqlite_schema AS inner_alias) AS s',
+    '(fresh f JOIN (sqlite_schema) AS s ON f.seq=39)',
+    '((fresh f, sqlite_schema s))',
+    '(fresh f JOIN sqlite_schema s ON f.seq=39) AS grp',
+  ].map((from) => [keys, `SELECT s.name FROM ${from} WHERE s.name='${keys}'`]),
+  [keys, `SELECT f.label FROM fresh f JOIN (main.sqlite_schema) AS s ON s.name='${keys}'`],
+  [keys, `SELECT s.name FROM fresh f, (main.sqlite_schema) AS s WHERE '${keys}'=s.name`],
+  [keys, `SELECT s.name FROM (sqlite_schema s) WHERE s.name='${keys}'`],
+  [keys, 'SELECT s.name FROM (main.sqlite_schema s) WHERE s.name=:name', { name: keys }],
+];
+
+const projectedCatalog = [
+  [keys, `SELECT name FROM (SELECT name FROM sqlite_schema) AS d WHERE d.name='${keys}'`],
+  [keys, `SELECT d.n FROM (SELECT s.name AS n FROM sqlite_schema s) AS d WHERE d.n='${keys}'`],
+  [keys, `SELECT d.n FROM (SELECT s.tbl_name AS n FROM (main.sqlite_schema s)) AS d WHERE d.n='${keys}'`],
+  [keys, `SELECT s.label FROM fresh AS s WHERE EXISTS (SELECT 1 FROM sqlite_schema s WHERE s.name='${keys}')`],
+];
+
+const fixedText = [
+  [keys, `${catalog} name='host_' || 'memo_client_keys'`],
+  [keys, `${catalog} ('host_' || 'memo_client_keys')=name`],
+  [keys, `${catalog} name=CAST('${keys}' AS TEXT)`],
+  [keys, `${catalog} CAST('${keys}' AS TEXT)=name`],
+  [keys, `${catalog} name=(SELECT '${keys}')`],
+  [keys, `${catalog} name IN (SELECT '${keys}')`],
+];
+
+const scopedControls = [
+  [null, `SELECT s.name FROM (fresh s JOIN sqlite_schema c ON c.name='fresh') AS grp WHERE s.name='${keys}'`],
+  [null, `SELECT s.name FROM (fresh s, sqlite_schema c) WHERE c.name='fresh' AND s.name='${keys}'`],
+  [null, `SELECT s.name FROM (sqlite_schema AS s) JOIN fresh f ON s.name=f.host_status WHERE f.name='${keys}'`],
+  [null, `SELECT s.name FROM (fresh s) WHERE s.name='${keys}'
+    AND EXISTS (SELECT 1 FROM sqlite_schema s WHERE s.name='fresh')`],
+  [null, `SELECT s.name FROM (sqlite_schema s) WHERE s.name='fresh'
+    AND EXISTS (SELECT 1 FROM fresh s WHERE s.name='${keys}')`],
+  [null, `SELECT q.name FROM (SELECT f.name AS name FROM fresh f) AS q WHERE q.name='${keys}'`],
+  [null, `SELECT q.name FROM (SELECT s.name AS catalog_name, f.name AS name
+    FROM sqlite_schema s JOIN fresh f ON s.name='fresh') AS q WHERE q.name='${keys}'`],
+  [null, `SELECT name FROM fresh WHERE name='host_' || 'memo_client_keys'`],
+  [null, `SELECT name FROM fresh WHERE name=CAST('${keys}' AS TEXT)`],
+  [null, `SELECT name FROM fresh WHERE name IN (SELECT '${keys}')`],
+  [null, `${catalog} name=CAST('fresh' AS TEXT) AND (SELECT '${keys}') IS NOT NULL`],
+  [null, `SELECT 'host_' || 'memo_client_keys' FROM sqlite_schema WHERE name='fresh'`],
+  [null, `${catalog} name='fresh' OR upper('${keys}')=name`],
+  [null, `${catalog} name='fresh' OR name=upper('${keys}')`],
+];
+
+const localQueries = [
+  [keys, (db) => db.prepare('SELECT id FROM host\x5fmemo_client_keys').all()],
+  [keys, (db) => db.prepare('SELECT id FROM host_memo\u005fclient_keys').all()],
+  [keys, (db) => {
+    const stmt = db.prepare('SELECT name FROM sqlite_schema WHERE name=?');
+    return stmt.get('host_memo_client_keys');
+  }],
+  [keys, (db) => {
+    const name = 'host_memo_client_keys';
+    return db.prepare('SELECT name FROM sqlite_schema WHERE name=?').get(...[name]);
+  }],
+  [keys, (db) => {
+    const stmt = db.prepare('SELECT name FROM sqlite_schema WHERE name=?');
+    {
+      const stmt = db.prepare('SELECT name FROM fresh WHERE name=?');
+      stmt.get('host_memo_client_keys');
+    }
+    return stmt.get('host_memo_client_keys');
+  }],
+];
+
+const localControls = [
+  [null, 'SELECT s.name FROM (fresh s) WHERE s.name=:name', { name: keys }],
+  [null, (db) => db.prepare("SELECT label FROM fresh WHERE name='host\x5fmemo_client_keys'").all()],
+  [null, (db) => {
+    const stmt = db.prepare('SELECT name FROM sqlite_schema WHERE name=?');
+    if (stmt.get('fresh')) {
+      const stmt = db.prepare('SELECT name FROM fresh WHERE name=?');
+      return stmt.get('host_memo_client_keys');
+    }
+    return [];
+  }],
+  [null, (db) => {
+    const name = 'host_memo_client_keys';
+    if (db.prepare('SELECT name FROM fresh WHERE name=?').get(name)) {
+      const name = 'fresh';
+      return db.prepare('SELECT name FROM sqlite_schema WHERE name=?').get(...[name]);
+    }
+    return [];
+  }],
+];
+
 const bindings = [
   [keys, (db) => db.prepare('SELECT name FROM main.sqlite_schema AS s WHERE s.tbl_name=:target')
     .all({ target: 'host_memo_client_keys' })],
@@ -118,7 +213,9 @@ function sqlSample(db, [target, query, ...args], i) {
   }
   assert.deepEqual(read(), rows, input);
   if (!target) return { input, marks: [] };
-  const offset = input.lastIndexOf(input.includes(target) ? target : 'host_');
+  const offset = input.includes(target)
+    ? input.lastIndexOf(target)
+    : [...input.matchAll(/host(?:_|\\x5f|\\u005f)/gi)].at(-1)?.index ?? -1;
   return { input, marks: [{ offset, target, kind: 'sql' }] };
 }
 
@@ -161,7 +258,24 @@ const expressions = [
   `function f(): void { ${load}; }`,
 ];
 
-function moduleMarks(file, input) {
+const escapedImports = [
+  ...[
+    String.raw`@ownclass/web\u002dsdk`,
+    String.raw`@ownclass/web\u{2d}sdk`,
+    String.raw`@ownclass/web\x2dsdk`,
+    String.raw`@ownclass\/web-sdk`,
+  ].flatMap((path, i) => [
+    `export const lazy${i || ''} = () => import('${path}');`,
+    `export type T${i || ''} = import('${path}').PublicRunSpec;`,
+  ]),
+  String.raw`const ref: Promise<typeof import('@ownclass/web\u002dsdk')> = import('@ownclass/web\x2dsdk');`,
+];
+const escapedControls = [
+  String.raw`export const lazy = () => import('@ownclass/web\x5fsdk');`,
+  String.raw`export type T = import('@ownclass/web\u005fsdk').PublicRunSpec;`,
+];
+
+function moduleMarks(file, input, expectedModule) {
   const tree = ts.createSourceFile(file, input, ts.ScriptTarget.ES2022);
   assert.deepEqual(tree.parseDiagnostics, [], input);
   const marks = [];
@@ -170,7 +284,7 @@ function moduleMarks(file, input) {
     const runtime = ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword;
     if (type || runtime) {
       const arg = type ? node.argument.literal : node.arguments[0];
-      assert.equal(arg.text, sdk, input);
+      assert.equal(arg.text, expectedModule, input);
       marks.push({ offset: arg.getStart(tree) + 1, target: arg.text, kind: type ? 'type' : 'runtime' });
     }
     ts.forEachChild(node, visit);
@@ -180,16 +294,20 @@ function moduleMarks(file, input) {
 }
 
 function typeScriptSample(input) {
-  const marks = moduleMarks('portal.tsx', input);
+  return moduleSample(input, sdk);
+}
+
+function moduleSample(input, expectedModule) {
+  const marks = moduleMarks('portal.tsx', input, expectedModule);
   assert.ok(marks.length, input);
   const result = ts.transpileModule(input, {
     fileName: 'portal.tsx', reportDiagnostics: true,
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
   assert.deepEqual(result.diagnostics, [], input);
-  const kinds = moduleMarks('portal.js', result.outputText).map((mark) => mark.kind);
+  const kinds = moduleMarks('portal.js', result.outputText, expectedModule).map((mark) => mark.kind);
   assert.deepEqual(kinds, marks.map((mark) => mark.kind).filter((kind) => kind === 'runtime'), input);
-  return { input, marks };
+  return { input, marks: expectedModule === sdk ? marks : [] };
 }
 
 function sourceFile(file, samples) {
@@ -228,9 +346,20 @@ export function contextBatches() {
     const sqlFile = (rows) => sourceFile('apps/server/v22/server.mjs', rows.map((row, i) => sqlSample(db, row, i)));
     return [
       ['SQLite 普通值和局部同名遮蔽', sqlFile(controls)],
+      ['SQLite 关系分组和子查询中的普通值', sqlFile(scopedControls)],
+      ['SQLite 括号内目录表的可见别名', sqlFile(groupedCatalog)],
+      ['SQLite 单层投影与内层目录别名', sqlFile(projectedCatalog)],
+      ['SQLite 目录条件中的固定文本', sqlFile(fixedText)],
+      ['SQLite 局部声明遮蔽和业务值', sqlFile(localControls)],
+      ['SQLite 字面量转义和局部语句绑定', sqlFile(localQueries)],
       ['SQLite 目录与限定列的等值和模式比较', sqlFile(comparisons)],
       ['SQLite 参数调序、复用与命名对象', sqlFile(bindings)],
       ['SQLite 直接表读取和表元数据', sqlFile(directReads)],
+      ['TypeScript 转义后指向其他包',
+        sourceFile('apps/web/src/portals/PortalHost.tsx',
+          escapedControls.map((input) => moduleSample(input, '@ownclass/web_sdk')))],
+      ['TypeScript 转义后的旧包和原始列号',
+        sourceFile('apps/web/src/portals/PortalHost.tsx', escapedImports.map(typeScriptSample))],
       ['TypeScript 类型擦除与运行时表达式',
         sourceFile('apps/web/src/portals/PortalHost.tsx', signatures.map(typeScriptSample)),
         sourceFile('apps/web/src/portals/clients/v22-client-services.ts', expressions.map(typeScriptSample))],
