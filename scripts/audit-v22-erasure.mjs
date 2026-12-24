@@ -1,23 +1,21 @@
 import { readdirSync } from 'node:fs';
 import policy from './v22-erasure-policy.json' with { type: 'json' };
-import { isErasureColumn, validateErasurePolicy } from './v22-erasure-rules.mjs';
+import { findErasureColumns, validateErasurePolicy } from './v22-erasure-rules.mjs';
 
 export const V22_ERASURE_POLICY = policy;
 
 function discoverColumns(db, label) {
-  const rows = db.prepare(`
-    SELECT m.name AS tbl, c.name AS col,
-      EXISTS (
-        SELECT 1 FROM pragma_foreign_key_list(m.name) f
-        WHERE f."from" COLLATE NOCASE = c.name
-          AND f."table" COLLATE NOCASE IN ('principals', 'oc_runs', 'entities', 'spaces_v22')
-      ) AS scoped_ref
+  const fields = db.prepare(`
+    SELECT m.name AS tbl, c.name AS col, c.pk
     FROM sqlite_schema m JOIN pragma_table_xinfo(m.name) c
     WHERE m.type = 'table' AND m.name NOT GLOB 'sqlite_*'
-    ORDER BY m.name, c.cid
   `).all();
-  return rows.filter(({ tbl, col, scoped_ref }) => scoped_ref || isErasureColumn(tbl, col))
-    .map(({ tbl, col }) => [label, tbl, col].join('.'));
+  const refs = db.prepare(`
+    SELECT m.name AS tbl, f."from" AS col, f."table" AS parent, f."to" AS target, f.seq
+    FROM sqlite_schema m JOIN pragma_foreign_key_list(m.name) f
+    WHERE m.type = 'table' AND m.name NOT GLOB 'sqlite_*'
+  `).all();
+  return findErasureColumns(label, { fields, refs });
 }
 
 // 只读检查当前两个连接。此处只验处置登记，不执行或推断删除和恢复结果。

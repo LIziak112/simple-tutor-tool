@@ -55,6 +55,12 @@ export const UNIT_TEST_GLOBS = [
 ];
 const MANAGED_MJS_TEST_GLOBS = [...UNIT_TEST_GLOBS, GATE_TEST_GLOB, 'tests/e2e/*.test.mjs'];
 const V22_PACKAGE_GLOBS = ['packages/ownclass-l[0-4]/**', 'packages/authority-store/v22/**'];
+const V22_STORAGE_GLOBS = ['apps/server/v22/**', ...V22_PACKAGE_GLOBS, 'packages/better-sqlite3/**'];
+const V22_STORAGE_GATES = [
+  'tests/gates/erasure-ledger-parity.test.mjs',
+  'tests/gates/p02-v22-storage.test.mjs',
+  'tests/gates/sqlite-workspace-smoke.test.mjs',
+];
 export const PACKAGE_VITEST_GLOBS = ['packages/{contract,md-dsl,grading}/src/**', ...V22_PACKAGE_GLOBS]
   .map((dir) => dir + '/*.{test,spec}.ts');
 export const isPackageVitestFile = (file) => matchesAnyGlob(file, PACKAGE_VITEST_GLOBS);
@@ -394,6 +400,9 @@ export function planChangedVerification(changedFiles, opts = {}) {
     wipTestPresent ||
     unmanagedTestHit ||
     files.some((f) => ROOT_INFRA_FILES.has(f) || matchesAnyGlob(f, GATE_IMPACT_GLOBS));
+  const storageHit = !gatesHit && files.some((f) =>
+    !isPkgOrSpecTestFile(f) && /\.(?:[cm]?[jt]sx?|sql|json)$/i.test(f) &&
+    !/\/(?:__tests__|tests?|fixtures?|dist)\//.test(f) && matchesAnyGlob(f, V22_STORAGE_GLOBS));
 
   const browserMatchedFiles = files.filter((f) => matchesAnyGlob(f, BROWSER_IMPACT_GLOBS));
   const browserAffected = browserMatchedFiles.length > 0;
@@ -406,7 +415,8 @@ export function planChangedVerification(changedFiles, opts = {}) {
     runFastGuard: true,
     runFastBuild: true,
     runTypecheck,
-    runTestGates: gatesHit,
+    runTestGates: gatesHit || storageHit,
+    gateFiles: storageHit ? [...V22_STORAGE_GATES] : undefined,
     runModels: kernelOrSpecsHit,
     runStatechart: statechartHit,
     runUnit: unitTestHit,

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -134,6 +135,70 @@ test('Q02 新核心包的 TS 用例进入 Vitest 共享或隔离池，也能按�
     const suites = buildSuites({ cwd, scope: plan.vitestScope, files: [file] });
     assert.deepEqual(suites.map((s) => s.name), ['packages'], file);
     assert.ok(suites[0].args.includes(file), file);
+  }
+});
+
+test('Q02 增量命令在构建后执行双库检查，普通改动不扩大测试范围', async (t) => {
+  const dynamic = [
+    'tests/gates/erasure-ledger-parity.test.mjs',
+    'tests/gates/p02-v22-storage.test.mjs',
+    'tests/gates/sqlite-workspace-smoke.test.mjs',
+  ];
+  const all = [...dynamic, 'tests/gates/step0-gates-negative.test.mjs'];
+  const unit = 'tests/ownclass-v22/g1/service.test.mjs';
+  const server = 'apps/server/v22/server.mjs';
+  const sources = [
+    server, 'apps/server/v22/portal-schema.mjs',
+    'packages/authority-store/v22/storage.mjs', 'packages/better-sqlite3/lib/index.js',
+    'packages/ownclass-l2/kernel.mjs', 'packages/ownclass-l3/flow.mjs', 'packages/ownclass-l4/projections.mjs',
+  ];
+  const cases = [
+    ...sources.map((file) => [[file], dynamic]),
+    [[server, 'scripts/audit-v22-erasure.mjs'], all],
+    [['README.md'], []],
+    [['apps/web/src/styles/theme.css'], []],
+    [['packages/ownclass-l2/probe.test.ts'], []],
+  ];
+  for (const [files, expected] of cases) {
+    await t.test(files.join(' + '), async (subtest) => {
+      const { cwd, write } = fixture(subtest);
+      for (const file of files) write(file);
+      for (const file of [...all, unit]) {
+        write(file, `
+          import test from 'node:test';
+          import { writeFileSync } from 'node:fs';
+          test('${file}', () => writeFileSync('${file}.ran', 'ok', { flag: 'wx' }));
+        `);
+      }
+      const plan = planChangedVerification(files, { cwd });
+      const { nodes } = await buildChangedDagNodes(plan, { cwd, concurrency: 2 });
+      const gates = nodes.filter((node) => node.id === 'test:gates');
+      assert.equal(gates.length, expected.length ? 1 : 0);
+      if (!expected.length) return;
+      const unitNode = nodes.find((node) => node.id === 'test:unit:nobuild');
+      assert.ok(unitNode);
+      const [gate] = gates;
+      assert.deepEqual(gate.deps, ['fast-build']);
+      assert.equal(gate.cmd, process.execPath);
+      assert.equal(gate.args[0], '--test');
+      assert.deepEqual(gate.args.slice(1).sort(), expected);
+      // 子进程只跑临时工程的同名测试，每项实际执行后才写标记。
+      const env = { ...process.env, NODE_COMPILE_CACHE: join(cwd, '.cache') };
+      delete env.NODE_TEST_CONTEXT;
+      execFileSync(gate.cmd, gate.args, { cwd, env });
+      for (const file of expected) assert.equal(readFileSync(join(cwd, file + '.ran'), 'utf8'), 'ok');
+      if (files.length === 1 && files[0] === server) {
+        for (const script of ['run-unit-nobuild.mjs', 'verify-routing-plan.mjs', 'fast-build.mjs']) {
+          write('scripts/' + script, readFileSync(join(repo, 'scripts', script)));
+        }
+        assert.equal(unitNode.cmd, process.execPath);
+        assert.equal(unitNode.args[0], join(cwd, 'scripts/run-unit-nobuild.mjs'));
+        assert.ok(unitNode.args.includes('--cwd=' + cwd));
+        assert.deepEqual(discoverUnitFiles(cwd), [unit]);
+        execFileSync(unitNode.cmd, unitNode.args, { cwd, env });
+        assert.equal(readFileSync(join(cwd, unit + '.ran'), 'utf8'), 'ok');
+      }
+    });
   }
 });
 

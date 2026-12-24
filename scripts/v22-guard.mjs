@@ -28,16 +28,36 @@ const roots = [
 const ignored = /^(?:node_modules|dist|build|coverage|tests?|__tests__|fixtures|__fixtures__|__mocks__|__snapshots__)$/;
 const source = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const testFile = /\.(?:test|spec)\./;
-const commentOrString = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60)|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
-const imports = /\b(import|export|require)\s*(?:(\()\s*|((?:type\s+)?(?:[\w$]+\s*,?\s*)?(?:\*\s*(?:as\s+[\w$]+)?|\{[^{};]*\})?)\s*from\s*)?['"\x60]([^'"\x60\r\n]+)['"\x60]/g;
-const calls = /\b(?:import|require)\s*\(([^)]*)\)/g;
-const literal = /^\s*(?:'[^'\n]+'|"[^"\n]+"|\x60[^\x60$]+\x60)\s*(?:,|\s*$)/;
+// 保留原文偏移，注释、正则和普通字符串中的 import 不构成依赖。
+const jsToken = /\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|[\p{L}\p{M}\p{N}\p{Pc}$\u200c\u200d]+|\S/gu;
+const quoted = /^['"\x60]/;
+const interpolation = /\\[\s\S]|\$\{([^{}]*)\}/g;
+const regexPrefix = /^(?:[=(!,:\[|&?{};*%^~+-]|return|typeof|instanceof|in|of|void|delete|throw|new|case|yield|await|else|do)$/;
+const regexLiteral = /\/(?:\\.|[^\r\n/\\\[]|\[(?:\\.|[^\r\n\\\]])*\])+\/[\w$]*/y;
+
+function tokenize(src) {
+  const tokens = [];
+  const lexer = new RegExp(jsToken);
+  for (let m; (m = lexer.exec(src)); ) {
+    let text = m[0];
+    if (text.startsWith('//') || text.startsWith('/*')) continue;
+    if (text === '/' && (!tokens.length || regexPrefix.test(tokens.at(-1).text))) {
+      regexLiteral.lastIndex = m.index;
+      if (regexLiteral.test(src)) {
+        text = '//';
+        lexer.lastIndex = regexLiteral.lastIndex;
+      }
+    }
+    tokens.push({ text, offset: m.index });
+  }
+  return tokens;
+}
+
 const legacy = /(?:^|\/)(?:@learning-kernel\/|(?:v22-migrator-|migrate-v[23]-)[\w.-]+|(?:@ownclass\/(?:plugins|web-sdk|authority-store-legacy)|kernel-core|kernel-runtime|ownclass-plugins|ownclass-web-sdk|annotation-store|cognitive-core|portal-compat-routes)(?:[./]|$))/;
 const layerRef = /(?:^|\/)(?:@ownclass\/l|ownclass-l)([0-4])(?:[./]|$)/;
 const frontend = /^(?:apps\/web\/|packages\/(?:workspace-shell|kits\/))/;
 const persistence = /(?:^|\/)(?:apps\/server|@ownclass\/server|authority-store|better-sqlite3|node:sqlite)(?:[./]|$)/;
 const ui = /(?:^|\/)(?:workspace-shell|ink-kit|apps\/web)(?:[./]|$)/;
-const oldTable = /\b(?:(?:from|join|update|into|table|references|on)\s+(?:(?:if\s+(?:not\s+)?exists|or\s+\w+)\s+)?(?:['"\x60\[]?\w+['"\x60\]]?\s*\.\s*)?|(?:table_(?:x?info)|table|query|prepare|exec)\s*\(\s*|name\s*=\s*)['"\x60\[]?(host_[a-z0-9_]*)/gi;
 
 const fixes = {
   EMPTY: '补齐该位置的生产源码，测试、声明和构建产物不能替代。',
@@ -70,13 +90,238 @@ function dependency(file, spec) {
   return '';
 }
 
-function typeOnly(clause, suffix, prefix) {
-  if (/^type\s+[*{\w$]/.test(clause)) return true;
-  if (clause.startsWith('{')) {
-    const names = clause.slice(1, -1).split(',').map((s) => s.trim()).filter(Boolean);
-    return names.length > 0 && names.every((s) => /^type\s+(?!as\b)/.test(s));
+// 只读当前声明的默认绑定、命名空间或具名列表，不越过无分号的下一条语句。
+function fromIndex(tokens, start) {
+  const word = (i) => tokens[i]?.text;
+  let i = start;
+  if (word(i) === 'type' && word(i + 1) !== 'from' && word(i + 1) !== ',') i++;
+  if (word(i) !== '*' && word(i) !== '{') {
+    i++;
+    if (word(i) === ',') i++;
   }
-  return /\btypeof\s+$/.test(prefix) || /^\s*\.\s*(?!then\b|catch\b|finally\b)[\w$]/.test(suffix);
+  if (word(i) === '*') {
+    i += word(i + 1) === 'as' ? 3 : 1;
+  } else if (word(i) === '{') {
+    while (i < tokens.length && word(i) !== '}') i++;
+    i++;
+  }
+  return word(i) === 'from' && quoted.test(word(i + 1)) ? i : -1;
+}
+
+function typeClause(tokens, start, end) {
+  if (tokens[start].text === 'type') return end > start + 1 && tokens[start + 1].text !== ',';
+  if (tokens[start].text !== '{' || end <= start + 2) return false;
+  for (let i = start + 1; i < end - 1; i++) {
+    if (tokens[i - 1].text !== '{' && tokens[i - 1].text !== ',') continue;
+    if (tokens[i].text !== 'type' || /^(?:as|,|})$/.test(tokens[i + 1].text)) return false;
+  }
+  return true;
+}
+
+function typeImport(tokens, i, end) {
+  // require 总会执行。只有 TS 类型位置的 import() 可以随类型一起擦除。
+  if (tokens[i].text !== 'import') return false;
+  const before = tokens[i - 1]?.text === 'typeof' ? i - 2 : i - 1;
+  const prev = tokens[before]?.text;
+  if (prev === '=') {
+    for (let j = before - 1; j >= 0 && !/^(?:const|let|var|;|=)$/.test(tokens[j].text); j--) {
+      if (tokens[j].text === 'type' && j < before - 1) return true;
+    }
+    return false;
+  }
+  if (tokens[i - 1]?.text === 'typeof') return true;
+  if (tokens[end + 1]?.text !== '.' || /^(then|catch|finally)$/.test(tokens[end + 2]?.text)) return false;
+  return /^(?:[:<,|&\[(]|as|extends|satisfies)$/.test(prev);
+}
+
+function checkModules(file, src, tokens, add) {
+  for (let i = 0; i < tokens.length; i++) {
+    const { text, offset } = tokens[i];
+    if (text !== 'import' && text !== 'export' && text !== 'require') continue;
+    let j = i + 1;
+    let isType = false;
+    if (tokens[j]?.text === '(') {
+      if (text === 'export') continue;
+      j++;
+      let depth = 1;
+      let end = j;
+      while (end < tokens.length) {
+        if (tokens[end].text === '(') depth++;
+        if (tokens[end].text === ')' && --depth === 0) break;
+        end++;
+      }
+      const arg = tokens[j]?.text;
+      if (!quoted.test(arg) || (arg.startsWith('\x60') && arg.includes('${')) ||
+          (end !== j + 1 && tokens[j + 1]?.text !== ',')) {
+        add('REVERSE', offset, src.slice(tokens[i + 1].offset + 1, tokens[end]?.offset).trim(), 'runtime');
+        continue;
+      }
+      isType = typeImport(tokens, i, end);
+    } else {
+      if (text === 'require') continue;
+      if (!quoted.test(tokens[j]?.text)) {
+        j = fromIndex(tokens, j);
+        if (j < 0) continue;
+        isType = typeClause(tokens, i + 1, j);
+        j++;
+      }
+    }
+    const spec = tokens[j].text.slice(1, -1);
+    const reason = dependency(file, spec);
+    if (reason) add(reason, tokens[j].offset + 1, spec, isType ? 'type' : 'runtime');
+  }
+}
+
+// 每段字符串带着源码位置。拼接、插值后，诊断仍指向写下表名的地方。
+function stringParts(token, constants) {
+  const { text, offset } = token;
+  if (!quoted.test(text)) return constants.get(text);
+  const parts = [];
+  let start = 1;
+  for (const match of text.matchAll(interpolation)) {
+    const [raw, binding] = match;
+    if (binding !== undefined && text[0] !== '\x60') continue;
+    if (match.index > start) parts.push({ text: text.slice(start, match.index), offset: offset + start });
+    const at = offset + match.index;
+    if (binding === undefined) {
+      parts.push({ text: ({ n: '\n', t: '\t', r: '\r' })[raw[1]] ?? raw[1], offset: at });
+    } else {
+      const expr = tokenize(binding);
+      const key = expr.length === 1 ? expr[0].text : '';
+      const value = constants.get(key);
+      if (value) parts.push(...value);
+      else if (quoted.test(key)) parts.push({ text: key.slice(1, -1), offset: at + expr[0].offset + 3 });
+      else parts.push({ text: '?', offset: at });
+    }
+    start = match.index + raw.length;
+  }
+  if (start < text.length - 1) parts.push({ text: text.slice(start, -1), offset: offset + start });
+  return parts;
+}
+
+const sqlToken = /--[^\n\r]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]*\]|[\p{L}\p{M}\p{N}\p{Pc}$]+|\S/gu;
+const tableName = /^host_\w*\??$/i;
+const endFrom = /^(?:where|group|having|window|order|limit|returning|set|values|union|except|intersect)$/;
+
+// 只把同一条 prepare(...).get(...) 等调用里的位置参数与问号配对。
+function boundNames(tokens, after, constants) {
+  const word = (i) => tokens[i]?.text;
+  if (word(after) !== ')' || word(after + 1) !== '.' || word(after + 3) !== '(' ||
+      !/^(?:get|all|iterate|bind|run)$/.test(word(after + 2))) return [];
+  const names = [];
+  for (let j = after + 4; j < tokens.length && word(j) !== ')'; j += 2) {
+    if (word(j + 1) !== ',' && word(j + 1) !== ')') return [];
+    const parts = stringParts(tokens[j], constants);
+    names.push(parts?.length ? { name: parts.map((part) => part.text).join(''), offset: parts[0].offset } : null);
+    if (word(j + 1) === ')') break;
+  }
+  return names;
+}
+
+function checkSql(parts, tableArgument, bindings, report) {
+  const sql = parts.map((part) => part.text).join('');
+  if (!bindings.length && !/host_/i.test(sql)) return;
+  const words = [];
+  for (const { 0: raw, index } of sql.matchAll(sqlToken)) {
+    if (raw.startsWith('--') || raw.startsWith('/*')) continue;
+    const quotedName = /^['"\x60\[]/.test(raw);
+    const name = quotedName ? raw.slice(1, -1) : raw;
+    words.push({ key: quotedName ? '' : raw.toLowerCase(), name, offset: index + Number(quotedName) });
+  }
+  const key = (i) => words[i]?.key;
+  let parameter = 0;
+  const found = (i) => {
+    if (key(i) === '?') {
+      const value = bindings[parameter];
+      if (value && tableName.test(value.name)) report(value.offset, value.name);
+      return;
+    }
+    if (!tableName.test(words[i]?.name)) return;
+    let { name, offset } = words[i];
+    for (const part of parts) {
+      if (offset < part.text.length) return report(part.offset + offset, name);
+      offset -= part.text.length;
+    }
+  };
+  if (tableArgument && words.length === 1 && key(0) !== '?') found(0);
+
+  // 每层括号有自己的 FROM 列表。函数参数、子查询和 ORDER BY 的逗号不会开始下一张表。
+  const parents = [];
+  let scope = {};
+  for (let i = 0; i < words.length; i++) {
+    const word = key(i);
+    if (word === '?') parameter++;
+    if (word === '(') {
+      parents.push(scope);
+      scope = { catalog: scope.catalog, from: scope.from && /^(?:from|join|,)$/.test(key(i - 1)) };
+      continue;
+    }
+    if (word === ')') {
+      scope = parents.pop() ?? {};
+      continue;
+    }
+    if (word === ';' || word === 'select') scope = {};
+    if (endFrom.test(word)) scope.from = false;
+    if (word === 'from') scope.from = true;
+    if (word === 'index' || word === 'trigger') scope.ddl = true;
+    if (scope.catalog && /^(?:name|tbl_name)$/i.test(words[i].name) && /^(?:=|is)$/.test(key(i + 1))) {
+      found(i + (key(i + 2) === '=' ? 3 : 2));
+    }
+    if (/^(?:pragma_)?table_x?info$/.test(word) && key(i + 1) === '(') found(i + 2);
+    if (!/^(?:from|join|into|update|references|table)$/.test(word) &&
+        !(scope.from && word === ',') && !(scope.ddl && word === 'on')) continue;
+
+    let j = i + 1;
+    if (key(j) === 'if') j += key(j + 1) === 'not' ? 3 : 2;
+    if (key(j) === 'or') j += 2;
+    while (key(j) === '(') j++;
+    if (key(j + 1) === '.') j += 2;
+    if (/^sqlite_(?:temp_)?(?:master|schema)$/i.test(words[j]?.name)) scope.catalog = true;
+    found(j);
+  }
+}
+
+function checkTables(tokens, add) {
+  const scopes = [new Map()];
+  let nextDeclaration = -1;
+  const reported = new Set();
+  const report = (offset, name) => {
+    const key = offset + '/' + name;
+    if (reported.has(key)) return;
+    reported.add(key);
+    add('HOST_TABLE', offset, name, 'sql');
+  };
+  const word = (i) => tokens[i]?.text;
+  for (let i = 0; i < tokens.length; i++) {
+    if (word(i) === '{') scopes.push(new Map(scopes.at(-1)));
+    if (word(i) === '}' && scopes.length > 1) scopes.pop();
+    const constants = scopes.at(-1);
+    let declaration;
+    if (word(i - 1) === '=') {
+      const name = word(i - 3) === ':' ? i - 4 : i - 2;
+      if (word(name - 1) === 'const' || name === nextDeclaration) {
+        declaration = word(name);
+        constants.delete(declaration);
+      }
+    }
+    const tableArgument = word(i - 1) === '(' && /^(?:table|query|prepare|exec)$/.test(word(i - 2));
+    if (!declaration && !tableArgument && !quoted.test(word(i)) && word(i + 1) !== '+') continue;
+    const parts = stringParts(tokens[i], constants);
+    if (!parts) continue;
+    const value = [...parts];
+    while (word(i + 1) === '+' && tokens[i + 2]) {
+      const more = stringParts(tokens[i + 2], constants);
+      if (!more) break;
+      value.push(...more);
+      i += 2;
+    }
+    if (declaration) {
+      constants.set(declaration, value);
+      if (word(i + 1) === ',') nextDeclaration = i + 2;
+    }
+    const bindings = tableArgument ? boundNames(tokens, i + 1, constants) : [];
+    checkSql(value, tableArgument, bindings, report);
+  }
 }
 
 function checkSource(file, src, add) {
@@ -85,22 +330,21 @@ function checkSource(file, src, add) {
       const reason = dependency(file, m[1]);
       if (reason) add(reason, m.index + 1, m[1], 'manifest');
     }
-    return;
+    return false;
   }
-  for (const m of src.matchAll(imports)) {
-    const [, , call, clause = '', spec] = m;
-    const reason = dependency(file, spec);
-    if (!reason) continue;
-    const end = m.index + m[0].length;
-    const isType = typeOnly(clause.trim(), call ? src.slice(end + 1) : '', call ? src.slice(0, m.index) : '');
-    add(reason, end - spec.length - 1, spec, isType ? 'type' : 'runtime');
+  const tokens = tokenize(src);
+  checkModules(file, src, tokens, add);
+  if (/host_|\+|\$\{/i.test(src)) checkTables(tokens, add);
+  // 模板的文本和表达式分开检查，表达式中仍可能调用 require 或执行查询。
+  for (const token of tokens) {
+    if (token.text[0] !== '\x60' || !/import|require|host_/i.test(token.text)) continue;
+    for (const match of token.text.matchAll(interpolation)) {
+      if (!match[1]) continue;
+      const base = token.offset + match.index + 2;
+      checkSource(file, match[1], (reason, offset, target, kind) => add(reason, base + offset, target, kind));
+    }
   }
-  for (const m of src.matchAll(calls)) {
-    if (!literal.test(m[1])) add('REVERSE', m.index, m[1].trim(), 'runtime');
-  }
-  for (const m of src.matchAll(oldTable)) {
-    add('HOST_TABLE', m.index + m[0].length - m[1].length, m[1], 'sql');
-  }
+  return tokens.length > 0;
 }
 
 export function isV22Path(file) {
@@ -135,19 +379,18 @@ export function scan(root, { requireNonEmpty = true } = {}) {
   const violations = [];
   for (const file of [...files, ...manifests]) {
     const raw = readFileSync(join(root, file), 'utf8');
-    const src = raw.replace(commentOrString, (m, str) => str ?? m.replace(/[^\n]/g, ' '));
-    if (src.trim() && !/\.d\.[cm]?ts$/.test(file)) {
-      for (const dir of required) {
-        if (dir === 'apps/web/src/portals' && file.startsWith(dir + '/clients/')) continue;
-        if (file === dir || file.startsWith(dir + '/') && !file.endsWith('.json')) covered.add(dir);
-      }
-    }
-    checkSource(file, src, (reason, offset, target, kind) => {
+    const hasCode = checkSource(file, raw, (reason, offset, target, kind) => {
       const prefix = raw.slice(0, offset);
       const line = prefix.split('\n').length;
       const column = [...prefix.slice(prefix.lastIndexOf('\n') + 1)].length + 1;
       violations.push({ reason, file, line, column, target, kind, exitPackage: exitPackage(file, reason), fix: fixes[reason] });
     });
+    if (hasCode && !/\.d\.[cm]?ts$/.test(file)) {
+      for (const dir of required) {
+        if (dir === 'apps/web/src/portals' && file.startsWith(dir + '/clients/')) continue;
+        if (file === dir || file.startsWith(dir + '/')) covered.add(dir);
+      }
+    }
   }
   if (requireNonEmpty) {
     for (const file of required) {

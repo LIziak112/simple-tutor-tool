@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -53,16 +54,13 @@ var (
 	v22Ignored     = regexp.MustCompile(`^(?:node_modules|dist|build|coverage|tests?|__tests__|fixtures|__fixtures__|__mocks__|__snapshots__)$`)
 	v22TestFile    = regexp.MustCompile(`\.(?:test|spec)\.`)
 	v22Declaration = regexp.MustCompile(`\.d\.[cm]?ts$`)
-	v22Imports     = regexp.MustCompile(`\b(import|export|require)\s*(?:(\()\s*|((?:type\s+)?(?:[\w$]+\s*,?\s*)?(?:\*\s*(?:as\s+[\w$]+)?|\{[^{};]*\})?)\s*from\s*)?['"\x60]([^'"\x60\r\n]+)['"\x60]`)
-	v22Calls       = regexp.MustCompile(`\b(?:import|require)\s*\(([^)]*)\)`)
-	v22Literal     = regexp.MustCompile(`^\s*(?:'[^'\n]+'|"[^"\n]+"|\x60[^\x60$]+\x60)\s*(?:,|\s*$)`)
+
 	v22ManifestKey = regexp.MustCompile(`"([^"\r\n]+)"\s*:`)
 	v22Legacy      = regexp.MustCompile(`(?:^|/)(?:@learning-kernel/|(?:v22-migrator-|migrate-v[23]-)[\w.-]+|(?:@ownclass/(?:plugins|web-sdk|authority-store-legacy)|kernel-core|kernel-runtime|ownclass-plugins|ownclass-web-sdk|annotation-store|cognitive-core|portal-compat-routes)(?:[./]|$))`)
 	v22Layer       = regexp.MustCompile(`(?:^|/)(?:@ownclass/l|ownclass-l)([0-4])(?:[./]|$)`)
 	v22Frontend    = regexp.MustCompile(`^(?:apps/web/|packages/(?:workspace-shell|kits/))`)
 	v22Persistence = regexp.MustCompile(`(?:^|/)(?:apps/server|@ownclass/server|authority-store|better-sqlite3|node:sqlite)(?:[./]|$)`)
 	v22UI          = regexp.MustCompile(`(?:^|/)(?:workspace-shell|ink-kit|apps/web)(?:[./]|$)`)
-	v22OldTable    = regexp.MustCompile(`(?i)\b(?:(?:from|join|update|into|table|references|on)\s+(?:(?:if\s+(?:not\s+)?exists|or\s+\w+)\s+)?(?:['"\x60\[]?\w+['"\x60\]]?\s*\.\s*)?|(?:table_(?:x?info)|table|query|prepare|exec)\s*\(\s*|name\s*=\s*)['"\x60\[]?(host_[a-z0-9_]*)`)
 )
 
 var v22Fixes = map[string]string{
@@ -124,9 +122,243 @@ func v22Dependency(file, spec string) string {
 	return ""
 }
 
-func (r *v22Report) checkSource(file, raw, src string) {
+// token 和拼接后的字符串片段都记录原始字节偏移，列号在输出时统一换算成字符数。
+type v22Token struct {
+	text   string
+	offset int
+}
+
+type v22Tokens []v22Token
+
+func (tokens v22Tokens) at(i int) string {
+	if i < 0 || i >= len(tokens) {
+		return ""
+	}
+	return tokens[i].text
+}
+
+type v22Add func(reason string, offset int, target, kind string)
+
+var (
+	v22Literal      = regexp.MustCompile(`^(?://[^\r\n\x{2028}\x{2029}]*|/\*[\s\S]*?\*/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60)`)
+	v22RegexLiteral = regexp.MustCompile(`^/(?:\\.|[^\r\n/\\\[]|\[(?:\\.|[^\r\n\\\]])*\])+/[\w$]*`)
+	v22RegexPrefix  = regexp.MustCompile(`^(?:[=(!,:\[|&?{};*%^~+-]|return|typeof|instanceof|in|of|void|delete|throw|new|case|yield|await|else|do)$`)
+)
+
+func v22Quoted(s string) bool {
+	return len(s) > 0 && (s[0] == '\'' || s[0] == '"' || s[0] == '`')
+}
+
+func v22WordSize(s string) int {
+	if isIdentByte(s[0]) {
+		return 1
+	}
+	if s[0] < utf8.RuneSelf {
+		return 0
+	}
+	ch, size := utf8.DecodeRuneInString(s)
+	if unicode.IsLetter(ch) || unicode.IsNumber(ch) || unicode.IsMark(ch) || unicode.Is(unicode.Pc, ch) || ch == '\u200c' || ch == '\u200d' {
+		return size
+	}
+	return 0
+}
+
+// 保留原文偏移，注释、正则和普通字符串中的 import 不构成依赖。
+func v22Tokenize(src string) v22Tokens {
+	var tokens v22Tokens
+	for i := 0; i < len(src); {
+		start := i
+		if isWsByte(src[i]) {
+			i++
+			continue
+		}
+		if src[i] == '/' || src[i] == '\'' || src[i] == '"' || src[i] == '`' {
+			if text := v22Literal.FindString(src[i:]); text != "" {
+				i += len(text)
+				if !strings.HasPrefix(text, "//") && !strings.HasPrefix(text, "/*") {
+					tokens = append(tokens, v22Token{text, start})
+				}
+				continue
+			}
+			if src[i] == '/' && (len(tokens) == 0 || v22RegexPrefix.MatchString(tokens.at(len(tokens)-1))) {
+				if literal := v22RegexLiteral.FindString(src[i:]); literal != "" {
+					i += len(literal)
+					tokens = append(tokens, v22Token{"//", start})
+					continue
+				}
+			}
+		}
+		for i < len(src) {
+			n := v22WordSize(src[i:])
+			if n == 0 {
+				break
+			}
+			i += n
+		}
+		if i == start {
+			ch, n := utf8.DecodeRuneInString(src[i:])
+			i += n
+			if unicode.Is(unicode.Z, ch) || ch == '\ufeff' {
+				continue
+			}
+		}
+		tokens = append(tokens, v22Token{src[start:i], start})
+	}
+	return tokens
+}
+
+// 只读当前声明的默认绑定、命名空间或具名列表，不越过无分号的下一条语句。
+func (tokens v22Tokens) fromIndex(i int) int {
+	if tokens.at(i) == "type" && tokens.at(i+1) != "from" && tokens.at(i+1) != "," {
+		i++
+	}
+	if tokens.at(i) != "*" && tokens.at(i) != "{" {
+		i++
+		if tokens.at(i) == "," {
+			i++
+		}
+	}
+	switch tokens.at(i) {
+	case "*":
+		if tokens.at(i+1) == "as" {
+			i += 3
+		} else {
+			i++
+		}
+	case "{":
+		for i < len(tokens) && tokens.at(i) != "}" {
+			i++
+		}
+		i++
+	}
+	if tokens.at(i) == "from" && v22Quoted(tokens.at(i+1)) {
+		return i
+	}
+	return -1
+}
+
+func (tokens v22Tokens) typeClause(start, end int) bool {
+	if tokens.at(start) == "type" {
+		return end > start+1 && tokens.at(start+1) != ","
+	}
+	if tokens.at(start) != "{" || end <= start+2 {
+		return false
+	}
+	for i := start + 1; i < end-1; i++ {
+		if tokens.at(i-1) != "{" && tokens.at(i-1) != "," {
+			continue
+		}
+		next := tokens.at(i + 1)
+		if tokens.at(i) != "type" || next == "as" || next == "," || next == "}" {
+			return false
+		}
+	}
+	return true
+}
+
+func (tokens v22Tokens) typeImport(i, end int) bool {
+	// require 总会执行。只有 TS 类型位置的 import() 可以随类型一起擦除。
+	if tokens.at(i) != "import" {
+		return false
+	}
+	before := i - 1
+	if tokens.at(before) == "typeof" {
+		before--
+	}
+	if tokens.at(before) == "=" {
+		for j := before - 1; j >= 0; j-- {
+			switch tokens.at(j) {
+			case "const", "let", "var", ";", "=":
+				return false
+			case "type":
+				if j < before-1 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if tokens.at(i-1) == "typeof" {
+		return true
+	}
+	prop := tokens.at(end + 2)
+	if tokens.at(end+1) != "." || prop == "then" || prop == "catch" || prop == "finally" {
+		return false
+	}
+	switch tokens.at(before) {
+	case ":", "<", ",", "|", "&", "[", "(", "as", "extends", "satisfies":
+		return true
+	}
+	return false
+}
+
+func (tokens v22Tokens) checkModules(file, src string, add v22Add) {
+	for i, t := range tokens {
+		if t.text != "import" && t.text != "export" && t.text != "require" {
+			continue
+		}
+		j := i + 1
+		isType := false
+		if tokens.at(j) == "(" {
+			if t.text == "export" {
+				continue
+			}
+			j++
+			depth, end := 1, j
+			for end < len(tokens) {
+				switch tokens.at(end) {
+				case "(":
+					depth++
+				case ")":
+					depth--
+				}
+				if depth == 0 {
+					break
+				}
+				end++
+			}
+			arg := tokens.at(j)
+			if !v22Quoted(arg) || (arg[0] == '`' && strings.Contains(arg, "${")) ||
+				(end != j+1 && tokens.at(j+1) != ",") {
+				stop := len(src)
+				if end < len(tokens) {
+					stop = tokens[end].offset
+				}
+				add("REVERSE", t.offset, strings.TrimSpace(src[tokens[i+1].offset+1:stop]), "runtime")
+				continue
+			}
+			isType = tokens.typeImport(i, end)
+		} else {
+			if t.text == "require" {
+				continue
+			}
+			if !v22Quoted(tokens.at(j)) {
+				j = tokens.fromIndex(j)
+				if j < 0 {
+					continue
+				}
+				isType = tokens.typeClause(i+1, j)
+				j++
+			}
+		}
+		literal := tokens.at(j)
+		if len(literal) < 2 {
+			continue
+		}
+		spec := literal[1 : len(literal)-1]
+		if reason := v22Dependency(file, spec); reason != "" {
+			kind := "runtime"
+			if isType {
+				kind = "type"
+			}
+			add(reason, tokens[j].offset+1, spec, kind)
+		}
+	}
+}
+
+func (r *v22Report) checkSource(file, src string) bool {
 	add := func(reason string, offset int, target, kind string) {
-		prefix := raw[:offset]
+		prefix := src[:offset]
 		line := strings.Count(prefix, "\n") + 1
 		column := utf8.RuneCountInString(prefix[strings.LastIndexByte(prefix, '\n')+1:]) + 1
 		r.Violations = append(r.Violations, v22Issue{reason, file, line, column, target, kind, v22ExitPackage(file, reason), v22Fixes[reason]})
@@ -138,32 +370,35 @@ func (r *v22Report) checkSource(file, raw, src string) {
 				add(reason, m[2], spec, "manifest")
 			}
 		}
-		return
+		return false
 	}
-	for _, m := range v22Imports.FindAllStringSubmatchIndex(src, -1) {
-		spec := src[m[8]:m[9]]
-		reason := v22Dependency(file, spec)
-		if reason == "" {
+	return v22CheckScript(file, src, add)
+}
+
+var v22EmbeddedCode = regexp.MustCompile(`(?i)import|require|host_`)
+
+func v22CheckScript(file, src string, add v22Add) bool {
+	tokens := v22Tokenize(src)
+	tokens.checkModules(file, src, add)
+	if v22SQLSource.MatchString(src) {
+		tokens.checkTables(add)
+	}
+	// 模板的文本和表达式分开检查，表达式中仍可能调用 require 或执行查询。
+	for _, token := range tokens {
+		if token.text[0] != '`' || !v22EmbeddedCode.MatchString(token.text) {
 			continue
 		}
-		kind := "runtime"
-		if m[6] >= 0 && isPureTypeClause(src[m[6]:m[7]]) ||
-			m[4] >= 0 && m[1] < len(src) && isTypeOnlyDynamicAt(src, m[0], m[1]+1) {
-			kind = "type"
-		}
-		add(reason, m[8], spec, kind)
-	}
-	for _, m := range v22Calls.FindAllStringSubmatchIndex(src, -1) {
-		arg := src[m[2]:m[3]]
-		if !v22Literal.MatchString(arg) {
-			add("REVERSE", m[0], strings.TrimSpace(arg), "runtime")
+		for _, m := range v22Interpolation.FindAllStringSubmatchIndex(token.text, -1) {
+			if m[2] < 0 || m[2] == m[3] {
+				continue
+			}
+			base := token.offset + m[2]
+			v22CheckScript(file, token.text[m[2]:m[3]], func(reason string, offset int, target, kind string) {
+				add(reason, base+offset, target, kind)
+			})
 		}
 	}
-	if strings.Contains(strings.ToLower(src), "host_") {
-		for _, m := range v22OldTable.FindAllStringSubmatchIndex(src, -1) {
-			add("HOST_TABLE", m[2], src[m[2]:m[3]], "sql")
-		}
-	}
+	return len(tokens) > 0
 }
 
 func isV22Path(file string) bool {
@@ -212,9 +447,8 @@ func scanV22(root string, requireNonEmpty bool) (v22Report, error) {
 			if err != nil {
 				return err
 			}
-			raw := string(data)
-			src := stripCommentsPreserveColsGo(raw)
-			if strings.TrimSpace(src) != "" && !v22Declaration.MatchString(rel) && isCodePath(rel) {
+			hasCode := r.checkSource(rel, string(data))
+			if hasCode && !v22Declaration.MatchString(rel) {
 				for _, key := range v22Required {
 					if key == "apps/web/src/portals" && strings.HasPrefix(rel, key+"/clients/") {
 						continue
@@ -224,7 +458,6 @@ func scanV22(root string, requireNonEmpty bool) (v22Report, error) {
 					}
 				}
 			}
-			r.checkSource(rel, raw, src)
 			return nil
 		})
 		if err != nil {

@@ -12,7 +12,12 @@ import (
 
 const erasureFile = "scripts/v22-erasure-policy.json"
 
-type erasureTargets map[string]map[string]bool
+type erasureTargets struct {
+	required map[string]map[string]bool
+	fields   map[string]string
+	primary  map[string]string
+	children map[string][]string
+}
 
 type erasureRule struct {
 	Action string `json:"action"`
@@ -20,21 +25,32 @@ type erasureRule struct {
 }
 
 var (
-	erasureSource = regexp.MustCompile(`^(?:apps/server/v22|packages/(?:ownclass-l[0-4]|authority-store/v22))/`)
-	erasureRename = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+(\w+)\s+RENAME\s+TO\s+(\w+)`)
-	erasureCreate = regexp.MustCompile(`(?i)\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s*\(([^;]+?)\)\s*(?:STRICT\s*)?;`)
-	erasureField  = regexp.MustCompile(`(?i)(?:^|,)\s*(\w+)\s+(?:TEXT|INTEGER|REAL|NUMERIC|BLOB|ANY)\b`)
-	erasureAdd    = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+(\w+)\s+ADD\s+(?:COLUMN\s+)?(\w+)`)
-	erasureEvent  = regexp.MustCompile(`\bbuildSkeleton\s*\(\s*\{[^{}]*?\bkind\s*:\s*['"]([^'"]+)['"]`)
-	erasureRecord = regexp.MustCompile(`\b(?:record|events\.push)\s*\(([^,)]*)`)
-	erasureKind   = regexp.MustCompile(`(?:^|[?:])\s*['"]([^'"]+)['"]`)
-	erasurePool   = regexp.MustCompile(`\bfolder\(\s*['"]([^'"]+)['"]`)
-	erasureCamel  = regexp.MustCompile(`([a-z])([A-Z])`)
-	erasureScoped = regexp.MustCompile(`(?:^|_)(?:student|learner|actor|principal|owner|participant|teacher|user|subject|account|run|rid|entity|space|namespace|ns)(?:_opaque)?(?:_ids?)?$`)
+	erasureSource  = regexp.MustCompile(`^(?:apps/server/v22|packages/(?:ownclass-l[0-4]|authority-store/v22))/`)
+	erasureQuoted  = regexp.MustCompile(`["\x60\[]([\w]+)["\x60\]]`)
+	erasureLiteral = regexp.MustCompile(`'(?:''|[^'])*'`)
+	erasureRename  = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+(\w+)\s+RENAME\s+TO\s+(\w+)`)
+	erasureCreate  = regexp.MustCompile(`(?i)\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s*\(([^;]+?)\)\s*(?:STRICT\s*)?;`)
+	erasureField   = regexp.MustCompile(`(?i)(?:^|,)\s*(\w+)\s+(?:TEXT|INTEGER|REAL|NUMERIC|BLOB|ANY)\b([^,]*)`)
+	erasureAdd     = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+(\w+)\s+ADD\s+(?:COLUMN\s+)?(\w+)([^;'"\x60]*)`)
+	erasurePK      = regexp.MustCompile(`(?i)\bPRIMARY\s+KEY\b`)
+	erasureTablePK = regexp.MustCompile(`(?i)\bPRIMARY\s+KEY\s*\(([^)]+)\)`)
+	erasureRef     = regexp.MustCompile(`(?i)\bREFERENCES\s+(\w+)(?:\s*\(\s*(\w+)\s*\))?`)
+	erasureTableFK = regexp.MustCompile(`(?i)\bFOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+(\w+)(?:\s*\(([^)]+)\))?`)
+	erasureEvent   = regexp.MustCompile(`\bbuildSkeleton\s*\(\s*\{[^{}]*?\bkind\s*:\s*['"]([^'"]+)['"]`)
+	erasureRecord  = regexp.MustCompile(`\b(?:record|events\.push)\s*\(([^,)]*)`)
+	erasureKind    = regexp.MustCompile(`(?:^|[?:])\s*['"]([^'"]+)['"]`)
+	erasurePool    = regexp.MustCompile(`\bfolder\(\s*['"]([^'"]+)['"]`)
+	erasureCamel   = regexp.MustCompile(`([a-z])([A-Z])`)
+	erasureScoped  = regexp.MustCompile(`(?:^|_)(?:student|learner|actor|principal|owner|participant|teacher|user|subject|account|run|rid|entity|space|namespace|ns)(?:_?opaque)?(?:_?ids?)?$`)
+	erasureRoleID  = regexp.MustCompile(`(?:^|_)(?:member|admin|author|creator|editor|reviewer|assignee|submitter|operator|recipient|sender)(?:_?opaque)?_?ids?$`)
 )
 
 func isErasureColumn(table, col string) bool {
-	name := strings.ToLower(erasureCamel.ReplaceAllString(col, "${1}_${2}"))
+	return matchesErasureName(table, strings.ToLower(col)) ||
+		matchesErasureName(table, strings.ToLower(erasureCamel.ReplaceAllString(col, "${1}_${2}")))
+}
+
+func matchesErasureName(table, name string) bool {
 	switch strings.ToLower(table) + "." + name {
 	case "principals.id", "memberships.id", "private_files.id", "staging_proposals_v22.id",
 		"oc_runs.id", "alias_history.old_id", "alias_history.current_id",
@@ -43,56 +59,131 @@ func isErasureColumn(table, col string) bool {
 		"oc_commands.k", "login_rate_limits_v22.scope_key", "causal_events.payload":
 		return true
 	}
-	return erasureScoped.MatchString(name) || name == "target" || name == "target_key"
+	return erasureScoped.MatchString(name) || erasureRoleID.MatchString(name) || name == "target" || name == "target_key"
 }
 
 func newErasureTargets() erasureTargets {
-	t := erasureTargets{"columns": {}, "events": {}, "pools": {"media_public": true, "artifacts_principal": true}}
+	t := erasureTargets{
+		required: map[string]map[string]bool{"columns": {}, "events": {}, "pools": {"media_public": true, "artifacts_principal": true}},
+		fields:   map[string]string{}, primary: map[string]string{}, children: map[string][]string{},
+	}
 	for _, event := range []string{"Event", "Attempt", "ObserveAid", "Govern", "Evaluate", "EvaluateSelf", "Synthesize", "Calibrate", "Consume", "Govern.RunReleased", "Govern.RunUnpublished"} {
-		t["events"][event] = true
+		t.required["events"][event] = true
 	}
 	return t
 }
 
-// 静态检查补充运行时审计，只提取源码中可读的建表、事件和建池语句。
+func erasureNames(list string) []string {
+	var names []string
+	for _, item := range strings.Split(list, ",") {
+		if parts := strings.Fields(item); len(parts) > 0 {
+			names = append(names, strings.ToLower(parts[0]))
+		}
+	}
+	return names
+}
+
+// 静态检查只读源码中的简单标识符。运行期另按 SQLite 的实际建表结果核对。
+func (targets erasureTargets) collectSchema(db, src string) {
+	src = erasureQuoted.ReplaceAllString(src, "$1")
+	renames := map[string]string{}
+	for _, m := range erasureRename.FindAllStringSubmatch(src, -1) {
+		renames[strings.ToLower(m[1])] = m[2]
+	}
+	renamed := func(table string) string {
+		if dst, ok := renames[strings.ToLower(table)]; ok {
+			return dst
+		}
+		return table
+	}
+	key := func(tbl, col string) string { return strings.ToLower(db + "." + tbl + "." + col) }
+	link := func(tbl, col, parent, target string, seq int) {
+		if target == "" {
+			target = fmt.Sprintf("#%d", seq)
+		}
+		from := key(renamed(parent), target)
+		targets.children[from] = append(targets.children[from], key(tbl, col))
+	}
+	column := func(tbl, col, tail string) {
+		id := key(tbl, col)
+		targets.fields[id] = db + "." + tbl + "." + col
+		if isErasureColumn(tbl, col) {
+			targets.required["columns"][targets.fields[id]] = true
+		}
+		if erasurePK.MatchString(tail) {
+			targets.primary[id] = key(tbl, "#0")
+		}
+		for _, ref := range erasureRef.FindAllStringSubmatch(tail, -1) {
+			link(tbl, col, ref[1], ref[2], 0)
+		}
+	}
+	for _, m := range erasureCreate.FindAllStringSubmatch(src, -1) {
+		tbl := renamed(m[1])
+		body := erasureLiteral.ReplaceAllString(m[2], "''")
+		if pk := erasureTablePK.FindStringSubmatch(body); pk != nil {
+			for seq, col := range erasureNames(pk[1]) {
+				targets.primary[key(tbl, col)] = key(tbl, fmt.Sprintf("#%d", seq))
+			}
+		}
+		for _, c := range erasureField.FindAllStringSubmatch(body, -1) {
+			column(tbl, c[1], c[2])
+		}
+		for _, fk := range erasureTableFK.FindAllStringSubmatch(body, -1) {
+			dest := erasureNames(fk[3])
+			for seq, col := range erasureNames(fk[1]) {
+				var target string
+				if seq < len(dest) {
+					target = dest[seq]
+				}
+				link(tbl, col, fk[2], target, seq)
+			}
+		}
+	}
+	for _, m := range erasureAdd.FindAllStringSubmatch(src, -1) {
+		column(renamed(m[1]), m[2], m[3])
+	}
+}
+
 func (targets erasureTargets) collect(file, src string) {
 	db := "workspace"
 	if strings.HasPrefix(file, "packages/authority-store/v22/") {
 		db = "authority"
 	}
-	renames := map[string]string{}
-	for _, m := range erasureRename.FindAllStringSubmatch(src, -1) {
-		renames[m[1]] = m[2]
-	}
-	column := func(name, col string) {
-		if dst, ok := renames[name]; ok {
-			name = dst
-		}
-		if isErasureColumn(name, col) {
-			targets["columns"][db+"."+name+"."+col] = true
-		}
-	}
-	for _, m := range erasureCreate.FindAllStringSubmatch(src, -1) {
-		for _, c := range erasureField.FindAllStringSubmatch(m[2], -1) {
-			column(m[1], c[1])
-		}
-	}
-	for _, m := range erasureAdd.FindAllStringSubmatch(src, -1) {
-		column(m[1], m[2])
-	}
+	targets.collectSchema(db, src)
 	for _, m := range erasureEvent.FindAllStringSubmatch(src, -1) {
-		targets["events"][m[1]] = true
+		targets.required["events"][m[1]] = true
 	}
 	if strings.HasPrefix(file, "packages/ownclass-l3/") {
 		for _, m := range erasureRecord.FindAllStringSubmatch(src, -1) {
 			for _, kind := range erasureKind.FindAllStringSubmatch(m[1], -1) {
-				targets["events"][kind[1]] = true
+				targets.required["events"][kind[1]] = true
 			}
 		}
 	}
 	if db == "authority" {
 		for _, m := range erasurePool.FindAllStringSubmatch(src, -1) {
-			targets["pools"][m[1]] = true
+			targets.required["pools"][m[1]] = true
+		}
+	}
+}
+
+// 所有文件收齐后再沿外键展开，显式目标列与省略列的主键序号都要核对。
+func (targets erasureTargets) followReferences() {
+	columns := targets.required["columns"]
+	var queue []string
+	for name := range columns {
+		queue = append(queue, strings.ToLower(name))
+	}
+	for i := 0; i < len(queue); i++ {
+		id := queue[i]
+		if pk := targets.primary[id]; pk != "" {
+			queue = append(queue, pk)
+		}
+		for _, child := range targets.children[id] {
+			if name := targets.fields[child]; name != "" && !columns[name] {
+				columns[name] = true
+				queue = append(queue, child)
+			}
 		}
 	}
 }
@@ -120,6 +211,7 @@ func erasureAction(section, target string) string {
 }
 
 func (targets erasureTargets) validate(root string, violations *[]string) {
+	targets.followReferences()
 	var policy map[string]map[string]erasureRule
 	raw, err := os.ReadFile(filepath.Join(root, erasureFile))
 	if err != nil || json.Unmarshal(raw, &policy) != nil {
@@ -132,10 +224,10 @@ func (targets erasureTargets) validate(root string, violations *[]string) {
 	for _, section := range []string{"columns", "events", "pools"} {
 		rules := policy[section]
 		for target := range rules {
-			targets[section][target] = true
+			targets.required[section][target] = true
 		}
 		var keys []string
-		for key := range targets[section] {
+		for key := range targets.required[section] {
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)

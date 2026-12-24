@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import Database from 'better-sqlite3';
 import { listen } from '../../apps/server/v22/server.mjs';
 import { append, buildSkeleton, lock, save } from '../../packages/ownclass-l2/kernel.mjs';
 import { auditErasure, V22_ERASURE_POLICY } from '../../scripts/audit-v22-erasure.mjs';
@@ -35,6 +36,79 @@ function checkRule(audit, section, target, actions, missingCode) {
   assert.deepEqual(audit(changePolicy(section, target)), [[missingCode, target]]);
   assert.deepEqual(audit(), []);
 }
+
+test('Q02 合成双库按外键指向的列追踪主体，保留实际库名和列名', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'oc-p02-foreign-keys-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const pool of ['media_public', 'artifacts_principal']) mkdirSync(join(root, pool));
+  const stores = { workspace: new Database(':memory:'), authority: new Database(':memory:') };
+  const columns = {};
+  for (const [name, db] of Object.entries(stores)) {
+    t.after(() => db.close());
+    db.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE principals(id TEXT PRIMARY KEY, badge TEXT UNIQUE);
+      CREATE TABLE admin_principals(principal_id TEXT PRIMARY KEY REFERENCES principals(id));
+      INSERT INTO principals VALUES ('p1', 'blue');
+      INSERT INTO admin_principals VALUES ('p1');
+    `);
+    const action = name === 'workspace' ? 'PURGE_ROWS' : 'RETAIN_AUTHORITY';
+    columns[`${name}.principals.id`] = { action, reason: '合成身份表' };
+    columns[`${name}.admin_principals.principal_id`] = { action, reason: '合成管理成员表' };
+  }
+  stores.workspace.exec('CREATE TABLE causal_events(skeleton_json TEXT)');
+  const audit = (rules = columns) => auditErasure({ ...stores, root, policy: { ...V22_ERASURE_POLICY, columns: rules } });
+  assert.deepEqual(audit().errors, []);
+  const probes = [
+    ['管理成员的身份外键', `
+      CREATE TABLE inbox(recipient TEXT REFERENCES admin_principals(principal_id));
+      INSERT INTO inbox VALUES ('p1');
+    `, ['inbox.recipient']],
+    ['多级引用、隐式主键和列名大小写', `
+      CREATE TABLE z_relay(ticket TEXT PRIMARY KEY REFERENCES ADMIN_PRINCIPALS);
+      CREATE TABLE inbox(Recipient TEXT, FOREIGN KEY(recipient) REFERENCES z_relay(TICKET));
+      INSERT INTO z_relay VALUES ('p1');
+      INSERT INTO inbox VALUES ('p1');
+    `, ['inbox.Recipient', 'z_relay.ticket']],
+    ['复合外键只跟踪主体对应的列', `
+      CREATE TABLE pairs(tag TEXT, principal_id TEXT REFERENCES principals(id), PRIMARY KEY(tag, principal_id));
+      CREATE TABLE inbox(category TEXT, recipient TEXT, FOREIGN KEY(category, recipient) REFERENCES pairs(tag, principal_id));
+      INSERT INTO pairs VALUES ('red', 'p1');
+      INSERT INTO inbox VALUES ('red', 'p1');
+    `, ['inbox.recipient', 'pairs.principal_id']],
+    ['同表普通唯一列不代表主体', `
+      CREATE TABLE inbox(recipient TEXT REFERENCES principals(badge));
+      INSERT INTO inbox VALUES ('blue');
+    `, []],
+  ];
+  for (const [name, db] of Object.entries(stores)) {
+    for (const [title, ddl, refs] of probes) {
+      await t.test(`${name} ${title}`, () => {
+        db.exec('SAVEPOINT probe');
+        try {
+          db.exec(ddl);
+          assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+          const targets = refs.map((key) => `${name}.${key}`);
+          const registered = { ...columns };
+          for (const target of targets) registered[target] = columns[`${name}.admin_principals.principal_id`];
+          const report = audit();
+          assert.deepEqual(report.errors, targets.map((target) => ({ code: 'UNREGISTERED_ERASURE_COLUMN', target })));
+          assert.deepEqual(report.columns, Object.keys(registered).sort());
+          assert.deepEqual(audit(registered).errors, []);
+          for (const target of targets) {
+            const missing = { ...registered };
+            delete missing[target];
+            assert.deepEqual(audit(missing).errors, [{ code: 'UNREGISTERED_ERASURE_COLUMN', target }]);
+            assert.deepEqual(audit(registered).errors, []);
+          }
+        } finally {
+          db.exec('ROLLBACK TO probe; RELEASE probe');
+        }
+        assert.deepEqual(audit().errors, []);
+      });
+    }
+  }
+});
 
 test('Q02 两个库逐列核对主体、场次与权威记录，同表加列或新建表均不能漏检', async (t) => {
   const { workspace, authority, root, audit, close } = await openService(t);

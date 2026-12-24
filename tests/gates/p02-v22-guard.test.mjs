@@ -117,7 +117,27 @@ test('Q01 两套门禁在同一最小工程上独立检查真实入口、旧包�
   }
 
   const l0 = 'packages/ownclass-l0/registry.js';
+  const l2 = 'packages/ownclass-l2/kernel.mjs';
+  const portal = 'apps/web/src/portals/PortalHost.tsx';
+  const server = 'apps/server/v22/server.mjs';
   const mutations = [
+    ['HOST_TABLE', server, "db.prepare('SELECT id FROM /* see index */ host_students');", 'sql', 'host_students'],
+    ['HOST_TABLE', server, "db.prepare('SELECT p.id FROM people p, host_students h WHERE h.id = p.id');", 'sql', 'host_students'],
+    ['HOST_TABLE', server, "const table = 'host_students'; db.prepare(`SELECT id FROM ${table}`);", 'sql', 'host_students'],
+    ['HOST_TABLE', server, `db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_students'");`,
+      'sql', 'host_students'],
+    [null, server, `db.prepare("SELECT id FROM people WHERE name = 'host_status'");`],
+    [null, server, "db.prepare('SELECT id FROM people ORDER BY name, host_status');"],
+    [null, server, "db.prepare('SELECT id FROM people /* JOIN host_students ON 1 */');"],
+    [null, server, "const label = 'host_status'; db.prepare(`SELECT id FROM people WHERE name = '${label}'`);"],
+    [null, l2, "import\u00a0* as 资源 from '../ownclass-l1/assets.mjs';"],
+    ['LEGACY', portal, "import * as 旧端 from '@ownclass/web-sdk';", 'runtime'],
+    ['LEGACY', portal, "import type * as 旧端 from '@ownclass/web-sdk';", 'type'],
+    ['LEGACY', portal, "import\u00a0* as legacy from '@ownclass/web-sdk';", 'runtime'],
+    ['REVERSE', l2, "import * as 流程 from '../ownclass-l3/flow.mjs';", 'runtime'],
+    ['LEGACY', portal, "const core = require('@ownclass/web-sdk').createClient();", 'runtime'],
+    ['LEGACY', portal, "type Client = import('@ownclass/web-sdk').Client;", 'type'],
+    ['LEGACY', portal, "type Module = typeof import('@ownclass/web-sdk');", 'type'],
     ['LEGACY', 'apps/server/v22/server.mjs', "export * from '../../../scripts/v22-migrator-protocols.mjs';", 'runtime'],
     ['LEGACY', 'packages/ownclass-l1/assets.mjs', "import '../../scripts/migrate-v2-assets.mjs';", 'runtime'],
     ['REVERSE', l0, "export type * from '@ownclass/authority-store/v22';", 'type'],
@@ -149,15 +169,16 @@ test('Q01 两套门禁在同一最小工程上独立检查真实入口、旧包�
       mutations.push(['REVERSE', `${dir}/${requiredSources[dir]}`, `import '@ownclass/l${to}';`]);
     }
   }
-  for (const [reason, file, input, kind] of mutations) {
+  for (const [reason, file, input, kind, expectedTarget] of mutations) {
     await t.test(`${file} ${input}`, () => {
       const original = readFileSync(join(root, file));
       writeSource(root, file, input + '\n');
       try {
-        const issue = checkBoth(bin, root, { reason, file });
+        const issue = checkBoth(bin, root, reason && { reason, file });
         if (kind) {
-          const target = input.split("'")[1];
+          const target = expectedTarget ?? input.split("'")[1];
           assert.deepEqual([issue.target, issue.kind, issue.line, issue.column], [target, kind, 1, input.indexOf(target) + 1]);
+          if (kind === 'sql') assert.equal(issue.exitPackage, 'P13');
         }
       } finally {
         writeSource(root, file, original);

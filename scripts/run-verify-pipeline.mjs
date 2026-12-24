@@ -155,7 +155,7 @@ async function assembleDagNodes(spec, opts) {
     makeNode('fast-build', 0, 1, budget.halfSlots, [], process.execPath, buildArgs),
   ];
   if (spec.runTestGates) {
-    const gateFiles = fs.globSync(GATE_TEST_GLOB, { cwd: opts.cwd }).map(toPosix).sort();
+    const gateFiles = spec.gateFiles ?? fs.globSync(GATE_TEST_GLOB, { cwd: opts.cwd }).map(toPosix).sort();
     if (gateFiles.length === 0) throw new Error('[test:gates] 未找到门禁测试文件');
     nodes.push(makeNode('test:gates', 1, 2, 1, ['fast-build'], process.execPath, ['--test', ...gateFiles]));
   }
