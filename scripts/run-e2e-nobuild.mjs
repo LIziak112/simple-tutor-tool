@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 export const BROWSER_OWNED_E2E_FILES = [
@@ -101,40 +102,70 @@ function resolveTargetFiles(cwd, explicitFiles) {
   return resolved;
 }
 
-function makeBatchReporterUrl(bail) {
-  const src = `
-export default async function* (source) {
-  const byFile = new Map();
-  const emit = () => {
-    const usage = process.cpuUsage();
-    return '\\n${META_PREFIX}' + JSON.stringify({
-      files: Object.fromEntries(byFile),
-      cpuMs: Math.round((usage.user + usage.system) / 1000),
-    }) + '\\n';
-  };
-  for await (const ev of source) {
-    if ((ev.type === 'test:pass' || ev.type === 'test:fail') && ev.data?.file) {
-      let rec = byFile.get(ev.data.file);
-      if (!rec) { rec = { tests: 0, pass: 0, fail: 0, ms: 0 }; byFile.set(ev.data.file, rec); }
-      if (ev.data.details?.type !== 'suite') {
-        rec.tests += 1;
-        if (ev.type === 'test:pass') rec.pass += 1;
-        else rec.fail += 1;
-        rec.ms += Number(ev.data.details?.duration_ms || 0);
-      } else if (ev.type === 'test:fail' && rec.fail === 0) {
-        rec.tests += 1;
-        rec.fail += 1;
-      }
-      if (${bail ? 'true' : 'false'} && ev.type === 'test:fail') {
-        process.stderr.write(emit());
-        process.exit(1);
-      }
-    }
-  }
-  yield emit();
+function emptyRecord() {
+  return { tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0, todo: 0, suiteIssues: [], runnerError: '' };
 }
-`;
-  return `data:text/javascript,${encodeURIComponent(src)}`;
+
+function testOutcome(type, data) {
+  if (data.skip !== undefined) return 'skipped';
+  if (data.todo !== undefined) return 'todo';
+  if (type === 'test:pass') return 'pass';
+  const error = data.details.error;
+  if (['testAborted', 'cancelledByParent', 'testTimeoutFailure'].includes(error?.failureType)) return 'cancelled';
+  // AbortSignal.abort() 的默认异常跨进程传递后只剩空的 Error。
+  if (error?.name === 'Error' && !error.message && !error.code && !error.failureType) return 'cancelled';
+  return 'fail';
+}
+
+// 批内逐文件隔离。中断时保留已完成的用例，正常结束时以文件自身的汇总为准。
+// 外层汇总会计入空文件占位项，且把部分取消记成失败。
+export default async function* batchReporter(source) {
+  const pending = new Set(process.argv.slice(1).map((file) => path.resolve(file)));
+  const parents = new Set();
+  let rec;
+  let hasTests = false;
+  for await (const { type, data } of source) {
+    const { file, details } = data;
+    if (!file) continue;
+    if (type === 'test:dequeue') {
+      // 用例也可能注册在入口导入的辅助模块里，统一归入当前文件。
+      if (data.name !== path.relative(process.cwd(), file) || !pending.delete(file)) {
+        hasTests = true;
+        continue;
+      }
+      rec = { file, ...emptyRecord(), complete: false };
+      hasTests = false;
+      parents.clear();
+    } else if (!rec) {
+      continue;
+    } else if (type === 'test:summary') {
+      const { tests, passed: pass, failed: fail, skipped, cancelled, todo } = data.counts;
+      Object.assign(rec, { tests, pass, fail, skipped, cancelled, todo, complete: true, ms: data.duration_ms });
+    } else if (type === 'test:complete' && details.error?.exitCode !== undefined) {
+      const { exitCode, signal, failureType } = details.error;
+      if (exitCode === 1 && failureType === 'subtestsFailed') continue;
+      rec.runnerError = `测试文件异常退出 (exit=${exitCode}, signal=${signal})`;
+    } else if (type === 'test:pass' || type === 'test:fail') {
+      parents.add(data.parentId);
+      const status = testOutcome(type, data);
+      if (details.type === 'suite') {
+        if (status === 'pass' && parents.has(data.testId)) continue;
+        const issue = status === 'pass' ? 'empty' : status === 'fail' ? 'failed' : status;
+        rec.suiteIssues.push({ name: data.name, status: issue });
+      } else if (details.type !== 'test') {
+        rec.runnerError = details.error?.message || '测试钩子异常';
+      } else if (!hasTests || details.error?.exitCode !== undefined) {
+        continue;
+      } else {
+        rec.tests++;
+        rec[status]++;
+        if (status === 'fail') rec.failure = `${data.name}: ${details.error?.message}`;
+      }
+    } else {
+      continue;
+    }
+    yield META_PREFIX + JSON.stringify(rec) + '\n';
+  }
 }
 
 function buildExecutionEnv(cwd) {
@@ -148,99 +179,108 @@ function buildExecutionEnv(cwd) {
 }
 
 function buildExecutionUnits(files, explicitFiles) {
-  if (explicitFiles || files.length <= 8) {
-    if (files.length <= 1) return files.map((f) => ({ isolateNone: false, files: [f] }));
-    const isolated = files.filter((f) => ISOLATED_HEAVY_FILES.has(f));
-    const batchable = files.filter((f) => !ISOLATED_HEAVY_FILES.has(f));
-    return [
-      ...isolated.map((f) => ({ isolateNone: false, files: [f] })),
-      ...(batchable.length > 0 ? [{ isolateNone: true, files: batchable }] : []),
-    ];
-  }
-  const sorted = [...files].sort((a, b) => schedulePriorityTier(a) - schedulePriorityTier(b) || a.localeCompare(b));
-  const isolated = sorted.filter((f) => ISOLATED_HEAVY_FILES.has(f)).map((f) => ({ isolateNone: false, files: [f] }));
+  const singleBatch = explicitFiles || files.length <= 8;
+  const sorted = singleBatch ? files : [...files].sort((a, b) => schedulePriorityTier(a) - schedulePriorityTier(b) || a.localeCompare(b));
+  const isolated = sorted.filter((f) => ISOLATED_HEAVY_FILES.has(f)).map((f) => [f]);
   const batchable = sorted.filter((f) => !ISOLATED_HEAVY_FILES.has(f));
-  const batchSize = 8;
+  const batchSize = singleBatch ? files.length : 8;
   const batches = [];
   for (let i = 0; i < batchable.length; i += batchSize) {
-    batches.push({ isolateNone: true, files: batchable.slice(i, i + batchSize) });
+    batches.push(batchable.slice(i, i + batchSize));
   }
   return [...isolated, ...batches];
 }
 
-function runUnit(unit, opts, childEnv, activeChildren) {
+function runUnit(files, opts, childEnv, activeChildren, bail) {
   return new Promise((resolve) => {
     const t0 = performance.now();
-    const reporterUrl = makeBatchReporterUrl(opts.bail);
     const args = [
-      '--test',
-      ...(unit.isolateNone ? ['--test-isolation=none', '--test-concurrency=1'] : []),
-      '--test-reporter=spec',
-      '--test-reporter-destination=stdout',
-      `--test-reporter=${reporterUrl}`,
-      '--test-reporter-destination=stdout',
-      ...unit.files,
+      '--test', '--test-concurrency=1',
+      '--test-reporter=spec', '--test-reporter-destination=stdout',
+      `--test-reporter=${import.meta.url}`, '--test-reporter-destination=stderr',
+      ...files,
     ];
     const child = spawn(process.execPath, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
-    activeChildren.add(child);
+    const byRel = new Map();
+    const diagnostics = [];
+    let activeFile;
     let stdout = '';
-    let stderr = '';
+    let runnerError = '';
     let timedOut = false;
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      child.kill('SIGTERM');
+    };
+    activeChildren.add(stop);
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      stop();
     }, opts.timeoutMs);
-
-    child.stdout.on('data', (c) => { stdout += c.toString(); });
-    child.stderr.on('data', (c) => { stderr += c.toString(); });
-    const finalize = (code, signal, spawnErr = '') => {
+    child.stdout.setEncoding('utf8').on('data', (c) => { stdout += c; });
+    createInterface({ input: child.stderr }).on('line', (line) => {
+      if (!line.startsWith(META_PREFIX)) {
+        diagnostics.push(line);
+        return;
+      }
+      try {
+        const rec = JSON.parse(line.slice(META_PREFIX.length));
+        const rel = path.relative(opts.cwd, rec.file).replace(/\\/g, '/');
+        if (!files.includes(rel)) throw new Error('报告文件不属于本批测试');
+        const counts = [rec.pass, rec.fail, rec.skipped, rec.cancelled, rec.todo];
+        if (!counts.every((n) => Number.isSafeInteger(n) && n >= 0)
+          || rec.tests !== counts.reduce((sum, n) => sum + n, 0)
+          || typeof rec.complete !== 'boolean' || typeof rec.runnerError !== 'string'
+          || (rec.ms !== undefined && !Number.isFinite(rec.ms))
+          || (rec.failure !== undefined && typeof rec.failure !== 'string')
+          || !Array.isArray(rec.suiteIssues) || !rec.suiteIssues.every((s) =>
+            typeof s?.name === 'string' && typeof s.status === 'string')) {
+          throw new Error('用例计数或套件记录无效');
+        }
+        activeFile = rel;
+        byRel.set(rel, rec);
+        if (rec.fail && !rec.complete) bail();
+      } catch (err) {
+        runnerError = `测试报告损坏: ${err.message}`;
+      }
+    });
+    child.once('error', (err) => { runnerError = err.message; });
+    child.once('close', (code, signal) => {
       clearTimeout(timer);
-      activeChildren.delete(child);
+      activeChildren.delete(stop);
       const wallMs = Math.round(performance.now() - t0);
-      let meta = null;
-      const cleanLines = [];
-      for (const line of `${stdout}\n${stderr}`.split('\n')) {
-        const idx = line.indexOf(META_PREFIX);
-        if (idx >= 0) {
-          try { meta = JSON.parse(line.slice(idx + META_PREFIX.length)); } catch { /* 忽略 */ }
-          if (idx > 0) cleanLines.push(line.slice(0, idx));
-        } else {
-          cleanLines.push(line);
-        }
+      const combinedOut = [stdout, ...diagnostics].join('\n').trim();
+      const knownFailure = [...byRel.values()].some((r) =>
+        r.fail || r.cancelled || r.runnerError || r.suiteIssues.some((s) => s.status === 'failed'));
+      if (!stopped && code !== 0 && !(code === 1 && knownFailure)) {
+        runnerError ||= `测试进程异常退出 (exit=${code}, signal=${signal})`;
       }
-      const combinedOut = `${cleanLines.join('\n').trim()}\n${spawnErr}`.trim();
-      const byRel = new Map();
-      if (meta?.files) {
-        for (const [absOrRel, rec] of Object.entries(meta.files)) {
-          const rel = path.relative(opts.cwd, path.resolve(opts.cwd, absOrRel)).replace(/\\/g, '/');
-          byRel.set(rel, rec);
+      const perFile = [];
+      for (const file of files) {
+        const data = byRel.get(file);
+        if (stopped && !data && !(timedOut && !activeFile && file === files[0])) continue;
+        const { complete, failure, ...rec } = data ?? emptyRecord();
+        const timeout = timedOut && file === (activeFile ?? files[0]);
+        if (timeout) rec.runnerError = `TIMEOUT after ${opts.timeoutMs}ms`;
+        else if (runnerError) rec.runnerError = runnerError;
+        else if (!complete && !rec.runnerError) {
+          if (!stopped) rec.runnerError = '未收到测试文件汇总，入口为空或提前退出';
+          else if (!rec.tests && !rec.suiteIssues.length) continue;
+          else if (!rec.fail) rec.runnerError = '因其他用例失败中止';
         }
-      }
-      const exitOk = !timedOut && code === 0;
-      const anyRecordedFailure = [...byRel.values()].some((r) => (r?.fail ?? 0) > 0);
-      const uncaughtCrash = !exitOk && !anyRecordedFailure;
-      const perFile = unit.files.map((relFile) => {
-        const rec = byRel.get(relFile);
-        const pass = rec?.pass ?? 0;
-        const fail = rec ? rec.fail + (uncaughtCrash ? 1 : 0) : exitOk ? 0 : 1;
-        const tests = rec ? rec.tests + (uncaughtCrash ? 1 : 0) : pass + fail;
-        const ok = !timedOut && !uncaughtCrash && fail === 0 && pass > 0;
-        return {
-          file: relFile,
-          ok,
-          code: ok ? 0 : timedOut ? 124 : (code || 1),
+        const ok = !rec.runnerError && !rec.suiteIssues.length && rec.tests > 0 && rec.tests === rec.pass;
+        const suites = rec.suiteIssues.map((s) => `suite ${s.status}: ${s.name}`);
+        perFile.push({
+          ...rec, file, ok,
+          code: ok ? 0 : timeout ? 124 : (code || 1),
           signal: signal || null,
-          ms: rec ? Math.max(1, Math.round(rec.ms)) : Math.round(wallMs / unit.files.length),
-          tests,
-          pass,
-          fail,
-          output: ok ? '' : timedOut ? `TIMEOUT after ${opts.timeoutMs}ms\n${combinedOut}`.trim() : combinedOut,
-        };
-      });
+          ms: Math.max(1, Math.round(rec.ms ?? wallMs / files.length)),
+          output: ok ? '' : [rec.runnerError, ...suites, !complete && failure, combinedOut].filter(Boolean).join('\n'),
+        });
+      }
       resolve(perFile);
-    };
-    child.on('error', (err) => finalize(-1, null, err.message));
-    child.on('close', (code, signal) => finalize(code, signal));
+    });
   });
 }
 
@@ -255,7 +295,8 @@ export async function runE2eNobuild(customOpts = {}) {
     return {
       ok: false, bailed: false, wallMs: 0, workerLimit: 0, maxActiveWorkers: 0,
       totalFiles: 0, completedFiles: 0, passedFiles: 0, failedFiles: 0,
-      totalTests: 0, passedTests: 0, failedTests: 0, results: [], failures: [],
+      totalTests: 0, passedTests: 0, failedTests: 0, skippedTests: 0, cancelledTests: 0, todoTests: 0,
+      results: [], failures: [],
     };
   }
 
@@ -276,10 +317,10 @@ export async function runE2eNobuild(customOpts = {}) {
   let maxActiveWorkers = 0;
 
   await new Promise((resolveAll) => {
-    function abortActive() {
-      for (const child of activeChildren) {
-        try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
-      }
+    function bail() {
+      if (!opts.bail || bailed) return;
+      bailed = true;
+      for (const stop of activeChildren) stop();
     }
     function pump() {
       if (inFlight === 0 && (bailed || queue.length === 0)) {
@@ -288,23 +329,25 @@ export async function runE2eNobuild(customOpts = {}) {
       }
       while (!bailed && inFlight < workerLimit && queue.length > 0) {
         const unit = queue.shift();
+        const files = opts.bail ? unit.splice(0, 1) : unit;
         inFlight += 1;
         if (inFlight > maxActiveWorkers) maxActiveWorkers = inFlight;
-        runUnit(unit, opts, childEnv, activeChildren).then((fileRecords) => {
+        runUnit(files, opts, childEnv, activeChildren, bail).then((fileRecords) => {
           inFlight -= 1;
           for (const res of fileRecords) {
-            if (bailed && !res.ok && results.some((r) => !r.ok)) continue;
             results.push(res);
             if (!opts.quiet) {
               const idx = `${results.length}/${totalFiles}`;
               if (res.ok) process.stdout.write(`  ✔ [${idx}] ${res.file} (${res.pass} pass, ${res.ms}ms)\n`);
-              else process.stderr.write(`\n  ✖ [${idx}] ${res.file} failed (exit=${res.code}, ${res.ms}ms):\n${res.output}\n\n`);
+              else process.stderr.write(
+                `\n  ✖ [${idx}] ${res.file} failed (exit=${res.code}, ${res.ms}ms):\n` +
+                `[e2e:nobuild] file=${res.file} passed=${res.pass} failed=${res.fail} skipped=${res.skipped} cancelled=${res.cancelled} todo=${res.todo}\n` +
+                `${res.output}\n\n`,
+              );
             }
-            if (!res.ok && opts.bail && !bailed) {
-              bailed = true;
-              abortActive();
-            }
+            if (!res.ok) bail();
           }
+          if (opts.bail && !bailed && unit.length) queue.unshift(unit);
           pump();
         });
       }
@@ -319,11 +362,15 @@ export async function runE2eNobuild(customOpts = {}) {
   const totalTests = results.reduce((acc, r) => acc + r.tests, 0);
   const passedTests = results.reduce((acc, r) => acc + r.pass, 0);
   const failedTests = results.reduce((acc, r) => acc + r.fail, 0);
+  const skippedTests = results.reduce((acc, r) => acc + r.skipped, 0);
+  const cancelledTests = results.reduce((acc, r) => acc + r.cancelled, 0);
+  const todoTests = results.reduce((acc, r) => acc + r.todo, 0);
   const ok = !bailed && failures.length === 0 && results.length === totalFiles;
 
   if (!opts.quiet) {
     const mark = ok ? '✔' : '✖';
     const bailTag = bailed ? ' [BAILED]' : '';
+    process.stdout.write(`[e2e:nobuild] failed=${failedTests} skipped=${skippedTests} cancelled=${cancelledTests} todo=${todoTests}\n`);
     process.stdout.write(
       `${mark} [e2e:nobuild]${bailTag} ${passedFiles}/${totalFiles} files passed (${passedTests}/${totalTests} tests, maxWorkers=${maxActiveWorkers}/${workerLimit}) in ${wallMs}ms\n`,
     );
@@ -332,7 +379,7 @@ export async function runE2eNobuild(customOpts = {}) {
   return {
     ok, bailed, wallMs, workerLimit, maxActiveWorkers,
     totalFiles, completedFiles: results.length, passedFiles, failedFiles: failures.length,
-    totalTests, passedTests, failedTests, results, failures,
+    totalTests, passedTests, failedTests, skippedTests, cancelledTests, todoTests, results, failures,
   };
 }
 

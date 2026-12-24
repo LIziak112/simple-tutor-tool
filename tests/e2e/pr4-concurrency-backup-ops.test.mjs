@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1068,13 +1069,43 @@ test('PR-4 Proof 4 (M5-8): gracefulClose drains active backup + AiTaskWorker, ch
     // Verify terminateChildGracefully allows graceful exit (does not prematurely SIGKILL)
     const slowChild = spawn(
       process.execPath,
-      ['-e', "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 250)); setInterval(() => {}, 1000);"],
-      { detached: true, stdio: 'ignore' },
+      ['-e', `
+        function shutdown(reason) {
+          process.send(reason);
+          setTimeout(() => process.exit(0), 250);
+        }
+        if (process.platform === 'win32') {
+          process.on('message', message => {
+            if (message?.type === 'ownclass.shutdown') shutdown(message.type);
+          });
+        } else {
+          process.once('SIGTERM', () => shutdown('SIGTERM'));
+        }
+        setInterval(() => {}, 1000);
+        process.send('ready');
+      `],
+      { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] },
     );
-    await new Promise((r) => setTimeout(r, 80));
-    await terminateChildGracefully(slowChild);
-    assert.equal(slowChild.exitCode, 0);
-    assert.equal(slowChild.signalCode, null);
+    const exited = once(slowChild, 'exit');
+    const nextMessage = async () => {
+      const [message] = await Promise.race([
+        once(slowChild, 'message', { signal: AbortSignal.timeout(10_000) }),
+        exited,
+      ]);
+      return message;
+    };
+    try {
+      assert.equal(await nextMessage(), 'ready');
+      const [reason] = await Promise.all([nextMessage(), terminateChildGracefully(slowChild)]);
+      assert.equal(reason, process.platform === 'win32' ? 'ownclass.shutdown' : 'SIGTERM');
+      assert.equal(slowChild.exitCode, 0);
+      assert.equal(slowChild.signalCode, null);
+    } finally {
+      if (slowChild.pid && slowChild.exitCode === null && slowChild.signalCode === null) {
+        slowChild.kill('SIGKILL');
+        await exited;
+      }
+    }
   } finally {
     fs.rmSync(deployRoot, { recursive: true, force: true });
   }
