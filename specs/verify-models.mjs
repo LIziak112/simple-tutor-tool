@@ -254,44 +254,6 @@ function verifyInv2(mutant = 'none') {
   });
 }
 
-// Execute clean verifications
-const r1 = verifyInv1('none');
-if (!r1.ok) {
-  console.error('FAILED:', r1);
-  process.exit(1);
-}
-console.log(`PASS ${r1.name}: ${r1.statesExplored} reachable states, ${r1.transitions} transitions, 0 counterexamples.`);
-
-const r2 = verifyInv2('none');
-if (!r2.ok) {
-  console.error('FAILED:', r2);
-  process.exit(1);
-}
-console.log(`PASS ${r2.name}: ${r2.statesExplored} reachable states, ${r2.transitions} transitions, 0 counterexamples.`);
-
-// Execute negative self-tests to prove the model checker is not vacuous
-const m1 = verifyInv1('p0_1_summary_leak');
-if (m1.ok) {
-  console.error('SELF-TEST FAILED: expected p0_1_summary_leak to be caught!');
-  process.exit(1);
-}
-console.log(`SELF-TEST CAUGHT ${m1.name} in ${m1.trace.length} steps: [${m1.trace.join(' -> ')}]`);
-
-const m2 = verifyInv1('v2_6_plugin_leak');
-if (m2.ok) {
-  console.error('SELF-TEST FAILED: expected v2_6_plugin_leak to be caught!');
-  process.exit(1);
-}
-console.log(`SELF-TEST CAUGHT ${m2.name} in ${m2.trace.length} steps: [${m2.trace.join(' -> ')}]`);
-
-const m3 = verifyInv2('p0_2_arrival_order_bug');
-if (m3.ok) {
-  console.error('SELF-TEST FAILED: expected p0_2_arrival_order_bug to be caught!');
-  process.exit(1);
-}
-console.log(`SELF-TEST CAUGHT ${m3.name} in ${m3.trace.length} steps: [${m3.trace.join(' -> ')}]`);
-
-
 // ============================================================================
 // INV-3: Cross-Scope 4-Tuple Replica Grant Total Order & Full PurgeAck Convergence
 // ============================================================================
@@ -386,28 +348,6 @@ function verifyInv3(mutant = 'none') {
   return runBfs({ name: `INV-3 (mutant=${mutant})`, initialStates, stepFn, checkInvariants });
 }
 
-const r3 = verifyInv3('none');
-if (!r3.ok) {
-  console.error('FAILED:', r3);
-  process.exit(1);
-}
-console.log(`PASS ${r3.name}: ${r3.statesExplored} reachable states, ${r3.transitions} transitions, 0 counterexamples.`);
-
-const m4 = verifyInv3('missed_child_run_replica');
-if (m4.ok) {
-  console.error('SELF-TEST FAILED: expected missed_child_run_replica to be caught!');
-  process.exit(1);
-}
-console.log(`SELF-TEST CAUGHT ${m4.name} in ${m4.trace.length} steps: [${m4.trace.join(' -> ')}]`);
-
-const m5 = verifyInv3('skip_offline_purge_ack');
-if (m5.ok) {
-  console.error('SELF-TEST FAILED: expected skip_offline_purge_ack to be caught!');
-  process.exit(1);
-}
-console.log(`SELF-TEST CAUGHT ${m5.name} in ${m5.trace.length} steps: [${m5.trace.join(' -> ')}]`);
-
-
 // ============================================================================
 // W-INV-1: ToolActivationController Freeze Token, Normal Retry & Stale Projection Fence
 // ============================================================================
@@ -493,23 +433,6 @@ function verifyWInv1(mutant = 'none') {
   return runBfs({ name: `W-INV-1 (mutant=${mutant})`, initialStates, stepFn, checkInvariants });
 }
 
-const rw1 = verifyWInv1('none');
-if (!rw1.ok) {
-  console.error('FAILED:', rw1);
-  process.exit(1);
-}
-console.log(`PASS ${rw1.name}: ${rw1.statesExplored} reachable states, ${rw1.transitions} transitions, 0 counterexamples.`);
-
-for (const mut of ['lock_on_commit_bug', 'ignore_projection_version_bug', 'keepalive_leaks_input_after_release']) {
-  const mr = verifyWInv1(mut);
-  if (mr.ok) {
-    console.error(`SELF-TEST FAILED: expected ${mut} to be caught!`);
-    process.exit(1);
-  }
-  console.log(`SELF-TEST CAUGHT ${mr.name} in ${mr.trace.length} steps: [${mr.trace.join(' -> ')}]`);
-}
-
-
 // ============================================================================
 // INV-4: Never-Rollback Tool Consumption Across Backup Restore & Deterministic Memory Rebuild
 // ============================================================================
@@ -572,23 +495,6 @@ function verifyInv4(mutant = 'none') {
 
   return runBfs({ name: `INV-4 (mutant=${mutant})`, initialStates, stepFn, checkInvariants });
 }
-
-const r4 = verifyInv4('none');
-if (!r4.ok) {
-  console.error('FAILED:', r4);
-  process.exit(1);
-}
-console.log(`PASS ${r4.name}: ${r4.statesExplored} reachable states, ${r4.transitions} transitions, 0 counterexamples.`);
-
-for (const mut of ['rollback_tool_consumption_bug', 'nondeterministic_memory_id_bug']) {
-  const mr = verifyInv4(mut);
-  if (mr.ok) {
-    console.error(`SELF-TEST FAILED: expected ${mut} to be caught!`);
-    process.exit(1);
-  }
-  console.log(`SELF-TEST CAUGHT ${mr.name} in ${mr.trace.length} steps: [${mr.trace.join(' -> ')}]`);
-}
-
 
 // ============================================================================
 // V22-3.1: 6-Rule Dual-Layer State Machine (Deadline Level Recompute & Revoke/Re-Release)
@@ -794,7 +700,7 @@ function verifyV22Rule32(mutant = 'none') {
 // ============================================================================
 // V22-3.3: 4-Stage Out-of-Order Evaluation DAG Join Commutativity & Idempotence
 // ============================================================================
-function verifyV22Rule33(mutant = 'none') {
+export function verifyV22Rule33(mutant = 'none') {
   const WEIGHTS = [10000];
   const CANONICAL_EVENTS = [
     { i: 0, seq: 1 },
@@ -884,37 +790,128 @@ function verifyV22Rule33(mutant = 'none') {
   });
 }
 
-for (const [fn, cleanLabel, mutants] of [
-  [
-    verifyV22Rule31,
-    'V22-3.1',
-    ['allow_extend_after_publish_bug', 'errata_auto_keeps_released_stale_score_bug', 'manual_errata_drops_needs_recheck_bug'],
-  ],
-  [
-    verifyV22Rule32,
-    'V22-3.2',
-    ['v22_restricted_slot_leak', 'v22_unreleased_concept_graph_leak', 'v22_closed_book_ai_bypass'],
-  ],
-  [
-    verifyV22Rule33,
-    'V22-3.3',
-    ['v22_arrival_order_clobbers_authority_weight', 'v22_stale_auto_epoch_survives_errata', 'v22_human_stale_epoch_misses_recheck_flag'],
-  ],
-]) {
-  const cleanRes = fn('none');
-  if (!cleanRes.ok) {
-    console.error(`FAILED ${cleanLabel}:`, cleanRes);
+// 用例只导入需要的模型，命令行入口仍依次运行全部模型和负例。
+if (import.meta.main) {
+  const r1 = verifyInv1('none');
+  if (!r1.ok) {
+    console.error('FAILED:', r1);
     process.exit(1);
   }
-  console.log(`PASS ${cleanRes.name}: ${cleanRes.statesExplored} reachable states, ${cleanRes.transitions} transitions, 0 counterexamples.`);
-  for (const mut of mutants) {
-    const mutRes = fn(mut);
-    if (mutRes.ok) {
+  console.log(`PASS ${r1.name}: ${r1.statesExplored} reachable states, ${r1.transitions} transitions, 0 counterexamples.`);
+
+  const r2 = verifyInv2('none');
+  if (!r2.ok) {
+    console.error('FAILED:', r2);
+    process.exit(1);
+  }
+  console.log(`PASS ${r2.name}: ${r2.statesExplored} reachable states, ${r2.transitions} transitions, 0 counterexamples.`);
+
+  const m1 = verifyInv1('p0_1_summary_leak');
+  if (m1.ok) {
+    console.error('SELF-TEST FAILED: expected p0_1_summary_leak to be caught!');
+    process.exit(1);
+  }
+  console.log(`SELF-TEST CAUGHT ${m1.name} in ${m1.trace.length} steps: [${m1.trace.join(' -> ')}]`);
+
+  const m2 = verifyInv1('v2_6_plugin_leak');
+  if (m2.ok) {
+    console.error('SELF-TEST FAILED: expected v2_6_plugin_leak to be caught!');
+    process.exit(1);
+  }
+  console.log(`SELF-TEST CAUGHT ${m2.name} in ${m2.trace.length} steps: [${m2.trace.join(' -> ')}]`);
+
+  const m3 = verifyInv2('p0_2_arrival_order_bug');
+  if (m3.ok) {
+    console.error('SELF-TEST FAILED: expected p0_2_arrival_order_bug to be caught!');
+    process.exit(1);
+  }
+  console.log(`SELF-TEST CAUGHT ${m3.name} in ${m3.trace.length} steps: [${m3.trace.join(' -> ')}]`);
+
+  const r3 = verifyInv3('none');
+  if (!r3.ok) {
+    console.error('FAILED:', r3);
+    process.exit(1);
+  }
+  console.log(`PASS ${r3.name}: ${r3.statesExplored} reachable states, ${r3.transitions} transitions, 0 counterexamples.`);
+
+  const m4 = verifyInv3('missed_child_run_replica');
+  if (m4.ok) {
+    console.error('SELF-TEST FAILED: expected missed_child_run_replica to be caught!');
+    process.exit(1);
+  }
+  console.log(`SELF-TEST CAUGHT ${m4.name} in ${m4.trace.length} steps: [${m4.trace.join(' -> ')}]`);
+
+  const m5 = verifyInv3('skip_offline_purge_ack');
+  if (m5.ok) {
+    console.error('SELF-TEST FAILED: expected skip_offline_purge_ack to be caught!');
+    process.exit(1);
+  }
+  console.log(`SELF-TEST CAUGHT ${m5.name} in ${m5.trace.length} steps: [${m5.trace.join(' -> ')}]`);
+
+  const rw1 = verifyWInv1('none');
+  if (!rw1.ok) {
+    console.error('FAILED:', rw1);
+    process.exit(1);
+  }
+  console.log(`PASS ${rw1.name}: ${rw1.statesExplored} reachable states, ${rw1.transitions} transitions, 0 counterexamples.`);
+
+  for (const mut of ['lock_on_commit_bug', 'ignore_projection_version_bug', 'keepalive_leaks_input_after_release']) {
+    const mr = verifyWInv1(mut);
+    if (mr.ok) {
       console.error(`SELF-TEST FAILED: expected ${mut} to be caught!`);
       process.exit(1);
     }
-    console.log(`SELF-TEST CAUGHT ${mutRes.name} in ${mutRes.trace.length} steps: [${mutRes.trace.join(' -> ')}]`);
+    console.log(`SELF-TEST CAUGHT ${mr.name} in ${mr.trace.length} steps: [${mr.trace.join(' -> ')}]`);
   }
-}
 
-console.log('ALL FORMAL MODEL CHECKS & NEGATIVE SELF-TESTS PASSED.');
+  const r4 = verifyInv4('none');
+  if (!r4.ok) {
+    console.error('FAILED:', r4);
+    process.exit(1);
+  }
+  console.log(`PASS ${r4.name}: ${r4.statesExplored} reachable states, ${r4.transitions} transitions, 0 counterexamples.`);
+
+  for (const mut of ['rollback_tool_consumption_bug', 'nondeterministic_memory_id_bug']) {
+    const mr = verifyInv4(mut);
+    if (mr.ok) {
+      console.error(`SELF-TEST FAILED: expected ${mut} to be caught!`);
+      process.exit(1);
+    }
+    console.log(`SELF-TEST CAUGHT ${mr.name} in ${mr.trace.length} steps: [${mr.trace.join(' -> ')}]`);
+  }
+
+  for (const [fn, cleanLabel, mutants] of [
+    [
+      verifyV22Rule31,
+      'V22-3.1',
+      ['allow_extend_after_publish_bug', 'errata_auto_keeps_released_stale_score_bug', 'manual_errata_drops_needs_recheck_bug'],
+    ],
+    [
+      verifyV22Rule32,
+      'V22-3.2',
+      ['v22_restricted_slot_leak', 'v22_unreleased_concept_graph_leak', 'v22_closed_book_ai_bypass'],
+    ],
+    [
+      verifyV22Rule33,
+      'V22-3.3',
+      ['v22_arrival_order_clobbers_authority_weight', 'v22_stale_auto_epoch_survives_errata', 'v22_human_stale_epoch_misses_recheck_flag'],
+    ],
+  ]) {
+    const cleanRes = fn('none');
+    if (!cleanRes.ok) {
+      console.error(`FAILED ${cleanLabel}:`, cleanRes);
+      process.exit(1);
+    }
+    console.log(`PASS ${cleanRes.name}: ${cleanRes.statesExplored} reachable states, ${cleanRes.transitions} transitions, 0 counterexamples.`);
+    for (const mut of mutants) {
+      const mutRes = fn(mut);
+      if (mutRes.ok) {
+        console.error(`SELF-TEST FAILED: expected ${mut} to be caught!`);
+        process.exit(1);
+      }
+      console.log(`SELF-TEST CAUGHT ${mutRes.name} in ${mutRes.trace.length} steps: [${mutRes.trace.join(' -> ')}]`);
+    }
+  }
+
+  console.log('ALL FORMAL MODEL CHECKS & NEGATIVE SELF-TESTS PASSED.');
+}
