@@ -510,3 +510,41 @@ test('Q02 同步连续断言触发 --bail，已完成的成功和每条失败都
     for (const [, reason] of failures) assert.ok(stopped.failures[0].output.includes(reason), reason + ' / ' + marks);
   }
 });
+
+test('Q02 批量同步断言触发 --bail，逐轮对照已执行项和每条失败诊断，修复后全部通过', (t) => {
+  const { cwd, write, api } = fixture(t);
+  const steps = join(cwd, 'steps');
+  const batch = (broken) => trace + `
+    for (let i = 0; i < 64; i++) {
+      test('case ' + i, () => {
+        const failed = ${broken} && i % 3 === 0;
+        mark(failed ? 'f' : 'b');
+        if (failed) assert.fail('REV_' + i);
+      });
+    }
+    test.after(() => mark('e'));
+  `;
+  function run() {
+    writeFileSync(steps, '');
+    const summary = api([sample], { bail: true });
+    return { summary, marks: readFileSync(steps, 'utf8') };
+  }
+
+  write(sample, batch(true));
+  const stopped = Array.from({ length: 3 }, run);
+  write(sample, batch(false));
+  const restored = run();
+  assert.equal(restored.marks, 'b'.repeat(64) + 'e');
+  assert.equal(restored.summary.bailed, false);
+  assertCounts(restored.summary, { [sample]: { pass: 64 } });
+
+  for (const { summary, marks } of stopped) {
+    assert.match(marks, /^f[bf]{0,63}e?$/);
+    const completed = marks.replace(/e$/, '');
+    const reasons = new Set([...completed].flatMap((mark, i) => mark === 'f' ? ['REV_' + i] : []));
+    assert.equal(summary.bailed, true);
+    assert.equal(summary.results[0].runnerError, '');
+    assertCounts(summary, { [sample]: { pass: completed.length - reasons.size, fail: reasons.size } });
+    assert.deepEqual(new Set(summary.failures[0].output.match(/\bREV_\d+\b/g)), reasons);
+  }
+});

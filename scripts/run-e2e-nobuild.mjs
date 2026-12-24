@@ -6,7 +6,6 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 export const BROWSER_OWNED_E2E_FILES = [
@@ -110,70 +109,43 @@ function testOutcome(data) {
   if (data.skip !== undefined) return 'skipped';
   if (data.todo !== undefined) return 'todo';
   if (data.details.passed) return 'pass';
-  const error = data.details.error;
-  if (['testAborted', 'cancelledByParent', 'testTimeoutFailure'].includes(error?.failureType)) return 'cancelled';
-  // AbortSignal.abort() 的默认异常跨进程传递后只剩空的 Error。
-  if (error?.name === 'Error' && !error.message && !error.code && !error.failureType) return 'cancelled';
-  return 'fail';
+  const reason = data.details.error?.failureType;
+  return ['testAborted', 'cancelledByParent', 'testTimeoutFailure'].includes(reason) ? 'cancelled' : 'fail';
 }
 
-// 批内逐文件隔离。中断时保留已完成的用例，正常结束时以文件自身的汇总为准。
-// 外层汇总会计入空文件占位项，且把部分取消记成失败。
-export default async function* batchReporter(source) {
-  const pending = new Set(process.argv.slice(1).map((file) => path.resolve(file)));
+// 报告器直接在测试文件进程内消费原生事件。每条失败详情只传一次，
+// 早停时等最后一份快照和先前消息按序发出，再退出。
+export default async function* fileReporter(source) {
+  const rec = { ...emptyRecord(), complete: false };
   const parents = new Set();
-  const registered = new Map();
-  let rec;
-  // 先读完本轮已到达的事件，再让 Node 中止还在等待的测试。
-  process.once('message', () => setImmediate(() => process.emit('SIGTERM')));
-  process.channel?.unref();
+  process.once('message', (message) => {
+    if (message === 'stop') process.send({ [META_PREFIX]: rec }, () => process.exit(1));
+  });
+  process.channel.unref();
   for await (const { type, data } of source) {
-    const { file, details } = data;
-    if (!file) continue;
-    if (type === 'test:enqueue') {
-      if (rec && !(pending.has(file) && data.name === path.relative(process.cwd(), file))) {
-        registered.set(data.testId, data);
-      }
-      continue;
-    }
-    if (type === 'test:dequeue') {
-      // 用例也可能注册在入口导入的辅助模块里，统一归入当前文件。
-      if (data.name !== path.relative(process.cwd(), file) || !pending.delete(file)) continue;
-      rec = { file, ...emptyRecord(), complete: false };
-      registered.clear();
-      parents.clear();
-    } else if (!rec) {
-      continue;
-    } else if (type === 'test:summary') {
+    let failure;
+    if (type === 'test:summary') {
       const { tests, passed: pass, failed: fail, skipped, cancelled, todo } = data.counts;
       Object.assign(rec, { tests, pass, fail, skipped, cancelled, todo, complete: true, ms: data.duration_ms });
-    } else if (type === 'test:complete' && details.error?.exitCode !== undefined) {
-      const { exitCode, signal, failureType } = details.error;
-      if (exitCode === 1 && failureType === 'subtestsFailed') continue;
-      rec.runnerError = `测试文件异常退出 (exit=${exitCode}, signal=${signal})`;
-    } else if (type === 'test:fail' && !details.type) {
-      rec.runnerError = details.error?.message || '测试钩子异常';
-    } else if (type === 'test:complete' && !rec.complete) {
+    } else if (type === 'test:fail' && !data.details.type) {
+      rec.runnerError = data.details.error?.message || '测试钩子异常';
+    } else if (type === 'test:complete') {
       // pass/fail 按声明顺序输出，前面的慢项会挡住已完成的并发子项。
-      // 文件占位与子项的 ID 可能相同，只认本入口内实际注册的用例。
-      const item = registered.get(data.testId);
-      if (!item || item.file !== file || item.line !== data.line || item.column !== data.column) continue;
-      registered.delete(data.testId);
       parents.add(data.parentId);
       const status = testOutcome(data);
-      if (details.type === 'suite') {
+      if (data.details.type === 'suite') {
         if (status === 'pass' && parents.has(data.testId)) continue;
         const issue = status === 'pass' ? 'empty' : status === 'fail' ? 'failed' : status;
         rec.suiteIssues.push({ name: data.name, status: issue });
       } else {
         rec.tests++;
         rec[status]++;
-        if (status === 'fail') rec.failure = [rec.failure, `${data.name}: ${details.error?.message}`].filter(Boolean).join('\n');
+        if (status === 'fail') failure = `${data.name}: ${data.details.error?.message}`;
       }
     } else {
       continue;
     }
-    yield META_PREFIX + JSON.stringify(rec) + '\n';
+    process.send({ [META_PREFIX]: rec, failure });
   }
 }
 
@@ -200,20 +172,21 @@ function buildExecutionUnits(files, explicitFiles) {
   return [...isolated, ...batches];
 }
 
-function runUnit(files, opts, childEnv, activeChildren, bail) {
+function runFile(file, deadline, opts, childEnv, activeChildren, bail) {
   return new Promise((resolve) => {
     const t0 = performance.now();
+    // 一个进程只运行一个入口。Node 直接加载文件，导入异常不会被吞掉。
     const args = [
-      '--test', '--test-concurrency=1',
+      '--test-concurrency=1',
       '--test-reporter=spec', '--test-reporter-destination=stdout',
       `--test-reporter=${import.meta.url}`, '--test-reporter-destination=stderr',
-      ...files,
+      file,
     ];
     const child = spawn(process.execPath, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: childEnv });
-    const byRel = new Map();
-    const diagnostics = [];
-    let activeFile;
+    let rec = { ...emptyRecord(), complete: false };
+    const failures = [];
     let stdout = '';
+    let stderr = '';
     let runnerError = '';
     let timedOut = false;
     let stopped = false;
@@ -223,76 +196,59 @@ function runUnit(files, opts, childEnv, activeChildren, bail) {
       stopped = true;
       clearTimeout(timer);
       if (child.connected) child.send('stop', () => {});
-      stopTimer = setTimeout(() => child.kill('SIGTERM'), 1000);
+      stopTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
     };
     activeChildren.add(stop);
     const timer = setTimeout(() => {
       timedOut = true;
       stop();
-    }, opts.timeoutMs);
+    }, Math.max(1, deadline - t0));
     child.stdout.setEncoding('utf8').on('data', (c) => { stdout += c; });
-    createInterface({ input: child.stderr }).on('line', (line) => {
-      if (!line.startsWith(META_PREFIX)) {
-        diagnostics.push(line);
+    child.stderr.setEncoding('utf8').on('data', (c) => { stderr += c; });
+    child.on('message', (message) => {
+      const next = message?.[META_PREFIX];
+      if (next === undefined) return;
+      const counts = [next?.pass, next?.fail, next?.skipped, next?.cancelled, next?.todo];
+      if (!counts.every((n) => Number.isSafeInteger(n) && n >= 0)
+        || next.tests !== counts.reduce((sum, n) => sum + n, 0)
+        || typeof next.complete !== 'boolean' || typeof next.runnerError !== 'string'
+        || (next.ms !== undefined && !Number.isFinite(next.ms))
+        || (message.failure !== undefined && typeof message.failure !== 'string')
+        || !Array.isArray(next.suiteIssues) || !next.suiteIssues.every((s) =>
+          typeof s?.name === 'string' && typeof s.status === 'string')) {
+        runnerError = '测试报告损坏，用例计数或套件记录无效';
         return;
       }
-      try {
-        const rec = JSON.parse(line.slice(META_PREFIX.length));
-        const rel = path.relative(opts.cwd, rec.file).replace(/\\/g, '/');
-        if (!files.includes(rel)) throw new Error('报告文件不属于本批测试');
-        const counts = [rec.pass, rec.fail, rec.skipped, rec.cancelled, rec.todo];
-        if (!counts.every((n) => Number.isSafeInteger(n) && n >= 0)
-          || rec.tests !== counts.reduce((sum, n) => sum + n, 0)
-          || typeof rec.complete !== 'boolean' || typeof rec.runnerError !== 'string'
-          || (rec.ms !== undefined && !Number.isFinite(rec.ms))
-          || (rec.failure !== undefined && typeof rec.failure !== 'string')
-          || !Array.isArray(rec.suiteIssues) || !rec.suiteIssues.every((s) =>
-            typeof s?.name === 'string' && typeof s.status === 'string')) {
-          throw new Error('用例计数或套件记录无效');
-        }
-        activeFile = rel;
-        byRel.set(rel, rec);
-        if (rec.fail && !rec.complete) bail();
-      } catch (err) {
-        runnerError = `测试报告损坏: ${err.message}`;
-      }
+      rec = next;
+      if (message.failure) failures.push(message.failure);
+      if (rec.fail && !rec.complete) bail();
     });
     child.once('error', (err) => { runnerError = err.message; });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       clearTimeout(stopTimer);
       activeChildren.delete(stop);
-      const wallMs = Math.round(performance.now() - t0);
-      const combinedOut = [stdout, ...diagnostics].join('\n').trim();
-      const knownFailure = [...byRel.values()].some((r) =>
-        r.fail || r.cancelled || r.runnerError || r.suiteIssues.some((s) => s.status === 'failed'));
-      if (!stopped && code !== 0 && !(code === 1 && knownFailure)) {
+      const { complete, ...result } = rec;
+      const knownFailure = rec.fail || rec.cancelled || rec.runnerError || rec.suiteIssues.some((s) => s.status === 'failed');
+      if (timedOut) runnerError = `TIMEOUT after ${opts.timeoutMs}ms`;
+      else if (!stopped && code !== 0 && !(code === 1 && knownFailure)) {
         runnerError ||= `测试进程异常退出 (exit=${code}, signal=${signal})`;
+      } else if (!complete && !rec.runnerError) {
+        if (!stopped) runnerError ||= '未收到测试文件汇总，入口为空或提前退出';
+        else if (!rec.tests && !rec.suiteIssues.length) return resolve(null);
+        else if (!rec.fail) runnerError ||= '因其他用例失败中止';
       }
-      const perFile = [];
-      for (const file of files) {
-        const data = byRel.get(file);
-        if (stopped && !data && !(timedOut && !activeFile && file === files[0])) continue;
-        const { complete, failure, ...rec } = data ?? emptyRecord();
-        const timeout = timedOut && file === (activeFile ?? files[0]);
-        if (timeout) rec.runnerError = `TIMEOUT after ${opts.timeoutMs}ms`;
-        else if (runnerError) rec.runnerError = runnerError;
-        else if (!complete && !rec.runnerError) {
-          if (!stopped) rec.runnerError = '未收到测试文件汇总，入口为空或提前退出';
-          else if (!rec.tests && !rec.suiteIssues.length) continue;
-          else if (!rec.fail) rec.runnerError = '因其他用例失败中止';
-        }
-        const ok = !rec.runnerError && !rec.suiteIssues.length && rec.tests > 0 && rec.tests === rec.pass;
-        const suites = rec.suiteIssues.map((s) => `suite ${s.status}: ${s.name}`);
-        perFile.push({
-          ...rec, file, ok,
-          code: ok ? 0 : timeout ? 124 : (code || 1),
-          signal: signal || null,
-          ms: Math.max(1, Math.round(rec.ms ?? wallMs / files.length)),
-          output: ok ? '' : [rec.runnerError, ...suites, (stopped || !complete) && failure, combinedOut].filter(Boolean).join('\n'),
-        });
-      }
-      resolve(perFile);
+      result.runnerError = runnerError || rec.runnerError;
+      const ok = !result.runnerError && !rec.suiteIssues.length && rec.tests > 0 && rec.tests === rec.pass;
+      const suites = rec.suiteIssues.map((s) => `suite ${s.status}: ${s.name}`);
+      const detail = stopped || !complete ? failures : [];
+      resolve({
+        ...result, file, ok,
+        code: ok ? 0 : timedOut ? 124 : (code || 1),
+        signal: signal || null,
+        ms: Math.max(1, Math.round(rec.ms ?? (performance.now() - t0))),
+        output: ok ? '' : [result.runnerError, ...suites, ...detail, stdout, stderr].filter(Boolean).join('\n').trim(),
+      });
     });
   });
 }
@@ -322,7 +278,7 @@ export async function runE2eNobuild(customOpts = {}) {
   }
 
   const wallStart = performance.now();
-  const queue = [...units];
+  const queue = units.map((files) => ({ files }));
   const results = [];
   const activeChildren = new Set();
   let inFlight = 0;
@@ -342,12 +298,13 @@ export async function runE2eNobuild(customOpts = {}) {
       }
       while (!bailed && inFlight < workerLimit && queue.length > 0) {
         const unit = queue.shift();
-        const files = opts.bail ? unit.splice(0, 1) : unit;
+        unit.deadline ??= performance.now() + opts.timeoutMs;
+        const file = unit.files.shift();
         inFlight += 1;
         if (inFlight > maxActiveWorkers) maxActiveWorkers = inFlight;
-        runUnit(files, opts, childEnv, activeChildren, bail).then((fileRecords) => {
+        runFile(file, unit.deadline, opts, childEnv, activeChildren, bail).then((res) => {
           inFlight -= 1;
-          for (const res of fileRecords) {
+          if (res) {
             results.push(res);
             if (!opts.quiet) {
               const idx = `${results.length}/${totalFiles}`;
@@ -360,7 +317,7 @@ export async function runE2eNobuild(customOpts = {}) {
             }
             if (!res.ok) bail();
           }
-          if (opts.bail && !bailed && unit.length) queue.unshift(unit);
+          if (!bailed && unit.files.length && performance.now() < unit.deadline) queue.unshift(unit);
           pump();
         });
       }
@@ -400,9 +357,9 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   try {
     const summary = await runE2eNobuild(parseArgs(process.argv.slice(2)));
-    process.exit(summary.ok ? 0 : 1);
+    process.exitCode = summary.ok ? 0 : 1;
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
