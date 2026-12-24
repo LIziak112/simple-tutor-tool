@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { assertTargetOk } from '../../scripts/mutant-assertion.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import SQLite from 'better-sqlite3';
 import { install, linkEdge, lock, save } from '../../packages/ownclass-l2/kernel.mjs';
@@ -67,15 +68,13 @@ function denied(core, actor) {
 test('M01', t => {
   const { core } = beginRun(t);
   assert.deepEqual(core.view(student, 'run').question, publicQuestion);
-  assert.ok(denied(core, { space: student.space, id: student.id }), 'P03-M01');
-  t.diagnostic('P03-M01');
+  assertTargetOk(t, 'P03-M01', denied(core, { space: student.space, id: student.id }));
 });
 
 test('M02', t => {
   const { core } = beginRun(t);
   assert.deepEqual(core.view(student, 'run').question, publicQuestion);
-  assert.ok(denied(core, { ...student, space: 'class-b' }), 'P03-M02');
-  t.diagnostic('P03-M02');
+  assertTargetOk(t, 'P03-M02', denied(core, { ...student, space: 'class-b' }));
 });
 
 test('M03', t => {
@@ -87,8 +86,7 @@ test('M03', t => {
   const reviewed = evaluateSlotRollupPolicy({ attempts, evaluations: [self] });
   assert.equal(reviewed.scoreSelf, 9000);
   assert.equal(reviewed.winningChannel, 'self');
-  assert.ok(reviewed.scoreAuto === null, 'P03-M03');
-  t.diagnostic('P03-M03');
+  assertTargetOk(t, 'P03-M03', reviewed.scoreAuto === null);
 });
 
 const attempt = { i: 0, seq: 1 };
@@ -99,8 +97,7 @@ test('M04', t => {
   assert.equal(graded.status, 'EVALUATED');
   assert.equal(graded.score, 0);
   const pending = reduce([10000], [0], [attempt], true);
-  assert.ok(pending.status === 'PENDING_EVAL' && pending.score === null, 'P03-M04');
-  t.diagnostic('P03-M04');
+  assertTargetOk(t, 'P03-M04', pending.status === 'PENDING_EVAL' && pending.score === null);
 });
 
 test('M05', t => {
@@ -108,8 +105,7 @@ test('M05', t => {
   const summary = { evaluationStatus: 'EVALUATED', score: 10000, needsHumanRecheck: false, concepts: ['division'] };
   assert.partialDeepStrictEqual(staff, summary);
   assert.partialDeepStrictEqual(after, summary);
-  assert.ok(Object.keys(summary).every(key => !Object.hasOwn(before, key)), 'P03-M05');
-  t.diagnostic('P03-M05');
+  assertTargetOk(t, 'P03-M05', Object.keys(summary).every(key => !Object.hasOwn(before, key)));
 });
 
 test('M06', t => {
@@ -119,24 +115,21 @@ test('M06', t => {
   assert.partialDeepStrictEqual(after.slots[0], grading);
   assert.equal(before.slots.length, 1);
   assert.equal(before.slots[0].slot, 0);
-  assert.ok(Object.keys(grading).every(key => !Object.hasOwn(before.slots[0], key)), 'P03-M06');
-  t.diagnostic('P03-M06');
+  assertTargetOk(t, 'P03-M06', Object.keys(grading).every(key => !Object.hasOwn(before.slots[0], key)));
 });
 
 test('M06b', t => {
   const { before, staff, after } = gradedViews(t);
   assert.deepEqual(staff.question, question);
   assert.deepEqual(after.question, question);
-  assert.ok(isDeepStrictEqual(before.question, publicQuestion), 'P03-M06b');
-  t.diagnostic('P03-M06b');
+  assertTargetOk(t, 'P03-M06b', isDeepStrictEqual(before.question, publicQuestion));
 });
 
 test('M07', t => {
   const later = { ...verdict, seq: 3, bp: 8200 };
   const forward = reduce([10000], [0], [attempt, verdict, later], true);
   const replay = reduce([10000], [0], [later, verdict, attempt, verdict], true);
-  assert.ok(forward.score === 8200 && replay.score === 8200, 'P03-M07');
-  t.diagnostic('P03-M07');
+  assertTargetOk(t, 'P03-M07', forward.score === 8200 && replay.score === 8200);
 });
 
 test('M08', t => {
@@ -147,8 +140,7 @@ test('M08', t => {
   assert.equal(published.published, true);
   assert.equal(published.phase, 'LOCKED_EXPIRED');
   const extended = step(published, { type: 'extend' }).state;
-  assert.ok(extended.phase === 'LOCKED_EXPIRED', 'P03-M08');
-  t.diagnostic('P03-M08');
+  assertTargetOk(t, 'P03-M08', extended.phase === 'LOCKED_EXPIRED');
 });
 
 test('M09', t => {
@@ -160,9 +152,8 @@ test('M09', t => {
   const corrected = step(released.state, { type: 'errata', i: 0 });
   assert.equal(corrected.state.slots[0].bp, null);
   assert.deepEqual(corrected.dispatch, [{ i: 0, epoch: 1 }]);
-  assert.ok(corrected.state.phase === 'SUBMITTED_FROZEN' &&
-    isDeepStrictEqual(corrected.events, ['Govern.RunUnpublished']), 'P03-M09');
-  t.diagnostic('P03-M09');
+  assertTargetOk(t, 'P03-M09', corrected.state.phase === 'SUBMITTED_FROZEN' &&
+    isDeepStrictEqual(corrected.events, ['Govern.RunUnpublished']));
 });
 
 test('M10', t => {
@@ -175,8 +166,7 @@ test('M10', t => {
   const after = core.view(student, 'run');
   assert.equal(after.score, 10000);
   assert.deepEqual(after.concepts, ['division']);
-  assert.ok(!Object.hasOwn(before, 'score') && !Object.hasOwn(before, 'concepts'), 'P03-M10');
-  t.diagnostic('P03-M10');
+  assertTargetOk(t, 'P03-M10', !Object.hasOwn(before, 'score') && !Object.hasOwn(before, 'concepts'));
 });
 
 test('M11', t => {
@@ -185,8 +175,7 @@ test('M11', t => {
   assert.equal(reduce([10000], [0], [attempt, old], true).score, 9000);
   assert.equal(reduce([10000], [1], [attempt, old, current], true).score, 5000);
   const result = reduce([10000], [1], [attempt, old], true);
-  assert.ok(result.status === 'PENDING_EVAL' && result.score === null, 'P03-M11');
-  t.diagnostic('P03-M11');
+  assertTargetOk(t, 'P03-M11', result.status === 'PENDING_EVAL' && result.score === null);
 });
 
 test('M12', t => {
@@ -194,6 +183,5 @@ test('M12', t => {
   const target = 'V22-3.3 VIOLATION: out-of-order/duplicate DAG join diverged at epoch=0 (';
   if (!result.ok && !result.violation?.startsWith(target)) throw new Error(result.violation);
   assert.ok(result.statesExplored > 0 && result.transitions > 0);
-  assert.ok(result.ok, 'P03-M12');
-  t.diagnostic('P03-M12');
+  assertTargetOk(t, 'P03-M12', result.ok);
 });

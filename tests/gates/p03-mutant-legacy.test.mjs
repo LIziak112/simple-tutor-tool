@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { assertTargetOk } from '../../scripts/mutant-assertion.mjs';
 import { DefaultGuard } from '../../packages/kernel-runtime/dist/guard.js';
 import { TransactionalKernelEngine } from '../../packages/kernel-runtime/dist/kernel-engine.js';
 import { V2RuntimeSubsystems } from '../../packages/kernel-runtime/dist/v2a-subsystems.js';
@@ -70,6 +71,5 @@ test('M04legacy', async t => {
   assert.equal(failed.status, 'failed_permanent');
   const node = value(await engine.getView(actor, runId)).nodes.q;
   assert.equal(node.hasPendingEval, false);
-  assert.ok(node.feedback.verdictFields.outcome === 'unscorable', 'P03-M04legacy');
-  t.diagnostic('P03-M04legacy');
+  assertTargetOk(t, 'P03-M04legacy', node.feedback.verdictFields.outcome === 'unscorable');
 });

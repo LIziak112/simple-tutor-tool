@@ -1,5 +1,6 @@
 import { AssertionError } from 'node:assert';
 import { writeSync } from 'node:fs';
+import { readTargetProof } from './mutant-assertion.mjs';
 
 const message = new URL(import.meta.url).searchParams.get('message');
 
@@ -23,6 +24,7 @@ export default async function* report(events) {
       const cause = error?.cause ?? error;
       last = {
         name, nesting, file, line, column, testId, diagnostics: [],
+        proof: readTargetProof(data, message),
         suite: details.type === 'suite', skipped: skip !== undefined || todo !== undefined,
         failed: type === 'test:fail',
         error: error && {

@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runAudit } from '../../scripts/mutant-audit.mjs';
 
 const fixtures = fileURLToPath(new URL('./fixtures', import.meta.url));
+const helper = new URL('../../scripts/mutant-assertion.mjs', import.meta.url);
 const original = Buffer.from("\uFEFFexport const score = 2;\r\nexport const count = 5;\r\nexport const subject = '数学';\r\n");
 const clean = [2, 5];
 const changed = [3, 5];
 const pass = { status: 'PASS', exitCode: 0, tests: 1, matched: 1, assertions: 1 };
 const killed = { status: 'ASSERTION_FAILED', exitCode: 1, tests: 1, matched: 1, assertions: 1 };
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function target(overrides = {}) {
   return {
@@ -26,15 +29,24 @@ function target(overrides = {}) {
   };
 }
 
+function probe(root, scenario, source = original) {
+  const file = join(root, 'score.mjs');
+  const log = join(root, 'history');
+  writeFileSync(file, source);
+  writeFileSync(join(root, 'scenario.txt'), scenario);
+  writeFileSync(join(root, 'mutant-assertion.mjs'), `export * from ${JSON.stringify(helper.href)};\n`);
+  copyFileSync(join(fixtures, 'p03-probe.mjs'), join(root, 'probe.mjs'));
+  const history = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  return { root, file, history };
+}
+
 function project(t, scenario = 'normal') {
   const cwd = process.cwd();
   const context = process.env.NODE_TEST_CONTEXT;
   const root = mkdtempSync(join(fixtures, 'p03-tmp-'));
-  const file = join(root, 'score.mjs');
-  const log = join(root, 'history');
   t.after(() => {
     try {
-      assert.deepEqual(readFileSync(file), original);
+      assert.deepEqual(readFileSync(join(root, 'score.mjs')), original);
       assert.equal(process.cwd(), cwd);
       assert.equal(process.env.NODE_TEST_CONTEXT, context);
     } finally {
@@ -42,11 +54,20 @@ function project(t, scenario = 'normal') {
       rmSync(root, { recursive: true, force: true });
     }
   });
-  writeFileSync(file, original);
-  writeFileSync(join(root, 'scenario.txt'), scenario);
-  copyFileSync(join(fixtures, 'p03-probe.mjs'), join(root, 'probe.mjs'));
-  const history = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
-  return { root, file, history };
+  return probe(root, scenario);
+}
+
+function checkProof(root, { baseline, mutant, recovery }, operator = 'strictEqual') {
+  const { proof } = baseline;
+  assert.partialDeepStrictEqual(proof, { message: 'Q03-score', operator, outcome: 'pass' });
+  const file = proof.file.startsWith('file:') ? fileURLToPath(proof.file) : resolve(root, proof.file);
+  assert.equal(file, join(root, 'probe.mjs'));
+  const line = readFileSync(file, 'utf8').split(/\r?\n/)[proof.line - 1];
+  const call = operator === '==' ? 'assertTargetOk(' : 'assertTarget(';
+  assert.equal(line.indexOf(call) + 1, proof.column);
+  assert.ok(proof.column > 0);
+  assert.deepEqual(mutant.proof, { ...proof, outcome: 'fail' });
+  assert.deepEqual(recovery.proof, proof);
 }
 
 test('仅在基线与恢复都命中断言、单点变异触发目标断言时计为拦截', async t => {
@@ -58,7 +79,19 @@ test('仅在基线与恢复都命中断言、单点变异触发目标断言时�
     id: 'Q03', round: 1, matches: 1, status: 'KILLED',
     baseline: pass, mutant: killed, recovery: pass, restored: true,
   });
+  checkProof(root, results[0]);
   assert.deepEqual(history(), [clean, changed, clean]);
+});
+
+test('严格相等断言能区分数字 2 和字符串 2', async t => {
+  const { root, history } = project(t);
+  const { results, exitCode } = await runAudit({ root, targets: [target({ replace: "score = '2'" })] });
+  assert.equal(exitCode, 0);
+  assert.partialDeepStrictEqual(results[0], {
+    status: 'KILLED', baseline: pass, mutant: killed, recovery: pass, restored: true,
+  });
+  checkProof(root, results[0]);
+  assert.deepEqual(history(), [clean, ['2', 5], clean]);
 });
 
 for (const mode of ['exact', 'native-diff']) {
@@ -69,6 +102,14 @@ for (const mode of ['exact', 'native-diff']) {
     assert.partialDeepStrictEqual(results[0], {
       status: 'KILLED', baseline: pass, mutant: killed, recovery: pass, restored: true,
     });
+    checkProof(root, results[0], mode === 'exact' ? '==' : 'strictEqual');
+    const [{ error }] = results[0].mutant.failures;
+    if (mode === 'exact') assert.equal(error.message, 'Q03-score');
+    else {
+      assert.ok(error.message.startsWith('Q03-score\n'));
+      assert.ok(error.message.includes('数学\\n\\n3'));
+      assert.ok(error.message.includes('数学\\n\\n2'));
+    }
     assert.deepEqual(history(), [clean, changed, clean]);
   });
 }
@@ -82,6 +123,7 @@ for (const [mode, status, matched] of [
   ['other-name', 'NOT_FOUND', 0],
   ['duplicate', 'NOT_FOUND', 2],
   ['no-proof', 'NOT_FOUND', 1],
+  ['twice', 'NOT_FOUND', 1],
   ['borrowed-proof', 'NOT_FOUND', 1],
   ['skip', 'SKIPPED', 1],
 ]) {
@@ -127,17 +169,112 @@ for (const [name, patch, matches] of [
 
 const uncovered = { pattern: /count = 5/, replace: 'count = 9' };
 
+for (const mode of ['count-first', 'branch-first', 'count-last']) {
+  test(`同消息的 count 断言失败不能冒充 score 失败，${mode}`, async t => {
+    const { root, history } = project(t, `always:${mode}`);
+    const { results, exitCode } = await runAudit({ root, targets: [target(uncovered)] });
+    assert.deepEqual(history(), [clean, [2, 9], clean]);
+    assert.equal(results[0].status, 'UNRELATED_FAILURE');
+    assert.equal(exitCode, 1);
+    assert.partialDeepStrictEqual(results[0], {
+      baseline: pass, mutant: { status: 'UNRELATED_FAILURE', exitCode: 1, tests: 1, matched: 1 },
+      recovery: pass, restored: true,
+    });
+  });
+}
+
+for (const mode of ['swallowed', 'operator']) {
+  test(`同一位置的异常被替换或断言操作改变时不能计为拦截，${mode}`, async t => {
+    const { root, history } = project(t, `always:${mode}`);
+    const { results, exitCode } = await runAudit({ root, targets: [target()] });
+    assert.equal(exitCode, 1);
+    assert.partialDeepStrictEqual(results[0], {
+      status: 'UNRELATED_FAILURE', baseline: pass, recovery: pass, restored: true,
+      mutant: { status: 'UNRELATED_FAILURE', exitCode: 1, tests: 1, matched: 1 },
+    });
+    assert.deepEqual(history(), [clean, changed, clean]);
+  });
+}
+
+for (const when of ['baseline', 'always']) {
+  test(`普通诊断无法证明基线执行过目标断言，${when}`, async t => {
+    const { root, history } = project(t, `${when}:diagnostic-only`);
+    const { results, exitCode } = await runAudit({ root, targets: [target()] });
+    assert.equal(results[0].status, 'BASELINE_FAILED');
+    assert.equal(exitCode, 1);
+    assert.partialDeepStrictEqual(results[0], {
+      baseline: { status: 'NOT_FOUND', exitCode: 0, tests: 1, matched: 1, assertions: 0 }, mutant: null,
+    });
+    assert.deepEqual(history(), [clean]);
+  });
+}
+
+for (const phase of ['baseline', 'mutant', 'recovery']) {
+  test(`测试在 ${phase} 擅改源码，保留首个异常摘要、恢复并中止后续目标`, async t => {
+    const { root, history } = project(t, `${phase}:tamper`);
+    const targets = [target(), target({ id: 'later' })];
+    const { results, exitCode } = await runAudit({ root, targets });
+    const expected = phase === 'mutant' ? Buffer.from(original.toString().replace('score = 2', 'score = 3')) : original;
+    assert.equal(results[0].status, 'SOURCE_MODIFIED');
+    assert.equal(exitCode, 1);
+    assert.equal(results.length, 1);
+    assert.partialDeepStrictEqual(results[0], {
+      restored: true, restoredSha256: sha256(original), baseline: pass,
+      mutant: phase === 'baseline' ? null : killed,
+      pollution: {
+        phase, module: 'score.mjs', expectedSha256: sha256(expected),
+        observedSha256: sha256(Buffer.concat([expected, Buffer.from('// 意外写入\n')])),
+      },
+    });
+    if (phase === 'baseline') assert.deepEqual(history(), [clean]);
+    else if (phase === 'mutant' && !results[0].recovery) assert.deepEqual(history(), [clean, changed]);
+    else {
+      assert.partialDeepStrictEqual(results[0].recovery, pass);
+      assert.deepEqual(history(), [clean, changed, clean]);
+    }
+  });
+}
+
+for (const order of ['before', 'after']) {
+  test(`恢复测试擅改同批另一目标，核对${order === 'before' ? '已执行' : '尚未执行'}文件的原始字节`, async t => {
+    const { root, history } = project(t, 'recovery:tamper-other');
+    const dir = join(root, 'other');
+    mkdirSync(dir);
+    const bytes = Buffer.concat([original, Buffer.from('// 另一个目标\r\n')]);
+    const other = probe(dir, 'normal', bytes);
+    const sibling = target({ id: 'other', module: 'other/score.mjs', testCmd: [process.execPath, '--test', 'other/probe.mjs'] });
+    const targets = order === 'before' ? [sibling, target()] : [target(), sibling];
+    const { results, exitCode } = await runAudit({ root, targets });
+    assert.equal(exitCode, 1);
+    assert.deepEqual(readFileSync(other.file), bytes);
+    assert.deepEqual(history(), [clean, changed, clean]);
+    assert.deepEqual(other.history(), order === 'before' ? [clean, changed, clean] : []);
+    assert.deepEqual(results.map(r => r.id), order === 'before' ? ['other', 'Q03'] : ['Q03']);
+    assert.partialDeepStrictEqual(results.at(-1), {
+      status: 'SOURCE_MODIFIED', baseline: pass, mutant: killed, recovery: pass,
+      restored: true, restoredSha256: sha256(original),
+      pollution: {
+        phase: 'recovery', module: 'other/score.mjs', expectedSha256: sha256(bytes),
+        observedSha256: sha256(Buffer.concat([bytes, Buffer.from('// 意外写入\n')])),
+      },
+    });
+  });
+}
+
 for (const [mode, status] of [
   ['zero', 'NOT_FOUND'],
   ['other-name', 'NOT_FOUND'],
   ['duplicate', 'NOT_FOUND'],
   ['no-proof', 'NOT_FOUND'],
+  ['diagnostic-only', 'NOT_FOUND'],
+  ['twice', 'NOT_FOUND'],
   ['borrowed-proof', 'NOT_FOUND'],
   ['skip', 'SKIPPED'],
   ['other-case', 'UNRELATED_FAILURE'],
   ['other-assertion', 'UNRELATED_FAILURE'],
   ['other-error', 'UNRELATED_FAILURE'],
   ['moved', 'UNRELATED_FAILURE'],
+  ['shifted', 'UNRELATED_FAILURE'],
   ...unrelated.map(mode => [mode, 'UNRELATED_FAILURE']),
   ['load', 'LOAD_ERROR'],
   ['exit', 'ABNORMAL_EXIT'],
@@ -146,7 +283,7 @@ for (const [mode, status] of [
 ]) {
   test(`变异后的 ${mode} 归为 ${status}，恢复后重新核对原断言`, async t => {
     const { root, history } = project(t, `mutant:${mode}`);
-    const changeCount = ['other-case', 'duplicate', 'other-name', 'after-proof'].includes(mode);
+    const changeCount = ['other-case', 'duplicate', 'other-name', 'after-proof', 'twice'].includes(mode);
     const { results, exitCode } = await runAudit({
       root, targets: [target(changeCount ? uncovered : {})], timeoutMs: mode === 'timeout' ? 2000 : 10_000,
     });
@@ -195,7 +332,7 @@ test('原始字节已还原但复跑失败时，目标断言失败也不能算�
   assert.deepEqual(history(), [clean, changed, clean]);
 });
 
-for (const mode of [...unrelated, 'moved']) {
+for (const mode of [...unrelated, 'moved', 'shifted', 'diagnostic-only', 'twice']) {
   test(`恢复后 ${mode} 不能证明原断言通过`, async t => {
     const { root, history } = project(t, `recovery:${mode}`);
     const { results, exitCode } = await runAudit({ root, targets: [target()] });
@@ -203,8 +340,8 @@ for (const mode of [...unrelated, 'moved']) {
     assert.partialDeepStrictEqual(results[0], {
       status: 'RECOVERY_FAILED', baseline: pass, mutant: killed, restored: true,
       recovery: {
-        status: mode === 'moved' ? 'NOT_FOUND' : 'UNRELATED_FAILURE',
-        exitCode: mode === 'moved' ? 0 : 1, tests: 1, matched: 1,
+        status: unrelated.includes(mode) ? 'UNRELATED_FAILURE' : 'NOT_FOUND',
+        exitCode: unrelated.includes(mode) ? 1 : 0, tests: 1, matched: 1,
       },
     });
     assert.deepEqual(history(), [clean, changed, clean]);
