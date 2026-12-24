@@ -9,7 +9,7 @@ const reason = error => ({ code: error.code, message: error.message });
 
 const samePosition = (a, b) => a.file === b.file && a.line === b.line && a.column === b.column;
 
-function classify({ testName, assertion }, { cases, summary }, processResult, registration) {
+function classify({ testName, assertion }, { cases, summary, globalErrors = [] }, processResult, registration) {
   const { exitCode, signal, stderr } = processResult;
   const tests = cases.filter(c => !c.suite);
   const matches = tests.filter(c => c.name === testName);
@@ -17,7 +17,7 @@ function classify({ testName, assertion }, { cases, summary }, processResult, re
   const failures = cases.filter(c => c.failed && !c.skipped && c.error?.type !== 'subtestsFailed');
   const evidence = {
     ...processResult, tests: tests.length, matched: matches.length, assertions: 0,
-    counts: summary?.counts, failures, matchedCases: matches,
+    counts: summary?.counts, failures, globalErrors, matchedCases: matches,
   };
   const result = status => ({ ...evidence, status });
   if (signal || ![0, 1].includes(exitCode)) return result('ABNORMAL_EXIT');
@@ -30,7 +30,7 @@ function classify({ testName, assertion }, { cases, summary }, processResult, re
   if (summary.counts.cancelled) return result('CANCELLED');
   if (matches.length !== 1) return result('NOT_FOUND');
   if (target.skipped) return result('SKIPPED');
-  if (failures.some(c => c !== target)) return result('UNRELATED_FAILURE');
+  if (globalErrors.length || failures.some(c => c !== target)) return result('UNRELATED_FAILURE');
   const { proof } = target;
   if (!proof || proof.message !== assertion.message ||
       (registration && (!samePosition(target, registration) || target.nesting !== registration.nesting ||

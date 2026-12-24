@@ -169,6 +169,73 @@ for (const [name, patch, matches] of [
 
 const uncovered = { pattern: /count = 5/, replace: 'count = 9' };
 
+for (const channel of ['stdout', 'diagnostic']) {
+  test(`全局错误原文出现在 ${channel} 时，仍只计真实的指定断言失败`, async t => {
+    const { root, history } = project(t, `always:${channel}`);
+    const { results: [result], exitCode } = await runAudit({ root, targets: [target()] });
+    assert.equal(exitCode, 0);
+    assert.deepEqual(history(), [clean, changed, clean]);
+    assert.partialDeepStrictEqual(result, {
+      status: 'KILLED', baseline: pass, mutant: killed, recovery: pass,
+      restored: true, restoredSha256: sha256(original),
+    });
+    checkProof(root, result);
+    for (const probe of [result.baseline, result.mutant, result.recovery]) {
+      assert.deepEqual(probe.globalErrors ?? [], []);
+      const [{ diagnostics }] = probe.matchedCases;
+      for (const event of ['uncaughtException', 'unhandledRejection']) {
+        assert.equal(diagnostics.some(text => text.includes(event)), channel === 'diagnostic');
+      }
+    }
+  });
+}
+
+const globalFailure = { status: 'UNRELATED_FAILURE', exitCode: 1, tests: 1, matched: 1, assertions: 0 };
+
+for (const [kind, other] of [
+  ['uncaughtException', 'unhandledRejection'],
+  ['unhandledRejection', 'uncaughtException'],
+]) {
+  for (const [before, after] of [[kind, ''], ['', kind], [kind, other]]) {
+    test(`目标断言失败，前有 ${before || '无'}，后有 ${after || '无'}，不能算拦截`, async t => {
+      const { root, history } = project(t, `mutant:global:${before}:${after}`);
+      const { results: [result], exitCode } = await runAudit({ root, targets: [target()] });
+      const events = [before, 'ERR_ASSERTION', after].filter(Boolean);
+      assert.deepEqual(history(), [clean, 'pass', changed, ...events, clean, 'pass']);
+      assert.partialDeepStrictEqual(result, {
+        baseline: pass, recovery: pass, restored: true, restoredSha256: sha256(original),
+        mutant: { counts: { failed: 1, passed: 0 } },
+      });
+      assert.deepEqual(result.mutant.failures.map(f => f.error.code), ['ERR_ASSERTION']);
+      assert.deepEqual([result.status, result.mutant.status, exitCode], ['UNRELATED_FAILURE', 'UNRELATED_FAILURE', 1]);
+      assert.partialDeepStrictEqual(result.mutant, globalFailure);
+      assert.deepEqual(result.mutant.globalErrors, [before, after].filter(Boolean));
+    });
+  }
+
+  for (const [phase, expected, trace] of [
+    ['baseline', 'BASELINE_FAILED', [clean, 'pass', kind]],
+    ['mutant', 'UNRELATED_FAILURE', [clean, 'pass', [2, 9], 'pass', kind, clean, 'pass']],
+    ['recovery', 'RECOVERY_FAILED', [clean, 'pass', changed, 'ERR_ASSERTION', clean, 'pass', kind]],
+  ]) {
+    test(`${phase} 断言通过后单独出现 ${kind}，整批失败且保留阶段`, async t => {
+      const { root, history } = project(t, `${phase}:global::${kind}`);
+      const targets = [target(phase === 'mutant' ? uncovered : {})];
+      const { results: [result], exitCode } = await runAudit({ root, targets });
+      assert.deepEqual(history(), trace);
+      assert.equal(exitCode, 1);
+      assert.partialDeepStrictEqual(result, {
+        status: expected, restored: true, restoredSha256: sha256(original),
+        baseline: phase === 'baseline' ? globalFailure : pass,
+        mutant: phase === 'baseline' ? null : phase === 'mutant' ? globalFailure : killed,
+        recovery: phase === 'baseline' ? null : phase === 'recovery' ? globalFailure : pass,
+      });
+      assert.partialDeepStrictEqual(result[phase].counts, { failed: 0, passed: 1 });
+      assert.deepEqual(result[phase].globalErrors, [kind]);
+    });
+  }
+}
+
 for (const mode of ['count-first', 'branch-first', 'count-last']) {
   test(`同消息的 count 断言失败不能冒充 score 失败，${mode}`, async t => {
     const { root, history } = project(t, `always:${mode}`);

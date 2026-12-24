@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
+import { AsyncResource } from 'node:async_hooks';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assertTarget, assertTargetOk } from './mutant-assertion.mjs';
 import { score, count } from './score.mjs';
 
-const [when, fault] = readFileSync(new URL('./scenario.txt', import.meta.url), 'utf8').split(':');
+const [when, fault, before, after] = readFileSync(new URL('./scenario.txt', import.meta.url), 'utf8').split(':');
 const history = new URL('./history', import.meta.url);
 const phase = score !== 2 || count !== 5 ? 'mutant' : existsSync(history) ? 'recovery' : 'baseline';
-appendFileSync(history, JSON.stringify([score, count]) + '\n');
+const record = value => appendFileSync(history, JSON.stringify(value) + '\n');
+record([score, count]);
 const mode = phase === when || when === 'always' ? fault : 'normal';
 
 if (mode === 'load') await import('./missing.mjs');
@@ -15,7 +17,48 @@ if (mode === 'exit') process.exit(19);
 if (mode === 'signal') process.kill(process.pid, 'SIGTERM');
 if (mode === 'timeout') await new Promise(resolve => setTimeout(resolve, 20_000));
 
+// 在用例外创建的资源触发全局错误，避免 Node 提前结束尚未执行断言的用例。
+const outside = mode === 'global' && before ? new AsyncResource('p03') : undefined;
+
+function scheduleError(kind) {
+  const cause = new Error('cleanup');
+  const event = kind === 'uncaughtException' ? 'uncaughtExceptionMonitor' : 'unhandledRejection';
+  const observed = new Promise(resolve => process.once(event, error => {
+    if (error === cause) record(kind);
+    resolve();
+  }));
+  setImmediate(() => {
+    if (kind === 'uncaughtException') throw cause;
+    Promise.reject(cause);
+  });
+  return observed;
+}
+
+async function checkGlobal(t) {
+  if (outside) await outside.runInAsyncScope(scheduleError, null, before);
+  if (mode === 'global' && after) scheduleError(after);
+  try {
+    assertTarget(t, 'Q03-score', score, 2);
+    record('pass');
+  } catch (error) {
+    record(error.code);
+    throw error;
+  }
+}
+
 function check(t) {
+  if (fault === 'global') return checkGlobal(t);
+  if (mode === 'stdout' || mode === 'diagnostic') {
+    for (const message of [
+      'Error: Test "score-case" at probe.mjs:6:1 generated asynchronous activity after the test ended. ' +
+        'This activity created the error "Error: cleanup" and would have caused the test to fail, but instead triggered an uncaughtException event.',
+      'Error: A resource generated asynchronous activity after the test ended. ' +
+        'This activity created the error "Error: cleanup" which triggered an unhandledRejection event, caught by the test runner.',
+    ]) {
+      if (mode === 'stdout') console.log(message);
+      else t.diagnostic(message);
+    }
+  }
   if (mode === 'tamper' || mode === 'tamper-other') {
     const file = mode === 'tamper' ? 'score.mjs' : 'other/score.mjs';
     t.after(() => appendFileSync(file, '// 意外写入\n'));
