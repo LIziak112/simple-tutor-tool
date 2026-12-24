@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { constants, copyFileSync, existsSync, lstatSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { ensureAuthSchema } from '../apps/server/v22/server.mjs';
@@ -9,6 +9,7 @@ import { install } from '../packages/ownclass-l2/kernel.mjs';
 import { connect } from '../packages/ownclass-l3/flow.mjs';
 import { attachProjections } from '../packages/ownclass-l4/projections.mjs';
 import { preflightMigrationPaths, withMigrationWorkspace } from './v22-migrator-paths.mjs';
+import { reconcileImport, rejectDifference } from './v22-migrator-reconcile-import.mjs';
 import { migrateAssetsCoursesAndMemos, migrateIdentitiesAndKvPrefs } from './v22-migrator-identities-assets.mjs';
 import {
   CANONICAL_16_KV_PREF_KEYS,
@@ -16,7 +17,6 @@ import {
   failMigration,
   paginateByPk,
   readOnlyCopyFileVerified,
-  sha256Hex,
   validateAndGroupKvPrefs,
 } from './v22-migrator-protocols.mjs';
 import { migrateCognitiveAndCalibrations, migrateRunsAndEvidence } from './v22-migrator-runs-cognitive.mjs';
@@ -133,50 +133,60 @@ function buildMigration(paths, sourceFiles, sourceVersions, workDir, inputDir, p
         source_db TEXT NOT NULL,
         source_table TEXT NOT NULL,
         source_pk TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        payload_sha256 TEXT NOT NULL
+        reason TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE migration_file_manifest(
+        source_path TEXT PRIMARY KEY,
+        action TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE migration_file_targets(
+        source_path TEXT NOT NULL REFERENCES migration_file_manifest(source_path),
+        target_key TEXT NOT NULL,
+        PRIMARY KEY(source_path, target_key)
       ) STRICT;
     `);
 
-    const insManifest = wsDb.prepare('INSERT OR REPLACE INTO migration_pk_manifest VALUES(?,?,?,?,?,?)');
-    const insQuarantine = wsDb.prepare('INSERT INTO migration_quarantine_audit(source_db,source_table,source_pk,reason,payload_sha256) VALUES(?,?,?,?,?)');
-    const quarantinedOrphans = [];
-    const tableStats = new Map();
-    const bumpStat = (dbName, tbl, field, delta = 1) => {
-      const k = `${dbName}.${tbl}`;
-      if (!tableStats.has(k)) {
-        tableStats.set(k, { sourceDb: dbName, sourceTable: tbl, sourceCount: 0, migratedCount: 0, tombstonedCount: 0, quarantinedCount: 0, discardedTransientCount: 0 });
+    const insManifest = wsDb.prepare('INSERT INTO migration_pk_manifest VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING');
+    const insQuarantine = wsDb.prepare('INSERT INTO migration_quarantine_audit(source_db,source_table,source_pk,reason) VALUES(?,?,?,?)');
+    const hasFile = wsDb.prepare('SELECT 1 FROM migration_file_manifest WHERE source_path=?');
+    const insFile = wsDb.prepare("INSERT INTO migration_file_manifest VALUES(?,'map')");
+    const hasTarget = wsDb.prepare('SELECT 1 FROM migration_file_targets WHERE source_path=? AND target_key=?');
+    const insTarget = wsDb.prepare('INSERT INTO migration_file_targets VALUES(?,?)');
+    const recordFile = (file, pool, path, table, id) => {
+      if (dryRun) return;
+      const source = relative(join(resolvedSource, 'blobs'), file).split(sep).join('/');
+      // 多个班级可以共用一个源文件。物理副本与每条业务引用分别登记。
+      if (!hasFile.get(source)) insFile.run(source);
+      for (const key of [{ pool, path }, { db: 'workspace.db', table, pk: [id] }]) {
+        const target = JSON.stringify(key);
+        if (!hasTarget.get(source, target)) insTarget.run(source, target);
       }
-      tableStats.get(k)[field] += delta;
     };
-
-    const recordMapped = (srcDb, srcTbl, srcPk, dstTbl, dstPk, kind = 'MIGRATED') => {
-      bumpStat(srcDb, srcTbl, 'sourceCount');
-      bumpStat(srcDb, srcTbl, 'migratedCount');
-      insManifest.run(srcDb, srcTbl, srcPk, dstTbl, dstPk, kind);
+    const quarantinedOrphans = [];
+    const discarded = new Map();
+    const recordMapped = (db, table, sourcePk, dstTbl, dstPk, kind = 'MIGRATED') => {
+      const key = Array.isArray(sourcePk) ? JSON.stringify(sourcePk) : sourcePk;
+      if (!insManifest.run(db, table, key, dstTbl, dstPk, kind).changes) {
+        const source = { db, table, pk: Array.isArray(sourcePk) ? sourcePk : [sourcePk] };
+        rejectDifference(1, [{ code: 'SOURCE_DUPLICATE', source }]);
+      }
     };
     const recordTombstoned = (srcDb, srcTbl, srcPk) => {
-      bumpStat(srcDb, srcTbl, 'sourceCount');
-      bumpStat(srcDb, srcTbl, 'tombstonedCount');
-      insManifest.run(srcDb, srcTbl, srcPk, '__tombstoned__', srcPk, 'TOMBSTONED_BY_AUTHORITY');
+      recordMapped(srcDb, srcTbl, srcPk, '__tombstoned__', srcPk, 'TOMBSTONED_BY_AUTHORITY');
     };
-    const recordQuarantined = (srcDb, srcTbl, srcPk, reason, rawObj) => {
-      bumpStat(srcDb, srcTbl, 'sourceCount');
-      bumpStat(srcDb, srcTbl, 'quarantinedCount');
-      const digest = sha256Hex(JSON.stringify(rawObj));
-      insManifest.run(srcDb, srcTbl, srcPk, '__quarantined__', srcPk, `QUARANTINED:${reason}`);
-      insQuarantine.run(srcDb, srcTbl, srcPk, reason, digest);
-      quarantinedOrphans.push({ sourceDb: srcDb, sourceTable: srcTbl, sourcePk: srcPk, reason, payloadSha256: digest });
+    const recordQuarantined = (srcDb, srcTbl, srcPk, reason) => {
+      const key = Array.isArray(srcPk) ? JSON.stringify(srcPk) : srcPk;
+      recordMapped(srcDb, srcTbl, srcPk, '__quarantined__', key, `QUARANTINED:${reason}`);
+      insQuarantine.run(srcDb, srcTbl, key, reason);
+      const sourcePk = Array.isArray(srcPk) ? srcPk.join(':') : srcPk;
+      quarantinedOrphans.push({ sourceDb: srcDb, sourceTable: srcTbl, sourcePk, reason });
     };
 
     for (const [dbLabel, tblName, pkCols] of TRANSIENT_TABLES) {
       const dbRef = dbLabel === 'ownclass.db' ? mainRo : dbLabel === 'ownclass.annotation.db' ? annRo : cogRo;
       let count = 0;
       for (const _row of paginateByPk(dbRef, tblName, pkCols, pageSize)) count += 1;
-      if (count > 0) {
-        bumpStat(dbLabel, tblName, 'sourceCount', count);
-        bumpStat(dbLabel, tblName, 'discardedTransientCount', count);
-      }
+      discarded.set(dbLabel + '.' + tblName, count);
     }
 
     const tombstones = collectTombstoneFilter(authRo, mainRo, pageSize);
@@ -198,6 +208,7 @@ function buildMigration(paths, sourceFiles, sourceVersions, workDir, inputDir, p
       tombstones,
       kvByKey,
       pageSize,
+      recordFile,
       recordMapped,
       recordTombstoned,
       recordQuarantined,
@@ -221,12 +232,21 @@ function buildMigration(paths, sourceFiles, sourceVersions, workDir, inputDir, p
     if (fkViolations.length > 0) failMigration('SQLITE_FOREIGN_KEY_CHECK_FAILED', JSON.stringify(fkViolations.slice(0, 5)));
     if (stores.gateOpen()) failMigration('ERASURE_GATE_LEFT_OPEN');
 
-    let bidirectionalDiffCount = 0;
-    for (const st of tableStats.values()) {
-      const accounted = st.migratedCount + st.tombstonedCount + st.quarantinedCount + st.discardedTransientCount;
-      if (accounted !== st.sourceCount) bidirectionalDiffCount += Math.abs(st.sourceCount - accounted);
-    }
-    if (bidirectionalDiffCount !== 0) failMigration('BIDIRECTIONAL_MANIFEST_DIFF', `diff=${bidirectionalDiffCount}`);
+    wsDb.pragma('wal_checkpoint(TRUNCATE)');
+    const databases = new Map([
+      ['ownclass.db', mainRo], ['ownclass.authority.db', authRo],
+      ['ownclass.annotation.db', annRo], ['ownclass.cognitive.db', cogRo],
+    ]);
+    const reconciliation = reconcileImport({ source: { dir: resolvedSource, databases }, workDir, inputDir, dryRun });
+    const recorded = wsDb.prepare(`SELECT
+        count(*) FILTER (WHERE target_table NOT IN ('__tombstoned__','__quarantined__')) AS migratedCount,
+        count(*) FILTER (WHERE target_table='__tombstoned__') AS tombstonedCount,
+        count(*) FILTER (WHERE target_table='__quarantined__') AS quarantinedCount
+      FROM migration_pk_manifest WHERE source_db=? AND source_table=?`);
+    const tables = reconciliation.sourceTables.map(({ db, table, count }) => ({
+      sourceDb: db, sourceTable: table, sourceCount: count,
+      ...recorded.get(db, table), discardedTransientCount: discarded.get(db + '.' + table) ?? 0,
+    }));
 
     const totalManifestRows = Number(wsDb.prepare('SELECT COUNT(*) AS n FROM migration_pk_manifest').get()?.n ?? 0);
     const pkMappings =
@@ -234,7 +254,6 @@ function buildMigration(paths, sourceFiles, sourceVersions, workDir, inputDir, p
         ? wsDb.prepare('SELECT * FROM migration_pk_manifest ORDER BY source_db, source_table, source_pk').all()
         : [];
 
-    wsDb.pragma('wal_checkpoint(TRUNCATE)');
     sampleRss();
 
     const report = {
@@ -252,13 +271,15 @@ function buildMigration(paths, sourceFiles, sourceVersions, workDir, inputDir, p
       kvPrefsCoverage: Object.fromEntries(CANONICAL_16_KV_PREF_KEYS.map((k) => [k, { count: kvByKey.get(k).length }])),
       chatTranscriptSplit: cogState.transcriptSplitCounts,
       artifactPools: assetState.getPoolCounts(),
-      tables: [...tableStats.values()].sort((a, b) => `${a.sourceDb}.${a.sourceTable}`.localeCompare(`${b.sourceDb}.${b.sourceTable}`)),
+      tables,
       quarantinedOrphans,
       integrity: {
         pragmaIntegrityCheck: integrityVal,
         pragmaForeignKeyCheckCount: fkViolations.length,
         erasureGateClosed: true,
-        bidirectionalDiffCount,
+        bidirectionalDiffCount: reconciliation.differenceCount,
+        bidirectionalDiffScope: 'covered',
+        reconciliation,
         totalManifestRows,
       },
       pkMappings,
@@ -318,7 +339,13 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   try {
     const opts = parseCliArgs(process.argv.slice(2));
     const report = migrateV3ToV22(opts);
-    process.stdout.write(`${JSON.stringify({ ok: true, dryRun: report.dryRun, peakRssMb: report.peakRssMb, totalManifestRows: report.integrity.totalManifestRows, quarantinedCount: report.quarantinedOrphans.length })}\n`);
+    const { complete, checkedSources, checkedTargets, pending } = report.integrity.reconciliation;
+    const summary = {
+      ok: true, dryRun: report.dryRun, peakRssMb: report.peakRssMb,
+      totalManifestRows: report.integrity.totalManifestRows, quarantinedCount: report.quarantinedOrphans.length,
+      reconciliationComplete: complete, checkedSources, checkedTargets, pendingCount: pending.length,
+    };
+    process.stdout.write(`${JSON.stringify(summary)}\n`);
   } catch (err) {
     process.stderr.write(`${JSON.stringify({ ok: false, code: err?.code ?? 'MIGRATION_ERROR', message: err instanceof Error ? err.message : String(err) })}\n`);
     process.exitCode = 1;

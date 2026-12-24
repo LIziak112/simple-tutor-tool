@@ -355,7 +355,7 @@ export function migrateIdentitiesAndKvPrefs(ctx) {
 }
 
 export function migrateAssetsCoursesAndMemos(ctx, idState) {
-  const { resolvedSource, workDir, dryRun, mainRo, wsDb, tombstones, kvByKey, pageSize, recordMapped, recordTombstoned, recordQuarantined } = ctx;
+  const { resolvedSource, workDir, dryRun, mainRo, wsDb, tombstones, kvByKey, pageSize, recordMapped, recordTombstoned, recordQuarantined, recordFile } = ctx;
   const { personalNsSet, allStudentsById, nsToSpaceId, legacySubjectToPrincipal } = idState;
 
   const mediaMap = new Map();
@@ -385,7 +385,8 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
       .prepare('INSERT OR REPLACE INTO media_public_assets(asset_id,space_id,media_key,filename,mime_type,size_bytes,sha256,visibility_slot,entity_id) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(assetId, spaceId, mediaKey, filename, mimeType, copied.sizeBytes, copied.sha256, visibilitySlot, entityId);
     mediaMap.set(filename, mediaKey);
-    return { mediaKey, sizeBytes: copied.sizeBytes, sha256: copied.sha256 };
+    recordFile(srcBlobPath, 'media_public', mediaKey, 'media_public_assets', assetId);
+    return { assetId, mediaKey, sizeBytes: copied.sizeBytes, sha256: copied.sha256 };
   };
 
   const putPrincipalArtifact = (principalId, spaceId, logicalRef, srcBlobPath) => {
@@ -399,6 +400,7 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
     }
     artifactsPrincipalCount += 1;
     wsDb.prepare('INSERT OR REPLACE INTO private_files(key, id, space, content) VALUES(?,?,?,NULL)').run(fileKey, principalId, spaceId);
+    recordFile(srcBlobPath, 'artifacts_principal', principalId + '/' + fileKey, 'private_files', fileKey);
     return { fileKey, sha256: copied.sha256 };
   };
 
@@ -407,11 +409,11 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
     const srcMediaFile = join(resolvedSource, 'blobs', 'media', mRow.filename);
     if (!existsSync(srcMediaFile)) {
       mediaMap.__quarantinedMissing.add(mRow.filename);
-      recordQuarantined('ownclass.db', 'host_media_namespaces', `${mRow.namespace_id}:${mRow.filename}`, 'MISSING_LEGACY_MEDIA_FILE_ON_DISK', mRow);
+      recordQuarantined('ownclass.db', 'host_media_namespaces', [mRow.namespace_id, mRow.filename], 'MISSING_LEGACY_MEDIA_FILE_ON_DISK');
       continue;
     }
     const res = putPublicMedia(spId, mRow.filename, srcMediaFile, 'public', null, inferImageMime(mRow.filename));
-    recordMapped('ownclass.db', 'host_media_namespaces', `${mRow.namespace_id}:${mRow.filename}`, 'media_public_assets', res.mediaKey, 'PUBLIC_MEDIA');
+    recordMapped('ownclass.db', 'host_media_namespaces', [mRow.namespace_id, mRow.filename], 'media_public_assets', res.assetId, 'PUBLIC_MEDIA');
   }
 
   const srcMediaDir = join(resolvedSource, 'blobs', 'media');
@@ -556,7 +558,7 @@ export function migrateAssetsCoursesAndMemos(ctx, idState) {
             ? { type: 'lecture', title: sanitizePublicMarkdown(att.filename, mediaMap), stemMd: `${sanitizePublicMarkdown(att.filename, mediaMap)}\n\n![${att.filename}](media_public/${pubRes.mediaKey})` }
             : { type: 'lecture', title: sanitizePublicMarkdown(att.filename, mediaMap), stemMd: '教师内部教学资料', teacherAttachmentMediaKey: pubRes.mediaKey };
         save(wsDb, spId, entId, doc);
-        recordMapped('ownclass.db', 'host_attachments', att.id, 'media_public_assets', `${spId}:${entId}:${visSlot}`, 'CLASS_ATTACHMENT');
+        recordMapped('ownclass.db', 'host_attachments', att.id, 'media_public_assets', pubRes.assetId, 'CLASS_ATTACHMENT');
       }
     }
 
