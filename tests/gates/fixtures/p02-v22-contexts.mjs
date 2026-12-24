@@ -368,6 +368,53 @@ const expressions = [
   `function f(): void { ${load}; }`,
 ];
 
+const templateTypes = [
+  'export type Prefix = `client:${import("@ownclass/web-sdk").AnnotationPhase}`;',
+  'type Outer = keyof { [K in `client:${import("@ownclass/web-sdk").AnnotationPhase}`]: K };',
+  'export type Nested = `outer:${`client:${import("@ownclass/web-sdk").AnnotationPhase}`}`;',
+  'export type Pair = `${import("@ownclass/web-sdk").AnnotationPhase}/${import("@ownclass/web-sdk").AnnotationPhase}`;',
+];
+
+const templateValues = [
+  'export const lazy = () => `client:${import("@ownclass/web-sdk")}`;',
+  'export const depth = async () => `client:${(await import("@ownclass/web-sdk")).DEFAULT_MAX_BLOCK_RENDER_DEPTH}`;',
+];
+
+const mixedTemplates = [
+  'export const choice = (x: boolean, value: string) =>\n' +
+    '  `${x ? value as `client:${import("@ownclass/web-sdk").AnnotationPhase}` : import("@ownclass/web-sdk")}`;',
+  'export const fallback = (x: boolean, value: "client:scratch") =>\n' +
+    '  `${x ? import("@ownclass/web-sdk") : value satisfies `client:${import("@ownclass/web-sdk").AnnotationPhase}`}`;',
+  'export const adjacent = (value: string) =>\n' +
+    '  `${value as `client:${import("@ownclass/web-sdk").AnnotationPhase}`}/${import("@ownclass/web-sdk")}`;',
+  'export const nested = (value: "client:correction") =>\n' +
+    '  `outer:${`${import("@ownclass/web-sdk")}/${value satisfies `client:${import("@ownclass/web-sdk").AnnotationPhase}`}`}`;',
+];
+
+const templateText = [
+  'export const caption = (value: "scratch" | "correction") => `client:${value}`;',
+  'export type Caption = `client:${"scratch" | "correction"}`;',
+  'export const hint = `client:${\'import("@ownclass/web-sdk").AnnotationPhase\'}`;',
+];
+
+const phaseType = 'import("@ownclass/web-sdk").AnnotationPhase';
+const phaseLabel = '`client:${' + phaseType + '}`';
+const optionalMembers = [
+  `type T1 = { opt?: ${phaseLabel} };`,
+  `interface T2 { opt?: ${phaseLabel} }`,
+  `interface T3 { opt?(): ${phaseLabel}; }`,
+  `type T4 = { opt?(): ${phaseLabel} };`,
+  `function f(x?: ${phaseLabel}) {}`,
+  `interface Lookup { opt?(x: string): ${phaseLabel}; }`,
+  `type Field = { field?: ${phaseType} };`,
+  `interface PhaseReader { read?(): ${phaseType}; }`,
+  `function readPhase(x?: ${phaseType}) { return x; }`,
+];
+const falseBranches = [
+  'export const asserted = (cond: boolean, value: unknown) => cond ? (value as string) : import("@ownclass/web-sdk");',
+  'export const checked = (cond: boolean, value: string) => cond ? value satisfies string : import("@ownclass/web-sdk");',
+];
+
 const templateImports = [
   `(await ${load}).default({})`,
   `JSON.stringify({sdk:await ${load}})`,
@@ -624,6 +671,13 @@ export function contextBatches() {
       ['SQLite 参数调序、复用与命名对象', sqlFile(bindings)],
       ['SQLite 直接表读取和表元数据', sqlFile(directReads)],
       ...templateBatches(),
+      ['TSX 模板中的普通值和示例文本', sourceFile('apps/web/src/portals/PortalHost.tsx',
+        templateText.map((input) => moduleSample(input, null)))],
+      ['TSX 模板字面量类型中的旧包', tsxFile(templateTypes)],
+      ['TSX 值模板中的动态导入', tsxFile(templateValues)],
+      ['TSX 同一模板中的类型断言和动态导入', tsxFile(mixedTemplates)],
+      ['TSX 可选参数、属性和方法的类型引用', tsxFile(optionalMembers)],
+      ['TSX 条件表达式假分支中的值导入', tsxFile(falseBranches)],
       ['TSX 页面文案中的导入示例', sourceFile('apps/web/src/portals/PortalHost.tsx',
         pageText.map((input) => moduleSample(input, null)))],
       ['TSX 模板内含对象和回调', tsxFile(templateImports)],

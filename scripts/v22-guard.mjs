@@ -134,6 +134,28 @@ function typeImport(tokens, i) {
     }
     return -1;
   };
+  const moduleRef = word(i) === 'import' || word(i)?.startsWith('\x60');
+  // 从条件的假分支回溯时，跳过整个真分支，其中 as 和 satisfies 只约束该分支。
+  const question = (colon) => {
+    // 可选属性、形参和方法签名中的问号并不引入条件分支。
+    if (word(colon - 1) === '?') return -1;
+    if (word(colon - 1) === ')') {
+      const open = opener(colon - 1);
+      if (word(open - 1) === '?' && (word(open + 1) === ')' || word(open + 2) === ':' ||
+          (word(open + 2) === '?' && word(open + 3) === ':'))) return -1;
+    }
+    let depth = 0;
+    for (let k = colon - 1; k >= 0; k = opener(k) - 1) {
+      const text = word(k);
+      if (/^[,;{[(]$/.test(text)) break;
+      if (text === ':') depth++;
+      if (text === '?' && word(k - 1) !== '?' && word(k + 1) !== '?' && word(k + 1) !== '.') {
+        if (!depth) return k;
+        depth--;
+      }
+    }
+    return -1;
+  };
   let annotation = false;
   let method = false;
   let branch = false;
@@ -150,11 +172,24 @@ function typeImport(tokens, i) {
     }
     if ((token === '|' || token === '&' || token === '?') && word(j - 1) === token) return false;
     if (token === ':') {
+      const start = moduleRef ? question(j) : -1;
+      if (start >= 0) {
+        j = start;
+        annotation = method = false;
+        branch = true;
+        continue;
+      }
       annotation = true;
       method = word(j - 1) === ')';
     } else if (token === '?' && word(j + 1) !== ':' && !(method && word(j + 1) === '(')) {
       annotation = method = false;
       branch = true;
+    } else if (moduleRef && token === 'in' && word(j - 2) === '[') {
+      // 映射键和计算属性同形，继续看外层声明以区分类型和值。
+      let open = j - 3;
+      if (word(open) === 'readonly') open--;
+      if (word(open) === '+' || word(open) === '-') open--;
+      if (word(open) === '{') j = open;
     } else if (token === ',' || token === ';') {
       j = container(j);
       if (j < 0) return annotation;
@@ -176,11 +211,13 @@ function typeImport(tokens, i) {
   return annotation;
 }
 
-function checkModules(file, src, tokens, add) {
+function checkModules(file, src, tokens, add, templateType) {
   for (let i = 0; i < tokens.length; i++) {
     const { text, offset, expressions } = tokens[i];
     if (expressions) {
-      for (const expr of expressions) checkModules(file, src, expr.tokens, add);
+      // 插值可嵌在模板字面量类型里。只在遇到 import 时回溯，普通模板省去类型判断。
+      const inType = () => typeImport(tokens, i) || templateType?.();
+      for (const expr of expressions) checkModules(file, src, expr.tokens, add, inType);
     }
     if (text !== 'import' && text !== 'export' && text !== 'require') continue;
     let j = i + 1;
@@ -201,7 +238,7 @@ function checkModules(file, src, tokens, add) {
         add('REVERSE', offset, src.slice(tokens[i + 1].offset + 1, tokens[end]?.offset).trim(), 'runtime');
         continue;
       }
-      isType = typeImport(tokens, i);
+      isType = typeImport(tokens, i) || (text === 'import' && templateType?.());
     } else {
       if (text === 'require') continue;
       if (!quoted.test(tokens[j]?.text)) {

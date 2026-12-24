@@ -248,6 +248,37 @@ func (tokens v22Tokens) typeImport(i int) bool {
 		}
 		return -1
 	}
+	moduleRef := word(i) == "import" || strings.HasPrefix(word(i), "`")
+	// 从条件的假分支回溯时，跳过整个真分支，其中 as 和 satisfies 只约束该分支。
+	question := func(colon int) int {
+		// 可选属性、形参和方法签名中的问号并不引入条件分支。
+		if word(colon-1) == "?" {
+			return -1
+		}
+		if word(colon-1) == ")" {
+			open := opener(colon - 1)
+			if word(open-1) == "?" && (word(open+1) == ")" || word(open+2) == ":" || word(open+2) == "?" && word(open+3) == ":") {
+				return -1
+			}
+		}
+		depth := 0
+		for k := colon - 1; k >= 0; k = opener(k) - 1 {
+			switch word(k) {
+			case ",", ";", "{", "[", "(":
+				return -1
+			case ":":
+				depth++
+			case "?":
+				if word(k-1) != "?" && word(k+1) != "?" && word(k+1) != "." {
+					if depth == 0 {
+						return k
+					}
+					depth--
+				}
+			}
+		}
+		return -1
+	}
 	var annotation, method, branch bool
 	for j := i - 1; j >= 0; j-- {
 		token := word(j)
@@ -268,6 +299,13 @@ func (tokens v22Tokens) typeImport(i int) bool {
 			}
 			return method || word(name-1) == "type" || word(container(j)) == "<"
 		case ":":
+			if moduleRef {
+				if start := question(j); start >= 0 {
+					j = start
+					annotation, method, branch = false, false, true
+					continue
+				}
+			}
 			annotation = true
 			method = word(j-1) == ")"
 		case "|", "&", "?":
@@ -276,6 +314,20 @@ func (tokens v22Tokens) typeImport(i int) bool {
 			}
 			if token == "?" && word(j+1) != ":" && !(method && word(j+1) == "(") {
 				annotation, method, branch = false, false, true
+			}
+		case "in":
+			// 映射键和计算属性同形，继续看外层声明以区分类型和值。
+			if moduleRef && word(j-2) == "[" {
+				open := j - 3
+				if word(open) == "readonly" {
+					open--
+				}
+				if word(open) == "+" || word(open) == "-" {
+					open--
+				}
+				if word(open) == "{" {
+					j = open
+				}
 			}
 		case ",", ";":
 			j = container(j)
@@ -314,11 +366,14 @@ func (tokens v22Tokens) typeImport(i int) bool {
 	return annotation
 }
 
-func (tokens v22Tokens) checkModules(file, src string, templates v22Templates, add v22Add) {
+func (tokens v22Tokens) checkModules(file, src string, templates v22Templates, add v22Add, templateType func() bool) {
 	for i, t := range tokens {
 		if t.text[0] == '`' {
 			for _, expr := range templates[t.offset] {
-				expr.tokens.checkModules(file, src, templates, add)
+				// 插值可嵌在模板字面量类型里。只在遇到 import 时回溯，普通模板省去类型判断。
+				expr.tokens.checkModules(file, src, templates, add, func() bool {
+					return tokens.typeImport(i) || templateType != nil && templateType()
+				})
 			}
 		}
 		if t.text != "import" && t.text != "export" && t.text != "require" {
@@ -354,7 +409,7 @@ func (tokens v22Tokens) checkModules(file, src string, templates v22Templates, a
 				add("REVERSE", t.offset, strings.TrimSpace(src[tokens[i+1].offset+1:stop]), "runtime")
 				continue
 			}
-			isType = tokens.typeImport(i)
+			isType = tokens.typeImport(i) || t.text == "import" && templateType != nil && templateType()
 		} else {
 			if t.text == "require" {
 				continue
@@ -410,7 +465,7 @@ func v22CheckScript(file, src string, add v22Add) bool {
 	var tokens v22Tokens
 	templates := v22Templates{}
 	templates.readCode(src, 0, jsx, &tokens, false)
-	tokens.checkModules(file, src, templates, add)
+	tokens.checkModules(file, src, templates, add, nil)
 	// 表名含下划线，转义也可能产生下划线。只在整个文件都不可能提供时略过 SQL 检查。
 	for _, token := range tokens {
 		if v22Quoted(token.text) && strings.ContainsAny(token.text, "_\\") {
