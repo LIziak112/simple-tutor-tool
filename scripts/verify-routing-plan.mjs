@@ -63,6 +63,7 @@ const V22_SHARED_GLOBS = [
   'packages/{contract,grading,md-dsl}/{package,tsconfig}.json',
 ];
 const TEST_ROUTING_INPUTS = ['apps/web/vitest.config.ts', 'scripts/fast-build.mjs'];
+const SQLITE_RUNTIME_GLOB = 'packages/better-sqlite3/{lib/index.js,package.json}';
 const TARGETED_GATE_ROUTES = [
   {
     inputs: ['apps/server/v22/**', ...V22_PACKAGE_GLOBS, 'packages/better-sqlite3/**', ...V22_SHARED_GLOBS],
@@ -74,7 +75,7 @@ const TARGETED_GATE_ROUTES = [
   },
   {
     inputs: [
-      ...V22_SHARED_GLOBS, 'packages/better-sqlite3/{lib/index.js,package.json}',
+      ...V22_SHARED_GLOBS, SQLITE_RUNTIME_GLOB,
       'packages/ownclass-l1/{assets,zip}.mjs', 'packages/ownclass-l2/kernel.mjs',
       'packages/ownclass-l3/{flow,rollup,run}.mjs', 'packages/ownclass-l4/{classifier,projections}.mjs',
       'specs/verify-models.mjs',
@@ -83,11 +84,12 @@ const TARGETED_GATE_ROUTES = [
   },
   {
     inputs: [
-      'packages/kernel-core/src/*.ts', 'packages/{kernel-core,kernel-runtime}/{package,tsconfig}.json',
+      SQLITE_RUNTIME_GLOB, 'packages/kernel-core/src/*.ts', 'packages/{kernel-core,kernel-runtime}/{package,tsconfig}.json',
       'packages/kernel-runtime/src/{guard,kernel-engine,kernel-lifecycle-ops,kernel-state-tables,v2a-subsystems,write-lock}.ts',
     ],
     gates: ['tests/gates/p03-mutant-legacy.test.mjs'],
   },
+  { inputs: [SQLITE_RUNTIME_GLOB], gates: ['tests/gates/p02-v22-guard.test.mjs'] },
   { inputs: TEST_ROUTING_INPUTS, gates: ['tests/gates/p02-test-routing.test.mjs'] },
   {
     inputs: [...TEST_ROUTING_INPUTS, 'scripts/fast-typecheck.mjs', ...V22_MIGRATOR_GLOBS],

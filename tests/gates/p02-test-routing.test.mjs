@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
 import { discoverUnitFiles } from '../../scripts/run-unit-nobuild.mjs';
-import { buildChangedDagNodes, buildFullDagNodes, planChangedVerification } from '../../scripts/run-verify-pipeline.mjs';
+import { buildChangedDagNodes, buildFullDagNodes, executeDag, planChangedVerification } from '../../scripts/run-verify-pipeline.mjs';
 import { buildSuites, classifyPackageTestFiles } from '../../scripts/run-vitest-all.mjs';
 import { diskTests, gateTests, testPoolIssues } from './fixtures/p02-test-inventory.mjs';
 
@@ -22,6 +22,9 @@ const storage = [
 const behavior = 'tests/gates/p03-mutant-behavior.test.mjs';
 const legacy = 'tests/gates/p03-mutant-legacy.test.mjs';
 const storageAndBehavior = [...storage, behavior].sort();
+const driver = 'packages/better-sqlite3/lib/index.js';
+const driverManifest = 'packages/better-sqlite3/package.json';
+const driverGates = [...storageAndBehavior, legacy, 'tests/gates/p02-v22-guard.test.mjs'].sort();
 const model = 'specs/verify-models.mjs';
 const oldRollup = 'packages/kernel-core/src/rollup-policy.ts';
 
@@ -148,18 +151,65 @@ test('Q02 新核心包的 TS 用例进入 Vitest 共享或隔离池，也能按�
   }
 });
 
+test('Q02 全量、普通和切片的模型检查等冷构建完成，构建失败时不读旧产物', async (t) => {
+  for (const mode of ['全量', '普通', '--slice']) {
+    await t.test(mode, async (subtest) => {
+      const { cwd, write } = fixture(subtest);
+      write(behavior);
+      write('scripts/fast-build.mjs', `
+        import { mkdirSync, writeFileSync } from 'node:fs';
+        for (const name of ['md-dsl', 'grading']) {
+          const dir = 'packages/' + name + '/dist';
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(dir + '/index.js', 'export default ' + JSON.stringify(name));
+        }
+      `);
+      write(model, `
+        import { appendFileSync } from 'node:fs';
+        import dsl from '../packages/md-dsl/dist/index.js';
+        import grading from '../packages/grading/dist/index.js';
+        appendFileSync('models.ran', dsl + '+' + grading);
+      `);
+      const opts = { cwd, concurrency: 4, bail: false, quiet: true, slice: mode === '--slice' };
+      const { nodes } = mode === '全量'
+        ? await buildFullDagNodes(opts)
+        : await buildChangedDagNodes(planChangedVerification([model], opts), opts);
+      const chain = nodes.filter((n) => n.id === 'fast-build' || n.id === 'gate:models');
+      const build = chain.find((n) => n.id === 'fast-build');
+      const check = chain.find((n) => n.id === 'gate:models');
+      assert.deepEqual(chain.map((n) => n.id).sort(), ['fast-build', 'gate:models']);
+      assert.equal(build.cmd, process.execPath);
+      assert.equal(build.args[0], join(cwd, 'scripts/fast-build.mjs'));
+      assert.equal(check.cmd, process.execPath);
+      assert.deepEqual(check.args, [join(cwd, model)]);
+
+      const cold = await executeDag(chain, opts);
+      // 保留上次的 dist，构建失败时即使旧产物可读也不能运行模型。
+      write('scripts/fast-build.mjs', 'process.exitCode = 23;\n');
+      const failed = await executeDag(chain, opts);
+      assert.equal(failed.ok, false);
+      assert.deepEqual(failed.failures.map((r) => [r.id, r.code]), [['fast-build', 23]]);
+      assert.equal(failed.results.find((r) => r.id === 'gate:models').status, 'skipped');
+      assert.deepEqual(check.deps, ['fast-build']);
+      assert.equal(cold.ok, true, JSON.stringify(cold.failures));
+      assert.equal(readFileSync(join(cwd, 'models.ran'), 'utf8'), 'md-dsl+grading');
+    });
+  }
+});
+
 test('Q02 增量命令在构建后执行双库检查，普通改动不扩大测试范围', async (t) => {
-  const all = [...storageAndBehavior, legacy, 'tests/gates/step0-gates-negative.test.mjs'].sort();
+  const all = [...driverGates, 'tests/gates/step0-gates-negative.test.mjs'].sort();
   const unit = 'tests/ownclass-v22/g1/service.test.mjs';
   const server = 'apps/server/v22/server.mjs';
   const sources = [
-    'packages/better-sqlite3/lib/index.js',
     'packages/ownclass-l2/kernel.mjs', 'packages/ownclass-l3/flow.mjs', 'packages/ownclass-l4/projections.mjs',
   ];
   const cases = [
     [[server], storage],
     [['apps/server/v22/portal-schema.mjs'], storage],
     [['packages/authority-store/v22/storage.mjs'], storage],
+    [[driver], driverGates],
+    [[driverManifest], driverGates],
     ...sources.map((file) => [[file], storageAndBehavior]),
     [[model, oldRollup], [behavior, legacy]],
     [[server, 'scripts/audit-v22-erasure.mjs'], all],
@@ -170,7 +220,7 @@ test('Q02 增量命令在构建后执行双库检查，普通改动不扩大测�
   for (const [files, expected] of cases) {
     await t.test(files.join(' + '), async (subtest) => {
       const { cwd, write } = fixture(subtest);
-      for (const file of files) write(file);
+      for (const file of files) write(file, file === driverManifest ? readFileSync(join(repo, file)) : undefined);
       for (const file of [...all, unit]) {
         write(file, `
           import test from 'node:test';
@@ -229,9 +279,14 @@ test('Q02 普通和切片增量按实际消费方选门禁与单元池，混合�
       'packages/ownclass-l1/assets.mjs', 'packages/ownclass-l1/zip.mjs', 'packages/ownclass-l2/kernel.mjs',
       flow, 'packages/ownclass-l3/rollup.mjs', 'packages/ownclass-l3/run.mjs',
       'packages/ownclass-l4/classifier.mjs', 'packages/ownclass-l4/projections.mjs',
-      'packages/better-sqlite3/lib/index.js', 'packages/contract/src/capability.ts',
+      'packages/contract/src/capability.ts',
       'packages/grading/src/grade.ts', 'packages/md-dsl/src/v2/parse.ts',
     ], storageAndBehavior),
+    ...single([driver, driverManifest], driverGates),
+    ...single(['packages/better-sqlite3/index.d.ts', 'packages/better-sqlite3/lib/other.js'], storage),
+    ...single(['packages/better-sqlite3/fixtures/lib/index.js'], []),
+    [[driverManifest, flow, driver, oldRollup, './' + driver], driverGates, true],
+    [[driver, project, driverManifest], all, true],
     ...single(['apps/server/v22/server.mjs', 'packages/authority-store/v22/storage.mjs'], storage),
     ...single([model], [behavior]),
     ...single([
@@ -288,7 +343,11 @@ test('Q02 普通和切片增量按实际消费方选门禁与单元池，混合�
           assert.deepEqual(units[0].deps, ['fast-build']);
           assert.equal(units[0].args[0], join(repo, 'scripts/run-unit-nobuild.mjs'));
         }
-        if (files.includes(model)) assert.ok(nodes.some((node) => node.id === 'gate:models'));
+        if (files.includes(model) || files.includes(flow)) {
+          const models = nodes.filter((node) => node.id === 'gate:models');
+          assert.equal(models.length, 1);
+          assert.deepEqual(models[0].deps, ['fast-build']);
+        }
         if (files.includes(config)) assert.ok(nodes.some((node) => node.id === 'test:vitest'));
         if (files[0].startsWith('samples/')) assert.equal(plan.e2eMode, slice ? 'none' : 'all');
         if (files[0].startsWith('ops/')) {
