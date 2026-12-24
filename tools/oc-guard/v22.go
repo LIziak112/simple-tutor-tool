@@ -314,8 +314,13 @@ func (tokens v22Tokens) typeImport(i int) bool {
 	return annotation
 }
 
-func (tokens v22Tokens) checkModules(file, src string, add v22Add) {
+func (tokens v22Tokens) checkModules(file, src string, templates v22Templates, add v22Add) {
 	for i, t := range tokens {
+		if t.text[0] == '`' {
+			for _, expr := range templates[t.offset] {
+				expr.tokens.checkModules(file, src, templates, add)
+			}
+		}
 		if t.text != "import" && t.text != "export" && t.text != "require" {
 			continue
 		}
@@ -400,35 +405,18 @@ func (r *v22Report) checkSource(file, src string) bool {
 	return v22CheckScript(file, src, add)
 }
 
-func v22MayContainSQL(src string) bool {
-	if strings.Contains(src, "+") || strings.Contains(src, "${") || strings.Contains(src, "\\u") || strings.Contains(src, "\\x") {
-		return true
-	}
-	lower := strings.ToLower(src)
-	return strings.Contains(lower, "host_") || strings.Contains(lower, "sqlite_") || strings.Contains(lower, "pragma_")
-}
-
-var v22EmbeddedCode = regexp.MustCompile(`(?i)import|require|host_`)
-
 func v22CheckScript(file, src string, add v22Add) bool {
 	jsx := strings.HasSuffix(file, ".tsx") || strings.HasSuffix(file, ".jsx")
 	var tokens v22Tokens
-	v22ReadCode(src, 0, jsx, &tokens, false)
-	tokens.checkModules(file, src, add)
-	if v22MayContainSQL(src) {
-		tokens.checkTables(add)
-	}
-	// 模板的文本和表达式分开检查，表达式中仍可能调用 require 或执行查询。
+	templates := v22Templates{}
+	templates.readCode(src, 0, jsx, &tokens, false)
+	tokens.checkModules(file, src, templates, add)
+	// 表名含下划线，转义也可能产生下划线。只在整个文件都不可能提供时略过 SQL 检查。
 	for _, token := range tokens {
-		if token.text[0] != '`' || !v22EmbeddedCode.MatchString(token.text) {
-			continue
+		if v22Quoted(token.text) && strings.ContainsAny(token.text, "_\\") {
+			tokens.checkTables(add, v22Strings{map[string]v22Constant{}, templates}, map[v22Token]bool{})
+			break
 		}
-		v22TemplateEnd(token.text, 0, jsx, func(start, end int) {
-			base := token.offset + start
-			v22CheckScript(file, token.text[start:end], func(reason string, offset int, target, kind string) {
-				add(reason, base+offset, target, kind)
-			})
-		})
 	}
 	return len(tokens) > 0
 }

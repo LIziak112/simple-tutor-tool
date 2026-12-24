@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { interpolation, quoted, templateEnd, tokenize } from './v22-source-lexer.mjs';
+import { escapePattern, quoted, tokenize } from './v22-source-lexer.mjs';
 
 const layers = Array.from({ length: 5 }, (_, i) => 'packages/ownclass-l' + i);
 const required = [
@@ -178,7 +178,10 @@ function typeImport(tokens, i) {
 
 function checkModules(file, src, tokens, add) {
   for (let i = 0; i < tokens.length; i++) {
-    const { text, offset } = tokens[i];
+    const { text, offset, expressions } = tokens[i];
+    if (expressions) {
+      for (const expr of expressions) checkModules(file, src, expr.tokens, add);
+    }
     if (text !== 'import' && text !== 'export' && text !== 'require') continue;
     let j = i + 1;
     let isType = false;
@@ -236,27 +239,30 @@ function stringParts(token, constants) {
     const value = constants.get(text);
     return Array.isArray(value) ? value : undefined;
   }
-  if (!/\\|\$\{/.test(text)) return text.length > 2 ? [{ text: text.slice(1, -1), offset: offset + 1 }] : [];
+  if (!token.expressions && !text.includes('\\')) {
+    return text.length > 2 ? [{ text: text.slice(1, -1), offset: offset + 1 }] : [];
+  }
   const parts = [];
   let start = 1;
-  for (const match of text.matchAll(interpolation)) {
-    const [raw, binding] = match;
-    if (binding !== undefined && text[0] !== '\x60') continue;
-    if (match.index > start) parts.push({ text: text.slice(start, match.index), offset: offset + start });
-    const at = offset + match.index;
-    if (binding === undefined) {
-      const decoded = decodeEscape(raw);
-      if (decoded) parts.push({ text: decoded, offset: at });
-    } else {
-      const expr = tokenize(binding);
-      for (const token of expr) token.offset += at + 2;
-      const value = stringExpression(expr, 0, constants);
-      if (value.next === expr.length && value.next) parts.push(...value.parts);
-      else parts.push({ text: '?', offset: at });
+  function literal(end) {
+    const base = start;
+    for (const match of text.slice(base, end).matchAll(escapePattern)) {
+      const at = base + match.index;
+      if (at > start) parts.push({ text: text.slice(start, at), offset: offset + start });
+      const decoded = decodeEscape(match[0]);
+      if (decoded) parts.push({ text: decoded, offset: offset + at });
+      start = at + match[0].length;
     }
-    start = match.index + raw.length;
+    if (start < end) parts.push({ text: text.slice(start, end), offset: offset + start });
   }
-  if (start < text.length - 1) parts.push({ text: text.slice(start, -1), offset: offset + start });
+  for (const expr of token.expressions ?? []) {
+    literal(expr.start - offset);
+    const value = stringExpression(expr.tokens, 0, constants);
+    if (value.next === expr.tokens.length && value.next) parts.push(...value.parts);
+    else parts.push({ text: '?', offset: expr.start });
+    start = expr.end - offset;
+  }
+  literal(text.length - 1);
   return parts;
 }
 
@@ -705,14 +711,36 @@ function groupPairs(tokens) {
   const stack = [];
   for (let i = 0; i < tokens.length; i++) {
     const text = tokens[i].text;
-    if (/^[[({]$/.test(text)) stack.push(i);
-    if (/^[)\]}]$/.test(text) && stack.length) {
+    if (text.length !== 1) continue;
+    if (text === '(' || text === '[' || text === '{') stack.push(i);
+    else if (stack.length && (text === ')' || text === ']' || text === '}')) {
       const start = stack.pop();
       pairs[start] = i;
       pairs[i] = start;
     }
   }
   return pairs;
+}
+
+// 声明和简写箭头函数都只占当前表达式。跳过成对的括号，外层条件分支另算。
+function expressionEnd(tokens, pairs, start) {
+  const word = (i) => tokens[i]?.text;
+  let branches = 0;
+  let i = start;
+  while (i < tokens.length) {
+    const text = word(i);
+    const prev = word(i - 1);
+    if (/^(?:[,;)\]}]|let|var|return|export)$/.test(text) || (text === 'const' && prev !== 'as')) break;
+    if (i > start && /^[\p{L}_$]/u.test(text) && text !== 'as' && prev !== 'as' &&
+        (/^[)\]}]/.test(prev) || quoted.test(prev))) break;
+    if (text === '?' && prev !== '?' && word(i + 1) !== '?' && word(i + 1) !== '.') branches++;
+    if (text === ':') {
+      if (!branches) break;
+      branches--;
+    }
+    i = pairs[i] > i ? pairs[i] + 1 : i + 1;
+  }
+  return i;
 }
 
 function declarationsAt(tokens, pairs, i, declarations) {
@@ -732,12 +760,7 @@ function declarationsAt(tokens, pairs, i, declarations) {
     }
     if (word(j) !== '=') break;
     const start = ++j;
-    while (j < tokens.length && !/^(?:[,;)\]}]|let|var|return|export)$/.test(word(j))) {
-      if (word(j) === 'const' && word(j - 1) !== 'as') break;
-      if (j > start && /^[\p{L}_$]/u.test(word(j)) && word(j) !== 'as' && word(j - 1) !== 'as' &&
-          (/^[)\]}]/.test(word(j - 1)) || quoted.test(word(j - 1)))) break;
-      j = pairs[j] > j ? pairs[j] + 1 : j + 1;
-    }
+    j = expressionEnd(tokens, pairs, start);
     declarations.set(start, { name, end: j, stable });
     if (word(j) !== ',') break;
     j++;
@@ -784,11 +807,10 @@ function childScope(tokens, pairs, i, constants) {
   return scope;
 }
 
-function checkTables(tokens, add) {
-  const scopes = [new Map()];
+function checkTables(tokens, add, initial = new Map(), reported = new Set()) {
+  const scopes = [initial];
   const declared = new Map();
   const pairs = groupPairs(tokens);
-  const reported = new Set();
   const report = (offset, name) => {
     const key = offset + '/' + name;
     if (reported.has(key)) return;
@@ -797,24 +819,41 @@ function checkTables(tokens, add) {
   };
   const word = (i) => tokens[i]?.text;
   for (let i = 0; i < tokens.length; i++) {
-    if (word(i) === '}' && scopes.length > 1) scopes.pop();
-    const constants = scopes.at(-1);
-    if (word(i) === 'const' || word(i) === 'let' || word(i) === 'var') declarationsAt(tokens, pairs, i, declared);
-    const declaration = declared.get(i);
+    const text = tokens[i].text;
+    const before = word(i - 1);
+    const after = word(i + 1);
+    if (text === '}' && scopes.length > 1) scopes.pop();
+    const constants = scopes[scopes.length - 1];
+    if (text === 'const' || text === 'let' || text === 'var') declarationsAt(tokens, pairs, i, declared);
+    const declaration = before === '=' ? declared.get(i) : undefined;
     if (declaration) {
       constants.delete(declaration.name);
       const value = declaration.stable && localValue(tokens, pairs, i, declaration.end, constants);
       if (value) constants.set(declaration.name, value);
     }
-    if (word(i) === '{') scopes.push(childScope(tokens, pairs, i, constants));
-    if ((word(i + 1) === '.' || word(i + 1) === ')') && word(i - 1) !== '.') {
-      const statement = constants.get(word(i))?.statement;
+    if (text === '{') scopes.push(childScope(tokens, pairs, i, constants));
+    if (text === '>' && before === '=' && after !== '{' && constants.size) {
+      const scope = childScope(tokens, pairs, i + 1, constants);
+      if (scope.size < constants.size && !typeImport(tokens, i - 1)) {
+        const end = expressionEnd(tokens, pairs, i + 1);
+        checkTables(tokens.slice(i + 1, end), add, scope, reported);
+        i = end - 1;
+        continue;
+      }
+    }
+    if ((after === '.' || after === ')') && before !== '.') {
+      const statement = constants.get(text)?.statement;
       if (statement) checkSql(statement, 'prepare', boundNames(tokens, i, constants, pairs), report);
     }
-    const call = word(i - 1) === '(' && /^(?:table|query|prepare|exec|pragma)$/.test(word(i - 2)) ? word(i - 2) : '';
-    if (!declaration && !call && !quoted.test(word(i)) && word(i + 1) !== '+') continue;
+    const call = before === '(' && /^(?:table|query|prepare|exec|pragma)$/.test(word(i - 2)) ? word(i - 2) : '';
+    if (!declaration && !call && !quoted.test(text) && after !== '+') continue;
     const { parts, next } = stringExpression(tokens, i, constants);
     if (next === i) continue;
+    // 拼接可能一次跨过多个模板。各插值共享当前位置的可见常量，局部声明不能带入相邻表达式。
+    for (let j = i; j < next; j++) {
+      if (!tokens[j].expressions) continue;
+      for (const expr of tokens[j].expressions) checkTables(expr.tokens, add, new Map(constants), reported);
+    }
     i = next - 1;
     const bindings = call && word(i + 1) === ')' ? boundNames(tokens, i + 1, constants, pairs) : [];
     checkSql(parts, call, bindings, report);
@@ -832,14 +871,9 @@ function checkSource(file, src, add) {
   const jsx = /\.[jt]sx$/.test(file);
   const tokens = tokenize(src, jsx);
   checkModules(file, src, tokens, add);
-  if (/host_|\\[ux]|\+|\$\{|(?:sqlite|pragma)_/i.test(src)) checkTables(tokens, add);
-  // 模板的文本和表达式分开检查，表达式中仍可能调用 require 或执行查询。
-  for (const token of tokens) {
-    if (token.text[0] !== '\x60' || !/import|require|host_/i.test(token.text)) continue;
-    templateEnd(token.text, 0, jsx, (start, end) => {
-      const base = token.offset + start;
-      checkSource(file, token.text.slice(start, end), (reason, offset, target, kind) => add(reason, base + offset, target, kind));
-    });
+  // 表名含下划线，转义也可能产生下划线。只在整个文件都不可能提供时略过 SQL 检查。
+  if (tokens.some(({ text }) => quoted.test(text) && (text.includes('_') || text.includes('\\')))) {
+    checkTables(tokens, add);
   }
   return tokens.length > 0;
 }

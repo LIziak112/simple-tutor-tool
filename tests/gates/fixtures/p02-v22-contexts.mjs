@@ -455,6 +455,144 @@ function sourceFile(file, samples) {
   return { file, source, cases };
 }
 
+function templateQueries(db, rows) {
+  const samples = rows.map(([query, expected, anchor], i) => {
+    const input = `export const probe${i} = ${query};`;
+    assert.equal(query(db), expected, input);
+    db.exec(`SAVEPOINT template_probe; DROP TABLE ${keys};`);
+    try {
+      if (!anchor) assert.equal(query(db), expected, input);
+      else if (expected === keys) assert.equal(query(db), 'absent', input);
+      else assert.throws(() => query(db), { code: 'SQLITE_ERROR', message: `no such table: ${keys}` }, input);
+    } finally {
+      db.exec('ROLLBACK TO template_probe; RELEASE template_probe');
+    }
+    assert.equal(query(db), expected, input);
+    const marks = anchor ? [{ offset: input.indexOf(anchor), target: keys, kind: 'sql' }] : [];
+    return { input, marks };
+  });
+  const file = sourceFile('apps/server/v22/server.mjs', samples);
+  const emitted = ts.transpileModule(file.source, {
+    fileName: file.file, reportDiagnostics: true,
+    compilerOptions: { allowJs: true, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  assert.deepEqual(emitted.diagnostics, []);
+  return file;
+}
+
+function templateBatches() {
+  const db = new Database(':memory:');
+  const hex = String.raw`host\x5f`;
+  const unicode = String.raw`host\u005f`;
+  try {
+    // 原问题使用自建的 name 列。下方其余场景采用旧业务表的真实列。
+    db.exec(`CREATE TABLE ${keys}(name TEXT); INSERT INTO ${keys} VALUES ('legacy');`);
+    const example = templateQueries(db, [
+      [(db) => `${db.prepare('SELECT name FROM ho' + 'st_memo_client_keys').all()}`, '[object Object]', "ho'"],
+    ]);
+    db.exec(`
+      DROP TABLE ${keys};
+      CREATE TABLE ${keys}(
+        client_id_hash TEXT PRIMARY KEY, owner_key_hash TEXT NOT NULL, memo_id TEXT,
+        memo_seq INTEGER NOT NULL CHECK(memo_seq>0), origin_erasure_seq INTEGER NOT NULL CHECK(origin_erasure_seq>=0),
+        state TEXT NOT NULL CHECK(state IN ('pending','active','deleted','erased'))
+      );
+      INSERT INTO ${keys} VALUES ('${'a'.repeat(64)}','${'b'.repeat(64)}','m',1,0,'active');
+      CREATE TABLE fresh(name TEXT, state TEXT);
+      INSERT INTO fresh VALUES ('${keys}','clean');
+    `);
+    const values = templateQueries(db, [
+      [(db) => `${db.prepare('SELECT state FROM fresh WHERE name=?').get('ho' + 'st_memo_client_keys').state}`, 'clean'],
+      [(db) => `${db.prepare('SELECT state FROM fresh WHERE name=?').get('host\x5fmemo_client_keys').state}`, 'clean'],
+      [(db) => {
+        const table = 'host\u005fmemo_client_keys';
+        return `${db.prepare('SELECT state FROM fresh WHERE name=?').get(table).state}`;
+      }, 'clean'],
+      [(db) => `${db.prepare('SELECT state FROM fresh WHERE name=?').get('host_memo_client_keys').state}`, 'clean'],
+      [(db) => `${db.prepare('SELECT state FROM fr' + 'esh').get().state}`, 'clean'],
+    ]);
+    const literals = templateQueries(db, [
+      [(db) => db.prepare('SELECT state FROM ho' + 'st_memo_client_keys').get().state, 'active', "ho'"],
+      [(db) => `${db.prepare('SELECT state FROM host_memo_client_keys').get().state}`, 'active', keys],
+      [(db) => `${db.prepare('SELECT state FROM ho' + 'st_memo_client_keys').get().state}`, 'active', "ho'"],
+      [(db) => `${/* host_ */db.prepare('SELECT state FROM ho' + 'st_memo_client_keys').get().state}`, 'active', "ho'"],
+      [(db) => `${db.prepare('SELECT state FROM host\x5fmemo_client_keys').get().state}`, 'active', hex],
+      [(db) => `${db.prepare('SELECT state FROM host\u005fmemo_client_keys').get().state}`, 'active', unicode],
+      [(db) => db.prepare('SELECT state FROM host\x5fmemo_client_keys').get().state, 'active', hex],
+      [(db) => `${/* host_ */db.prepare('SELECT state FROM host\u005fmemo_client_keys').get().state}`, 'active', unicode],
+      [(db) => `${db.prepare(`SELECT state FROM host\x5fmemo_client_keys`).get().state}`, 'active', hex],
+    ]);
+    const local = templateQueries(db, [
+      [(db) => {
+        const table = 'host\x5fmemo_client_keys';
+        return db.prepare('SELECT state FROM ' + table).get().state;
+      }, 'active', hex],
+      [(db) => {
+        const table = 'host\x5fmemo_client_keys';
+        return `${db.prepare('SELECT state FROM ' + table).get().state}`;
+      }, 'active', hex],
+      [(db) => {
+        const table = 'host\u005fmemo_client_keys';
+        return `${db.prepare('SELECT state FROM ' + table).get().state}`;
+      }, 'active', unicode],
+      [(db) => {
+        const table = 'host\x5fmemo_client_keys';
+        return `${/* host_ */db.prepare('SELECT state FROM ' + table).get().state}`;
+      }, 'active', hex],
+    ]);
+    const metadata = templateQueries(db, [
+      [(db) => `${db.prepare('SELECT name FROM sqlite_schema WHERE name=?').get('host\x5fmemo_client_keys')?.name ?? 'absent'}`, keys, hex],
+      [(db) => `${db.prepare('SELECT name FROM sqlite_schema WHERE name=?').get('host\u005fmemo_client_keys')?.name ?? 'absent'}`, keys, unicode],
+      [(db) => `${db.prepare('SELECT name FROM sqlite_schema WHERE name=?').get('host_memo_client_keys')?.name ?? 'absent'}`, keys, keys],
+    ]);
+    const shadowed = templateQueries(db, [
+      [(db) => {
+        const table = 'host_memo_client_keys';
+        return ((table) => `${db.prepare('SELECT state FROM ' + table).get().state}`)('fresh');
+      }, 'clean'],
+      [(db) => {
+        const table = 'host_memo_client_keys';
+        return `${((table) => db.prepare('SELECT state FROM ' + table).get().state)('fresh')}`;
+      }, 'clean'],
+      [(db) => {
+        const table = 'host_memo_client_keys';
+        return ((table) => {
+          return `${db.prepare('SELECT state FROM ' + table).get().state}`;
+        })('fresh');
+      }, 'clean'],
+      [(db) => {
+        const table = 'host_memo_client_keys';
+        {
+          const table = 'fresh';
+          return `${db.prepare('SELECT state FROM ' + table).get().state}`;
+        }
+      }, 'clean'],
+    ]);
+    const captured = templateQueries(db, [
+      [(db) => {
+        const table = 'host_memo_client_keys';
+        return `${((table) => db.prepare('SELECT state FROM ' + table).get().state)('fresh')}/${
+          db.prepare('SELECT state FROM ' + table).get().state}`;
+      }, 'clean/active', keys],
+      [(db) => {
+        const table = 'host_memo_client_keys';
+        return ((label) => `${label}/${db.prepare('SELECT state FROM ' + table).get().state}`)('fresh');
+      }, 'fresh/active', keys],
+    ]);
+    return [
+      ['SQLite 模板内的普通值与新表', values],
+      ['SQLite 模板内直接拼接查询', example],
+      ['SQLite 模板内的拼接、转义与注释', literals],
+      ['SQLite 模板引用同一函数内的常量', local],
+      ['SQLite 模板内的目录参数', metadata],
+      ['SQLite 同名形参和局部声明遮蔽外层常量', shadowed],
+      ['SQLite 相邻表达式和异名形参仍可读取外层常量', captured],
+    ];
+  } finally {
+    db.close();
+  }
+}
+
 export function contextBatches() {
   const db = new Database(':memory:');
   try {
@@ -485,6 +623,7 @@ export function contextBatches() {
       ['SQLite 目录与限定列的等值和模式比较', sqlFile(comparisons)],
       ['SQLite 参数调序、复用与命名对象', sqlFile(bindings)],
       ['SQLite 直接表读取和表元数据', sqlFile(directReads)],
+      ...templateBatches(),
       ['TSX 页面文案中的导入示例', sourceFile('apps/web/src/portals/PortalHost.tsx',
         pageText.map((input) => moduleSample(input, null)))],
       ['TSX 模板内含对象和回调', tsxFile(templateImports)],

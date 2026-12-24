@@ -86,19 +86,31 @@ func v22WordSize(s string) int {
 	return 0
 }
 
-// 模板内花括号由同一词法器配对，字符串、注释、正则和内层模板不截断表达式。
-func v22TemplateEnd(src string, start int, jsx bool, visit func(int, int)) int {
+// 每个模板的插值只分词一次。偏移相对整份源文件，模块检查和 SQL 检查共用。
+type v22Expression struct {
+	start, end int
+	tokens     v22Tokens
+}
+
+type v22Templates map[int][]v22Expression
+
+func (templates v22Templates) templateEnd(src string, start int, jsx bool) int {
+	var expressions []v22Expression
 	for i := start + 1; i < len(src); i++ {
 		switch src[i] {
 		case '\\':
 			i++
 		case '`':
+			if len(expressions) > 0 {
+				templates[start] = expressions
+			}
 			return i + 1
 		case '$':
 			if i+1 < len(src) && src[i+1] == '{' {
-				end := v22ReadCode(src, i+2, jsx, nil, true)
-				if visit != nil && src[end-1] == '}' {
-					visit(i+2, end-1)
+				var tokens v22Tokens
+				end := templates.readCode(src, i+2, jsx, &tokens, true)
+				if src[end-1] == '}' {
+					expressions = append(expressions, v22Expression{i, end, tokens})
 				}
 				i = end - 1
 			}
@@ -108,7 +120,7 @@ func v22TemplateEnd(src string, start int, jsx bool, visit func(int, int)) int {
 }
 
 // JSX 子节点文本和属性字面量只作显示。花括号内仍是代码，保留块边界和源码列。
-func v22JSXEnd(src string, start int, tokens *v22Tokens) int {
+func (templates v22Templates) jsxEnd(src string, start int, tokens *v22Tokens) int {
 	head := v22JSXHead.FindString(src[start:])
 	if head == "" {
 		return 0
@@ -120,24 +132,17 @@ func v22JSXEnd(src string, start int, tokens *v22Tokens) int {
 	if strings.HasPrefix(strings.TrimLeft(suffix, " \t\r\n"), "extends ") {
 		return 0
 	}
-	saved := 0
-	if tokens != nil {
-		saved = len(*tokens)
-		*tokens = append(*tokens, v22Token{"#jsx", start})
-	}
+	saved := len(*tokens)
+	*tokens = append(*tokens, v22Token{"#jsx", start})
 	depth := 0
 	tag, close := false, false
 	for i := start; i < len(src); i++ {
 		ch := src[i]
 		switch {
 		case ch == '{':
-			if tokens != nil {
-				*tokens = append(*tokens, v22Token{"{", i})
-			}
-			i = v22ReadCode(src, i+1, true, tokens, true) - 1
-			if tokens != nil {
-				*tokens = append(*tokens, v22Token{"}", i})
-			}
+			*tokens = append(*tokens, v22Token{"{", i})
+			i = templates.readCode(src, i+1, true, tokens, true) - 1
+			*tokens = append(*tokens, v22Token{"}", i})
 		case !tag && ch == '<':
 			tag = true
 			close = i+1 < len(src) && src[i+1] == '/'
@@ -160,9 +165,7 @@ func v22JSXEnd(src string, start int, tokens *v22Tokens) int {
 			}
 		}
 	}
-	if tokens != nil {
-		*tokens = (*tokens)[:saved]
-	}
+	*tokens = (*tokens)[:saved]
 	return 0
 }
 
@@ -178,7 +181,7 @@ func v22StringEnd(src string, start int) int {
 }
 
 // 保留原文偏移，注释、正则和普通字符串中的 import 不构成依赖。
-func v22ReadCode(src string, start int, jsx bool, tokens *v22Tokens, embedded bool) int {
+func (templates v22Templates) readCode(src string, start int, jsx bool, tokens *v22Tokens, embedded bool) int {
 	depth := 0
 	previous := ""
 	for i := start; i < len(src); {
@@ -196,12 +199,12 @@ func v22ReadCode(src string, start int, jsx bool, tokens *v22Tokens, embedded bo
 			}
 			depth--
 		case '`':
-			i = v22TemplateEnd(src, i, jsx, nil)
+			i = templates.templateEnd(src, i, jsx)
 		case '\'', '"':
 			i = v22StringEnd(src, i)
 		case '<':
 			if jsx && (previous == "" || previous == ">" || v22RegexPrefix.MatchString(previous)) {
-				if end := v22JSXEnd(src, i, tokens); end != 0 {
+				if end := templates.jsxEnd(src, i, tokens); end != 0 {
 					previous = "#jsx"
 					i = end
 					continue
@@ -218,9 +221,7 @@ func v22ReadCode(src string, start int, jsx bool, tokens *v22Tokens, embedded bo
 				if literal := v22RegexLiteral.FindString(src[i:]); literal != "" {
 					i += len(literal)
 					previous = "//"
-					if tokens != nil {
-						*tokens = append(*tokens, v22Token{"//", at})
-					}
+					*tokens = append(*tokens, v22Token{"//", at})
 					continue
 				}
 			}
@@ -242,15 +243,7 @@ func v22ReadCode(src string, start int, jsx bool, tokens *v22Tokens, embedded bo
 			}
 		}
 		previous = src[at:i]
-		if tokens != nil {
-			*tokens = append(*tokens, v22Token{previous, at})
-		}
+		*tokens = append(*tokens, v22Token{previous, at})
 	}
 	return len(src)
-}
-
-func v22Tokenize(src string) v22Tokens {
-	var tokens v22Tokens
-	v22ReadCode(src, 0, false, &tokens, false)
-	return tokens
 }

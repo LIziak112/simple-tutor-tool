@@ -5,9 +5,7 @@ import (
 	"strings"
 )
 
-var (
-	v22Interpolation = regexp.MustCompile(`\\(?:u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\})|x[\da-fA-F]{2}|\r\n|[\s\S])|\$\{([^{}]*)\}`)
-)
+var v22EscapePattern = regexp.MustCompile(`\\(?:u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\})|x[\da-fA-F]{2}|\r\n|[\s\S])`)
 
 type v22Binding struct {
 	key   string
@@ -20,15 +18,30 @@ type v22Constant struct {
 	statement v22Tokens
 }
 
-type v22Strings map[string]v22Constant
+type v22Strings struct {
+	values    map[string]v22Constant
+	templates v22Templates
+}
+
+func (constants v22Strings) clone() v22Strings {
+	scope := v22Strings{make(map[string]v22Constant, len(constants.values)), constants.templates}
+	for k, v := range constants.values {
+		scope.values[k] = v
+	}
+	return scope
+}
 
 // 拼接与插值只展开当前作用域里已知的常量。未知值占据原来的 SQL 参数位置。
 func (constants v22Strings) stringParts(t v22Token) v22Tokens {
 	text := t.text
 	if !v22Quoted(text) {
-		return constants[text].parts
+		return constants.values[text].parts
 	}
-	if !strings.ContainsAny(text, "\\$") {
+	var expressions []v22Expression
+	if text[0] == '`' {
+		expressions = constants.templates[t.offset]
+	}
+	if len(expressions) == 0 && !strings.Contains(text, "\\") {
 		if len(text) <= 2 {
 			return v22Tokens{}
 		}
@@ -36,34 +49,32 @@ func (constants v22Strings) stringParts(t v22Token) v22Tokens {
 	}
 	parts := v22Tokens{}
 	start := 1
-	for _, m := range v22Interpolation.FindAllStringSubmatchIndex(text, -1) {
-		if m[2] >= 0 && text[0] != '`' {
-			continue
-		}
-		if m[0] > start {
-			parts = append(parts, v22Token{text[start:m[0]], t.offset + start})
-		}
-		at := t.offset + m[0]
-		if m[2] < 0 {
-			if esc := v22DecodeEscape(text[m[0]:m[1]]); esc != "" {
-				parts = append(parts, v22Token{esc, at})
+	literal := func(end int) {
+		base := start
+		for _, m := range v22EscapePattern.FindAllStringIndex(text[base:end], -1) {
+			at := base + m[0]
+			if at > start {
+				parts = append(parts, v22Token{text[start:at], t.offset + start})
 			}
+			if esc := v22DecodeEscape(text[at : base+m[1]]); esc != "" {
+				parts = append(parts, v22Token{esc, t.offset + at})
+			}
+			start = base + m[1]
+		}
+		if start < end {
+			parts = append(parts, v22Token{text[start:end], t.offset + start})
+		}
+	}
+	for _, expr := range expressions {
+		literal(expr.start - t.offset)
+		if value, next := constants.stringExpression(expr.tokens, 0); next == len(expr.tokens) && next > 0 {
+			parts = append(parts, value...)
 		} else {
-			expr := v22Tokenize(text[m[2]:m[3]])
-			for j := range expr {
-				expr[j].offset += t.offset + m[2]
-			}
-			if value, next := constants.stringExpression(expr, 0); next == len(expr) && next > 0 {
-				parts = append(parts, value...)
-			} else {
-				parts = append(parts, v22Token{"?", at})
-			}
+			parts = append(parts, v22Token{"?", expr.start})
 		}
-		start = m[1]
+		start = expr.end - t.offset
 	}
-	if start < len(text)-1 {
-		parts = append(parts, v22Token{text[start : len(text)-1], t.offset + start})
-	}
+	literal(len(text) - 1)
 	return parts
 }
 
@@ -186,7 +197,7 @@ func (tokens v22Tokens) readBindings(open int, constants v22Strings, pairs []int
 				bindings = append(bindings, tokens.readBindings(start, constants, pairs)...)
 				continue
 			}
-			if group := constants[first].group; end == start+1 && group != nil {
+			if group := constants.values[first].group; end == start+1 && group != nil {
 				bindings = append(bindings, group...)
 				continue
 			}
@@ -255,6 +266,37 @@ type v22Local struct {
 	stable bool
 }
 
+// 声明和简写箭头函数都只占当前表达式。跳过成对的括号，外层条件分支另算。
+func (tokens v22Tokens) expressionEnd(pairs []int, start int) int {
+	word := tokens.at
+	branches := 0
+	j := start
+	for j < len(tokens) {
+		t := word(j)
+		prev := word(j - 1)
+		if t == "," || t == ";" || t == ")" || t == "]" || t == "}" || t == "const" && prev != "as" || t == "let" || t == "var" || t == "return" || t == "export" {
+			break
+		}
+		if j > start && v22WordSize(t) > 0 && t != "as" && prev != "as" && (prev == ")" || prev == "]" || prev == "}" || v22Quoted(prev)) {
+			break
+		}
+		if t == "?" && prev != "?" && word(j+1) != "?" && word(j+1) != "." {
+			branches++
+		}
+		if t == ":" {
+			if branches == 0 {
+				break
+			}
+			branches--
+		}
+		if pairs[j] > j {
+			j = pairs[j]
+		}
+		j++
+	}
+	return j
+}
+
 func (tokens v22Tokens) declarationsAt(pairs []int, i int, declared map[int]v22Local) {
 	word := tokens.at
 	stable := word(i) == "const"
@@ -284,20 +326,7 @@ func (tokens v22Tokens) declarationsAt(pairs []int, i int, declared map[int]v22L
 		}
 		j++
 		start := j
-		for j < len(tokens) {
-			t := word(j)
-			if t == "," || t == ";" || t == ")" || t == "]" || t == "}" || t == "const" && word(j-1) != "as" || t == "let" || t == "var" || t == "return" || t == "export" {
-				break
-			}
-			prev := word(j - 1)
-			if j > start && v22WordSize(t) > 0 && t != "as" && prev != "as" && (prev == ")" || prev == "]" || prev == "}" || v22Quoted(prev)) {
-				break
-			}
-			if pairs[j] > j {
-				j = pairs[j]
-			}
-			j++
-		}
+		j = tokens.expressionEnd(pairs, start)
 		declared[start] = v22Local{name, j, stable}
 		if word(j) != "," {
 			break
@@ -310,7 +339,7 @@ func (tokens v22Tokens) localValue(pairs []int, start, end int, constants v22Str
 	word := tokens.at
 	start, end = tokens.valueRange(pairs, start, end)
 	if end == start+1 {
-		if value, ok := constants[word(start)]; ok {
+		if value, ok := constants.values[word(start)]; ok {
 			return value
 		}
 	}
@@ -345,10 +374,7 @@ func (tokens v22Tokens) localValue(pairs []int, start, end int, constants v22Str
 
 // 新函数的同名形参会遮蔽外层常量。函数体内的运行时参数不作静态推断。
 func (tokens v22Tokens) childScope(pairs []int, i int, constants v22Strings) v22Strings {
-	scope := v22Strings{}
-	for k, v := range constants {
-		scope[k] = v
-	}
+	scope := constants.clone()
 	word := tokens.at
 	arrow := word(i-1) == ">" && word(i-2) == "="
 	last := i - 1
@@ -359,20 +385,19 @@ func (tokens v22Tokens) childScope(pairs []int, i int, constants v22Strings) v22
 		open := pairs[last]
 		if arrow || word(open-1) == "function" || word(open-2) == "function" {
 			for _, arg := range tokens.argumentRanges(open) {
-				delete(scope, word(arg[0]))
+				delete(scope.values, word(arg[0]))
 			}
 		}
 	} else if arrow {
-		delete(scope, word(last))
+		delete(scope.values, word(last))
 	}
 	return scope
 }
 
-func (tokens v22Tokens) checkTables(add v22Add) {
-	scopes := []v22Strings{{}}
+func (tokens v22Tokens) checkTables(add v22Add, initial v22Strings, reported map[v22Token]bool) {
+	scopes := []v22Strings{initial}
 	declared := map[int]v22Local{}
 	pairs := tokens.groupPairs()
-	reported := map[v22Token]bool{}
 	report := func(offset int, name string) {
 		key := v22Token{name, offset}
 		if !reported[key] {
@@ -391,19 +416,28 @@ func (tokens v22Tokens) checkTables(add v22Add) {
 		}
 		declaration, ok := declared[i]
 		if ok {
-			delete(constants, declaration.name)
+			delete(constants.values, declaration.name)
 			if declaration.stable {
 				value := tokens.localValue(pairs, i, declaration.end, constants)
 				if value.parts != nil || value.group != nil || value.statement != nil {
-					constants[declaration.name] = value
+					constants.values[declaration.name] = value
 				}
 			}
 		}
 		if word(i) == "{" {
 			scopes = append(scopes, tokens.childScope(pairs, i, constants))
 		}
+		if word(i) == ">" && word(i-1) == "=" && word(i+1) != "{" && len(constants.values) > 0 {
+			scope := tokens.childScope(pairs, i+1, constants)
+			if len(scope.values) < len(constants.values) && !tokens.typeImport(i-1) {
+				end := tokens.expressionEnd(pairs, i+1)
+				tokens[i+1:end].checkTables(add, scope, reported)
+				i = end - 1
+				continue
+			}
+		}
 		if (word(i+1) == "." || word(i+1) == ")") && word(i-1) != "." {
-			if sql := constants[word(i)].statement; sql != nil {
+			if sql := constants.values[word(i)].statement; sql != nil {
 				sql.checkSQL("prepare", tokens.boundNames(i, constants, pairs), report)
 			}
 		}
@@ -420,6 +454,15 @@ func (tokens v22Tokens) checkTables(add v22Add) {
 		parts, next := constants.stringExpression(tokens, i)
 		if next == i {
 			continue
+		}
+		// 拼接可能一次跨过多个模板。各插值共享当前位置的可见常量，局部声明不能带入相邻表达式。
+		for _, t := range tokens[i:next] {
+			if t.text[0] != '`' {
+				continue
+			}
+			for _, expr := range constants.templates[t.offset] {
+				expr.tokens.checkTables(add, constants.clone(), reported)
+			}
 		}
 		i = next - 1
 		var bindings []v22Binding
