@@ -327,3 +327,29 @@ test('Q02 源码改动实际触发新服务、前端和门禁各自的增量验�
   }
   assert.equal(planChangedVerification(['specs/verify-models.mjs']).runModels, true);
 });
+
+test('Q02 显式改动路径归一后按首次出现顺序传给 Vitest，每个文件只传一次', async () => {
+  const flow = 'packages/ownclass-l3/flow.mjs';
+  const grade = 'packages/grading/src/grade.ts';
+  const gradeTest = 'packages/grading/src/grade.test.ts';
+  const capabilityTest = 'packages/contract/src/capability.test.ts';
+  const { pkgFiles } = classifyPackageTestFiles(repo);
+  assert.ok(pkgFiles.includes(gradeTest) && pkgFiles.includes(capabilityTest));
+  const cases = [
+    [['./' + flow, grade, flow, gradeTest], [flow, grade, gradeTest]],
+    [[gradeTest, capabilityTest, gradeTest, capabilityTest], [gradeTest, capabilityTest]],
+  ];
+  for (const slice of [false, true]) {
+    for (const [files, expected] of cases) {
+      const plan = planChangedVerification(files, { cwd: repo, source: 'explicit', slice });
+      const expectedArg = '--files=' + expected.join(',');
+      assert.deepEqual(plan.files, expected);
+      assert.equal(plan.vitestFilesArg, expectedArg);
+      const { nodes } = await buildChangedDagNodes(plan, { cwd: repo, concurrency: 2 });
+      const vitest = nodes.filter((node) => node.id === 'test:vitest');
+      assert.equal(vitest.length, 1);
+      assert.equal(vitest[0].args[0], join(repo, 'scripts/run-vitest-all.mjs'));
+      assert.deepEqual(vitest[0].args.filter((arg) => arg.startsWith('--files=')), [expectedArg]);
+    }
+  }
+});
