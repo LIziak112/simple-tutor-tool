@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +11,7 @@ import { listen, restoreWithAuthority } from '../../apps/server/v22/server.mjs';
 import { cutoverLegacyAuthority, openStores } from '../../packages/authority-store/v22/storage.mjs';
 import { migrateV3ToV22 } from '../../scripts/migrate-v3-to-v2_2.mjs';
 import { checkpointAndCleanSqliteDir, materializeTierAGoldenV3Fixture } from './fixtures/v3-golden-fixtures.mjs';
+import { assertFrozenV3Source } from './fixtures/verify-source-v3.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '../..');
@@ -76,13 +77,7 @@ async function buildTierAGoldenV3Fixture(sourceDir) {
   return materializeTierAGoldenV3Fixture(sourceDir);
 }
 
-test('G6 (P1-2) Guardrail: in-process-v3-server.mjs and legacy V3 server routes remain 100% untouched during G6', () => {
-  const diff = execFileSync('git', ['diff', '--name-only', 'origin/v3', '--', 'tests/harness/in-process-v3-server.mjs', 'apps/server/src/'], {
-    cwd: REPO_ROOT,
-    encoding: 'utf8',
-  }).trim();
-  assert.equal(diff, '', `Frozen V3 golden baseline files were modified:\n${diff}`);
-});
+test('G6 (P1-2) 旧版测试入口、服务和内核固定在 d8655f2e', assertFrozenV3Source);
 
 test('G6 (P1-2) Tier A: Real V3 + samples/{qm,v2} Golden Snapshot vs v2.2 9-item black-box diff = 0, 2x deterministic rebuild, restoreWithAuthority replay & source SHA-256 zero diff', async () => {
   const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-v22-g6-tiera-'));
