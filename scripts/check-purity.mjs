@@ -12,6 +12,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { tokenizeTypeScriptCode } from './check-hygiene-gates.mjs';
 
 function resolveRoot() {
   const idx = process.argv.indexOf('--root');
@@ -84,7 +85,7 @@ function stripComments(source) {
 const violations = [];
 
 function addViolation(file, line, rule, detail) {
-  violations.push(`${path.relative(ROOT, file)}:${line} [${rule}] ${detail}`);
+  violations.push(`${path.relative(ROOT, file).replaceAll('\\', '/')}:${line} [${rule}] ${detail}`);
 }
 
 function scanCommonNondeterminism(file, stripped) {
@@ -173,7 +174,8 @@ function walkCodeFiles(dir) {
   if (!fs.existsSync(dir)) return [];
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+    if (/^(?:node_modules|dist|tests?|fixtures|__tests__|__fixtures__|__mocks__|__snapshots__)$/.test(entry.name) ||
+        /\.(?:test|spec)\./.test(entry.name) || entry.name.startsWith('.')) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walkCodeFiles(full));
     else if (entry.isFile() && /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry.name)) out.push(full);
@@ -181,16 +183,17 @@ function walkCodeFiles(dir) {
   return out;
 }
 
-function scanV22PureFile(file) {
-  const raw = fs.readFileSync(file, 'utf8');
-  const stripped = stripComments(raw);
+function scanV22PureFile(file, stripped) {
   scanCommonNondeterminism(file, stripped);
   const lines = stripped.split('\n');
   lines.forEach((text, idx) => {
     const lineNo = idx + 1;
+    if (/\b(?:fetch|randomUUID|randomBytes)\s*\(|\b(?:db|workspace|authority)\s*\.\s*(?:prepare|exec|transaction)\s*\(/.test(text)) {
+      addViolation(file, lineNo, 'CORE_ZERO_IO', 'Fix: 纯函数只使用传入的数据，移出存储、网络和随机数调用。');
+    }
     for (const spec of extractLineImports(text)) {
       if (FORBIDDEN_CORE_IMPORTS.some((rx) => rx.test(spec))) {
-        addViolation(file, lineNo, 'CORE_ZERO_IO', `Forbidden import "${spec}" in Layer 0.`);
+        addViolation(file, lineNo, 'CORE_ZERO_IO', `Forbidden import "${spec}" in v2.2 pure code.`);
       }
     }
   });
@@ -198,11 +201,51 @@ function scanV22PureFile(file) {
 
 for (const f of walkTsFiles(CORE_SRC)) scanCoreFile(f);
 for (const f of walkTsFiles(RUNTIME_SRC)) scanRuntimeFile(f);
-for (const f of walkTsFiles(WORKSPACE_CORE_SRC)) scanWorkspaceCoreFile(f);
-for (const f of walkCodeFiles(path.join(ROOT, 'packages', 'ownclass-l0')).sort()) scanV22PureFile(f);
-for (const rel of ['packages/ownclass-l3/run.mjs', 'packages/ownclass-l3/rollup.mjs', 'packages/ownclass-l4/classifier.mjs']) {
+const full = fs.existsSync(path.join(ROOT, '.git')) || fs.existsSync(path.join(ROOT, 'scripts/v22-guard.mjs'));
+function missing(file, name = '') {
+  if (full) addViolation(file, 1, 'EMPTY', `Fix: 补齐 v2.2 纯函数源码 ${name}。`);
+}
+
+// 判分与仲裁和存储共用模块，只检查纯函数本身，保留源码行号。
+function scanFunctions(file, src, names) {
+  const { tokens } = tokenizeTypeScriptCode(src);
+  for (const name of names) {
+    const start = tokens.findIndex((t, i) => t.val === 'function' && tokens[i + 1]?.val === name);
+    const open = tokens.findIndex((t, i) => i > start && t.val === '{' && tokens[i - 1]?.val === ')');
+    if (start < 0 || open < 0) { missing(file, name); continue; }
+    let depth = 1;
+    let end = open;
+    while (depth && ++end < tokens.length) {
+      if (tokens[end].val === '{') depth++;
+      if (tokens[end].val === '}') depth--;
+    }
+    if (depth || end <= open + 1) { missing(file, name); continue; }
+    const offset = tokens[start].offset;
+    const prefix = src.slice(0, offset).replace(/[^\n]/g, '');
+    scanV22PureFile(file, prefix + src.slice(offset, tokens[end].offset + 1));
+  }
+}
+
+for (const dir of [WORKSPACE_CORE_SRC, path.join(ROOT, 'packages/ownclass-l0'), path.join(ROOT, 'packages/grading/src')]) {
+  let covered = false;
+  for (const file of walkCodeFiles(dir).sort()) {
+    const src = stripComments(fs.readFileSync(file, 'utf8'));
+    if (src.trim() && !/\.d\.[cm]?ts$/.test(file)) covered = true;
+    if (dir === WORKSPACE_CORE_SRC) scanWorkspaceCoreFile(file);
+    else scanV22PureFile(file, src);
+  }
+  if (!covered) missing(dir);
+}
+for (const [rel, names] of [
+  ['packages/ownclass-l2/kernel.mjs', ['evaluateDeterministicSlot', 'score']],
+  ['packages/ownclass-l3/flow.mjs', ['reduce']],
+  ['packages/ownclass-l3/run.mjs'], ['packages/ownclass-l3/rollup.mjs'], ['packages/ownclass-l4/classifier.mjs'],
+]) {
   const full = path.join(ROOT, rel);
-  if (fs.existsSync(full)) scanV22PureFile(full);
+  const src = fs.existsSync(full) && stripComments(fs.readFileSync(full, 'utf8'));
+  if (!src || !src.trim()) missing(full);
+  else if (names) scanFunctions(full, src, names);
+  else scanV22PureFile(full, src);
 }
 
 if (violations.length > 0) {
@@ -210,4 +253,4 @@ if (violations.length > 0) {
   process.exit(1);
 }
 
-console.log('PURITY GATE PASSED (Plane 1 Layer 0 zero-I/O & domain-neutral + Plane 3 Layer 0 zero-DOM/React/I/O).');
+console.log('PURITY GATE PASSED (v2.2 契约、判分、仲裁、投影及工作区核心已检查)。');

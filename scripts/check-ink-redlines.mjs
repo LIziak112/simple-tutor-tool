@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { walkAllFiles } from './check-hygiene-gates.mjs';
 
 const COMMENT_OR_STR_RE =
   /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g;
@@ -94,10 +95,12 @@ function scanOpeningJsxTag(clean, openPos, afterNamePos) {
   return null;
 }
 
+const inkHost = /<(?:KernelRunPage|KernelAttemptHost|KernelAttemptWorkspace|KernelStudentAttemptPage|KernelAssignmentPage|KernelLessonOutlineFrame|KernelTeacherGradingWorkspace|KernelCorrectionWorkspace|KernelFormalInkWorkspace|KernelScratchpadSurface|PaperPresentation|PaperEditor|PersonalLearningWorkspace|PortalHost)\b/;
+
 export function maskNonAncestorJsxSubtrees(clean) {
   const childrenLocs = [...clean.matchAll(/\{\s*children\s*\}/g)].map((m) => [m.index, m.index + m[0].length]);
   if (childrenLocs.length === 0) return clean;
-  const hostAnchorLocs = [...clean.matchAll(/<(?:KernelRunPage|KernelAttemptHost)\b/g)].map((m) => [
+  const hostAnchorLocs = [...clean.matchAll(new RegExp(inkHost, 'g'))].map((m) => [
     m.index,
     m.index + m[0].length,
   ]);
@@ -153,7 +156,7 @@ export function maskNonAncestorJsxSubtrees(clean) {
       const tagRes = scanOpeningJsxTag(clean, i, j);
       if (tagRes) {
         if (tagRes.selfClosing) {
-          if (tagName !== 'KernelRunPage' && tagName !== 'KernelAttemptHost') {
+          if (!inkHost.test('<' + tagName)) {
             nonAncestorSpans.push([i, tagRes.closePos]);
           }
         }
@@ -400,7 +403,7 @@ function isHighLuminancePaperHex(val) {
   return r >= 0xe0 && g >= 0xe0 && b >= 0xe0;
 }
 
-export function checkInkRedlines(root) {
+export function checkInkRedlines(root, files = walkAllFiles(root, root)) {
   const violations = [];
   const hasWebPkg = fs.existsSync(path.join(root, 'apps/web/package.json'));
 
@@ -413,6 +416,16 @@ export function checkInkRedlines(root) {
       continue;
     }
     violations.push(...scanAncestorTsx(rel, fs.readFileSync(abs, 'utf8')));
+  }
+
+  // 同时检查在真实页面中直接挂载手写、订正或阅读工作区的新容器。
+  for (const rel of files.toSorted()) {
+    if (!/^apps\/web\/src\/.*\.[jt]sx$/.test(rel) || INK_ANCESTOR_FILES.includes(rel) ||
+        /\.(?:test|spec)\.|\/(?:tests?|__tests__|fixtures|__fixtures__|__mocks__|__snapshots__)\//.test(rel)) continue;
+    const src = fs.readFileSync(path.join(root, rel), 'utf8');
+    if (inkHost.test(stripCommentsPreserveLines(src)) || /\/(?:PortalHost|PaperEditor|App|KernelStandalonePages)\.tsx$/.test(rel)) {
+      violations.push(...scanAncestorTsx(rel, src));
+    }
   }
 
   const stylesDir = path.join(root, 'apps/web/src/styles');

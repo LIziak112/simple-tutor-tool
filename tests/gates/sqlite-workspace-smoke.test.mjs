@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
-import { authorityStorePathForDatabase } from '../../apps/server/dist/multikernel-coordinator.js';
+import { listen } from '../../apps/server/v22/server.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const require = createRequire(import.meta.url);
+const require = createRequire(new URL('../../packages/authority-store/package.json', import.meta.url));
 const Database = require('better-sqlite3');
 
 function parseWorkflowJobSteps(workflowYaml, jobName) {
@@ -67,7 +66,7 @@ const checkDatabase = String.raw`
   import { resolve } from 'node:path';
   import { DatabaseSync } from 'node:sqlite';
 
-  const require = createRequire(resolve('packages/kernel-runtime/package.json'));
+  const require = createRequire(resolve('packages/authority-store/package.json'));
   const expected = realpathSync('packages/better-sqlite3/lib/index.js');
   assert.equal(require.resolve('better-sqlite3'), expected);
   const Database = require('better-sqlite3');
@@ -110,12 +109,45 @@ test('226-SQLITE: workspace adapter writes, closes, and reopens the same file in
   }
 });
 
-test('PR-10 Redline 3 runtime proof: createOwnClassV3Server maintains exactly 1 open connection to authority.db', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'ownclass-authority-single-conn-'));
+test('Q02 新服务处理请求时工作库和权威库各有一个连接，关闭后全部释放', async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ownclass-authority-single-conn-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = ['workspace', 'authority'];
+  const checkConnections = (expected) => {
+    for (const key of files) {
+      const file = join(dir, key + '.db');
+      assert.equal(Database.countOpenConnections(file), expected, file);
+    }
+  };
+  checkConnections(0);
+  for (const phase of ['新建', '重新打开']) {
+    const server = await listen(dir, { trustProxy: false });
+    try {
+      for (const key of files) {
+        const handle = server.stores[key];
+        assert.ok(handle instanceof Database);
+        const main = handle.prepare('PRAGMA database_list').all().find((row) => row.name === 'main');
+        assert.equal(realpathSync(main.file), join(dir, key + '.db'));
+      }
+      checkConnections(1);
+      const response = await fetch(server.url + '/api/health', { signal: AbortSignal.timeout(5000) });
+      assert.equal(response.status, 200, phase);
+      await response.arrayBuffer();
+      checkConnections(1);
+    } finally {
+      await server.close();
+    }
+    checkConnections(0);
+  }
+});
+
+test('V3 独立对照保留旧分库路径映射与权威库单连接断言', async (t) => {
+  const { createOwnClassV3Server } = await import('../../apps/server/dist/v3-app.js');
+  const { authorityStorePathForDatabase } = await import('../../apps/server/dist/multikernel-coordinator.js');
+  const dir = mkdtempSync(join(tmpdir(), 'ownclass-v3-single-conn-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const databasePath = join(dir, 'ownclass.db');
   const authorityDbPath = authorityStorePathForDatabase(databasePath);
-
   const server = createOwnClassV3Server({
     databasePath,
     blobDir: join(dir, 'blobs'),
@@ -124,19 +156,11 @@ test('PR-10 Redline 3 runtime proof: createOwnClassV3Server maintains exactly 1 
   });
   try {
     assert.equal(server.authorityStore.dbPath, authorityDbPath);
-    assert.equal(
-      Database.countOpenConnections(authorityDbPath),
-      1,
-      'createOwnClassV3Server must hold exactly 1 open SQLite connection to authority.db',
-    );
+    assert.equal(Database.countOpenConnections(authorityDbPath), 1);
   } finally {
     server.close();
   }
-  assert.equal(
-    Database.countOpenConnections(authorityDbPath),
-    0,
-    'closing V3 server must release the single authority.db connection',
-  );
+  assert.equal(Database.countOpenConnections(authorityDbPath), 0);
 });
 
 test('CI cold-build gate: kernel-phase0-gates.yml runs npm run build before sqlite-workspace-smoke.test.mjs in gates-and-unit', () => {

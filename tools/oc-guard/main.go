@@ -29,11 +29,10 @@ func parseArgs(args []string) (root string, fastHook bool) {
 
 func main() {
 	if len(os.Args) == 3 && os.Args[1] == "--v22" {
-		checkV22(os.Args[2], true)
+		checkV22(os.Args[2])
 		return
 	}
 	root, fastHook := parseArgs(os.Args[1:])
-	checkV22(root, false)
 	snap, err := buildRepoSnapshot(root, fastHook)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "oc-guard snapshot failed: %v\n", err)

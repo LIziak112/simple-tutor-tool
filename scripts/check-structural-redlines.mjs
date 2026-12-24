@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { offsetToLineCol, tokenizeTypeScriptCode, walkAllFiles } from './check-hygiene-gates.mjs';
+import { collectErasureTargets, validateErasurePolicy } from './v22-erasure-rules.mjs';
 
 const CODE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const DECL_EXT_RE = /\.d\.[cm]?ts$/i;
@@ -27,6 +28,12 @@ const HOLLOW_ATTEMPT_TARGETS = new Set([
   'KernelRunPage',
   'KernelAttemptWorkspace',
   'KernelAttemptHost',
+  'KernelStudentAttemptPage',
+  'KernelAssignmentPage',
+  'KernelStandalonePages',
+  'KernelCorrectionWorkspace',
+  'PersonalLearningWorkspace',
+  'PortalHost',
 ]);
 
 const DB_COPY_ARG_RE =
@@ -130,6 +137,34 @@ function findFunctionBodySpanAfterParams(tokens, openParamIdx) {
     k += 1;
   }
   return null;
+}
+
+function checkV22Gateway(root, violations) {
+  const read = (rel) => {
+    const file = path.join(root, rel);
+    return fs.existsSync(file) ? stripCommentsOnly(fs.readFileSync(file, 'utf8')) : '';
+  };
+  const server = 'apps/server/v22/server.mjs';
+  const session = 'packages/ownclass-l4/session.mjs';
+  const routes = 'apps/server/v22/portal-routes.mjs';
+  const main = read(server);
+  const guard = read(session);
+  const portal = read(routes);
+  const transport = /\btransport\s*\(\s*req\s*,/;
+  if (!transport.test(main.slice(main.search(/\bcreateServer\s*\(/))) ||
+      !/\bfunction\s+resolveRequestActor\s*\([^)]*\)\s*\{[^;]*\btransport\s*\(\s*req\s*,/.test(main)) {
+    violations.push(server + ':1:1 [CSRF_ROUTE_BYPASS] Fix: 写请求和会话解析都必须执行 transport 来源校验。');
+  }
+  if (!/\bfunction\s+handleRestRoute\s*\([^)]*\)\s*\{[^;]*\bresolveRequestActor\s*\(\s*req\s*\)/.test(portal)) {
+    violations.push(routes + ':1:1 [CSRF_ROUTE_BYPASS] Fix: 分发门户请求前先通过服务端解析请求人。');
+  }
+  if (!/\bexport\s+function\s+transport\s*\(/.test(guard) ||
+      !/\breq\.headers\.origin\s*!==[^;]*\breq\.headers\.host[^;]*\bthrow\b/.test(guard)) {
+    violations.push(session + ':1:1 [CSRF_ROUTE_BYPASS] Fix: 请求来源与主机不一致时必须拒绝请求。');
+  }
+  for (const [, route] of guard.matchAll(/['"](\/[^'"]*)['"]/g)) {
+    if (route !== '/mcp') violations.push(session + ':1:1 [CSRF_ROUTE_BYPASS] ' + route + '. Fix: 新服务只允许统一的 /mcp 入口。');
+  }
 }
 
 function checkCsrfGatewayRedline(root, violations) {
@@ -347,6 +382,8 @@ function scanRawBodyParseBypass(relFile, rawText, tokens, lineStarts, violations
       tok.kind === 'ident' &&
       RAW_BODY_METHODS.has(tok.val)
     ) {
+      // 新服务先限流读取请求，再将内存中的有限字节交给表单解码器。
+      if (relFile.startsWith('apps/server/v22/') && !/^(?:req|request|raw)$/.test(tokens[i - 2]?.val)) continue;
       const openParen = afterCallParenIndex(tokens, i + 1);
       if (openParen >= 0 && openParen + 1 < tokens.length) {
         const closeTok = tokens[openParen + 1];
@@ -383,10 +420,14 @@ function isAllowedRouteInitFnName(name) {
   return name.startsWith('mount') || isEnsureSchemaIdent(name);
 }
 
-function collectHotPathRouteSpans(tokens) {
+function collectHotPathRouteSpans(tokens, v22) {
   const spans = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
+    if (v22 && tok.val === 'createServer' && tokens[i + 1]?.val === '(') {
+      const end = findMatchingToken(tokens, i + 1, '(', ')');
+      if (end > i) spans.push([i + 1, end]);
+    }
     if (
       i > 0 &&
       tok.kind === 'ident' &&
@@ -402,7 +443,7 @@ function collectHotPathRouteSpans(tokens) {
     }
     if (tok.kind === 'ident' && tok.val === 'function' && i + 1 < tokens.length && tokens[i + 1].kind === 'ident') {
       const fnName = tokens[i + 1].val;
-      if (!isAllowedRouteInitFnName(fnName)) {
+      if (!isAllowedRouteInitFnName(fnName) && (!v22 || fnName.startsWith('handle'))) {
         const openParam = afterCallParenIndex(tokens, i + 2);
         if (openParam >= 0) {
           const bodySpan = findFunctionBodySpanAfterParams(tokens, openParam);
@@ -471,7 +512,7 @@ function collectHotPathRouteSpans(tokens) {
 }
 
 function scanHotPathSchemaInit(relFile, rawText, tokens, lineStarts, violations) {
-  const forbiddenSpans = collectHotPathRouteSpans(tokens);
+  const forbiddenSpans = collectHotPathRouteSpans(tokens, relFile.startsWith('apps/server/v22/'));
   if (forbiddenSpans.length === 0) return;
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -492,6 +533,10 @@ function scanReadPathSyncMutation(relFile, rawText, tokens, lineStarts, violatio
   const authorizeRunSpans = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
+    if (tok.val === 'function' && /^(?:handleGet|handleBinaryGet)$/.test(tokens[i + 1]?.val)) {
+      const span = findFunctionBodySpanAfterParams(tokens, i + 2);
+      if (span) getRouteSpans.push(span);
+    }
     if (
       tok.kind === 'ident' &&
       tok.val === 'app' &&
@@ -521,13 +566,16 @@ function scanReadPathSyncMutation(relFile, rawText, tokens, lineStarts, violatio
   }
 
   if (getRouteSpans.length === 0 && authorizeRunSpans.length === 0) return;
-  const isRoutesFile = relFile.endsWith('-routes.ts');
+  const v22 = relFile.startsWith('apps/server/v22/');
+  const isRoutesFile = v22 || relFile.endsWith('-routes.ts');
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     if (tok.kind !== 'ident' || !isCallFollowing(tokens, i + 1)) continue;
     const isSyncOrResolve = tok.val === 'withSynchronousPersistence' || tok.val === 'resolveActorOpaqueId';
-    const isExecCmd = isRoutesFile && tok.val === 'executeCommand';
+    const dbExec = tok.val === 'exec' && /^(?:db|workspace|authority)$/.test(tokens[i - 2]?.val);
+    const isExecCmd = (isRoutesFile && tok.val === 'executeCommand') ||
+      (v22 && (dbExec || /^(?:run|append|save|submit)$/.test(tok.val)));
     if (!isSyncOrResolve && !isExecCmd) continue;
 
     const hit =
@@ -684,8 +732,13 @@ function scanDirectWindowScrollListener(relFile, rawText, tokens, lineStarts, vi
 
 export function checkStructuralRedlines(root) {
   const violations = [];
-  checkCsrfGatewayRedline(root, violations);
-  checkErasureRegistryExportRedline(root, violations);
+  const hasV22 = fs.existsSync(path.join(root, 'apps/server/v22/server.mjs'));
+  const erasure = { columns: new Set(), events: new Set(), pools: new Set() };
+  if (hasV22) checkV22Gateway(root, violations);
+  if (!hasV22 || fs.existsSync(path.join(root, 'apps/server/src'))) {
+    checkCsrfGatewayRedline(root, violations);
+    checkErasureRegistryExportRedline(root, violations);
+  }
 
   const allRels = walkAllFiles(root, root).sort();
   for (const relFile of allRels) {
@@ -713,14 +766,18 @@ export function checkStructuralRedlines(root) {
     } catch {
       continue;
     }
+    if (hasV22 && /^(?:apps\/server\/v22|packages\/(?:ownclass-l[0-4]|authority-store\/v22))\//.test(relFile)) {
+      collectErasureTargets(relFile, stripCommentsOnly(rawText), erasure);
+    }
     if (hasGeneratedMarkFirst5(rawText)) continue;
 
     const { tokens, lineStarts } = tokenizeTypeScriptCode(rawText);
 
+    const serverV22 = relFile.startsWith('apps/server/v22/');
+    const workspace = /^apps\/web\/src\/(?:kernel|portals|v22|features\/ink)\//.test(relFile);
     if (
-      relFile.startsWith('apps/server/src/') &&
-      relFile.endsWith('.ts') &&
-      relFile !== 'apps/server/src/http-boundary.ts'
+      serverV22 || (relFile.startsWith('apps/server/src/') &&
+      relFile.endsWith('.ts') && relFile !== 'apps/server/src/http-boundary.ts')
     ) {
       scanRawBodyParseBypass(relFile, rawText, tokens, lineStarts, violations);
     }
@@ -729,18 +786,15 @@ export function checkStructuralRedlines(root) {
       scanRawDbCopyFileSync(relFile, rawText, tokens, lineStarts, violations);
     }
 
-    if (relFile.startsWith('apps/server/src/') && relFile.endsWith('-routes.ts')) {
+    if (serverV22 || (relFile.startsWith('apps/server/src/') && relFile.endsWith('-routes.ts'))) {
       scanHotPathSchemaInit(relFile, rawText, tokens, lineStarts, violations);
     }
 
-    if (relFile.startsWith('apps/server/src/') && relFile.endsWith('.ts')) {
+    if (serverV22 || (relFile.startsWith('apps/server/src/') && relFile.endsWith('.ts'))) {
       scanReadPathSyncMutation(relFile, rawText, tokens, lineStarts, violations);
     }
 
-    if (
-      relFile.startsWith('apps/web/src/kernel/') &&
-      (relFile.endsWith('.ts') || relFile.endsWith('.tsx'))
-    ) {
+    if (workspace) {
       scanKernelLocalStorageWrite(relFile, rawText, tokens, lineStarts, violations);
     }
 
@@ -751,14 +805,23 @@ export function checkStructuralRedlines(root) {
       scanCanvasGpuLeak(relFile, rawText, tokens, lineStarts, violations);
     }
 
-    if (
-      relFile.startsWith('apps/web/src/kernel/') &&
-      (relFile.endsWith('.ts') || relFile.endsWith('.tsx')) &&
-      relFile !== 'apps/web/src/kernel/block-host-scheduler.ts'
-    ) {
+    if (workspace && relFile !== 'apps/web/src/kernel/block-host-scheduler.ts') {
       scanDirectWindowScrollListener(relFile, rawText, tokens, lineStarts, violations);
     }
   }
 
+  if (hasV22) {
+    const file = 'scripts/v22-erasure-policy.json';
+    let policy;
+    try {
+      policy = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+    } catch {
+      violations.push(`${file}:1:1 [INVALID_ERASURE_POLICY] Fix: 补齐可解析的双库、事件和文件池登记。`);
+      return violations;
+    }
+    for (const { code, target } of validateErasurePolicy(policy, erasure)) {
+      violations.push(`${file}:1:1 [${code}] ${target}. Fix: 登记对应处置动作和非空依据。`);
+    }
+  }
   return violations;
 }

@@ -26,6 +26,10 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: 'npm'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
       - run: npm ci
       - name: Restore incremental TypeScript and V8 compile cache
         uses: actions/cache@v4
@@ -37,20 +41,31 @@ jobs:
           restore-keys: |
             ownclass-test-cache-${{ runner.os }}-gates-unit-${{ hashFiles('.nvmrc', 'package-lock.json', 'tsconfig.base.json') }}-
             ownclass-test-cache-${{ runner.os }}-${{ hashFiles('.nvmrc', 'package-lock.json', 'tsconfig.base.json') }}-
-      - run: npm run build
+      - id: build
+        run: npm run build
       - name: Verify SQLite workspace and disk persistence
         run: node --test tests/gates/sqlite-workspace-smoke.test.mjs
-      - name: Complete V1 + V2 Verification Suite
+      # 构建成功后各项独立执行，保留每项的失败结果。
+      - name: Node architecture gates and type checks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm run gate:all
+      - name: Go architecture gates
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: go run -C tools/oc-guard . --root "$GITHUB_WORKSPACE"
       - name: Gate Self-Tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm run test:gates
       - name: Formal Models & Invariant Verification
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm run gate:models
       - name: Statechart Regression Gate
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm run gate:statechart
       - name: Unit & TCK Verification Suite (No-Build)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm run test:unit:nobuild
       - name: Key-Module Mutation Audit
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: node scripts/run-mutant-audit.mjs
 
   vitest-packages:

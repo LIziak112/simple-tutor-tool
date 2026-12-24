@@ -46,12 +46,13 @@ var (
 		"answer_key",
 		"hidden_test_cases",
 	}
-	dateNowRe     = regexp.MustCompile(`\bDate\s*\.\s*now\s*\(`)
-	newDateZeroRe = regexp.MustCompile(`\bnew\s+Date\s*\(\s*\)`)
-	mathRandomRe  = regexp.MustCompile(`\bMath\s*\.\s*random\s*\(`)
-	outboxSeqRe   = regexp.MustCompile(`\b(outboxSeq|outbox_seq)\b`)
-	domGlobalsRe  = regexp.MustCompile(`\b(window|document|localStorage|sessionStorage|indexedDB)\b`)
-	fetchCallRe   = regexp.MustCompile(`\bfetch\s*\(`)
+	dateNowRe       = regexp.MustCompile(`\bDate\s*\.\s*now\s*\(`)
+	newDateZeroRe   = regexp.MustCompile(`\bnew\s+Date\s*\(\s*\)`)
+	mathRandomRe    = regexp.MustCompile(`\bMath\s*\.\s*random\s*\(`)
+	outboxSeqRe     = regexp.MustCompile(`\b(outboxSeq|outbox_seq)\b`)
+	domGlobalsRe    = regexp.MustCompile(`\b(window|document|localStorage|sessionStorage|indexedDB)\b`)
+	fetchCallRe     = regexp.MustCompile(`\bfetch\s*\(`)
+	pureIORe        = regexp.MustCompile(`\b(?:fetch|randomUUID|randomBytes)\s*\(|\b(?:db|workspace|authority)\s*\.\s*(?:prepare|exec|transaction)\s*\(`)
 	lineFromRe      = regexp.MustCompile(`\bfrom\s+[\x27"\x60]([^\x27"\x60]+)[\x27"\x60]`)
 	lineImportRe    = regexp.MustCompile(`\bimport\s+[\x27"\x60]([^\x27"\x60]+)[\x27"\x60]`)
 	lineDynImportRe = regexp.MustCompile(`\bimport\s*\(\s*[\x27"\x60]([^\x27"\x60]+)[\x27"\x60]\s*\)`)
@@ -206,10 +207,7 @@ func runPurityGate(snap *RepoSnapshot) GateResult {
 	}
 
 	for _, rec := range snap.CodeFiles {
-		if !isTsOrTsx(rec.RelPath) {
-			continue
-		}
-		if strings.HasPrefix(rec.RelPath, "packages/workspace-shell/src/core/") {
+		if strings.HasPrefix(rec.RelPath, "packages/workspace-shell/src/core/") && !isTestOrFixturePath(rec.RelPath) {
 			lines := strings.Split(rec.Clean, "\n")
 			for i, text := range lines {
 				lineNo := i + 1
@@ -230,20 +228,78 @@ func runPurityGate(snap *RepoSnapshot) GateResult {
 		}
 	}
 
-	for _, rec := range snap.CodeFiles {
-		if strings.HasPrefix(rec.RelPath, "packages/ownclass-l0/") ||
-			rec.RelPath == "packages/ownclass-l3/run.mjs" ||
-			rec.RelPath == "packages/ownclass-l3/rollup.mjs" ||
-			rec.RelPath == "packages/ownclass-l4/classifier.mjs" {
-			lines := strings.Split(rec.Clean, "\n")
-			scanCommonClockRandom(rec, lines)
-			for i, text := range lines {
-				lineNo := i + 1
-				for _, spec := range extractLineImports(text) {
-					if isForbiddenCoreImport(spec) {
-						addV(rec.RelPath, lineNo, "CORE_ZERO_IO", fmt.Sprintf("Forbidden import %q in Layer 0.", spec))
-					}
+	scanPure := func(rec *FileRecord, src string) {
+		lines := strings.Split(src, "\n")
+		scanCommonClockRandom(rec, lines)
+		for i, text := range lines {
+			if pureIORe.MatchString(text) {
+				addV(rec.RelPath, i+1, "CORE_ZERO_IO", "Fix: 纯函数只使用传入的数据，移出存储、网络和随机数调用。")
+			}
+			for _, spec := range extractLineImports(text) {
+				if isForbiddenCoreImport(spec) {
+					addV(rec.RelPath, i+1, "CORE_ZERO_IO", fmt.Sprintf("Forbidden import %q in v2.2 pure code.", spec))
 				}
+			}
+		}
+	}
+	full := snapFileExistsGo(snap, ".git") || snapFileExistsGo(snap, "scripts/v22-guard.mjs")
+	missing := func(rel, name string) {
+		if full {
+			addV(rel, 1, "EMPTY", "Fix: 补齐 v2.2 纯函数源码 "+name+"。")
+		}
+	}
+	for _, dir := range []string{"packages/workspace-shell/src/core", "packages/ownclass-l0", "packages/grading/src"} {
+		covered := false
+		for _, rec := range snap.CodeFiles {
+			if !strings.HasPrefix(rec.RelPath, dir+"/") || rec.HasDotSegment || isTestOrFixturePath(rec.RelPath) {
+				continue
+			}
+			if strings.TrimSpace(rec.Clean) != "" && !isDeclarationPathGo(rec.RelPath) {
+				covered = true
+			}
+			if dir != "packages/workspace-shell/src/core" {
+				scanPure(rec, rec.Clean)
+			}
+		}
+		if !covered {
+			missing(dir, "")
+		}
+	}
+	// 判分与仲裁和存储共用模块，只检查纯函数本身，保留源码行号。
+	for _, part := range []struct {
+		rel   string
+		names []string
+	}{
+		{"packages/ownclass-l2/kernel.mjs", []string{"evaluateDeterministicSlot", "score"}},
+		{"packages/ownclass-l3/flow.mjs", []string{"reduce"}},
+		{"packages/ownclass-l3/run.mjs", nil}, {"packages/ownclass-l3/rollup.mjs", nil}, {"packages/ownclass-l4/classifier.mjs", nil},
+	} {
+		rec := snap.ByRel[part.rel]
+		if rec == nil || strings.TrimSpace(rec.Clean) == "" {
+			missing(part.rel, "")
+			continue
+		}
+		if len(part.names) == 0 {
+			scanPure(rec, rec.Clean)
+			continue
+		}
+		tokens, _ := tokenizeTsGo(rec.Clean)
+		for _, name := range part.names {
+			found := false
+			for i := 0; i+2 < len(tokens); i++ {
+				if tokens[i].val != "function" || tokens[i+1].val != name {
+					continue
+				}
+				span, ok := findFunctionBodySpanAfterParamsGo(tokens, i+2)
+				if ok && span.end > span.start+1 {
+					start := tokens[i].offset
+					prefix := strings.Repeat("\n", strings.Count(rec.Clean[:start], "\n"))
+					scanPure(rec, prefix+rec.Clean[start:tokens[span.end].offset+1])
+					found = true
+				}
+			}
+			if !found {
+				missing(part.rel, name)
 			}
 		}
 	}
@@ -261,7 +317,7 @@ func runPurityGate(snap *RepoSnapshot) GateResult {
 		return GateResult{Stderr: []string{b.String()}, Failed: true}
 	}
 	return GateResult{
-		Stdout: []string{"PURITY GATE PASSED (Plane 1 Layer 0 zero-I/O & domain-neutral + Plane 3 Layer 0 zero-DOM/React/I/O)."},
+		Stdout: []string{"PURITY GATE PASSED (v2.2 契约、判分、仲裁、投影及工作区核心已检查)。"},
 	}
 }
 
@@ -603,6 +659,21 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 	}
 
 	var violations []string
+	required := false
+	for _, rel := range append(v22Layers, ".git", "scripts/v22-guard.mjs", "apps/server/v22", "apps/web/src/v22", "packages/authority-store/v22") {
+		if snapFileExistsGo(snap, rel) {
+			required = true
+			break
+		}
+	}
+	report, err := scanV22(snap.Root, required)
+	if err != nil {
+		violations = append(violations, fmt.Sprintf("[V22_SCAN] %v", err))
+	}
+	for _, issue := range report.Violations {
+		violations = append(violations, fmt.Sprintf("%s:%d:%d [%s] %s %s. Fix: %s",
+			issue.File, issue.Line, issue.Column, issue.Reason, issue.Kind, issue.Target, issue.Fix))
+	}
 	checkDir := func(relDir, fixHint string, fn func(relFile, spec string) string) {
 		prefix := relDir + "/"
 		for _, rec := range depsFiles {
@@ -679,7 +750,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		})
 	}
 
-	checkDir("apps/web/src", "Use @/kernel/* ProjectedView workspaces, @ownclass/web-sdk, @ownclass/workspace-shell, and @tutor/contract DTOs instead.", func(relFile, spec string) string {
+	checkDir("apps/web/src", "经门户客户端访问服务，使用 v2.2 投影视图与共享契约。", func(relFile, spec string) string {
 		if isRetiredWebGlueImport(relFile, spec) {
 			return "apps/web/src must not depend on retired legacy attempt/answering/teacher-attempts glue"
 		}
@@ -778,8 +849,14 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 	}()
 
 	cycleRootSet := make(map[string]bool)
+	v22CycleRoots := append(v22Layers, "apps/server/v22", "packages/authority-store/v22")
 	for _, rec := range depsFiles {
 		rel := rec.RelPath
+		for _, root := range v22CycleRoots {
+			if strings.HasPrefix(rel, root+"/") {
+				cycleRootSet[root] = true
+			}
+		}
 		if strings.HasPrefix(rel, "apps/server/src/") {
 			cycleRootSet["apps/server/src"] = true
 			continue
@@ -855,6 +932,6 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 	}
 
 	return GateResult{
-		Stdout: []string{"DEPS GATE PASSED (3-kernel layering, full-repo barrel ratchet, zero runtime cycles, TS/UI/CDN hygiene, DSL mirror parity, doc-drift, and ink redlines verified)."},
+		Stdout: []string{"DEPS GATE PASSED (v2.2 分层与入口、运行时依赖、工程卫生、文档和手写红线已检查)。"},
 	}
 }

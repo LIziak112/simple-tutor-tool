@@ -15,6 +15,7 @@ import {
 } from './check-hygiene-gates.mjs';
 import { checkInkRedlines } from './check-ink-redlines.mjs';
 import { checkStructuralRedlines } from './check-structural-redlines.mjs';
+import { isV22Project, scan } from './v22-guard.mjs';
 
 function resolveRoot() {
   const idx = process.argv.indexOf('--root');
@@ -22,12 +23,6 @@ function resolveRoot() {
 }
 
 const ROOT = resolveRoot();
-import { scan } from './v22-guard.mjs';
-const layerCheck = scan(ROOT, { requireNonEmpty: fs.existsSync(path.join(ROOT, '.git')) });
-if (layerCheck.reason) {
-  console.error(JSON.stringify(layerCheck));
-  process.exit(1);
-}
 const COMMENT_OR_STR_RE =
   /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g;
 const SIDE_EFFECT_IMPORT_RE = /(?:^|[;\s])import\s*['"]([^'"]+)['"]/g;
@@ -143,7 +138,9 @@ function extractSpecifiersWithLoc(code, { runtimeOnly = false } = {}) {
   return items;
 }
 
-const violations = [];
+const layerCheck = scan(ROOT, { requireNonEmpty: isV22Project(ROOT) });
+const violations = layerCheck.violations.map(({ file, line, column, reason, kind, target, fix }) =>
+  `${file}:${line}:${column} [${reason}] ${kind} ${target}. Fix: ${fix}`);
 
 function checkDir(relDir, ruleFn, fixHint) {
   for (const file of walkFiles(path.join(ROOT, relDir))) {
@@ -278,7 +275,7 @@ checkDir(
     }
     return null;
   },
-  'Use @/kernel/* ProjectedView workspaces, @ownclass/web-sdk, @ownclass/workspace-shell, and @tutor/contract DTOs instead.',
+  '经门户客户端访问服务，使用 v2.2 投影视图与共享契约。',
 );
 
 // Rule 6: packages/kits/* pure UI primitive isolation
@@ -366,7 +363,10 @@ function discoverRuntimeCycleRoots() {
   const serverSrc = path.join(ROOT, 'apps/server/src');
   const webSrc = path.join(ROOT, 'apps/web/src');
   const pkgsDir = path.join(ROOT, 'packages');
+  const v22 = ['apps/server/v22', 'packages/authority-store/v22',
+    ...Array.from({ length: 5 }, (_, index) => 'packages/ownclass-l' + index)];
   return [
+    ...v22.map((dir) => path.join(ROOT, dir)).filter((dir) => fs.existsSync(dir)),
     ...(fs.existsSync(serverSrc) ? [serverSrc] : []),
     ...(fs.existsSync(webSrc) ? [webSrc] : []),
     ...listChildSrcDirs(pkgsDir, 'kits'),
@@ -502,7 +502,7 @@ violations.push(...checkHygieneGates(ROOT));
 violations.push(...checkStructuralRedlines(ROOT));
 
 // Rule 15: [INK-REDLINES] PaperPresentation ancestor chain & dark --paper-surface guard
-violations.push(...checkInkRedlines(ROOT));
+violations.push(...checkInkRedlines(ROOT, layerCheck.files));
 
 if (violations.length > 0) {
   console.error(`DEPS GATE FAILED (${violations.length} violation(s)):`);
@@ -511,5 +511,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  'DEPS GATE PASSED (3-kernel layering, full-repo barrel ratchet, zero runtime cycles, TS/UI/CDN hygiene, DSL mirror parity, doc-drift, and ink redlines verified).',
+  'DEPS GATE PASSED (v2.2 分层与入口、运行时依赖、工程卫生、文档和手写红线已检查)。',
 );

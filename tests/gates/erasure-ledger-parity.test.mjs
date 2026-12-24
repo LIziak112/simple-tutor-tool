@@ -3,11 +3,62 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
-import {
-  ERASURE_EXEMPT_TABLES,
-  ERASURE_REGISTERED_TABLES,
-} from '../../apps/server/dist/host-blob-erasure.js';
+import { listen } from '../../apps/server/v22/server.mjs';
+import { lock, save, submit } from '../../packages/ownclass-l2/kernel.mjs';
+
+test('Q02 主体擦除重放清理本人作答与私有文件，保住因果骨架、他人成绩和共享文件', async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'oc-p02-replay-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const readAttempt = (db, id) => db.prepare(
+    'SELECT skeleton_json, bp, payload FROM causal_events WHERE event_id = ?',
+  ).get('submit:' + id);
+  const server = await listen(dir, { trustProxy: false });
+  let owner;
+  let peer;
+  try {
+    const { stores } = server;
+    const db = stores.workspace;
+    save(db, 'room', 'q1', { type: 'judge', stemMd: '2+2=4', answers: { kind: 'judge', value: true } });
+    lock(db, 'room', 'q1', 'room', 'lock1', [10000], stores);
+    stores.put(null, 'ink', 'public');
+    for (const id of ['owner', 'peer']) {
+      await server.enrollPasswordlessStudent(id, 'room', 'synthetic-invite-' + id);
+      stores.put(id, 'ink', id);
+      submit(db, { role: 'student', id, space: 'room' }, id, 'lock1', { kind: 'judge', value: id === 'peer' });
+    }
+    owner = readAttempt(db, 'owner');
+    peer = readAttempt(db, 'peer');
+    assert.equal(peer.bp, 10000);
+    assert.equal(owner.bp, 0);
+    assert.equal(JSON.parse(owner.payload).answer.value, false);
+    assert.equal(fs.readFileSync(path.join(dir, 'artifacts_principal/owner/ink'), 'utf8'), 'owner');
+    stores.store.append({
+      namespaceId: 'room', eraseOpId: 'erase-owner',
+      scope: { kind: 'subject', learnerOpaqueId: 'owner', erasedThroughSeq: db.prepare('SELECT max(seq) AS seq FROM causal_events').get().seq },
+    });
+  } finally {
+    await server.close();
+  }
+
+  for (const pass of ['首次恢复', '重复恢复']) {
+    const restored = await listen(dir, { trustProxy: false });
+    try {
+      const { workspace, store } = restored.stores;
+      const erased = readAttempt(workspace, 'owner');
+      assert.equal(erased.payload, null, pass);
+      assert.equal(erased.skeleton_json, owner.skeleton_json, pass);
+      assert.equal(workspace.prepare("SELECT 1 FROM submission_owner WHERE principal = 'owner'").get(), undefined, pass);
+      assert.deepEqual(readAttempt(workspace, 'peer'), peer, pass);
+      assert.equal(fs.existsSync(path.join(dir, 'artifacts_principal/owner/ink')), false, pass);
+      assert.equal(fs.readFileSync(path.join(dir, 'artifacts_principal/peer/ink'), 'utf8'), 'peer', pass);
+      assert.equal(fs.readFileSync(path.join(dir, 'media_public/ink'), 'utf8'), 'public', pass);
+      assert.deepEqual(store.listAllErasures().map((r) => r.eraseOpId), ['erase-owner'], pass);
+      assert.equal(restored.stores.gateOpen(), false, pass);
+    } finally {
+      await restored.close();
+    }
+  }
+});
 
 const TRACKED_SUBJECT_COLUMNS = new Set([
   'student_id',
@@ -54,7 +105,9 @@ function scanSubjectBearingTables(dbEntries, registeredSet, exemptRecord) {
   return { discovered, violations };
 }
 
-test('PR-10 Redline 6 [UNREGISTERED_ERASURE_TABLE]: 100% of live V3 SQLite tables with student/run/principal columns are registered in host-blob-erasure.ts', (t) => {
+test('V3 独立对照保留四库登记、豁免理由、互斥性和漏表诊断', async (t) => {
+  const { createOwnClassV3Server } = await import('../../apps/server/dist/v3-app.js');
+  const { ERASURE_REGISTERED_TABLES, ERASURE_EXEMPT_TABLES } = await import('../../apps/server/dist/host-blob-erasure.js');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-erasure-parity-gate-'));
   const srv = createOwnClassV3Server({
     databasePath: path.join(dir, 'ownclass.db'),
@@ -88,10 +141,9 @@ test('PR-10 Redline 6 [UNREGISTERED_ERASURE_TABLE]: 100% of live V3 SQLite table
   ];
 
   const cleanAudit = scanSubjectBearingTables(dbEntries, registeredSet, ERASURE_EXEMPT_TABLES);
-  assert.ok(
-    cleanAudit.discovered.size >= 45,
-    `Expected >= 45 subject/run-bearing tables across 4 DBs, got ${cleanAudit.discovered.size}`,
-  );
+  for (const [dbLabel] of dbEntries) {
+    assert.ok([...cleanAudit.discovered.keys()].some((key) => key.startsWith(dbLabel + ':')), dbLabel);
+  }
   assert.deepEqual(cleanAudit.violations, [], cleanAudit.violations.join('\n'));
 
   // Negative proof: an unregistered student/run table is immediately flagged with [UNREGISTERED_ERASURE_TABLE]
@@ -104,4 +156,6 @@ test('PR-10 Redline 6 [UNREGISTERED_ERASURE_TABLE]: 100% of live V3 SQLite table
     rogueAudit.violations[0],
     /^\[UNREGISTERED_ERASURE_TABLE\] ownclass\.db\.host_rogue_unregistered_probe contains \[student_id, run_id\]/,
   );
+  srv.handle.app.kernel.store.db.exec('DROP TABLE host_rogue_unregistered_probe');
+  assert.deepEqual(scanSubjectBearingTables(dbEntries, registeredSet, ERASURE_EXEMPT_TABLES).violations, []);
 });

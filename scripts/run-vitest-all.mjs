@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ROOT_EXTERNAL_RERUN_GLOBS, resolveForceRerunTriggers } from '../tests/harness/external-test-inputs.mjs';
+import { PACKAGE_VITEST_GLOBS, isPackageVitestFile, toPosix } from './verify-routing-plan.mjs';
 
 const VALID_SCOPES = new Set(['packages', 'server-e2e', 'web', 'all']);
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
@@ -15,7 +16,6 @@ const COMMENT_OR_STR_RE = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*
 const ISOLATE_PRAGMA_RE = /@vitest-isolate\b/;
 const PKG_ISOLATE_CALL_RE = /\b(?:defineDirective|vi\.(?:mock|doMock|hoisted|resetModules))\s*\(/;
 const WEB_ONLY_REL_RE = /^(?:apps\/web|packages\/(?:ownclass-web-sdk|workspace-shell|kits))\//;
-const PKG_ONLY_TEST_REL_RE = /^packages\/(?:contract|grading|md-dsl)\/.*\.(?:test|spec)\.ts$/i;
 const SERVER_E2E_TEST_REL_RE = /^tests\/e2e\/.*\.(?:test|spec)\.ts$/i;
 const WEB_TEST_REL_RE = /^apps\/web\/src\/.*\.(?:test|spec)\.(?:ts|tsx)$/i;
 
@@ -107,10 +107,10 @@ function writeFileIfChanged(filePath, content) {
 }
 
 export function classifyPackageTestFiles(cwd) {
-  const pkgFiles = fs.globSync('packages/{contract,md-dsl,grading}/src/**/*.{test,spec}.ts', {
+  const pkgFiles = fs.globSync(PACKAGE_VITEST_GLOBS, {
     cwd,
-    exclude: (name) => name === 'node_modules' || name === 'dist',
-  }).map((f) => f.replaceAll('\\', '/')).sort();
+    exclude: (name) => /(?:^|[\\/])(?:node_modules|dist|\.git|\.vitest)(?:[\\/]|$)/.test(name),
+  }).map(toPosix).sort();
 
   const sharedFiles = [];
   const isolatedFiles = [];
@@ -186,7 +186,7 @@ export function buildSuites(opts, explicitInfo = resolveExplicitFiles(opts.cwd, 
   const relatedTailFlags = isRelatedMode ? ['--run', '--passWithNoTests', ...workerArgs, ...bailArgs, ...explicitInfo.absFiles] : [];
 
   const pkgDirectFiles = isDirectTestRun
-    ? explicitInfo.existing.map((it) => it.rel).filter((rel) => PKG_ONLY_TEST_REL_RE.test(rel))
+    ? explicitInfo.existing.map((it) => it.rel).filter(isPackageVitestFile)
     : [];
   const e2eDirectFiles = isDirectTestRun
     ? explicitInfo.existing.map((it) => it.rel).filter((rel) => SERVER_E2E_TEST_REL_RE.test(rel))
@@ -196,7 +196,7 @@ export function buildSuites(opts, explicitInfo = resolveExplicitFiles(opts.cwd, 
     : [];
 
   const skipPackagesInAll = isRelatedMode && scope === 'all' && explicitInfo.existing.every((it) => WEB_ONLY_REL_RE.test(it.rel));
-  const skipWebInAll = isRelatedMode && scope === 'all' && explicitInfo.existing.every((it) => PKG_ONLY_TEST_REL_RE.test(it.rel));
+  const skipWebInAll = isRelatedMode && scope === 'all' && explicitInfo.existing.every((it) => isPackageVitestFile(it.rel));
 
   const allSuites = [];
   if (((scope === 'all' && !skipPackagesInAll) || scope === 'packages') && (!isDirectTestRun || pkgDirectFiles.length > 0)) {

@@ -1,20 +1,11 @@
 #!/usr/bin/env node
-/**
- * Multi-Channel Zero-Dependency Unit, TCK & Server Contract Runner (`scripts/run-unit-nobuild.mjs`)
- *
- * - Adopts all 46 pure unit/TCK/benchmark/release/server-contract `.test.mjs` & `.tck.mjs` files
- *   (including all 10 `apps/server/test/*.test.mjs` suites).
- * - Channel A runs `negative-types.test.mjs` (batched `tsc` fixture), Channel B runs the 35 fast
- *   unit/TCK files in a single shared process (`--test-isolation=none`), and Channel C runs
- *   `apps/server/test/*.test.mjs` with per-file process isolation so `https.request` mocks and
- *   SQLite test servers never bleed across suites.
- * - Enables `NODE_COMPILE_CACHE` and verifies exact passed-file and assertion counts (`PASSED: N/N files`).
- */
+// 普通单测和 TCK 共享进程，类型反例、服务端契约和 v2.2 用例按文件隔离。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GATE_TEST_GLOB, UNIT_TEST_GLOBS, toPosix } from './verify-routing-plan.mjs';
 
 const ISOLATED_TSC_TEST = 'packages/workspace-shell/tests/negative-types.test.mjs';
 const SERVER_TEST_PREFIX = 'apps/server/test/';
@@ -72,38 +63,11 @@ export function parseUnitArgs(argv) {
 }
 
 export function discoverUnitFiles(cwd, includeAll = false) {
-  const patterns = [
-    'apps/server/test/*.test.mjs',
-    'packages/**/tests/*.test.mjs',
-    'specs/tests/*.test.mjs',
-    'tests/auth/*.test.mjs',
-    'tests/dst/*.test.mjs',
-    'tests/recovery/*.test.mjs',
-    'tests/redteam/*.test.mjs',
-    'tests/shadow/*.test.mjs',
-    'tests/tck/*.test.mjs',
-    'tests/tck/block-host-surface.tck.mjs',
-    'tests/gates/workspace-direct-dependencies.test.mjs',
-    'tests/benchmark-baseline.test.mjs',
-    'tests/release/*.test.mjs',
-    'tests/ownclass-v22/*.test.mjs',
-    'examples/**/*.test.mjs',
-  ];
-  if (includeAll) {
-    patterns.push('tests/tck/*.tck.mjs', 'tests/gates/*.test.mjs');
-  }
-  return [
-    ...new Set(
-      patterns.flatMap((pat) =>
-        fs.globSync(pat, {
-          cwd,
-          exclude: (name) => name === 'node_modules' || name === 'dist' || name === '.git',
-        }),
-      ),
-    ),
-  ]
-    .map((f) => f.replaceAll('\\', '/'))
-    .sort();
+  const patterns = includeAll ? [...UNIT_TEST_GLOBS, GATE_TEST_GLOB] : UNIT_TEST_GLOBS;
+  return fs.globSync(patterns, {
+    cwd,
+    exclude: (name) => /(?:^|[\\/])(?:node_modules|dist|\.git|\.vitest)(?:[\\/]|$)/.test(name),
+  }).map(toPosix).sort();
 }
 
 function defaultServerChannelConcurrency() {

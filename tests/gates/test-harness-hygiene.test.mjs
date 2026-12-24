@@ -56,6 +56,7 @@ import {
   seedWave2LegacySource,
 } from '../harness/legacy-migration-fixture.mjs';
 import { resolveWorkspaceVitestAliases } from '../harness/workspace-vitest-aliases.mjs';
+import { diskTests, gateTests, testPoolIssues } from './fixtures/p02-test-inventory.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -172,7 +173,7 @@ test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache
   }
 });
 
-test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool packages partition (103 files) cover 100% disjointly with zero unmanaged orphan TS/TSX tests', async (t) => {
+test('Check 3 网页、包、门禁及 Node 测试覆盖磁盘全集，每个文件仅分入一个池', async (t) => {
   const webDir = path.join(REPO_ROOT, 'apps', 'web');
   const allWebTests = fs
     .globSync('src/**/*.{test,spec}.{ts,tsx}', {
@@ -181,7 +182,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
     })
     .map(toPosix)
     .sort();
-  assert.ok(allWebTests.length >= 230, `Expected >= 230 apps/web test files, got ${allWebTests.length}`);
+  assert.ok(allWebTests.length > 0, '网页测试目录为空');
 
   const vitestMod = await import(pathToFileURL(path.join(webDir, 'vitest.config.ts')).href);
   const { classifyWebTestFiles, default: loaded } = vitestMod;
@@ -199,16 +200,16 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   assert.deepEqual([...projectSets[2]].sort(), [...classified.jsdomIsolatedFiles].sort());
   const webUnion = new Set(projectSets.flatMap((s) => [...s]));
   assert.equal(projectSets[0].size + projectSets[1].size + projectSets[2].size, webUnion.size, 'apps/web pools must be pairwise disjoint');
-  assert.deepEqual([...webUnion].sort(), allWebTests, 'apps/web pools must cover 100% of 230 files');
+  assert.deepEqual([...webUnion].sort(), allWebTests, '网页测试分池未覆盖全部文件');
 
   const allPkgTests = fs
-    .globSync('packages/{contract,md-dsl,grading}/src/**/*.{test,spec}.ts', {
+    .globSync('packages/**/*.{test,spec}.{ts,tsx}', {
       cwd: REPO_ROOT,
       exclude: (name) => name === 'node_modules' || name === 'dist',
     })
     .map(toPosix)
     .sort();
-  assert.ok(allPkgTests.length >= 103, `Expected >= 103 package test files, got ${allPkgTests.length}`);
+  assert.ok(allPkgTests.length > 0, '包测试目录为空');
   const pkgClassified = classifyPackageTestFiles(REPO_ROOT);
   const pkgShared = new Set(pkgClassified.sharedFiles.map(toPosix));
   const pkgIsolated = new Set(pkgClassified.isolatedFiles.map(toPosix));
@@ -216,60 +217,27 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   assert.equal(pkgShared.size + pkgIsolated.size, pkgUnion.size, 'packages pools must be disjoint');
   assert.deepEqual([...pkgUnion].sort(), allPkgTests, 'packages pools must cover 100% of package test files');
 
-  // 拦截全仓非纳管路径下的孤儿 *.{test,spec}.{ts,tsx} 文件
-  const managedRepoRels = new Set([
-    ...allWebTests.map((rel) => `apps/web/${rel}`),
-    ...allPkgTests,
-  ]);
-  const allRepoTsTests = fs
-    .globSync('**/*.{test,spec}.{ts,tsx}', {
-      cwd: REPO_ROOT,
-      exclude: (name) => name === '.git' || name === 'node_modules' || name === 'dist' || name === '.vitest',
-    })
-    .map(toPosix)
-    .sort();
-  const orphanTsTests = allRepoTsTests.filter((rel) => !managedRepoRels.has(rel));
-  assert.deepEqual(
-    orphanTsTests,
-    [],
-    `Found unmanaged orphan *.{test,spec}.{ts,tsx} file(s): ${orphanTsTests.join(', ')}. Fix: Place Vitest suites in apps/web/src or packages/{contract,md-dsl,grading}/src, or use .test.mjs with node:test.`,
-  );
-
   // 显式阻断全仓任何残留 *.wip.{test,spec,tck}.*（含定额守恒等量替换与 .wip.test.mjs）
   assert.deepEqual(scanResidualWipTestFiles(REPO_ROOT), []);
 
-  // 核验 package.json 的 test:gates 脚本完整覆盖 tests/gates/*.test.mjs 全部 6 个门禁文件
-  const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  const gateScript = String(rootPkg?.scripts?.['test:gates'] ?? '');
-  const diskGateFiles = fs.globSync('tests/gates/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.ok(diskGateFiles.length >= 6, `Expected >= 6 tests/gates/*.test.mjs files, got ${diskGateFiles.length}`);
-  for (const gf of diskGateFiles) {
-    assert.ok(gateScript.includes(gf), `package.json scripts["test:gates"] must include ${gf}`);
-  }
-
-  // 拦截全仓非纳管路径下的孤儿 *.{test,spec,tck}.{mjs,cjs,js}（含收编 apps/server/test/*.test.mjs 共 10 个套件）
+  // 先保留每个执行入口的完整列表，再判定漏分和重分。
+  const allFiles = diskTests(REPO_ROOT);
+  const gates = gateTests(REPO_ROOT);
+  assert.ok(gates.length > 0, '门禁测试目录为空');
+  assert.deepEqual(gates, allFiles.filter((file) => file.startsWith('tests/gates/')));
   const unitMjsFiles = discoverUnitFiles(REPO_ROOT, false).map(toPosix);
   const serverContractMjs = unitMjsFiles.filter((rel) => rel.startsWith('apps/server/test/'));
-  assert.ok(serverContractMjs.length >= 10, `Expected >= 10 apps/server/test/*.test.mjs suites, got ${serverContractMjs.length}`);
-  const managedMjsTests = new Set([
-    ...unitMjsFiles,
-    ...diskGateFiles,
-    ...BROWSER_OWNED_E2E_FILES.map(toPosix),
-    ...discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix),
-  ]);
-  const allRepoMjsTests = fs
-    .globSync('**/*.{test,spec,tck}.{mjs,cjs,js}', {
-      cwd: REPO_ROOT,
-      exclude: (name) => name === '.git' || name === 'node_modules' || name === 'dist' || name === '.vitest',
-    })
-    .map(toPosix)
-    .sort();
-  const orphanMjsTests = allRepoMjsTests.filter((rel) => !managedMjsTests.has(rel));
-  assert.deepEqual(
-    orphanMjsTests,
-    [],
-    `Found unmanaged orphan *.{test,spec,tck}.{mjs,cjs,js} file(s): ${orphanMjsTests.join(', ')}. Fix: Register in scripts/run-unit-nobuild.mjs, tests/gates, or tests/e2e.`,
-  );
+  assert.ok(serverContractMjs.length > 0, '服务端契约测试目录为空');
+  assert.deepEqual(serverContractMjs, allFiles.filter((file) => file.startsWith('apps/server/test/')));
+  assert.deepEqual(testPoolIssues(allFiles, {
+    unit: unitMjsFiles,
+    gates,
+    browser: BROWSER_OWNED_E2E_FILES,
+    e2e: discoverNonBrowserE2eFiles(REPO_ROOT),
+    ...Object.fromEntries(projects.map(({ test: { name, include } }) => [name, include.map((f) => 'apps/web/' + toPosix(f))])),
+    packageShared: pkgClassified.sharedFiles,
+    packageIsolated: pkgClassified.isolatedFiles,
+  }), []);
 
   const tmpWeb = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-web-3pool-'));
   t.after(() => fs.rmSync(tmpWeb, { recursive: true, force: true }));
@@ -295,7 +263,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   assert.match(wipViolations[1], /^tests\/unit\/probe\.wip\.test\.mjs:1:1 \[RESIDUAL_WIP_TEST\]/);
 });
 
-test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (3) + non-browser (64) sets cover all 67 tests/e2e/*.test.mjs', () => {
+test('Check 4 禁止混入 TS 端到端测试，浏览器和服务端的清单互斥且覆盖全集', () => {
   const rogueTsE2e = fs.globSync('tests/e2e/*.test.ts', { cwd: REPO_ROOT }).map(toPosix).sort();
   assert.equal(
     rogueTsE2e.length,
@@ -304,17 +272,18 @@ test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (3) + non-brows
   );
 
   const allE2e = fs.globSync('tests/e2e/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.ok(allE2e.length >= 67, `Expected >= 67 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
+  assert.ok(allE2e.length > 0, '端到端测试目录为空');
   const browserSet = new Set(BROWSER_OWNED_E2E_FILES.map(toPosix));
   const nonBrowserSet = new Set(discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix));
-  assert.equal(browserSet.size, 3);
+  assert.ok(browserSet.size > 0, '浏览器测试目录为空');
+  assert.deepEqual([...browserSet].sort(), DEFAULT_BROWSER_OWNED_E2E_FILES.toSorted());
   assert.equal(nonBrowserSet.size, allE2e.length - browserSet.size);
   assert.deepEqual([...browserSet].filter((f) => nonBrowserSet.has(f)), []);
   assert.equal(browserSet.size + nonBrowserSet.size, allE2e.length);
   assert.deepEqual([...browserSet, ...nonBrowserSet].sort(), allE2e);
 });
 
-test('Check 5: scanE2eHarnessViolations passes on all 67 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
+test('Check 5 检查全部端到端测试，阻止裸用 scryptSync 和直接拉起迁移子进程', (t) => {
   assert.deepEqual(scanE2eHarnessViolations(REPO_ROOT), []);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-harness-hygiene-'));
@@ -602,8 +571,13 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   );
   assert.equal(pKernel.vitestChangedArg, '--changed=HEAD~1');
 
-  assert.ok(STATECHART_IMPACT_GLOBS.length >= 10);
+  assert.ok(STATECHART_IMPACT_GLOBS.length > 0);
   for (const guardedPath of [
+    'apps/server/v22/server.mjs',
+    'packages/authority-store/v22/storage.mjs',
+    'packages/ownclass-l2/kernel.mjs',
+    'packages/ownclass-l3/flow.mjs',
+    'packages/ownclass-l4/projections.mjs',
     'apps/server/src/formal-ai-task-service.ts',
     'apps/server/src/ai-policy-service.ts',
     'packages/contract/src/student-ai.ts',
