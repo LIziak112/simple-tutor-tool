@@ -12,6 +12,7 @@ import { exportBackupAsZip, listBackups, runHotBackup, verifyBackupIntegrity } f
 import { computeDirectoryBytes } from '../../ops/v22-cutover.mjs';
 import { createZipBuffer, previewUpdatePackage } from '../../ops/zip-and-patch.mjs';
 import { scan as scanV22Guard } from '../../scripts/v22-guard.mjs';
+import { snapshotDirectory } from './fixtures/p04-directory-snapshot.mjs';
 import { materializeG7MinimalV3Fixture } from './fixtures/v3-golden-fixtures.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -141,6 +142,7 @@ test('G7 (P1-3): POSIX /bin/sh cutover-8787.sh enforces >3x disk preflight, <512
     assert.notEqual(lowDiskRun.status, 0);
     assert.match(lowDiskRun.stderr, /INSUFFICIENT_DISK_3X/);
     assert.equal(fs.existsSync(lowDiskTarget), false);
+    assert.equal(fs.existsSync(coldBackup), false);
     assert.equal(fs.readlinkSync(pointer), prevRel);
 
     // 2. Pre-write smoke failure -> automatic <1-minute rollback to prevRel, live authority.db unpolluted
@@ -166,15 +168,42 @@ test('G7 (P1-3): POSIX /bin/sh cutover-8787.sh enforces >3x disk preflight, <512
     assert.equal(rbReport.sourceAuthorityUnpolluted, true);
     assert.equal(fs.readlinkSync(pointer), prevRel);
 
+    // 复用已有冷备时，须在创建目标父目录、检查点写入和切换指针之前拒绝。
+    const firstBackup = snapshotDirectory(coldBackup);
+    for (const db of ['ownclass.db', 'ownclass.authority.db', 'ownclass.annotation.db', 'ownclass.cognitive.db']) {
+      assert.ok(firstBackup.get(db)?.sha256, db);
+    }
+    const beforeReuse = snapshotDirectory(rootTmp);
+    const forbiddenParent = path.join(rootTmp, 'must-not-be-created');
+    const reuse = spawnSync(
+      '/bin/sh',
+      [
+        CUTOVER_SH,
+        '--source', sourceDir,
+        '--cold-backup', coldBackup,
+        '--target', path.join(forbiddenParent, 'v22'),
+        '--pointer', pointer,
+        '--prev-release', prevRel,
+        '--cand-release', candRel,
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.equal(reuse.status, 1, reuse.stderr);
+    assert.equal(JSON.parse(reuse.stderr.trim().split('\n').at(-1)).code, 'BACKUP_ALREADY_EXISTS');
+    assert.equal(fs.existsSync(forbiddenParent), false);
+    assert.equal(fs.readlinkSync(pointer), prevRel);
+    assert.deepEqual(snapshotDirectory(rootTmp), beforeReuse);
+
     // 3. Full successful cutover rehearsal + dual-site Cookie smoke + post-check open-new-writes cutover
     const okTarget = path.join(rootTmp, 'v22-live-target');
+    const nextBackup = path.join(rootTmp, 'outside-cold-backup-next');
     const uidGid = `${process.getuid()}:${process.getgid()}`;
     const okRun = spawnSync(
       '/bin/sh',
       [
         CUTOVER_SH,
         '--source', sourceDir,
-        '--cold-backup', coldBackup,
+        '--cold-backup', nextBackup,
         '--target', okTarget,
         '--pointer', pointer,
         '--prev-release', prevRel,
@@ -193,6 +222,8 @@ test('G7 (P1-3): POSIX /bin/sh cutover-8787.sh enforces >3x disk preflight, <512
     assert.ok(okReport.migrationPeakRssMb < 512);
     assert.ok(okReport.cookieSmoke.peakRssMb < 512);
     assert.equal(fs.readlinkSync(pointer), candRel);
+    assert.ok(snapshotDirectory(nextBackup).get('ownclass.db')?.sha256);
+    assert.deepEqual(snapshotDirectory(coldBackup), firstBackup);
   } finally {
     fs.rmSync(rootTmp, { recursive: true, force: true });
   }
