@@ -435,3 +435,78 @@ test('Q02 同批多个文件未通过时，CLI 按相对路径各输出一行分
   assert.match(stdout, /✖ \[e2e:nobuild\] 1\/4 files passed \(2\/7 tests, maxWorkers=1\/1\)/);
   assertBreakdown({ stdout, stderr: '' }, { failed: 1, skipped: 2, cancelled: 1, todo: 1 });
 });
+
+function runConcurrentChildren({ cwd, write, api }, { slowMs, fail = true, bail = false }) {
+  const steps = join(cwd, 'steps');
+  writeFileSync(steps, '');
+  write(sample, "import './support/peers.mjs';");
+  write('support/peers.mjs', trace + `
+    test('outer', { concurrency: 4 }, async t => {
+      await Promise.all([
+        t.test('peer', async () => { mark('A'); await delay(${slowMs}); mark('S'); }),
+        t.test('peer', () => mark('B')),
+        t.test('peer', () => { mark('C'); ${fail ? "assert.fail('DROPPED_ASSERTION');" : 'assert.ok(true);'} }),
+        t.test('peer', async () => { await delay(200); mark('D'); }),
+      ]);
+    });
+  `);
+  const summary = api([sample], { timeoutMs: 5_000, bail });
+  return { summary, marks: [...readFileSync(steps, 'utf8')].sort().join('') };
+}
+
+test('Q02 辅助模块的同名并发子测试全部结束时，计入父项并可修复恢复', (t) => {
+  const group = fixture(t);
+  const broken = runConcurrentChildren(group, { slowMs: 500 });
+  assert.equal(broken.marks, 'ABCDS');
+  assertCounts(broken.summary, { [sample]: { pass: 3, fail: 2 } });
+  assert.match(broken.summary.failures[0].output, /DROPPED_ASSERTION/);
+  const recovered = runConcurrentChildren(group, { slowMs: 500, fail: false });
+  assert.equal(recovered.marks, 'ABCDS');
+  assertCounts(recovered.summary, { [sample]: { pass: 5 } });
+});
+
+test('Q02 并发子测试超时，首项仍等待时保留后面两项成功和一项失败', (t) => {
+  const { summary, marks } = runConcurrentChildren(fixture(t), { slowMs: 12_000 });
+  assert.equal(marks, 'ABCD', '必须启动首项并等到其他三项执行结束');
+  assert.equal(summary.bailed, false);
+  assert.equal(summary.results[0].code, 124);
+  assertCounts(summary, { [sample]: { pass: 2, fail: 1 } });
+  assert.match(summary.failures[0].output, /DROPPED_ASSERTION/);
+});
+
+test('Q02 并发子测试 --bail 在断言失败时停止，不等首项结束或超时', (t) => {
+  const { summary, marks } = runConcurrentChildren(fixture(t), { slowMs: 12_000, bail: true });
+  assert.match(marks, /^ABCD?$/);
+  assert.equal(summary.bailed, true);
+  assert.notEqual(summary.results[0].code, 124);
+  assertCounts(summary, { [sample]: { pass: marks.includes('D') ? 2 : 1, fail: 1 } });
+  assert.match(summary.failures[0].output, /DROPPED_ASSERTION/);
+});
+
+test('Q02 同步连续断言触发 --bail，已完成的成功和每条失败都有记录', (t) => {
+  const { cwd, write, api } = fixture(t);
+  const steps = join(cwd, 'steps');
+  write(sample, trace + `
+    test('f1', () => { mark('a'); assert.fail('FAIL1'); });
+    test('p2', () => mark('b'));
+    test('f3', () => { mark('c'); assert.fail('FAIL3'); });
+    test('f4', () => { mark('d'); assert.fail('FAIL4'); });
+    test.after(() => mark('e'));
+  `);
+  const full = api([sample]);
+  assert.equal(readFileSync(steps, 'utf8'), 'abcde');
+  assertCounts(full, { [sample]: { pass: 1, fail: 3 } });
+  for (let round = 0; round < 3; round++) {
+    writeFileSync(steps, '');
+    const stopped = api([sample], { bail: true });
+    const marks = readFileSync(steps, 'utf8');
+    assert.match(marks, /^[abcde]+$/);
+    assert.ok(marks.includes('a'));
+    assert.equal(new Set(marks).size, marks.length);
+    const failures = [['a', 'FAIL1'], ['c', 'FAIL3'], ['d', 'FAIL4']].filter(([step]) => marks.includes(step));
+    assert.equal(stopped.bailed, true);
+    assert.notEqual(stopped.results[0].code, 124);
+    assertCounts(stopped, { [sample]: { pass: marks.includes('b') ? 1 : 0, fail: failures.length } });
+    for (const [, reason] of failures) assert.ok(stopped.failures[0].output.includes(reason), reason + ' / ' + marks);
+  }
+});

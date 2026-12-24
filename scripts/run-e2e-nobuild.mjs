@@ -106,10 +106,10 @@ function emptyRecord() {
   return { tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0, todo: 0, suiteIssues: [], runnerError: '' };
 }
 
-function testOutcome(type, data) {
+function testOutcome(data) {
   if (data.skip !== undefined) return 'skipped';
   if (data.todo !== undefined) return 'todo';
-  if (type === 'test:pass') return 'pass';
+  if (data.details.passed) return 'pass';
   const error = data.details.error;
   if (['testAborted', 'cancelledByParent', 'testTimeoutFailure'].includes(error?.failureType)) return 'cancelled';
   // AbortSignal.abort() 的默认异常跨进程传递后只剩空的 Error。
@@ -122,19 +122,25 @@ function testOutcome(type, data) {
 export default async function* batchReporter(source) {
   const pending = new Set(process.argv.slice(1).map((file) => path.resolve(file)));
   const parents = new Set();
+  const registered = new Map();
   let rec;
-  let hasTests = false;
+  // 先读完本轮已到达的事件，再让 Node 中止还在等待的测试。
+  process.once('message', () => setImmediate(() => process.emit('SIGTERM')));
+  process.channel?.unref();
   for await (const { type, data } of source) {
     const { file, details } = data;
     if (!file) continue;
+    if (type === 'test:enqueue') {
+      if (rec && !(pending.has(file) && data.name === path.relative(process.cwd(), file))) {
+        registered.set(data.testId, data);
+      }
+      continue;
+    }
     if (type === 'test:dequeue') {
       // 用例也可能注册在入口导入的辅助模块里，统一归入当前文件。
-      if (data.name !== path.relative(process.cwd(), file) || !pending.delete(file)) {
-        hasTests = true;
-        continue;
-      }
+      if (data.name !== path.relative(process.cwd(), file) || !pending.delete(file)) continue;
       rec = { file, ...emptyRecord(), complete: false };
-      hasTests = false;
+      registered.clear();
       parents.clear();
     } else if (!rec) {
       continue;
@@ -145,21 +151,24 @@ export default async function* batchReporter(source) {
       const { exitCode, signal, failureType } = details.error;
       if (exitCode === 1 && failureType === 'subtestsFailed') continue;
       rec.runnerError = `测试文件异常退出 (exit=${exitCode}, signal=${signal})`;
-    } else if (type === 'test:pass' || type === 'test:fail') {
+    } else if (type === 'test:fail' && !details.type) {
+      rec.runnerError = details.error?.message || '测试钩子异常';
+    } else if (type === 'test:complete' && !rec.complete) {
+      // pass/fail 按声明顺序输出，前面的慢项会挡住已完成的并发子项。
+      // 文件占位与子项的 ID 可能相同，只认本入口内实际注册的用例。
+      const item = registered.get(data.testId);
+      if (!item || item.file !== file || item.line !== data.line || item.column !== data.column) continue;
+      registered.delete(data.testId);
       parents.add(data.parentId);
-      const status = testOutcome(type, data);
+      const status = testOutcome(data);
       if (details.type === 'suite') {
         if (status === 'pass' && parents.has(data.testId)) continue;
         const issue = status === 'pass' ? 'empty' : status === 'fail' ? 'failed' : status;
         rec.suiteIssues.push({ name: data.name, status: issue });
-      } else if (details.type !== 'test') {
-        rec.runnerError = details.error?.message || '测试钩子异常';
-      } else if (!hasTests || details.error?.exitCode !== undefined) {
-        continue;
       } else {
         rec.tests++;
         rec[status]++;
-        if (status === 'fail') rec.failure = `${data.name}: ${details.error?.message}`;
+        if (status === 'fail') rec.failure = [rec.failure, `${data.name}: ${details.error?.message}`].filter(Boolean).join('\n');
       }
     } else {
       continue;
@@ -200,7 +209,7 @@ function runUnit(files, opts, childEnv, activeChildren, bail) {
       `--test-reporter=${import.meta.url}`, '--test-reporter-destination=stderr',
       ...files,
     ];
-    const child = spawn(process.execPath, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
+    const child = spawn(process.execPath, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: childEnv });
     const byRel = new Map();
     const diagnostics = [];
     let activeFile;
@@ -208,10 +217,13 @@ function runUnit(files, opts, childEnv, activeChildren, bail) {
     let runnerError = '';
     let timedOut = false;
     let stopped = false;
+    let stopTimer;
     const stop = () => {
       if (stopped) return;
       stopped = true;
-      child.kill('SIGTERM');
+      clearTimeout(timer);
+      if (child.connected) child.send('stop', () => {});
+      stopTimer = setTimeout(() => child.kill('SIGTERM'), 1000);
     };
     activeChildren.add(stop);
     const timer = setTimeout(() => {
@@ -248,6 +260,7 @@ function runUnit(files, opts, childEnv, activeChildren, bail) {
     child.once('error', (err) => { runnerError = err.message; });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
+      clearTimeout(stopTimer);
       activeChildren.delete(stop);
       const wallMs = Math.round(performance.now() - t0);
       const combinedOut = [stdout, ...diagnostics].join('\n').trim();
@@ -276,7 +289,7 @@ function runUnit(files, opts, childEnv, activeChildren, bail) {
           code: ok ? 0 : timeout ? 124 : (code || 1),
           signal: signal || null,
           ms: Math.max(1, Math.round(rec.ms ?? wallMs / files.length)),
-          output: ok ? '' : [rec.runnerError, ...suites, !complete && failure, combinedOut].filter(Boolean).join('\n'),
+          output: ok ? '' : [rec.runnerError, ...suites, (stopped || !complete) && failure, combinedOut].filter(Boolean).join('\n'),
         });
       }
       resolve(perFile);
