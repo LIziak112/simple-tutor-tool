@@ -91,12 +91,30 @@ export function renderInkBenchHtml() {
         syncBackingAndPaint(el, el.dataset.padId);
       }
     }
-    async function persistServerBenchState() {
-      await fetch('/v22/bench-state', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(state),
-      });
+    let saveTail = Promise.resolve();
+    const unconfirmed = new Set();
+    function persistServerBenchState() {
+      const body = JSON.stringify(state);
+      const save = saveTail.then(async () => {
+        const response = await fetch('/v22/bench-state', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body,
+        });
+        if (!response.ok) throw new Error('手写台保存失败，HTTP ' + response.status);
+        if ((await response.json())?.ok !== true) throw new Error('手写台未收到保存成功的回执');
+        unconfirmed.delete(save);
+      }).catch((error) => ({ error }));
+      unconfirmed.add(save);
+      saveTail = save;
+    }
+    async function whenSaved() {
+      // 每个等待者保留自己的快照，后续落笔不延长本次等待。
+      const batch = unconfirmed.size ? [...unconfirmed] : [saveTail];
+      const results = await Promise.all(batch);
+      for (const save of batch) unconfirmed.delete(save);
+      const failure = results.find(Boolean);
+      if (failure) throw failure.error;
     }
     for (const canvas of document.querySelectorAll('canvas[data-pad-id]')) {
       const padId = canvas.dataset.padId;
@@ -112,7 +130,7 @@ export function renderInkBenchHtml() {
         const dx = pt.x - last.x, dy = pt.y - last.y;
         if (dx * dx + dy * dy >= 0.35 * 0.35) active.points.push(pt);
       });
-      canvas.addEventListener('pointerup', async (e) => {
+      canvas.addEventListener('pointerup', (e) => {
         if (!active) return;
         const pt = sampleLogical(canvas, e.clientX, e.clientY);
         const last = active.points[active.points.length - 1];
@@ -120,10 +138,11 @@ export function renderInkBenchHtml() {
         state[padId].push(active);
         active = null;
         syncBackingAndPaint(canvas, padId);
-        await persistServerBenchState();
+        persistServerBenchState();
       });
     }
     window.__ownclassInkBench = {
+      whenSaved,
       getState: () => JSON.parse(JSON.stringify(state)),
       sampleAtRatio: (padId, rx, ry) => {
         const c = document.getElementById('pad-' + padId);
