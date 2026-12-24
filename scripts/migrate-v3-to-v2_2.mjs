@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { constants, copyFileSync, existsSync, lstatSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { ensureAuthSchema } from '../apps/server/v22/server.mjs';
@@ -9,6 +8,7 @@ import { openStores } from '../packages/authority-store/v22/storage.mjs';
 import { install } from '../packages/ownclass-l2/kernel.mjs';
 import { connect } from '../packages/ownclass-l3/flow.mjs';
 import { attachProjections } from '../packages/ownclass-l4/projections.mjs';
+import { preflightMigrationPaths, withMigrationWorkspace } from './v22-migration-paths.mjs';
 import { migrateAssetsCoursesAndMemos, migrateIdentitiesAndKvPrefs } from './v22-migrator-identities-assets.mjs';
 import {
   CANONICAL_16_KV_PREF_KEYS,
@@ -43,24 +43,12 @@ export function migrateV3ToV22({
   targetDir,
   dryRun = false,
   reportPath = null,
+  backupDir = null,
+  tempDir = null,
   pageSize = 256,
 } = {}) {
-  if (!sourceDir || typeof sourceDir !== 'string') failMigration('INVALID_ARGS', 'Missing --source');
-  if (!targetDir || typeof targetDir !== 'string') failMigration('INVALID_ARGS', 'Missing --target');
-
-  const resolvedSource = resolve(sourceDir);
-  const resolvedTarget = resolve(targetDir);
-  if (!existsSync(resolvedSource)) failMigration('MISSING_SOURCE_DIR', resolvedSource);
-  if (
-    resolvedSource === resolvedTarget ||
-    resolvedTarget.startsWith(`${resolvedSource}/`) ||
-    resolvedSource.startsWith(`${resolvedTarget}/`)
-  ) {
-    failMigration('TARGET_OVERLAPS_SOURCE', `${resolvedSource} <-> ${resolvedTarget}`);
-  }
-  if (!dryRun && existsSync(resolvedTarget) && readdirSync(resolvedTarget).length > 0) {
-    failMigration('TARGET_DIR_NOT_EMPTY', resolvedTarget);
-  }
+  const paths = preflightMigrationPaths({ sourceDir, targetDir, reportPath, backupDir, tempDir, dryRun });
+  const resolvedSource = paths.sourceDir;
 
   const sourceFiles = {
     main: join(resolvedSource, 'ownclass.db'),
@@ -68,30 +56,35 @@ export function migrateV3ToV22({
     annotation: join(resolvedSource, 'ownclass.annotation.db'),
     cognitive: join(resolvedSource, 'ownclass.cognitive.db'),
   };
+  const sourceVersions = new Map();
   for (const [label, fpath] of Object.entries(sourceFiles)) {
-    if (!existsSync(fpath)) failMigration('MISSING_SOURCE_DB', `${label}: ${fpath}`);
+    const stat = lstatSync(fpath, { throwIfNoEntry: false, bigint: true });
+    const wal = lstatSync(fpath + '-wal', { throwIfNoEntry: false, bigint: true });
+    if (!stat) failMigration('MISSING_SOURCE_DB', `${label}: ${fpath}`);
+    if (!stat.isFile() || (wal && !wal.isFile())) failMigration('INVALID_SOURCE_DB', fpath);
+    sourceVersions.set(fpath, stat);
+    sourceVersions.set(fpath + '-wal', wal);
   }
 
-  const workDir = dryRun ? mkdtempSync(join(tmpdir(), 'oc-v22-mig-dry-')) : resolvedTarget;
-  let createdTarget = false;
-  if (!dryRun && !existsSync(resolvedTarget)) {
-    mkdirSync(resolvedTarget, { recursive: true, mode: 0o700 });
-    createdTarget = true;
-  }
+  return withMigrationWorkspace(paths, (workDir, inputDir) => {
+    const report = buildMigration(paths, sourceFiles, sourceVersions, workDir, inputDir, pageSize);
+    for (const [path, before] of sourceVersions) assertStoppedFile(path, before);
+    return report;
+  });
+}
 
+function buildMigration(paths, sourceFiles, sourceVersions, workDir, inputDir, pageSize) {
+  const { sourceDir: resolvedSource, targetDir: resolvedTarget, dryRun } = paths;
+  const handles = new DisposableStack();
   const openSourceRo = (dbFile) => {
-    const hasActiveWal = existsSync(`${dbFile}-wal`);
-    const uri = `${pathToFileURL(dbFile).href}?mode=ro${hasActiveWal ? '' : '&immutable=1'}`;
-    const ro = openBoundedSqlite(uri, { readOnly: true });
+    const wal = sourceVersions.get(dbFile + '-wal');
+    const file = wal ? copyStoppedDatabase(dbFile, sourceVersions, inputDir) : dbFile;
+    const uri = `${pathToFileURL(file).href}?mode=ro${wal ? '' : '&immutable=1'}`;
+    const ro = handles.adopt(new DatabaseSync(uri, { readOnly: true }), db => db.close());
     ro.exec('PRAGMA cache_size = -4096');
     return ro;
   };
-  const mainRo = openSourceRo(sourceFiles.main);
-  const authRo = openSourceRo(sourceFiles.authority);
-  const annRo = openSourceRo(sourceFiles.annotation);
-  const cogRo = openSourceRo(sourceFiles.cognitive);
 
-  let stores = null;
   let peakRssBytes = process.memoryUsage.rss();
   const sampleRss = () => {
     const cur = process.memoryUsage.rss();
@@ -99,6 +92,10 @@ export function migrateV3ToV22({
   };
 
   try {
+    const mainRo = openSourceRo(sourceFiles.main);
+    const authRo = openSourceRo(sourceFiles.authority);
+    const annRo = openSourceRo(sourceFiles.annotation);
+    const cogRo = openSourceRo(sourceFiles.cognitive);
     const expTable = cogRo.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiment_assignments'").get();
     if (expTable) {
       const expCount = Number(cogRo.prepare('SELECT COUNT(*) AS n FROM experiment_assignments').get()?.n ?? 0);
@@ -110,9 +107,9 @@ export function migrateV3ToV22({
       readOnlyCopyFileVerified(srcSecretFile, dryRun ? null : join(workDir, 'secret.key'));
     }
     const targetAuthFile = join(workDir, 'authority.db');
-    authRo.exec(`VACUUM INTO '${targetAuthFile.replaceAll("'", "''")}'`);
+    authRo.prepare('VACUUM INTO ?').run(targetAuthFile);
 
-    stores = openStores(workDir, { allowLegacyReadOnly: true });
+    const stores = handles.adopt(openStores(workDir, { allowLegacyReadOnly: true }), db => db.close());
     const wsDb = stores.workspace;
     wsDb.pragma('synchronous = NORMAL');
     wsDb.exec('PRAGMA cache_size = -8192');
@@ -267,47 +264,36 @@ export function migrateV3ToV22({
       pkMappings,
     };
 
-    if (reportPath) {
-      mkdirSync(resolve(reportPath, '..'), { recursive: true });
-      writeFileSync(resolve(reportPath), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
-    }
     return report;
-  } catch (err) {
-    try {
-      stores?.close();
-      stores = null;
-    } catch {
-      // ignore
-    }
-    if (!dryRun) {
-      if (createdTarget) {
-        rmSync(resolvedTarget, { recursive: true, force: true });
-      } else if (existsSync(resolvedTarget)) {
-        for (const entry of readdirSync(resolvedTarget)) rmSync(join(resolvedTarget, entry), { recursive: true, force: true });
-      }
-    }
-    throw err;
   } finally {
-    try {
-      stores?.close();
-    } catch {
-      // ignore
-    }
-    for (const ro of [mainRo, authRo, annRo, cogRo]) {
-      try {
-        ro.close();
-      } catch {
-        // ignore
-      }
-    }
-    if (dryRun && existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
+    handles.dispose();
   }
 }
 
-function openBoundedSqlite(dbPath, options) {
-  const db = options ? new DatabaseSync(dbPath, options) : new DatabaseSync(dbPath);
-  try { db.exec('PRAGMA cache_size = -2000;'); } catch {}
-  return db;
+function assertStoppedFile(path, before) {
+  const after = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some(key => after?.[key] !== before?.[key])) {
+    failMigration('SOURCE_CHANGED_DURING_COPY', path);
+  }
+}
+
+// 只接收已停写的快照。SQLite 即使只读打开带 WAL 的库，也可能创建或改写共享内存文件。
+function copyStoppedDatabase(dbFile, sourceVersions, inputDir) {
+  const copy = join(inputDir, basename(dbFile));
+  const hash = path => readOnlyCopyFileVerified(path, null, null, { returnBytes: false }).sha256;
+  const pair = [
+    { path: dbFile, destination: copy, digest: hash(dbFile) },
+    { path: dbFile + '-wal', destination: copy + '-wal', digest: hash(dbFile + '-wal') },
+  ];
+  for (const { path, destination } of pair) {
+    assertStoppedFile(path, sourceVersions.get(path));
+    copyFileSync(path, destination, constants.COPYFILE_EXCL);
+  }
+  for (const { path, destination, digest } of pair) {
+    if (hash(destination) !== digest || hash(path) !== digest) failMigration('SOURCE_CHANGED_DURING_COPY', path);
+    assertStoppedFile(path, sourceVersions.get(path));
+  }
+  return copy;
 }
 
 function parseCliArgs(argv) {

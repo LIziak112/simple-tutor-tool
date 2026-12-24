@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listen, restoreWithAuthority } from '../apps/server/v22/server.mjs';
 import { cutoverLegacyAuthority } from '../packages/authority-store/v22/storage.mjs';
-import { migrateV3ToV22 } from '../scripts/migrate-v3-to-v2_2.mjs';
+import { claimMigrationDirectory, preflightMigrationPaths } from '../scripts/v22-migration-paths.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 
@@ -348,18 +348,17 @@ export async function executeCutoverRehearsal({
   }
 
   const startedMs = performance.now();
-  const absSource = path.resolve(sourceDir);
-  const absCold = path.resolve(coldBackupDir);
-  const absTarget = path.resolve(targetDir);
+  if (!coldBackupDir) throw Object.assign(new Error('Missing --cold-backup'), { code: 'INVALID_ARGS' });
+  const { sourceDir: absSource, targetDir: absTarget, backupDir: absCold } =
+    preflightMigrationPaths({ sourceDir, targetDir, backupDir: coldBackupDir });
   const absPointer = path.resolve(pointerPath);
 
   const disk = verifyDiskHeadroom3x(absSource, path.dirname(absTarget), simulatedFreeBytes);
   const checkpoints = checkpointSourceDatabases(absSource);
   assertPreGoLiveAuthorityUnpolluted(path.join(absSource, 'ownclass.authority.db'));
 
-  if (fs.existsSync(absCold)) fs.rmSync(absCold, { recursive: true, force: true });
-  fs.mkdirSync(path.dirname(absCold), { recursive: true });
-  fs.cpSync(absSource, absCold, { recursive: true });
+  claimMigrationDirectory(absCold, 'BACKUP_ALREADY_EXISTS');
+  fs.cpSync(absSource, absCold, { recursive: true, force: false, errorOnExist: true });
 
   const migCli = path.resolve(path.dirname(THIS_FILE), '../scripts/migrate-v3-to-v2_2.mjs');
   const migChild = spawnSync(
