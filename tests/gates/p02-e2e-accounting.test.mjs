@@ -548,3 +548,40 @@ test('Q02 批量同步断言触发 --bail，逐轮对照已执行项和每条失
     assert.deepEqual(new Set(summary.failures[0].output.match(/\bREV_\d+\b/g)), reasons);
   }
 });
+
+test('Q02 测试通过后出现未捕获的异步异常，即使退出码为零也应判文件失败', (t) => {
+  const { write, api, cli } = fixture(t);
+  const source = (activity) => `
+    test('ok', () => {});
+    ${activity}
+    process.on('exit', () => { process.exitCode = 0; });
+  `;
+  function checkHealthy() {
+    write(sample, source(''));
+    assertCounts(api([sample]), { [sample]: { pass: 1 } });
+    assert.match(cli([sample], 0).stdout, /1\/1 files passed \(1\/1 tests,/);
+  }
+
+  checkHealthy();
+  try {
+    write(sample, source("setImmediate(() => { throw Error('UNCAUGHT'); });"));
+    const result = api([sample]);
+    assert.equal(result.ok, false);
+    assert.deepEqual([result.totalFiles, result.completedFiles, result.passedFiles, result.failedFiles], [1, 1, 0, 1]);
+    assert.deepEqual([result.totalTests, result.passedTests, result.failedTests, result.skippedTests,
+      result.cancelledTests, result.todoTests], [1, 1, 0, 0, 0, 0]);
+    const [record] = result.results;
+    assert.equal(record.file, sample);
+    assert.equal(record.ok, false);
+    assert.notEqual(record.code, 0);
+    assert.ok(record.runnerError);
+    assert.deepEqual([record.tests, record.pass, record.fail, record.skipped, record.cancelled, record.todo], [1, 1, 0, 0, 0, 0]);
+    assert.match(record.output, /UNCAUGHT/);
+    const { stdout, stderr } = cli([sample], 1);
+    assert.match(stderr, /UNCAUGHT/);
+    assert.match(stderr, /^\[e2e:nobuild\] file=probe\.test\.mjs passed=1 failed=0 skipped=0 cancelled=0 todo=0$/m);
+    assert.match(stdout, /0\/1 files passed \(1\/1 tests,/);
+  } finally {
+    checkHealthy();
+  }
+});

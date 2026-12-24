@@ -105,6 +105,11 @@ function emptyRecord() {
   return { tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0, todo: 0, suiteIssues: [], runnerError: '' };
 }
 
+function hasReportedFailure(rec) {
+  return rec.fail > 0 || rec.cancelled > 0 || rec.runnerError !== ''
+    || rec.suiteIssues.some((s) => s.status === 'failed' || s.status === 'cancelled');
+}
+
 function testOutcome(data) {
   if (data.skip !== undefined) return 'skipped';
   if (data.todo !== undefined) return 'todo';
@@ -127,6 +132,7 @@ export default async function* fileReporter(source) {
     if (type === 'test:summary') {
       const { tests, passed: pass, failed: fail, skipped, cancelled, todo } = data.counts;
       Object.assign(rec, { tests, pass, fail, skipped, cancelled, todo, complete: true, ms: data.duration_ms });
+      if (data.success === false && !hasReportedFailure(rec)) rec.runnerError = 'Node 报告测试文件执行失败';
     } else if (type === 'test:fail' && !data.details.type) {
       rec.runnerError = data.details.error?.message || '测试钩子异常';
     } else if (type === 'test:complete') {
@@ -152,6 +158,8 @@ export default async function* fileReporter(source) {
 function buildExecutionEnv(cwd) {
   const env = { ...process.env };
   delete env.OWNCLASS_SECRET_KEY;
+  // 继承父测试的上下文会让 Node 用内置报告器替换此处的文件报告器。
+  delete env.NODE_TEST_CONTEXT;
   if (!env.NODE_DISABLE_COMPILE_CACHE && !env.NODE_COMPILE_CACHE) {
     const cacheDir = path.join(cwd, 'node_modules', '.cache', 'ownclass-test', 'v8-compile-cache');
     try { fs.mkdirSync(cacheDir, { recursive: true }); env.NODE_COMPILE_CACHE = cacheDir; } catch { /* 忽略 */ }
@@ -229,9 +237,8 @@ function runFile(file, deadline, opts, childEnv, activeChildren, bail) {
       clearTimeout(stopTimer);
       activeChildren.delete(stop);
       const { complete, ...result } = rec;
-      const knownFailure = rec.fail || rec.cancelled || rec.runnerError || rec.suiteIssues.some((s) => s.status === 'failed');
       if (timedOut) runnerError = `TIMEOUT after ${opts.timeoutMs}ms`;
-      else if (!stopped && code !== 0 && !(code === 1 && knownFailure)) {
+      else if (!stopped && code !== 0 && !(code === 1 && hasReportedFailure(rec))) {
         runnerError ||= `测试进程异常退出 (exit=${code}, signal=${signal})`;
       } else if (!complete && !rec.runnerError) {
         if (!stopped) runnerError ||= '未收到测试文件汇总，入口为空或提前退出';
