@@ -131,12 +131,28 @@ export function* rows({ databases }, { db, table }) {
   const handle = databases.get(db);
   const keys = primaryKey(handle, table);
   if (!keys.length) throw new Error('RECONCILIATION_PRIMARY_KEY_REQUIRED ' + db + '.' + table);
-  const statement = handle.prepare('SELECT * FROM ' + identifier(table));
+  const encoding = handle.prepare('PRAGMA encoding').get().encoding;
+  const from = ' FROM ' + identifier(table);
+  const names = handle.prepare('SELECT *' + from).columns().map(column => column.name);
+  const rawText = names.map(identifier).map(name => `CASE WHEN typeof(${name})='text' THEN CAST(${name} AS BLOB) END`);
+  const statement = handle.prepare('SELECT *, ' + rawText.join(', ') + from);
+  statement.setReturnArrays(true);
   statement.setReadBigInts(true);
-  for (const row of statement.iterate()) {
-    for (const [name, value] of Object.entries(row)) {
+  for (const values of statement.iterate()) {
+    const row = Object.create(null);
+    const invalidText = [];
+    for (const [i, name] of names.entries()) {
+      const value = values[i];
+      // 开启大整数读取后，SQLite 的 INTEGER 都是 bigint，只有 REAL 会读成 number。
       if (typeof value === 'bigint' && Number.isSafeInteger(Number(value))) row[name] = Number(value);
+      else if (Number.isInteger(value)) row[name] = { real: value };
+      else row[name] = value;
+      if (typeof value === 'string') {
+        const bytes = Buffer.from(value, encoding === 'UTF-8' ? 'utf8' : 'utf16le');
+        if (encoding === 'UTF-16be') bytes.swap16();
+        if (!bytes.equals(values[i + names.length])) invalidText.push(name);
+      }
     }
-    yield { key: { db, table, pk: keys.map(name => row[name]) }, row };
+    yield { key: { db, table, pk: keys.map(name => row[name]) }, row, invalidText };
   }
 }

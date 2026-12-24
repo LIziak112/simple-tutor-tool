@@ -26,7 +26,7 @@ function privateAsset({ sha256: hash }, { space, owner, ref }) {
 }
 
 // 仅从停写旧库查找每个文件的引用，不复用导入时的身份表、媒体表或写入回调。
-function collectReferences(main, cognitive, index) {
+function collectReferences(main, cognitive, authority, index) {
   const insert = index.prepare('INSERT INTO refs(path, rule) VALUES(?,?)');
   const add = (path, rule) => insert.run(path, JSON.stringify(rule));
   const personal = main.prepare(`SELECT a.account_id FROM host_accounts a JOIN host_kv_prefs p USING(namespace_id)
@@ -52,10 +52,15 @@ function collectReferences(main, cognitive, index) {
     });
   }
 
+  // 主库和合规库都可能留有单条删除墓碑。按随手记过滤，同图的其他存活引用仍要逐一核对。
+  const deleted = [main, authority]
+    .filter(db => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='host_memo_client_keys'").get())
+    .map(db => db.prepare("SELECT 1 FROM host_memo_client_keys WHERE memo_id=? AND state IN ('deleted','erased')"));
   const memoQuery = main.prepare(`SELECT m.namespace_id, m.owner_principal_id, m.memo_id, m.content, m.tags_json,
     EXISTS(SELECT 1 FROM host_memo_shares s WHERE s.namespace_id=m.namespace_id AND
       s.owner_principal_id=m.owner_principal_id AND s.memo_id=m.memo_id) AS shared FROM host_memos m`);
   for (const memo of memoQuery.iterate()) {
+    if (deleted.some(query => query.get(memo.memo_id))) continue;
     const owner = principal(memo.namespace_id, memo.owner_principal_id);
     const names = new Set(Array.from(memo.content.matchAll(/blobs\/memos\/([\w.-]+)/g), match => match[1]));
     const media = JSON.parse(memo.tags_json || '[]')?.memoMedia;
@@ -120,7 +125,10 @@ export function mediaPolicy(stack, source) {
     CREATE TABLE media(filename TEXT PRIMARY KEY, sha256 TEXT, size INTEGER) WITHOUT ROWID;
     BEGIN;
   `);
-  const space = collectReferences(source.databases.get('ownclass.db'), source.databases.get('ownclass.cognitive.db'), index);
+  const space = collectReferences(
+    source.databases.get('ownclass.db'), source.databases.get('ownclass.cognitive.db'),
+    source.databases.get('ownclass.authority.db'), index,
+  );
   index.exec('COMMIT');
   const links = index.prepare('SELECT rule FROM refs WHERE path=?');
   const remember = index.prepare('INSERT INTO media VALUES(?,?,?)');

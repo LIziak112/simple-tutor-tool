@@ -217,6 +217,157 @@ test('M01 同名跨库、不同版本和整数与文本键各自独立，取错�
   }
 });
 
+const oldValue = { db: 'old.db', table: 'test' };
+const newValue = { db: 'new.db', table: 'test' };
+
+function valueSample(t, values, keys, encoding = 'UTF-8') {
+  const tmp = mkdtempDisposableSync(join(tmpdir(), 'oc-p04-value-'));
+  t.after(() => tmp.remove());
+  const sourceDir = join(tmp.path, 'source');
+  const targetDir = join(tmp.path, 'target');
+  for (const [dir, table] of [[sourceDir, oldValue], [targetDir, newValue]]) {
+    mkdirSync(dir);
+    execute(dir, table.db, `
+      PRAGMA encoding='${encoding}';
+      CREATE TABLE test(z ANY PRIMARY KEY,x ANY) STRICT, WITHOUT ROWID;
+      INSERT INTO test VALUES ${values};
+    `);
+  }
+  const expect = ({ z, x }) => ({
+    action: 'map', targets: [{ key: { ...newValue, pk: [z] }, content: { z, x } }],
+  });
+  return {
+    sourceDir, targetDir,
+    manifest: keys.map(key => ({
+      source: { ...oldValue, pk: [key] }, action: 'map', targets: [{ ...newValue, pk: [key] }],
+    })),
+    policy: { sources: [{ ...oldValue, expect }], targets: [newValue] },
+  };
+}
+
+function readValues(dir, table, columns) {
+  using db = new DatabaseSync(join(dir, table.db), { readOnly: true });
+  return db.prepare('SELECT ' + columns + ' FROM test ORDER BY z').all().map(row => Object.values(row));
+}
+
+const realSeven = { real: 7 };
+for (const [side, column, errors] of [
+  ['source', 'z', [
+    ['SOURCE_MISSING', { ...oldValue, pk: [realSeven] }], ['SOURCE_UNKNOWN', { ...oldValue, pk: [7] }],
+  ]],
+  ['target', 'z', [
+    ['TARGET_MISSING', { ...newValue, pk: [7] }], ['TARGET_ORPHAN', { ...newValue, pk: [realSeven] }],
+  ]],
+  ['source', 'x', [['CONTENT_MISMATCH', { ...newValue, pk: [7] }]]],
+  ['target', 'x', [['CONTENT_MISMATCH', { ...newValue, pk: [7] }]]],
+]) {
+  test(`M01 ${side} 的 ${column} 只从 INTEGER 变为等值 REAL 仍要报差异，改回后通过`, t => {
+    const input = valueSample(t, '(7,3)', [7]);
+    const dir = side === 'source' ? input.sourceDir : input.targetDir;
+    const table = side === 'source' ? oldValue : newValue;
+    const value = column === 'z' ? 7 : 3;
+    const physical = () => readValues(dir, table, 'typeof(z),z,typeof(x),x');
+    assert.deepEqual(physical(), [['integer', 7, 'integer', 3]]);
+    passes(input);
+    execute(dir, table.db, `UPDATE test SET ${column}=${value}.0`);
+    assert.deepEqual(physical(), [[column === 'z' ? 'real' : 'integer', 7, column === 'x' ? 'real' : 'integer', 3]]);
+    try {
+      rejects(input, ...errors);
+    } finally {
+      execute(dir, table.db, `UPDATE test SET ${column}=${value}`);
+      assert.deepEqual(physical(), [['integer', 7, 'integer', 3]]);
+      passes(input);
+    }
+  });
+}
+
+test('M01 整值 REAL 可以显式登记，源规则须能辨认 REAL 主键和正文', t => {
+  const input = valueSample(t, '(7.0,3.0)', [realSeven]);
+  for (const [dir, table] of [[input.sourceDir, oldValue], [input.targetDir, newValue]]) {
+    assert.deepEqual(readValues(dir, table, 'typeof(z),z,typeof(x),x'), [['real', 7, 'real', 3]]);
+  }
+  input.policy.sources[0].expect = row => {
+    assert.deepEqual(row.z, realSeven);
+    assert.deepEqual(row.x, { real: 3 });
+    return { action: 'map', targets: [{
+      key: { ...newValue, pk: [realSeven] }, content: { z: realSeven, x: { real: 3 } },
+    }] };
+  };
+  passes(input);
+  const [entry] = input.manifest;
+  rejects({ ...input, manifest: [{ ...entry, targets: [{ ...newValue, pk: [7] }] }] },
+    ['MAPPING_MISMATCH', { ...newValue, pk: [realSeven] }]);
+  passes(input);
+});
+
+test('M01 负数、小数、文本、二进制和相邻的 64 位整数各自可查，不得舍入或混型', t => {
+  const input = valueSample(t, `
+    (-7,-3),(-2.5,0.75),('7','3'),(X'0037FF',X'0003FF'),
+    (9223372036854775806,9223372036854775806),(9223372036854775807,9223372036854775807)
+  `, [-7n, -2.5, '7', Uint8Array.of(0, 55, 255), 9223372036854775806n, 9223372036854775807n]);
+  const keys = [-7, -2.5, '7', { blob: '0037ff' }, { int64: '9223372036854775806' }, { int64: '9223372036854775807' }];
+  for (const [dir, table] of [[input.sourceDir, oldValue], [input.targetDir, newValue]]) {
+    assert.deepEqual(readValues(dir, table, 'typeof(z),quote(z),typeof(x)'), [
+      ['integer', '-7', 'integer'], ['real', '-2.5', 'real'],
+      ['integer', '9223372036854775806', 'integer'], ['integer', '9223372036854775807', 'integer'],
+      ['text', "'7'", 'text'], ['blob', "X'0037FF'", 'blob'],
+    ]);
+  }
+  passes(input);
+  for (const [index, key] of keys.entries()) {
+    rejects({ ...input, manifest: input.manifest.filter((_, i) => i !== index) },
+      ['SOURCE_MISSING', { ...oldValue, pk: [key] }]);
+    passes(input);
+  }
+  execute(input.targetDir, newValue.db, 'UPDATE test SET x=9223372036854775806 WHERE z=9223372036854775807');
+  rejects(input, ['CONTENT_MISMATCH', { ...newValue, pk: [keys[5]] }]);
+  execute(input.targetDir, newValue.db, 'UPDATE test SET x=z WHERE z=9223372036854775807');
+  passes(input);
+});
+
+test('M01 不接受能强转为数值的对象充当主键', t => {
+  const input = valueSample(t, '(7,3)', [7]);
+  passes(input);
+  for (const value of [{ valueOf: () => 7 }, { real: '7' }, { real: 7, other: 1 }]) {
+    const source = { ...oldValue, pk: [value] };
+    assert.throws(() => reconcileMigration({ ...input, manifest: [{ ...input.manifest[0], source }] }),
+      /INVALID_RECONCILIATION_VALUE/);
+    passes(input);
+  }
+});
+
+for (const [encoding, valid, invalid] of [
+  ['UTF-8', 'E4B8AD00E5AD97EFBFBD', 'E4B8AD00E5AD97FF'],
+  ['UTF-16le', '2D4E0000575BFDFF', '2D4E0000575B00D8'],
+  ['UTF-16be', '4E2D00005B57FFFD', '4E2D00005B57D800'],
+]) {
+  for (const side of ['source', 'target']) {
+    test(`M01 ${side} 的 ${encoding} 文本可含中文、NUL 和替换字符，但不可静默替换坏字节`, t => {
+      const input = valueSample(t, `(7,CAST(X'${valid}' AS TEXT))`, [7], encoding);
+      const dir = side === 'source' ? input.sourceDir : input.targetDir;
+      const table = side === 'source' ? oldValue : newValue;
+      const physical = () => readValues(dir, table, 'typeof(x),hex(CAST(x AS BLOB))');
+      assert.deepEqual(physical(), [['text', valid]]);
+      assert.deepEqual(readValues(dir, table, 'x'), [['中\0字\uFFFD']]);
+      passes(input);
+      execute(dir, table.db, `UPDATE test SET x=CAST(X'${invalid}' AS TEXT)`);
+      assert.deepEqual(physical(), [['text', invalid]]);
+      try {
+        const result = check(input);
+        assert.equal(result.ok, false);
+        assert.ok(result.differenceCount > 0);
+        assert.ok(result.issues.some(issue => issue.code === 'TEXT_NOT_LOSSLESS' && issue.column === 'x' &&
+          isDeepStrictEqual(issue[side], { ...table, pk: [7] })), JSON.stringify(result.issues));
+        assert.doesNotMatch(JSON.stringify(result), new RegExp(`中|字|${valid}|${invalid}`, 'i'));
+      } finally {
+        execute(dir, table.db, `UPDATE test SET x=CAST(X'${valid}' AS TEXT)`);
+        assert.deepEqual(physical(), [['text', valid]]);
+        passes(input);
+      }
+    });
+  }
+}
+
 function commitToWal(dir, name, change) {
   const file = join(dir, name);
   const writer = join(dir, '..', 'writer-' + name);

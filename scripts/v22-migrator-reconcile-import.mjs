@@ -18,16 +18,43 @@ const accounts = [
   },
 ];
 
+function mediaSourceKey(value) {
+  try {
+    const pk = JSON.parse(value);
+    return Array.isArray(pk) && pk.length === 2 && pk.every(part => typeof part === 'string') ? pk : null;
+  } catch {
+    return null;
+  }
+}
+
 function* readManifest(db, sources, dryRun) {
-  const readRows = db.prepare('SELECT * FROM migration_pk_manifest WHERE source_table=?');
-  for (const { table } of sources) {
-    for (const row of readRows.iterate(table)) {
-      const pk = table === 'host_media_namespaces' ? JSON.parse(row.source_pk) : [row.source_pk];
-      const source = { db: row.source_db, table, pk };
-      if (row.target_table === '__quarantined__') {
-        yield { source, action: 'quarantine', targets: [], reason: row.transform_kind.slice('QUARANTINED:'.length) };
+  // 只核本轮声明的表。双向联查也能找到缺少清单、重复登记或挂错源键的隔离记录。
+  const readRows = db.prepare(`
+    WITH audit AS (
+      SELECT source_db,source_table,source_pk,COUNT(*) AS entries,MIN(reason) AS reason
+      FROM migration_quarantine_audit WHERE source_db=? AND source_table=?
+      GROUP BY source_db,source_table,source_pk
+    )
+    SELECT source_db,source_pk,target_table,target_pk,transform_kind,entries,reason
+    FROM audit FULL JOIN migration_pk_manifest USING(source_db,source_table,source_pk)
+    WHERE source_table=?`);
+  for (const { db: sourceDb, table } of sources) {
+    const media = table === 'host_media_namespaces';
+    for (const row of readRows.iterate(sourceDb, table, table)) {
+      const pk = media ? mediaSourceKey(row.source_pk) : [row.source_pk];
+      const source = { db: row.source_db, table, pk: pk ?? [row.source_pk] };
+      if (!pk || row.target_table === null) {
+        yield { source, action: 'invalid', targets: [] };
+      } else if (row.target_table === '__quarantined__') {
+        const prefix = 'QUARANTINED:';
+        const reason = row.transform_kind.startsWith(prefix) ? row.transform_kind.slice(prefix.length) : row.reason;
+        const invalidDisposition = row.entries !== 1 || row.target_pk !== row.source_pk ||
+          row.transform_kind !== prefix + row.reason;
+        yield { source, action: 'quarantine', targets: [], reason, invalidDisposition };
       } else {
-        yield { source, action: 'map', targets: [{ db: 'workspace.db', table: row.target_table, pk: [row.target_pk] }] };
+        const invalidDisposition = row.entries !== null || row.transform_kind !== (media ? 'PUBLIC_MEDIA' : 'MIGRATED');
+        const target = { db: 'workspace.db', table: row.target_table, pk: [row.target_pk] };
+        yield { source, action: 'map', targets: [target], invalidDisposition };
       }
     }
   }

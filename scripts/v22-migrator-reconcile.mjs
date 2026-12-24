@@ -3,9 +3,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { files, readSnapshot, rows, separateRoots } from './v22-migrator-reconcile-io.mjs';
 
 function scalar(value) {
-  if (value === null || typeof value === 'string' || Number.isFinite(value)) return value;
+  if (value === null || typeof value === 'string' || Number.isSafeInteger(value)) return value;
+  if (Number.isFinite(value) && !Number.isInteger(value)) return value;
   if (typeof value === 'bigint') return Number.isSafeInteger(Number(value)) ? Number(value) : { int64: String(value) };
   if (value instanceof Uint8Array) return { blob: Buffer.from(value).toString('hex') };
+  if (typeof value === 'object' && Object.hasOwn(value, 'real') && Object.keys(value).length === 1 &&
+      Number.isInteger(value.real)) return { real: value.real };
   throw new Error('INVALID_RECONCILIATION_VALUE');
 }
 
@@ -71,6 +74,7 @@ function buildIndex(index, issue) {
       issue('DISPOSITION_INVALID', source);
       return;
     }
+    if (item.invalidDisposition) issue('DISPOSITION_INVALID', source);
     if (!disposition.run(source, item.action, item.reason ?? null).changes) {
       issue('SOURCE_DUPLICATE', source);
       return;
@@ -115,7 +119,7 @@ export function reconcileSnapshot({ source, target, policy, manifest }) {
   const started = performance.now();
   const issues = [];
   let differenceCount = 0;
-  function issue(code, source, target) {
+  function issue(code, source, target, column) {
     differenceCount += 1;
     if (issues.length < 24) {
       const key = target && JSON.parse(target);
@@ -123,6 +127,7 @@ export function reconcileSnapshot({ source, target, policy, manifest }) {
         code: code === 'CONTENT_MISMATCH' && key?.pool ? 'FILE_MISMATCH' : code,
         ...(source && { source: JSON.parse(source) }),
         ...(key && { target: key }),
+        ...(column !== undefined && { column }),
       });
     }
   }
@@ -153,11 +158,17 @@ export function reconcileSnapshot({ source, target, policy, manifest }) {
     }
   }
   for (const scope of policy.sources ?? []) {
-    for (const { key, row } of rows(source, scope)) addSource(key, scope.expect(row));
+    for (const { key, row, invalidText } of rows(source, scope)) {
+      for (const column of invalidText) issue('TEXT_NOT_LOSSLESS', encode(key), null, column);
+      addSource(key, scope.expect(row));
+    }
   }
   for (const item of manifest) register(item);
   for (const scope of policy.targets ?? []) {
-    for (const { key, row } of rows(target, scope)) addTarget(key, digest(row));
+    for (const { key, row, invalidText } of rows(target, scope)) {
+      for (const column of invalidText) issue('TEXT_NOT_LOSSLESS', null, encode(key), column);
+      addTarget(key, digest(row));
+    }
   }
   for (const pool of targetPools) {
     for (const file of scanPool('target', target.dir, pool)) addTarget(file.key, file.sha256);
