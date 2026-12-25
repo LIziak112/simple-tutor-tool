@@ -136,6 +136,28 @@ const govern = atSite(all({
   dispatch,
 }));
 const governV1 = either(govern, all({ observationType: literal('review_toggle') }));
+const teacherSite = all({ ...site.properties, authority: literal('teacher') });
+const extension = all({
+  body: all({
+    cmd: all({ type: literal('extend'), newDeadlineMs: positive }),
+    dispatch: { ...dispatch, maxItems: 0 },
+  }),
+  envelope: teacherSite,
+});
+
+// 只有新版账本能证明撤回的教师裁决和勘误所指的修订。旧版通用事件不推断这两种事实。
+function teacherGovernance<const K extends string, const P extends object>(name: K, fields: P, parents: 0 | 1) {
+  const kind = literal(name);
+  return { versions: { 2: {
+    immutable: all({
+      schemaVersion: literal(2), kind, spaceId: space, slot, errataEpoch: positive, revision,
+      graderId: nil, ruleVersion: nil, parentSeqs: { ...parentSeqs, minItems: parents, maxItems: parents },
+      envelope: all({ ...envelope.properties, ...teacherSite.properties, authorityWeight: literal(authorityWeights.teacher) }),
+    }),
+    redactable: all({ body: all({ type: kind, i: slot, epoch: positive, ...fields }), envelope: teacherSite }),
+  } } } as const;
+}
+
 // 封卷只定格写过的草稿。清空后仍有正修订，未写过的页只能是零修订空串。
 const absentPage = all({ rev: literal(0), text: literal('') });
 const revisedPage = all({ rev: positive, text });
@@ -273,7 +295,9 @@ export function eventRegistry({ compactReport, learningReport, rubric }:
     ObserveAid: event('ObserveAid', either(hint, companion, task, studentTask, socratic, studentChat, compactReport, all({
       observationType: choice('reveal', 'hint', 'scaffold_used', 'timer_span', 'deadline_extended', 'deadline_expired'),
     }))),
-    Govern: event('Govern', either(governV1, frozenDraft), governV1),
+    Govern: event('Govern', either(governV1, frozenDraft, extension), governV1),
+    'Govern.VerdictRevoked': teacherGovernance('Govern.VerdictRevoked', {}, 1),
+    'Govern.Errata': teacherGovernance('Govern.Errata', { revision }, 0),
     Evaluate: event('Evaluate', evaluation),
     EvaluateSelf: event('EvaluateSelf', selfEvaluation),
     Synthesize: event('Synthesize', synthesis),

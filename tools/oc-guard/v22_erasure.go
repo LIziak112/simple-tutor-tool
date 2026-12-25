@@ -67,7 +67,7 @@ func newErasureTargets() erasureTargets {
 		required: map[string]map[string]bool{"columns": {}, "events": {}, "pools": {"media_public": true, "artifacts_principal": true}},
 		fields:   map[string]string{}, primary: map[string]string{}, children: map[string][]string{},
 	}
-	for _, event := range []string{"Event", "Attempt", "ObserveAid", "Govern", "Evaluate", "EvaluateSelf", "Synthesize", "Calibrate", "Consume", "Govern.RunReleased", "Govern.RunUnpublished"} {
+	for _, event := range []string{"Event", "Attempt", "ObserveAid", "Govern", "Evaluate", "EvaluateSelf", "Synthesize", "Calibrate", "Consume", "Govern.RunReleased", "Govern.RunUnpublished", "Govern.VerdictRevoked", "Govern.Errata"} {
 		t.required["events"][event] = true
 	}
 	return t

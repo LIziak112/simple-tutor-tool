@@ -99,6 +99,8 @@
     "Attempt": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除原始作答和草稿和身份关联，保留因果骨架。" },
     "ObserveAid": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除提示和伴学内容和身份关联，保留因果骨架。" },
     "Govern": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除场次治理命令和身份关联，保留因果骨架。" },
+    "Govern.VerdictRevoked": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除撤回命令和身份关联，保留指向原教师裁决的因果边。" },
+    "Govern.Errata": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除勘误载荷和身份关联，保留槽位、细则纪元和无身份的锁定版本标识。" },
     "Govern.RunReleased": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除放榜事件的场次和执行者关联，保留放榜因果骨架。" },
     "Govern.RunUnpublished": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除勘误撤榜事件的场次和执行者关联，保留撤榜因果骨架。" },
     "Evaluate": { "action": "REDACT_PAYLOAD_AND_PSEUDONYMIZE", "reason": "清除判分反馈正文和身份关联，保留因果骨架。" },

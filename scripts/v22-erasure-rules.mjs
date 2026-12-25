@@ -1,6 +1,6 @@
 const eventKinds = [
   'Event', 'Attempt', 'ObserveAid', 'Govern', 'Evaluate', 'EvaluateSelf', 'Synthesize', 'Calibrate', 'Consume',
-  'Govern.RunReleased', 'Govern.RunUnpublished',
+  'Govern.RunReleased', 'Govern.RunUnpublished', 'Govern.VerdictRevoked', 'Govern.Errata',
 ];
 const poolActions = {
   media_public: 'RETAIN_SHARED_MEDIA',

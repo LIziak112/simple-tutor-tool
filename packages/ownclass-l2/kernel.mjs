@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { assertValidatorCoverage, grade, isUnanswered } from '@tutor/grading';
 import { fieldRegistry } from '../ownclass-l0/registry.js';
 import { assertSubmissionAnswer, buildSkeleton, eventView, prepareWrite, storedFields } from './event-contracts.mjs';
-import { assets, ensureL1Columns, prepareComponentSchema, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
+import { assets, ensureL1Columns, prepareComponentSchema, readLockedComponent, readLockedPaper, transaction } from '../ownclass-l1/assets.mjs';
 
 export { assertDeliveryEntries, assertSubmissionAnswer, buildSkeleton, decodeEventJson } from './event-contracts.mjs';
 export { compileSlots, deprecateEntity, linkEdge, lock, save, validateManifest } from '../ownclass-l1/assets.mjs';
@@ -294,7 +294,25 @@ function pairedSubmission(db, fields) {
   return pair.seq;
 }
 
-const nativeEventId = /^evt:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const uuidV4 = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const nativeEventId = new RegExp('^evt:' + uuidV4 + '$');
+const errataEventId = new RegExp('^errata:(errata_' + uuidV4 + '):' + uuidV4 + '$');
+
+// 原始锁仍承载作答链。事件号只保留无身份的版本标识，清除正文后仍能确认分支。
+function checkErrata(db, { skeleton: s, payload }) {
+  const versionId = errataEventId.exec(s.eventId)?.[1];
+  if (!versionId || versionId === s.lockId) throw new Error('EVENT_CONFLICT');
+  const original = readLockedPaper(db, s.spaceId, s.lockId);
+  const branch = readLockedPaper(db, s.spaceId, versionId);
+  if (!original && !branch && payload === null && !lockOf(db, versionId)) return;
+  if (!original || !branch || !branch.items[s.slot] || branch.errataEpoch !== s.errataEpoch ||
+      branch.errataEpoch <= Math.max(1, original.errataEpoch) ||
+      (payload && branch.revision !== payload.body.revision) ||
+      branch.items.length !== original.items.length ||
+      branch.items.some(({ slotId, entityId, weightBp }, i) =>
+        slotId !== original.items[i].slotId || entityId !== original.items[i].entityId ||
+        weightBp !== original.items[i].weightBp)) throw new Error('EVENT_CONFLICT');
+}
 
 // 已落盘的评分保留原前驱。旧通用事件擦除后仍是未知动作，不能拿来追加新评分。
 function storedGradeOfErasedEvent(event, parent) {
@@ -318,6 +336,7 @@ function storedGradeOfErasedEvent(event, parent) {
 
 function checkParents(db, event) {
   const { skeleton: s } = event;
+  if (s.kind === 'Govern.Errata') checkErrata(db, event);
   for (const parentSeq of s.parentSeqs ?? []) {
     if (s.seq !== null && parentSeq >= s.seq) throw new Error('EVENT_CONFLICT');
     const parent = readEvent(db, parentSeq);
@@ -327,6 +346,14 @@ function checkParents(db, event) {
       continue;
     }
     const p = parent.skeleton;
+    if (s.kind === 'Govern.VerdictRevoked') {
+      if (p.kind !== 'Evaluate' || p.actorRole !== 'teacher' || p.graderId !== 'ownclass.teacher-rubric' ||
+          p.spaceId !== s.spaceId || p.slot !== s.slot || p.errataEpoch === null || p.errataEpoch > s.errataEpoch ||
+          p.occurredAt > s.occurredAt || p.recordedAt > s.recordedAt || s.occurredAt > s.recordedAt) {
+        throw new Error('EVENT_CONFLICT');
+      }
+      continue;
+    }
     const rubric = /^mig_rub_(?:self|final):/.exec(s.eventId);
     if (rubric) {
       const synthetic = /^mig_rub_att:(.+):([0-9]+)$/.exec(p.eventId);
@@ -361,6 +388,12 @@ function writeEvent(db, input, imported, source) {
     version: 2, seq: null, recordedAt, lock: lockOf(db, fields.lockId),
     pairedSeq: pairedSubmission(db, fields), imported, source,
   });
+  if (event.skeleton.kind === 'Govern.Errata' || event.skeleton.kind === 'Govern.VerdictRevoked' ||
+      event.payload?.body?.cmd?.newDeadlineMs !== undefined) {
+    if (imported || !_prep(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='causal_event_origin'").get()) {
+      throw new Error('SCHEMA_VERSION');
+    }
+  }
   checkParents(db, event);
   const skeleton = { ...fields.skeleton, revision: event.skeleton.revision };
   return _prep(db, `INSERT INTO causal_events(

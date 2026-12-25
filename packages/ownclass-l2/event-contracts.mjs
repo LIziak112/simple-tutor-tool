@@ -118,6 +118,7 @@ function checkSkeleton(skeleton, version, stored) {
   if (skeleton.schemaVersion !== version) fail('SCHEMA_VERSION');
   if (!Object.hasOwn(skeleton, 'kind')) fail();
   checkKind(skeleton.kind);
+  if (!Object.hasOwn(events[skeleton.kind].versions, version)) fail('SCHEMA_VERSION');
   const schema = events[skeleton.kind].versions[version].immutable;
   if (stored) {
     validate(schema, skeleton);
@@ -276,6 +277,7 @@ function reconcilePayload(s, payload, version, imported) {
     if (index !== undefined) agree(index === s.slot);
     const epoch = body.epoch ?? body.cmd?.epoch;
     if (epoch !== undefined) agree(epoch === s.errataEpoch);
+    if (body.cmd?.newDeadlineMs !== undefined) agree(s.slot === null && body.dispatch.length === 0);
     if (body.attempt !== undefined) {
       if (version < 2 && !s.parentSeqs?.length) s.parentSeqs = [body.attempt];
       agree(s.parentSeqs?.length === 1 && s.parentSeqs[0] === body.attempt);
@@ -423,6 +425,8 @@ function checkFacts(s, version) {
     else agree(s.parentSeqs?.length === 1);
     agree(s.bp !== null);
     if (s.kind === 'EvaluateSelf') agree(s.graderId === 'ownclass.student-self-review');
+  } else if (s.kind === 'Govern.VerdictRevoked') {
+    agree(s.parentSeqs.length === 1 && s.bp === null);
   } else if (s.kind === 'Synthesize' && s.parentSeqs?.length) {
     agree(version === 2 && s.parentSeqs.length === 1 && s.slot !== null && s.actorRole === 'student' && !s.eventId.startsWith('mig_'));
   } else if (s.kind === 'Calibrate') {
@@ -430,7 +434,7 @@ function checkFacts(s, version) {
   } else if (s.parentSeqs?.length) {
     fail('EVENT_CONFLICT');
   }
-  if (['ObserveAid', 'Govern', 'Synthesize', 'Calibrate', 'Consume'].includes(s.kind)) {
+  if (['ObserveAid', 'Govern', 'Govern.Errata', 'Synthesize', 'Calibrate', 'Consume'].includes(s.kind)) {
     agree(s.bp === null && s.graderId === null);
   }
   if (s.kind === 'Govern.RunReleased') agree(s.bp !== null);
