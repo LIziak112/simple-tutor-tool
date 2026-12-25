@@ -2,9 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readComponent, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
-import { authorityWeights } from '../ownclass-l0/contracts-ledger.ts';
 import { afterCommit, transactionScope } from '../ownclass-l1/transaction.mjs';
-import { DETERMINISTIC_GRADER_ID, readEvent } from '../ownclass-l2/kernel.mjs';
+import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
 import { evidenceWriter, lockedQuestions } from './evidence.mjs';
 import { deliveryFact, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
@@ -87,127 +86,8 @@ export function reduce(weights, epochs, events, sealed) {
   return { status, score: status === 'EVALUATED' ? Math.round(total / 10000) : null, needs_human_recheck };
 }
 
-function requireMatch(condition) {
-  if (!condition) throw new Error('EVENT_CONFLICT');
-}
-
-function hasTable(db, name) {
-  return Boolean(_prep(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
-}
-
-const liveMarks = 'SELECT m.*, l.run AS linkedRun FROM oc_marks m LEFT JOIN event_links l ON l.seq=m.seq';
-
-function markRun(db, id) {
-  if (id === undefined || !hasTable(db, 'oc_runs')) return null;
-  return _prep(db, `SELECT r.lock, r.space, l.space_id AS lockSpace FROM oc_runs r
-    LEFT JOIN snapshot_locks l ON l.lock_id=r.lock WHERE r.id=?`).get(id);
-}
-
-function markAt(db, seq) {
-  const live = hasTable(db, 'oc_marks') && _prep(db, liveMarks + ' WHERE m.seq=?').get(seq);
-  const erased = hasTable(db, 'erased_mark_edges') && _prep(db, 'SELECT * FROM erased_mark_edges WHERE seq=?').get(seq);
-  requireMatch(!live || !erased);
-  return live || erased;
-}
-
-function resolveMark(event, mark, run, parent) {
-  requireMatch(event);
-  const { sourceVersion, skeleton, payload } = event;
-  const { slot, epoch, attempt, human } = mark;
-  const kind = attempt === null ? 'Attempt' : 'Evaluate';
-  const unknownKind = sourceVersion < 2 && skeleton.kind === 'Event' && payload === null;
-  requireMatch(unknownKind || skeleton.kind === kind);
-  requireMatch(Number.isSafeInteger(slot) && slot >= 0 && (skeleton.slot === slot || (sourceVersion < 2 && skeleton.slot === null)));
-  requireMatch(Number.isSafeInteger(epoch) && epoch >= 0 && (skeleton.errataEpoch === epoch || (sourceVersion < 2 && skeleton.errataEpoch === null)));
-  if (Object.hasOwn(mark, 'run')) {
-    requireMatch(typeof mark.run === 'string' && mark.run.length > 0);
-    if (run) {
-      requireMatch(run.lock === skeleton.lockId && run.space === run.lockSpace);
-      requireMatch(run.space === skeleton.spaceId || (sourceVersion < 2 && !skeleton.spaceId));
-      requireMatch(mark.linkedRun === mark.run || (payload === null && mark.linkedRun === null));
-    } else {
-      // 旧账本可能只有评分表与事件链接。必须由两处同序号的记录确证场次。
-      requireMatch(sourceVersion < 2 && mark.linkedRun === mark.run);
-    }
-  } else {
-    requireMatch(payload === null);
-  }
-  let parentSeqs = skeleton.parentSeqs;
-  if (attempt === null) {
-    requireMatch(human === 0 && !parentSeqs?.length);
-  } else {
-    requireMatch((human === 0 || human === 1) && skeleton.bp !== null);
-    if (skeleton.graderId !== null) {
-      requireMatch(skeleton.graderId === (human ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID));
-    }
-    requireMatch(parent && parent.kind === 'Attempt' && parent.seq === attempt && attempt < mark.seq);
-    requireMatch(parent.lockId === skeleton.lockId && parent.slot === slot && parent.errataEpoch <= epoch);
-    if (parentSeqs === null || (unknownKind && parentSeqs.length === 0)) {
-      requireMatch(sourceVersion < 2);
-      parentSeqs = [attempt];
-    }
-    requireMatch(parentSeqs.length === 1 && parentSeqs[0] === attempt);
-  }
-  return { sourceVersion, skeleton: { ...skeleton, kind, slot, errataEpoch: epoch, parentSeqs }, payload };
-}
-
-function needsRunMark(event) {
-  const s = event?.skeleton;
-  return s?.kind === 'Evaluate' && s.slot !== null && s.parentSeqs?.length === 1;
-}
-
-export function readLinkedEvent(db, seq) {
-  const event = readEvent(db, seq);
-  const mark = markAt(db, seq);
-  if (!mark) {
-    if (event?.sourceVersion < 2 && ['Evaluate', 'EvaluateSelf'].includes(event.skeleton.kind) &&
-        event.skeleton.parentSeqs === null) throw new Error('LEGACY_SOURCE');
-    if (needsRunMark(event) && hasTable(db, 'event_links')) {
-      requireMatch(!_prep(db, 'SELECT 1 FROM event_links WHERE seq=? AND run IS NOT NULL').get(seq));
-    }
-    return event;
-  }
-  const run = markRun(db, mark.run);
-  let parent;
-  if (mark.attempt !== null) {
-    const attempt = markAt(db, mark.attempt);
-    requireMatch(attempt && attempt.attempt === null && attempt.run === mark.run);
-    parent = resolveMark(readEvent(db, mark.attempt), attempt, run).skeleton;
-  }
-  return resolveMark(event, mark, run, parent);
-}
-
-export function readRunMarks(db, runId, slot) {
-  // 只沿场次链接核对缺边。命令、自评和单独提交没有正式评分边，不能根据分值推断作答。
-  const unmatched = _prep(db, `SELECT l.seq FROM event_links l
-    LEFT JOIN oc_marks m ON m.seq=l.seq AND m.run=l.run
-    WHERE l.run=? AND m.seq IS NULL`).all(runId);
-  for (const { seq } of unmatched) {
-    const event = readEvent(db, seq);
-    requireMatch(event && (!needsRunMark(event) || (slot !== undefined && event.skeleton.slot !== slot)));
-  }
-  const rows = slot === undefined
-    ? _prep(db, liveMarks + ' WHERE m.run=? ORDER BY m.seq').all(runId)
-    : _prep(db, liveMarks + ' WHERE m.run=? AND m.slot=? ORDER BY m.seq').all(runId, slot);
-  if (!rows.length) return [];
-  const run = markRun(db, runId);
-  const attempts = new Map();
-  const hasErased = hasTable(db, 'erased_mark_edges');
-  return rows.map((mark) => {
-    const { seq, attempt, epoch, human } = mark;
-    if (hasErased) requireMatch(!_prep(db, 'SELECT 1 FROM erased_mark_edges WHERE seq=?').get(seq));
-    const { skeleton } = resolveMark(readEvent(db, seq), mark, run, attempts.get(attempt));
-    const i = skeleton.slot;
-    if (attempt === null) {
-      attempts.set(seq, skeleton);
-      return { i, seq, epoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope };
-    }
-    // 早期规则判分沿用了教师调用身份。旧记录按判分器恢复其真实权重。
-    const source = human ? 'teacher' : 'deterministic';
-    const weight = skeleton.envelope?.authority === source ? skeleton.envelope.authorityWeight : authorityWeights[source];
-    return { i, seq, attempt, epoch, human: Boolean(human), weight, bp: skeleton.bp };
-  });
-}
+const { readLinkedEvent, readRunMarks, latestAttempt } = createMarkReader(_prep);
+export { readLinkedEvent, readRunMarks };
 
 export function connect(db, { deferDrain = false } = {}) {
   const run = (sql, ...p) => _prep(db, sql).run(...p);
@@ -550,14 +430,6 @@ export function connect(db, { deferDrain = false } = {}) {
     return { ...row, policy: JSON.parse(row.policy_json ?? '{}'), state: JSON.parse(row.state) };
   }
 
-  function latestAttempt(row, i) {
-    const mark = get('SELECT seq FROM oc_marks WHERE run=? AND slot=? AND attempt IS NULL ORDER BY seq DESC LIMIT 1', row.id, i);
-    ok(mark);
-    const parent = readLinkedEvent(db, mark.seq)?.skeleton;
-    requireMatch(parent?.kind === 'Attempt' && parent.lockId === row.lock && parent.slot === i);
-    return parent;
-  }
-
   function notify(row, type, state, events, extraEntities = []) {
     const previous = all('SELECT target FROM oc_deps WHERE run=?', row.id).map(x => x.target);
     const current = new Set([row.target]);
@@ -590,7 +462,7 @@ export function connect(db, { deferDrain = false } = {}) {
 
   function addMark(actor, row, state, cmd, human, payload) {
     const { i, epoch, bp } = cmd;
-    const parent = latestAttempt(row, i);
+    const parent = latestAttempt(db, row, i);
     const mark = record(actor, row, state, 'Evaluate', {
       authority: human ? 'teacher' : 'deterministic',
       slot: i, epoch, bp, parent, payload,
@@ -698,7 +570,7 @@ export function connect(db, { deferDrain = false } = {}) {
       }, { body, token: input ? 'obs:' + token : token, detail: input });
       if (result.historical) {
         const event = readLinkedEvent(db, result.ack.seq)?.skeleton;
-        requireMatch(event?.kind === 'ObserveAid');
+        assertEventMatch(event?.kind === 'ObserveAid');
         result.fact = { factId: event.eventId, kind: 'observation', observationType: 'hint', recordedAt: new Date(event.recordedAt).toISOString() };
       }
       return result;
@@ -813,7 +685,7 @@ export function connect(db, { deferDrain = false } = {}) {
       return once(actor, id, request.type, token, request, () => {
         const state = row.state;
         ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
-        const parent = latestAttempt(row, slot);
+        const parent = latestAttempt(db, row, slot);
         const eventSeq = record(actor, row, state, 'EvaluateSelf', {
           slot, epoch: state.slots[slot].epoch, bp, parent, payload: { selfReviewBp: bp, slot },
         });
@@ -832,7 +704,7 @@ export function connect(db, { deferDrain = false } = {}) {
       return once(actor, id, request.type, token, request, () => {
         const state = row.state;
         ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
-        const parent = latestAttempt(row, slot);
+        const parent = latestAttempt(db, row, slot);
         if (typeof redPenInk === 'string' && redPenInk.length > 0) {
           const { rev } = page(actor, id, slot, 'red');
           write(actor, id, 'red:' + token, { type: 'draft', i: slot, layer: 'red', rev, text: redPenInk });
@@ -864,7 +736,7 @@ export function connect(db, { deferDrain = false } = {}) {
       return once(actor, row.id, request.type, nonce, request, () => {
         const parent = targetEventSeq === null ? null : readLinkedEvent(db, targetEventSeq)?.skeleton;
         if (targetEventSeq !== null) {
-          requireMatch(parent && parent.lockId === row.lock);
+          assertEventMatch(parent && parent.lockId === row.lock);
           ok(get('SELECT 1 FROM oc_deps WHERE run=? AND target=?', row.id, target));
         }
         const occurred = occurredAtMs ?? Date.now();
@@ -952,7 +824,7 @@ export function connect(db, { deferDrain = false } = {}) {
           manualVerdict: { ...page.data.manualVerdict, casRevision, revoked: true, revokedAt: new Date().toISOString() },
         });
         const slot = state.slots[i];
-        const parent = latestAttempt(row, i);
+        const parent = latestAttempt(db, row, i);
         const marks = readRunMarks(db, id).filter(m => m.attempt !== parent.seq || !m.human);
         const automatic = marks.findLast(m => m.attempt === parent.seq && m.epoch === slot.epoch);
         slot.bp = automatic?.bp ?? null;
