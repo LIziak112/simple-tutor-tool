@@ -64,6 +64,64 @@ export function replay({ authority, workspace: db, store, legacyReadOnly = false
         run('DELETE FROM oc_runs WHERE id=?', id);
       }
 
+      // 只清除该教师写入的批改内容，保留本次交付、版本和可核对的匿名评价。
+      function clearTeacherMark({ runId, slot, seq, eventId, factId, rationale }, actor) {
+        const pages = rows(
+          `SELECT layer, content FROM oc_pages WHERE run=? AND slot=? AND layer IN ('exam','red')
+           AND json_valid(content)`, runId, slot,
+        );
+        const exam = pages.find(page => page.layer === 'exam');
+        const manual = exam && JSON.parse(exam.content)?.manualVerdict;
+        const current = manual && !manual.revoked && manual.gradedBy === actor &&
+          (manual.evaluationSeq !== undefined ? manual.evaluationSeq === seq : factId && manual.factId === factId);
+        if (current) {
+          const { casRevision, deliveryId, bp, outcome } = manual;
+          const anonymous = { evaluationSeq: seq, casRevision, deliveryId, bp, outcome, revoked: false };
+          if (/^evt:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(eventId)) {
+            anonymous.factId = eventId;
+          }
+          run(`UPDATE oc_pages SET content=json_set(content,'$.manualVerdict',json(?)),rev=rev+1
+               WHERE run=? AND slot=? AND layer='exam'`, JSON.stringify(anonymous), runId, slot);
+        }
+        const red = pages.find(page => page.layer === 'red');
+        const comment = red && JSON.parse(red.content)?.teacherComment;
+        if (!comment || (current ? manual.rationale : rationale) !== comment) return;
+        // 后一次手批没有写评语时，红笔页仍可能保留前一位教师的评语。
+        if (!current) {
+          if (manual?.rationale === comment && manual.gradedBy !== actor) return;
+          const [owner] = rows(
+            `SELECT l.actor FROM oc_marks m JOIN event_links l USING(seq,run) JOIN causal_events e USING(seq)
+             WHERE m.run=? AND m.slot=? AND m.human=1 AND json_extract(e.payload,'$.rationale')=?
+             ORDER BY m.seq DESC LIMIT 1`, runId, slot, comment,
+          );
+          if (owner?.actor !== actor) return;
+        }
+        run(`UPDATE oc_pages SET content=json_remove(content,'$.teacherComment','$.teacherBp','$.updatedAt'),rev=rev+1
+             WHERE run=? AND slot=? AND layer='red'`, runId, slot);
+      }
+
+      function anonymizeTeacherEvents(spaceId, actor, through) {
+        const events = rows(
+          `SELECT e.seq, e.event_id AS eventId, l.run AS runId, m.slot, json_extract(e.skeleton_json,'$.kind') AS kind,
+                  json_extract(e.payload,'$.factId') AS factId, json_extract(e.payload,'$.rationale') AS rationale
+           FROM event_links l JOIN oc_runs r ON r.id=l.run JOIN run_order o ON o.rid=r.id
+           JOIN causal_events e ON e.seq=l.seq AND e.lock_id=r.lock AND e.event_space=r.space
+           LEFT JOIN oc_marks m ON m.seq=e.seq AND m.run=l.run
+           WHERE r.space=? AND l.actor=? AND o.seq<=? AND e.actor_role='teacher' AND (
+             json_extract(e.skeleton_json,'$.kind') IN ('Govern.VerdictRevoked','Govern.Errata')
+             OR (json_extract(e.skeleton_json,'$.kind')='Evaluate' AND m.human=1
+               AND e.grader_id='ownclass.teacher-rubric' AND m.slot=json_extract(e.skeleton_json,'$.slot')
+               AND m.attempt=json_extract(e.skeleton_json,'$.parentSeqs[0]')
+               AND EXISTS(SELECT 1 FROM oc_marks a WHERE a.run=m.run AND a.slot=m.slot AND a.seq=m.attempt AND a.attempt IS NULL)))`,
+          spaceId, actor, through,
+        );
+        for (const event of events) {
+          if (event.kind === 'Evaluate') clearTeacherMark(event, actor);
+          run('UPDATE causal_events SET payload=NULL WHERE seq=?', event.seq);
+          run('UPDATE event_links SET actor=NULL WHERE seq=?', event.seq);
+        }
+      }
+
       function resolveSubjectAliases(ns, learnerOpaqueId) {
         const matched = new Set([learnerOpaqueId]);
         const targetSpaces = new Set([ns]);
@@ -151,6 +209,7 @@ export function replay({ authority, workspace: db, store, legacyReadOnly = false
               )) {
                 wipeRun(r.id);
               }
+              anonymizeTeacherEvents(spaceId, id, s.erasedThroughSeq);
               const links =
                 'SELECT event_links.seq FROM event_links JOIN oc_runs ON run=id JOIN run_order o ON o.rid=id WHERE space=? AND actor=? AND o.seq<=?';
               run(`UPDATE causal_events SET payload=NULL WHERE seq IN (${links})`, spaceId, id, s.erasedThroughSeq);
