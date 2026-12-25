@@ -277,7 +277,9 @@ function reconcilePayload(s, payload, version, imported) {
     if (index !== undefined) agree(index === s.slot);
     const epoch = body.epoch ?? body.cmd?.epoch;
     if (epoch !== undefined) agree(epoch === s.errataEpoch);
-    if (body.cmd?.newDeadlineMs !== undefined) agree(s.slot === null && body.dispatch.length === 0);
+    if (body.cmd?.newDeadlineMs !== undefined) {
+      agree(s.slot === null && body.dispatch.length === 0 && body.cmd.newDeadlineMs > s.occurredAt);
+    }
     if (body.attempt !== undefined) {
       if (version < 2 && !s.parentSeqs?.length) s.parentSeqs = [body.attempt];
       agree(s.parentSeqs?.length === 1 && s.parentSeqs[0] === body.attempt);

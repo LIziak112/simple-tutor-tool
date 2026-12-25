@@ -302,16 +302,23 @@ const errataEventId = new RegExp('^errata:(errata_' + uuidV4 + '):' + uuidV4 + '
 function checkErrata(db, { skeleton: s, payload }) {
   const versionId = errataEventId.exec(s.eventId)?.[1];
   if (!versionId || versionId === s.lockId) throw new Error('EVENT_CONFLICT');
-  const original = readLockedPaper(db, s.spaceId, s.lockId);
+  // L1 已逐级验证原锁、上一个锁、题目与配分。再把整条链绑定到这笔事件的原锁和槽。
   const branch = readLockedPaper(db, s.spaceId, versionId);
-  if (!original && !branch && payload === null && !lockOf(db, versionId)) return;
-  if (!original || !branch || !branch.items[s.slot] || branch.errataEpoch !== s.errataEpoch ||
-      branch.errataEpoch <= Math.max(1, original.errataEpoch) ||
-      (payload && branch.revision !== payload.body.revision) ||
-      branch.items.length !== original.items.length ||
-      branch.items.some(({ slotId, entityId, weightBp }, i) =>
-        slotId !== original.items[i].slotId || entityId !== original.items[i].entityId ||
-        weightBp !== original.items[i].weightBp)) throw new Error('EVENT_CONFLICT');
+  if (!branch && payload === null && !lockOf(db, s.lockId) && !lockOf(db, versionId)) return;
+  if (branch?.originLockId !== s.lockId || branch.correctedSlot !== s.slot ||
+      branch.errataEpoch !== s.errataEpoch || (payload && branch.revision !== payload.body.revision)) {
+    throw new Error('EVENT_CONFLICT');
+  }
+  if (branch.priorLockId === s.lockId) return;
+
+  // 相同修订可分属不同分支。只沿上代版本号查先前事实，同一版可由多个参与实例共享。
+  const prior = _prep(db, `SELECT * FROM causal_events WHERE event_id GLOB ? AND lock_id=?
+      AND seq<? ORDER BY seq LIMIT 1`).get('errata:' + branch.priorLockId + ':*', s.lockId, s.seq ?? Number.MAX_SAFE_INTEGER);
+  if (!prior || errataEventId.exec(prior.event_id)?.[1] !== branch.priorLockId) throw new Error('EVENT_CONFLICT');
+  const { skeleton: p, payload: previous } = storedEvent(db, prior);
+  if (p.kind !== 'Govern.Errata' || p.slot !== s.slot || p.errataEpoch + 1 !== s.errataEpoch ||
+      p.occurredAt > s.occurredAt || p.recordedAt > s.recordedAt ||
+      (previous && previous.body.revision !== lockOf(db, branch.priorLockId)?.rev)) throw new Error('EVENT_CONFLICT');
 }
 
 // 已落盘的评分保留原前驱。旧通用事件擦除后仍是未知动作，不能拿来追加新评分。
@@ -334,6 +341,39 @@ function storedGradeOfErasedEvent(event, parent) {
     (payload === null || payload.body?.attempt === p.seq);
 }
 
+function checkTeacherVerdict(s, p) {
+  if (p.kind !== 'Evaluate' || p.actorRole !== 'teacher' || p.graderId !== 'ownclass.teacher-rubric' ||
+      p.spaceId !== s.spaceId || p.slot !== s.slot || p.errataEpoch === null || p.errataEpoch > s.errataEpoch ||
+      p.occurredAt > s.occurredAt || p.recordedAt > s.recordedAt || s.occurredAt > s.recordedAt) {
+    throw new Error('EVENT_CONFLICT');
+  }
+}
+
+function checkRevocation(db, s, p) {
+  checkTeacherVerdict(s, p);
+  const attempt = p.parentSeqs?.[0];
+  if (!attempt && s.seq === null) throw new Error('EVENT_CONFLICT');
+  // 同一锁和槽可有多人共用。只检查该次作答在撤回之前的人工裁决，保留后续恢复的旧分。
+  const later = _prep(db, `SELECT * FROM causal_events
+    WHERE seq>? AND seq<? AND lock_id=? AND actor_role='teacher'
+      AND CASE WHEN json_valid(skeleton_json) THEN json_extract(skeleton_json,'$.slot')=? AND (
+        (grader_id='ownclass.teacher-rubric' AND json_extract(skeleton_json,'$.parentSeqs[0]')=?) OR
+        json_extract(skeleton_json,'$.kind')='Govern.VerdictRevoked')
+      END ORDER BY seq`).all(p.seq, s.seq ?? Number.MAX_SAFE_INTEGER, s.lockId, s.slot, attempt ?? null);
+  const active = [p];
+  for (const row of later) {
+    const { skeleton: next } = storedEvent(db, row);
+    const target = next.parentSeqs?.[0];
+    if (next.kind === 'Evaluate' && target === attempt) {
+      active.push(next);
+    } else if (next.kind === 'Govern.VerdictRevoked' && active.some(mark => mark.seq === target)) {
+      if (target === p.seq || target !== active.at(-1).seq) throw new Error('EVENT_CONFLICT');
+      checkTeacherVerdict(next, active.pop());
+    }
+  }
+  if (active.length !== 1) throw new Error('EVENT_CONFLICT');
+}
+
 function checkParents(db, event) {
   const { skeleton: s } = event;
   if (s.kind === 'Govern.Errata') checkErrata(db, event);
@@ -347,11 +387,7 @@ function checkParents(db, event) {
     }
     const p = parent.skeleton;
     if (s.kind === 'Govern.VerdictRevoked') {
-      if (p.kind !== 'Evaluate' || p.actorRole !== 'teacher' || p.graderId !== 'ownclass.teacher-rubric' ||
-          p.spaceId !== s.spaceId || p.slot !== s.slot || p.errataEpoch === null || p.errataEpoch > s.errataEpoch ||
-          p.occurredAt > s.occurredAt || p.recordedAt > s.recordedAt || s.occurredAt > s.recordedAt) {
-        throw new Error('EVENT_CONFLICT');
-      }
+      checkRevocation(db, s, p);
       continue;
     }
     const rubric = /^mig_rub_(?:self|final):/.exec(s.eventId);
@@ -367,16 +403,21 @@ function checkParents(db, event) {
   }
 }
 
+function storedEvent(db, row) {
+  const { seq } = row;
+  const version = sourceVersion(db, seq);
+  const fields = storedFields(row, version);
+  return eventView(fields, {
+    version, seq, recordedAt: row.recorded_at, lock: lockOf(db, fields.lockId),
+    pairedSeq: pairedSubmission(db, fields), imported: true,
+  });
+}
+
 export function readEvent(db, seq) {
   if (!Number.isSafeInteger(seq) || seq < 1) throw new Error('EVENT_SHAPE');
   const row = _prep(db, 'SELECT * FROM causal_events WHERE seq=?').get(seq);
   if (!row) return null;
-  const version = sourceVersion(db, seq);
-  const fields = storedFields(row, version);
-  const event = eventView(fields, {
-    version, seq, recordedAt: row.recorded_at, lock: lockOf(db, fields.lockId),
-    pairedSeq: pairedSubmission(db, fields), imported: true,
-  });
+  const event = storedEvent(db, row);
   checkParents(db, event);
   return event;
 }
