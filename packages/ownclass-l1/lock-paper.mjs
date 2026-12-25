@@ -1,6 +1,34 @@
 import { isDeepStrictEqual } from 'node:util';
 import { gradingPolicyOf, questionTypeSchema } from '@tutor/contract';
 
+const branchColumns = {
+  origin_lock_id: 'TEXT REFERENCES snapshot_locks(lock_id)',
+  prior_lock_id: 'TEXT REFERENCES snapshot_locks(lock_id)',
+  correction_slot: 'INTEGER CHECK(correction_slot>=0)',
+};
+
+// 旧锁没有分支。只扩展表结构，绝不重写原始修订、纪元或子题绑定。
+export function ensureBranchColumns(db) {
+  const columns = new Set(db.prepare('PRAGMA table_info(snapshot_lock_items)').all().map((row) => row.name));
+  if (!columns.size) return;
+  for (const [name, ddl] of Object.entries(branchColumns)) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE snapshot_lock_items ADD COLUMN ${name} ${ddl}`);
+  }
+  db.exec(`CREATE TRIGGER IF NOT EXISTS locked_item_origin BEFORE INSERT ON snapshot_lock_items
+    WHEN (NEW.origin_lock_id IS NOT NULL OR NEW.prior_lock_id IS NOT NULL OR NEW.correction_slot IS NOT NULL)
+      AND (NEW.position!=-1 OR NEW.source_version!=2 OR NEW.correction_slot IS NULL OR NOT EXISTS (
+        SELECT 1 FROM snapshot_locks curr
+        JOIN snapshot_locks base ON base.lock_id=NEW.origin_lock_id AND base.space_id=curr.space_id
+        JOIN snapshot_locks prev ON prev.lock_id=NEW.prior_lock_id AND prev.space_id=curr.space_id
+        LEFT JOIN snapshot_lock_items i ON i.lock_id=prev.lock_id AND i.position=-1
+        WHERE curr.lock_id=NEW.lock_id AND curr.rev=NEW.rev AND base.errata_epoch IN (0,1)
+          AND curr.errata_epoch=max(1,prev.errata_epoch)+1 AND curr.weights=base.weights
+          AND NEW.correction_slot<json_array_length(base.weights)
+          AND (prev.lock_id=base.lock_id OR (i.origin_lock_id=base.lock_id AND i.correction_slot=NEW.correction_slot))
+      ))
+    BEGIN SELECT RAISE(ABORT,'MANIFEST_REVISION');END;`);
+}
+
 export const lockItemsSchema = `
 CREATE TABLE IF NOT EXISTS snapshot_lock_items(
   lock_id TEXT NOT NULL REFERENCES snapshot_locks(lock_id),
@@ -10,6 +38,7 @@ CREATE TABLE IF NOT EXISTS snapshot_lock_items(
   rev TEXT NOT NULL,
   source_version INTEGER NOT NULL CHECK(source_version IN (0,2)),
   public TEXT NOT NULL,
+  ${Object.entries(branchColumns).map(([name, ddl]) => name + ' ' + ddl).join(',\n  ')},
   PRIMARY KEY(lock_id, position),
   UNIQUE(lock_id, slot_id),
   CHECK((position=-1 AND slot_id IS NULL) OR (position>=0 AND slot_id IS NOT NULL))
@@ -64,11 +93,11 @@ export function paperManifest(body, weights) {
   return items;
 }
 
-export function assertPaperChild(body, question, index) {
+export function assertPaperChild(body, question, index, pendingCorrection = false) {
   if (body.type === 'course') return;
   // 允许只有解题过程、没有标准答案的手批题。讲义和目录不能充当试题。
   if (!questionTypeSchema.safeParse(question.type).success ||
-      (question.answers === undefined && gradingPolicyOf(question) !== 'manual_only')) {
+      (!pendingCorrection && question.answers === undefined && gradingPolicyOf(question) !== 'manual_only')) {
     throw new Error('INVALID_MANIFEST_QUESTION');
   }
   assertRubric(question);

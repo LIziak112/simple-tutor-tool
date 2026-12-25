@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { fieldRegistry } from '../ownclass-l0/registry.js';
 import { materializeMedia } from './lock-media.mjs';
 import { transactionScope } from './transaction.mjs';
-import { assertPaperChild, assertWeights, lockItemsSchema, paperManifest } from './lock-paper.mjs';
+import { assertPaperChild, assertWeights, ensureBranchColumns, lockItemsSchema, paperManifest } from './lock-paper.mjs';
+import { appendRevision, legacyLockOwner, readRevisionPaper } from './locked-revisions.mjs';
 
 const LIFECYCLES = new Set(['incubating', 'active', 'deprecated']);
 const EDGE_KINDS = new Set(['Contains', 'Derives', 'Explains', 'Assesses', 'Contrasts', 'Anchors']);
@@ -333,6 +334,7 @@ export function ensureL1Columns(db) {
   if (revCols.size > 0 && !revCols.has('parent_rev')) {
     db.exec('ALTER TABLE entity_revisions ADD COLUMN parent_rev TEXT');
   }
+  ensureBranchColumns(db);
 }
 
 // 同一批场次会反复读取相同公开原文。只在本连接最外层事务内复用通过的文本检查。
@@ -897,7 +899,7 @@ function embeddedItem(original, parent, index, entityId) {
   return { entityId: original.id ?? `q_${index + 1}`, revision: parent.revision, public: visible, restricted: original };
 }
 
-export function readLockedPaper(db, spaceId, lockId) {
+function loadPhysicalPaper(db, spaceId, lockId) {
   const row = prepareComponentRead(db, 'SELECT weights,errata_epoch FROM snapshot_locks WHERE space_id=? AND lock_id=?')
     .get(spaceId, lockId);
   if (!row) return null;
@@ -908,8 +910,11 @@ export function readLockedPaper(db, spaceId, lockId) {
   const body = parent.restricted;
   assertNoPrivatePoolRef(body);
   assertWeights(weights);
-  const bound = boundRevisions(db, spaceId, lockId);
+  const bound = componentLayout(db)?.bound ? boundRevisions(db, spaceId, lockId) : new Map();
   const root = bound.get(-1);
+  // 旧库的父绑定尚无勘误列，读取时不执行升级或回填。
+  const binding = root && prepareComponentRead(db, 'SELECT * FROM snapshot_lock_items WHERE lock_id=? AND position=-1').get(lockId);
+  const owner = root?.entityId ?? legacyLockOwner(db, spaceId, parent);
   if (!root && body.type === 'lecture' && body.manifest?.items.length && !body.questions?.length) {
     throw new Error('LOCK_SOURCE_MISSING');
   }
@@ -925,7 +930,7 @@ export function readLockedPaper(db, spaceId, lockId) {
     const child = bound.get(index);
     if (child) {
       if (!entry || entry.id !== child.slotId || entry.entityId !== child.entityId) throw new Error('MANIFEST_REVISION');
-      assertPaperChild(body, child.restricted, index);
+      assertPaperChild(body, child.restricted, index, index === binding.correction_slot);
       bound.delete(index);
       return { ...child, weightBp };
     }
@@ -934,11 +939,24 @@ export function readLockedPaper(db, spaceId, lockId) {
       const chapter = { type: 'lecture', stemMd: `第 ${index + 1} 题` };
       return { slotId, weightBp, revision: parent.revision, entityId: `q_${index + 1}`, public: chapter, restricted: chapter };
     }
-    const embedded = embeddedItem(body.questions?.[index], parent, index, root?.entityId ?? body.id ?? null);
+    const embedded = embeddedItem(body.questions?.[index], parent, index, owner ?? body.id ?? null);
     return { slotId, weightBp, ...embedded };
   });
   if (bound.size) throw new Error('MANIFEST_REVISION');
-  return { ...parent, errataEpoch, weights, items };
+  return {
+    lockId, owner, rawWeights: row.weights, sourceVersion: binding?.source_version,
+    originLockId: binding?.origin_lock_id ?? null, priorLockId: binding?.prior_lock_id ?? null,
+    correctedSlot: binding?.correction_slot ?? null,
+    paper: { ...parent, errataEpoch: Math.max(1, errataEpoch), weights, items },
+  };
+}
+
+export function readLockedPaper(db, spaceId, lockId, options) {
+  return readRevisionPaper(db, spaceId, lockId, options, loadPhysicalPaper);
+}
+
+export function appendLockedRevision(db, request) {
+  return transaction(db, () => appendRevision(db, request, loadPhysicalPaper, split));
 }
 
 export function compileSlots(md) {
