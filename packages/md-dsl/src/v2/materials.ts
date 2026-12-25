@@ -8,9 +8,8 @@ import {
   type MaterialRef,
   type MaterialSlot,
   type QuestionGroup,
-  type SlotKind,
 } from "@tutor/contract";
-import type { RootContent, Text } from "mdast";
+import type { Root, RootContent } from "mdast";
 import type { ContainerDirective, LeafDirective } from "mdast-util-directive";
 import type { Node } from "unist";
 import { SKIP, visit } from "unist-util-visit";
@@ -45,11 +44,11 @@ const SLOT_MARKER_RE = /\{\{([^{}]*)\}\}/g;
  */
 export function slotNumberedContentOf(
   contentMd: string,
-  slots: readonly { readonly id: string }[],
+  slots: readonly { readonly id: string; readonly order?: number }[],
 ): string {
   if (slots.length === 0 || !contentMd.includes("{{")) return contentMd;
   const ordinalById = new Map(
-    slots.map((slot, index) => [slot.id, index + 1] as const),
+    slots.map((slot, index) => [slot.id, (slot.order ?? index) + 1] as const),
   );
   const replacements: Array<{
     readonly from: number;
@@ -88,9 +87,14 @@ export function slotNumberedContentOf(
         ordinal = ordinalById.get(explicit);
       } else {
         anonymousOrdinal += 1;
+        // 片段开头可能已裁去其他槽，匿名槽仍按完整材料上的位置显示。
+        const original = slots[markerOrdinal - 1];
+        const sourceOrdinal = original?.order === undefined ? undefined : original.order + 1;
         ordinal =
-          ordinalById.get(defaultSlotIdOf(markerOrdinal)) ??
-          ordinalById.get(defaultSlotIdOf(anonymousOrdinal));
+          sourceOrdinal !== undefined && original?.id === defaultSlotIdOf(sourceOrdinal)
+            ? sourceOrdinal
+            : ordinalById.get(defaultSlotIdOf(markerOrdinal)) ??
+              ordinalById.get(defaultSlotIdOf(anonymousOrdinal));
       }
       if (ordinal !== undefined) {
         replacements.push({
@@ -303,7 +307,7 @@ function extractMaterial(
     segOrdinal += 1;
   }
 
-  const slots = collectSlots(node, lines, issues);
+  const slots = collectSlots(node, issues);
   const mediaPaths = collectMediaPaths(node);
   lintMaterialAnswers(node, lines, issues);
 
@@ -466,13 +470,12 @@ function firstAttr(node: ContainerDirective, key: string): string | undefined {
   return value !== undefined && value.length > 0 ? value : undefined;
 }
 
-function collectSlots(
-  node: ContainerDirective,
-  _lines: readonly string[],
-  issues: LintIssue[],
-): MaterialSlot[] {
-  const slots: MaterialSlot[] = [];
-  const seenSlotIds = new Map<string, number>();
+// 先在完整材料上编号，再由调用者按段筛选。匿名槽的编号取决于此前所有片段。
+export function visitMaterialSlots(
+  node: Root | ContainerDirective,
+  accept: (id: string, line: number) => void,
+): void {
+  let ordinal = 0;
   visit(node, (current) => {
     if (
       current.type === "math" ||
@@ -482,34 +485,37 @@ function collectSlots(
     ) {
       return SKIP;
     }
-    if (current.type === "text") {
-      const text = current as Text;
-      const line = text.position?.start.line ?? 1;
-      for (const match of text.value.matchAll(SLOT_MARKER_RE)) {
-        const explicit = (match[1] ?? "").trim();
-        const id =
-          explicit.length > 0 ? explicit : defaultSlotIdOf(slots.length + 1);
-        const firstSeen = seenSlotIds.get(id);
-        if (firstSeen === undefined) seenSlotIds.set(id, line);
-        else {
-          issues.push(
-            makeIssue(
-              "error",
-              line,
-              1,
-              "MATERIAL_DUPLICATE_ID",
-              `槽位 id「${id}」（第 ${line} 行）与本材料第 ${firstSeen} 行的槽位重复：同一材料内槽位 id 必须唯一（slot=/slots= 引用与绑定按 id 解析）`,
-            ),
-          );
-        }
-        slots.push({
-          id,
-          slotKind: "text" as SlotKind,
-          order: slots.length,
-        });
-      }
+    if (current.type !== "text") return undefined;
+    const line = current.position?.start.line ?? 1;
+    for (const match of current.value.matchAll(SLOT_MARKER_RE)) {
+      ordinal += 1;
+      accept((match[1] ?? "").trim() || defaultSlotIdOf(ordinal), line);
     }
-    return;
+    return undefined;
+  });
+}
+
+function collectSlots(
+  node: ContainerDirective,
+  issues: LintIssue[],
+): MaterialSlot[] {
+  const slots: MaterialSlot[] = [];
+  const seenSlotIds = new Map<string, number>();
+  visitMaterialSlots(node, (id, line) => {
+    const firstSeen = seenSlotIds.get(id);
+    if (firstSeen === undefined) seenSlotIds.set(id, line);
+    else {
+      issues.push(
+        makeIssue(
+          "error",
+          line,
+          1,
+          "MATERIAL_DUPLICATE_ID",
+          `槽位 id「${id}」（第 ${line} 行）与本材料第 ${firstSeen} 行的槽位重复：同一材料内槽位 id 必须唯一（slot=/slots= 引用与绑定按 id 解析）`,
+        ),
+      );
+    }
+    slots.push({ id, slotKind: "text", order: slots.length });
   });
   return slots;
 }

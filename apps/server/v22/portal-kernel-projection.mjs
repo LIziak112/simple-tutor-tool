@@ -2,8 +2,9 @@ import { studentAnswerFromScalar } from '@tutor/contract';
 import { createHash, randomUUID } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { evaluateDeterministicSlot, append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
-import { readEntityComponents, readLockedComponent, readSpaceComponents, transaction } from '../../../packages/ownclass-l1/assets.mjs';
-import { resolveIsoTimestamp, safeJsonParse, sanitizePublicText } from './portal-readonly-util.mjs';
+import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
+import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
+import { lockedQuestions } from './portal-locked-questions.mjs';
 
 const sha256Hex = (val) => createHash('sha256').update(val).digest('hex');
 
@@ -53,14 +54,6 @@ function renderMinimalInkPng(hasStrokes = true) {
   ]);
 }
 
-function normalizeKernelType(rawType) {
-  const t = String(rawType || 'solve').trim();
-  if (['judge', 'choice', 'multi', 'fill', 'solve', 'apply', 'find-error', 'response', 'matching', 'ordering'].includes(t)) {
-    return t;
-  }
-  if (t === 'short') return 'response';
-  return 'solve';
-}
 
 function parseSlotIndex(nodeId) {
   if (typeof nodeId !== 'string') return -1;
@@ -151,72 +144,7 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
   }
 
   function extractRunQuestions(runRow) {
-    const locked = readLockedComponent(db, runRow.lock);
-    if (!locked) throw new Error('EVENT_CONFLICT');
-    const { public: pub, restricted: rest } = locked;
-    const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
-    if (Array.isArray(rest?.questions) && rest.questions.length > 0) {
-      return rest.questions.map((q, idx) => ({
-        id: String(q.questionLocalId || q.id || `q_${idx + 1}`),
-        unitId: String(q.unitId || rest.unitIds?.[0] || 'unit_default'),
-        type: normalizeKernelType(q.type),
-        stemMd: String(q.stemMd || pub?.questions?.[idx]?.stemMd || pub?.stemMd || `第 ${idx + 1} 题`),
-        publicStemMd: sanitizePublicText(String(pub?.questions?.[idx]?.stemMd || q.stemMd || pub?.stemMd || `第 ${idx + 1} 题`), `第 ${idx + 1} 题`),
-        options: Array.isArray(q.options)
-          ? q.options.map((o) => (typeof o === 'string' ? o : String(o?.text ?? '')))
-          : undefined,
-        difficulty: Number.isInteger(q.difficulty) && q.difficulty >= 1 && q.difficulty <= 5 ? q.difficulty : 1,
-        knowledge: Array.isArray(q.knowledge) ? q.knowledge.map(String) : [],
-        answers: q.answers ?? null,
-        solutionMd: q.solutionMd ? String(q.solutionMd) : null,
-        slotKind: st.slots?.[idx]?.kind || 'manual',
-      }));
-    }
-    const targetKey = safeJsonParse(runRow.target, [])[2] || runRow.cohort_entity_id;
-    // 只展开场次所在空间的母实体清单。跨空间锁中的子题编号可能与本地无关题目同名。
-    const parent = typeof targetKey === 'string' ? readEntityComponents(db, runRow.space, targetKey) : null;
-    const items = parent?.manifest?.items ?? [];
-    if (items.length > 0 && items.length === st.slots.length) {
-      const ids = items.map((it) => it.entityId).filter((id) => typeof id === 'string');
-      const children = readSpaceComponents(db, runRow.space, { includeDeprecated: true, ids });
-      const byId = new Map(children.map(({ id, components }) => [id, components]));
-      return items.map((it, idx) => {
-        const qe = byId.get(it.entityId);
-        const qr = qe?.restricted ?? {};
-        const qp = qe?.public ?? {};
-        const title = qe ? qr.title ?? qp.title ?? it.entityId : null;
-        return {
-          id: String(qr.questionLocalId || it.entityId || `q_${idx + 1}`),
-          unitId: String(qr.unitId || targetKey || 'unit_default'),
-          type: normalizeKernelType(qr.type || qp.type),
-          stemMd: String(qr.stemMd || qp.stemMd || title || `第 ${idx + 1} 题`),
-          publicStemMd: sanitizePublicText(String(qp.stemMd || qr.stemMd || title || `第 ${idx + 1} 题`), `第 ${idx + 1} 题`),
-          options: Array.isArray(qr.options ?? qp.options)
-            ? (qr.options ?? qp.options).map((o) => (typeof o === 'string' ? o : String(o?.text ?? '')))
-            : undefined,
-          difficulty: Number.isInteger(qr.difficulty) && qr.difficulty >= 1 && qr.difficulty <= 5 ? qr.difficulty : 1,
-          knowledge: Array.isArray(qr.knowledge) ? qr.knowledge.map(String) : [],
-          answers: qr.answers ?? null,
-          solutionMd: qr.solutionMd ? String(qr.solutionMd) : null,
-          slotKind: st.slots?.[idx]?.kind || 'manual',
-        };
-      });
-    }
-    return st.slots.map((s, idx) => ({
-      id: String(rest?.id || targetKey || `q_${idx + 1}`),
-      unitId: String(rest?.unitId || targetKey || 'unit_default'),
-      type: normalizeKernelType(rest?.type || pub?.type || (s.kind === 'auto' ? 'choice' : 'solve')),
-      stemMd: String(rest?.stemMd || pub?.stemMd || `第 ${idx + 1} 题`),
-      publicStemMd: sanitizePublicText(String(pub?.stemMd || rest?.stemMd || `第 ${idx + 1} 题`), `第 ${idx + 1} 题`),
-      options: Array.isArray(rest?.options ?? pub?.options)
-        ? (rest.options ?? pub.options).map((o) => (typeof o === 'string' ? o : String(o?.text ?? '')))
-        : undefined,
-      difficulty: Number.isInteger(rest?.difficulty) && rest.difficulty >= 1 && rest.difficulty <= 5 ? rest.difficulty : 1,
-      knowledge: Array.isArray(rest?.knowledge) ? rest.knowledge.map(String) : [],
-      answers: rest?.answers ?? null,
-      solutionMd: rest?.solutionMd ? String(rest.solutionMd) : null,
-      slotKind: s.kind || 'manual',
-    }));
+    return lockedQuestions(db, runRow);
   }
 
   function readLedgerMeta(runId, slotCount) {
@@ -281,7 +209,6 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
         ],
       });
 
-      const showFullStem = isTeacherView || answersReleased;
       publicItems.push({
         itemId,
         version: itemVersion,
@@ -292,7 +219,8 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
           id: q.id,
           questionType: q.type,
           type: q.type,
-          stemMd: showFullStem ? q.stemMd : q.publicStemMd,
+          stemMd: q.publicStemMd,
+          ...q.publicFields,
           ...(q.options ? { options: q.options } : {}),
           difficulty: q.difficulty,
           knowledge: q.knowledge,

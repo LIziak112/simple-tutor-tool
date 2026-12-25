@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { studentStemMd } from '@tutor/md-dsl';
 import { readComponent, readSpaceComponents } from '../../../packages/ownclass-l1/assets.mjs';
 
 const RFC_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -110,38 +109,8 @@ export function sanitizePublicText(rawMd, fallback = '(无公开正文)') {
   return md.trim() || fallback;
 }
 
-export function buildQuestionDescriptorFromDsl(rawQuestion, extraRestricted = {}) {
-  const q = rawQuestion && typeof rawQuestion === 'object' ? rawQuestion : {};
-  const type = typeof q.type === 'string' ? q.type : 'solve';
-  let cleanStem = '';
-  try {
-    cleanStem = studentStemMd(q);
-  } catch {
-    cleanStem = String(q.stemMd ?? '');
-  }
-  cleanStem = sanitizePublicText(cleanStem, String(q.id || '题目'));
-  return {
-    type,
-    ...(typeof q.title === 'string' && q.title.trim() ? { title: sanitizePublicText(q.title, '题目') } : {}),
-    stemMd: cleanStem,
-    ...(Array.isArray(q.options)
-      ? { options: q.options.map((o) => ({ text: sanitizePublicText(typeof o === 'string' ? o : String(o?.text ?? ''), '选项') })) }
-      : {}),
-    ...(Array.isArray(q.prompts)
-      ? { prompts: q.prompts.map((p) => ({ text: sanitizePublicText(typeof p === 'string' ? p : String(p?.text ?? ''), '提示') })) }
-      : {}),
-    ...(Array.isArray(q.items)
-      ? { items: q.items.map((it) => ({ text: sanitizePublicText(typeof it === 'string' ? it : String(it?.text ?? ''), '小题') })) }
-      : {}),
-    ...(Number.isInteger(q.blankCount) && q.blankCount > 0 ? { blankCount: q.blankCount } : {}),
-    ...(q.answers !== undefined ? { answers: q.answers } : {}),
-    ...(q.hints !== undefined ? { hints: q.hints } : {}),
-    ...(q.explainMd !== undefined ? { analysisMd: q.explainMd, solutionMd: q.explainMd } : {}),
-    ...(q.solutionMd !== undefined ? { solutionMd: q.solutionMd } : {}),
-    difficulty: Number.isInteger(q.difficulty) && q.difficulty >= 1 && q.difficulty <= 5 ? q.difficulty : 1,
-    knowledge: Array.isArray(q.knowledge) ? q.knowledge.map((k) => String(k).trim()).filter(Boolean) : [],
-    ...extraRestricted,
-  };
+export function buildQuestionDescriptorFromDsl(slot, metadata) {
+  return { ...slot.restricted, stemMd: slot.public.stemMd, ...metadata };
 }
 
 export function readSpaceMeta(db, spaceId) {

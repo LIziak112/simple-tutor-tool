@@ -32,6 +32,13 @@ export {
 export type { ParseOptions } from "./v2/parse.ts";
 export { parseDocument } from "./v2/parse.ts";
 export {
+  SlotCompilationError,
+  compileParsedSlots,
+  compileSlots,
+  publicDocumentBody,
+  publicQuestionFields,
+} from "./v2/compile-slots.ts";
+export {
   countStemBlankMarkers,
   displayStemMd,
   type StudentStemInput,

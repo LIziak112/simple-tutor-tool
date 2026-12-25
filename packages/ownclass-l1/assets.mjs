@@ -1,15 +1,58 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { parseDocument, stemMdLeaksAnswers, studentStemMd } from '@tutor/md-dsl';
+import { compileSlots as compileDsl, publicQuestionFields, SlotCompilationError, stemMdLeaksAnswers, studentStemMd } from '@tutor/md-dsl';
 import { z } from 'zod';
 import { fieldRegistry } from '../ownclass-l0/registry.js';
+import { materializeMedia } from './lock-media.mjs';
+import { assertPaperChild, assertWeights, lockItemsSchema, paperManifest } from './lock-paper.mjs';
 
 const LIFECYCLES = new Set(['incubating', 'active', 'deprecated']);
 const EDGE_KINDS = new Set(['Contains', 'Derives', 'Explains', 'Assesses', 'Contrasts', 'Anchors']);
 const FORBIDDEN_PUBLIC_KEY_RE =
-  /^(answers?|analysis(?:Md)?|rubric|hints?|solution|correct|isCorrect|answerKey|secret|hiddenTestCases)$/i;
+  /^(answers?|analysis(?:Md)?|rubric|hints?|solution(?:Md)?|correct|isCorrect|answerKey|secret|hiddenTestCases|variants?Md|referenceMd|sourceMd|distractor|pairs|sequence)$/i;
 const SEMANTIC_LEAK_MARKER_RE = /\[\[[^\]]*[^\s\]][^\]]*\]\]|&(?:lbrack|#91|#x5b);\s*&(?:lbrack|#91|#x5b);|^\s*(?:[-*+]|\d+\.)\s+\[[xX]\]|:::[\s\u00a0]*(?:answer|analysis|explain|rubric|hint|solution)\b/im;
 const ABSOLUTE_RUBRIC_POINT_KEY_RE = /^(points|absolute_?score|full_?marks|max_?score|score)$/i;
+
+// 直接执行 SQL 也必须拦住嵌套原稿和未知键。新增题面字段沿用 L0 的同一份白名单。
+function invalidPublicValue(schema, node) {
+  const type = node + '.type';
+  const value = node + '.value';
+  if (schema.anyOf) return '(' + schema.anyOf.map((s) => invalidPublicValue(s, node)).join(' AND ') + ')';
+  if (schema.enum) return `(${type} != 'text' OR ${value} NOT IN ('${schema.enum.join("','")}'))`;
+  const inner = node + 'x';
+  switch (schema.type) {
+    case 'integer': return `(${type} != 'integer' OR ${value} NOT BETWEEN ${schema.minimum} AND ${schema.maximum})`;
+    case 'string': return `(${type} != 'text' OR length(${value}) < ${schema.minLength ?? 0})`;
+    case 'boolean': return `${type} NOT IN ('true','false')`;
+    case 'null': return `${type} != 'null'`;
+    case 'array': return `CASE WHEN ${type} != 'array' THEN 1 ELSE json_array_length(${value}) < ${schema.minItems ?? 0}
+      OR EXISTS(SELECT 1 FROM json_each(${value}) ${inner} WHERE ${invalidPublicValue(schema.items, inner)}) END`;
+    case 'object': {
+      const missing = schema.required.map((k) => `json_type(${value},'$.${k}') IS NULL`);
+      const fields = Object.entries(schema.properties).map(([k, v]) => `WHEN '${k}' THEN ${invalidPublicValue(v, inner)}`);
+      return `CASE WHEN ${type} != 'object' THEN 1 ELSE ${missing.join(' OR ')}
+        OR EXISTS(SELECT 1 FROM json_each(${value}) ${inner} WHERE CASE ${inner}.key ${fields.join(' ')} ELSE 1 END) END`;
+    }
+    default: throw new Error('COMPONENT_SHAPE');
+  }
+}
+
+const publicRules = componentVariants(fieldRegistry.components.public.versions[2].body);
+const extendedKeys = ['matchingOptions', 'orderingItems', 'materialRefs', 'materials', 'groups', 'wordMin', 'wordMax'];
+const invalidExtension = extendedKeys.map((key) => {
+  const variants = publicRules.filter((rule) => Object.hasOwn(rule.properties, key));
+  const types = variants.flatMap(({ properties: { type } }) => type.enum ?? [type.const]);
+  return `WHEN '${key}' THEN json_extract(NEW.body,'$.type') NOT IN ('${types.join("','")}')
+    OR ${invalidPublicValue(variants[0].properties[key], 'field')}`;
+}).join('\n');
+
+const projectionOrigin = `CREATE TABLE IF NOT EXISTS entity_projection_origin(
+  space_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  rev TEXT NOT NULL,
+  PRIMARY KEY(space_id,entity_id),
+  FOREIGN KEY(space_id,entity_id) REFERENCES entities(space_id,id) ON DELETE CASCADE
+) STRICT;`;
 
 export const assets = `
 CREATE TABLE IF NOT EXISTS entities(
@@ -29,6 +72,13 @@ CREATE TABLE IF NOT EXISTS entity_components(
   PRIMARY KEY(space_id, id, slot),
   FOREIGN KEY(space_id, id) REFERENCES entities ON DELETE CASCADE
 ) STRICT;
+${projectionOrigin}
+CREATE TRIGGER IF NOT EXISTS protect_projection_insert BEFORE INSERT ON entity_projection_origin
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE');END;
+CREATE TRIGGER IF NOT EXISTS protect_projection_update BEFORE UPDATE ON entity_projection_origin
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE');END;
+CREATE TRIGGER IF NOT EXISTS retire_projection AFTER UPDATE OF rev ON entities
+BEGIN DELETE FROM entity_projection_origin WHERE space_id=OLD.space_id AND entity_id=OLD.id;END;
 CREATE TRIGGER IF NOT EXISTS component_version_insert BEFORE INSERT ON entities
 WHEN NEW.component_schema_version IS NOT 2 BEGIN SELECT RAISE(ABORT,'SCHEMA_VERSION'); END;
 CREATE TRIGGER IF NOT EXISTS component_version_update BEFORE UPDATE ON entities
@@ -51,13 +101,19 @@ WHEN NEW.slot='public' BEGIN
       SELECT 1 FROM json_each(NEW.body)
       GROUP BY key
       HAVING count(*) > 1
-        OR key NOT IN ('type','stemMd','options','prompts','items','blankCount','slotDefs','title','blocks','lifecycle')
+        OR key NOT IN ('type','stemMd','options','prompts','items','blankCount','slotDefs','title','blocks','lifecycle',
+                       '${extendedKeys.join("','")}')
     )
     OR COALESCE(json_type(NEW.body,'$.options'),'array') != 'array'
     OR COALESCE(json_type(NEW.body,'$.prompts'),'array') != 'array'
     OR COALESCE(json_type(NEW.body,'$.items'),'array') != 'array'
     OR COALESCE(json_type(NEW.body,'$.blocks'),'array') != 'array'
     OR COALESCE(json_type(NEW.body,'$.slotDefs'),'array') != 'array';
+  SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
+    SELECT 1 FROM json_each(NEW.body) field WHERE CASE field.key ${invalidExtension} ELSE 0 END
+  ) OR EXISTS(
+    SELECT 1 FROM json_tree(NEW.body) WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1
+  );
   SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
     SELECT 1 FROM json_each(NEW.body,'$.slotDefs') AS sd
     WHERE CASE WHEN sd.type != 'object' THEN 1
@@ -98,7 +154,7 @@ WHEN NEW.slot='public' BEGIN
     WHERE t.key IS NOT NULL AND replace(replace(lower(CAST(t.key AS TEXT)),'_',''),'-','') IN (
       'answer','answers','answerkey','analysis','analysismd','rubric','rubricmd',
       'hint','hints','hintmd','solution','solutionmd','correct','iscorrect',
-      'secret','hiddentests','hiddentestcases'
+      'secret','hiddentests','hiddentestcases','distractor','sourcemd','variantsmd','referencemd','pairs','sequence'
     )
   );
   SELECT RAISE(ABORT,'PUBLIC_SLOT') WHERE EXISTS(
@@ -106,6 +162,8 @@ WHEN NEW.slot='public' BEGIN
     WHERE t.type = 'text' AND (
       (instr(t.value,'[[') > 0 AND instr(t.value,']]') > instr(t.value,'[[') AND trim(substr(t.value, instr(t.value,'[[')+2, instr(t.value,']]')-instr(t.value,'[[')-2)) != '')
       OR instr(lower(t.value),'artifacts_principal/') > 0
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::variant*'
+      OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*distractor=*'
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::answer*'
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::analysis*'
       OR replace(replace(replace(replace(lower(t.value), char(10), ''), char(13), ''), char(9), ''), ' ', '') GLOB '*:::rubric*'
@@ -167,6 +225,7 @@ CREATE TABLE IF NOT EXISTS snapshot_locks(
   public TEXT NOT NULL,
   restricted TEXT NOT NULL
 ) STRICT;
+${lockItemsSchema}
 CREATE TABLE IF NOT EXISTS lock_concepts(
   lock_id TEXT REFERENCES snapshot_locks(lock_id),
   concept TEXT,
@@ -191,6 +250,7 @@ const componentTable = (slots) => ddlTokens(`CREATE TABLE entity_components(
   PRIMARY KEY(space_id,id,slot),FOREIGN KEY(space_id,id) REFERENCES entities ON DELETE CASCADE) STRICT`);
 const dualSlots = componentTable("'public','restricted'");
 const tripleSlots = componentTable("'public','restricted','manifest'");
+const projectionTable = ddlTokens(projectionOrigin.replace('IF NOT EXISTS ', '').slice(0, -1));
 const entityTable = (extra) => ddlTokens(`CREATE TABLE entities(
   space_id TEXT,id TEXT,rev TEXT NOT NULL,${extra} PRIMARY KEY(space_id,id)) STRICT`);
 const lifecycleFields = "lifecycle TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('incubating','active','deprecated')),superseded_by TEXT,";
@@ -210,13 +270,17 @@ function prepareComponentRead(db, sql) {
 }
 
 function componentLayout(db) {
-  const tables = prepareComponentRead(db, "SELECT name,sql FROM sqlite_schema WHERE name IN ('entities','entity_components')").all();
+  const tables = prepareComponentRead(db, `SELECT name,sql FROM sqlite_schema WHERE type='table'
+    AND name IN ('entities','entity_components','entity_projection_origin','snapshot_lock_items')`).all();
   if (!tables.length) return null;
   const ddl = Object.fromEntries(tables.map(({ name, sql }) => [name, ddlTokens(sql)]));
+  const origin = Boolean(ddl.entity_projection_origin);
+  if (origin && ddl.entity_projection_origin !== projectionTable) throw new Error('LEGACY_SOURCE');
+  const bound = Boolean(ddl.snapshot_lock_items);
   const dual = ddl.entity_components === dualSlots;
   if (!dual && ddl.entity_components !== tripleSlots) throw new Error('LEGACY_SOURCE');
-  if (!dual && ddl.entities === currentEntities) return { dual, versioned: true, legacy: false };
-  if (ddl.entities === upgradedEntities) return { dual, versioned: true, legacy: true };
+  if (!dual && ddl.entities === currentEntities) return { dual, origin, bound, versioned: true, legacy: false };
+  if (ddl.entities === upgradedEntities) return { dual, origin, bound, versioned: true, legacy: true };
   if (ddl.entities === legacyEntities || (dual && ddl.entities === originalEntities)) {
     return { dual, versioned: false, legacy: true };
   }
@@ -225,9 +289,35 @@ function componentLayout(db) {
 
 export function prepareComponentSchema(db) {
   const layout = componentLayout(db);
+  if (layout?.versioned && !layout.origin && !layout.bound) rememberOriginalProjections(db);
   if (!layout || layout.versioned) return;
   ensureL1Columns(db);
   db.exec('ALTER TABLE entities ADD COLUMN component_schema_version INTEGER NOT NULL DEFAULT 0 CHECK(component_schema_version IN (0,2))');
+}
+
+// 旧 v2 已有字数、排序和材料等受限字段，但当时的公开投影没有它们。
+// 只在首次安装锁卷表的事务内核对原文并登记来源，之后只能随实体重存或删除而撤销。
+function rememberOriginalProjections(db) {
+  db.exec(projectionOrigin);
+  const insert = db.prepare('INSERT INTO entity_projection_origin(space_id,entity_id,rev) VALUES(?,?,?)');
+  const candidates = db.prepare(`SELECT e.space_id,e.id,e.rev,p.body AS pub,r.body AS raw
+    FROM entities e JOIN entity_revisions r USING(space_id,id,rev)
+    JOIN entity_components p ON p.space_id=e.space_id AND p.id=e.id AND p.slot='public'
+    JOIN entity_components s ON s.space_id=e.space_id AND s.id=e.id AND s.slot='restricted'
+    WHERE e.component_schema_version=2 AND r.body=s.body
+      AND (${extendedKeys.map((key) => `instr(s.body,'"${key}":')>0`).join(' OR ')})`);
+  for (const row of candidates.iterate()) {
+    try {
+      const q = assertComponent('restricted', JSON.parse(row.raw));
+      if (!extendedKeys.some((key) => Object.hasOwn(q, key)) || JSON.stringify(q) !== row.raw ||
+          createHash('sha256').update(row.raw).digest('hex') !== row.rev ||
+          JSON.stringify(projectPublic(q, false, undefined, true)) !== row.pub) continue;
+    } catch {
+      // 损坏的旧行不取得兼容资格，继续由读取端逐行拒绝。
+      continue;
+    }
+    insert.run(row.space_id, row.id, row.rev);
+  }
 }
 
 export function ensureL1Columns(db) {
@@ -274,7 +364,7 @@ function assertCleanPublicString(text, label = 'ANSWER_LEAK', checked) {
     /artifacts_principal\//i.test(text) ||
     (!checked?.has(text) && stemMdLeaksAnswers(text)) ||
     SEMANTIC_LEAK_MARKER_RE.test(text) ||
-    /:::[\s\u00a0]*(?:answer|analysis|explain|rubric|hint|solution)\b/i.test(text)
+    /:::[\s\u00a0]*(?:answer|analysis|explain|rubric|hint|solution|variant)\b|\bdistractor\s*=/i.test(text)
   ) {
     throw new Error(label);
   }
@@ -305,10 +395,14 @@ function assertNoForbiddenPublicKeys(node, checked) {
   }
 }
 
-function projectPublic(q, originalPair = false, checked) {
-  const stemMd = !originalPair && (q.type === 'lecture' || q.type === 'memo' || q.type === 'course')
+function projectPublic(q, originalPair = false, checked, legacy = false) {
+  let stemMd = !originalPair && (q.type === 'lecture' || q.type === 'memo' || q.type === 'course')
     ? q.stemMd
     : studentStemMd(q);
+  // 旧讲义的正文可能带有说明干扰项的作者注释。全文留在受限槽，公开正文不传出这类注释。
+  if (q.type === 'lecture' && (q.fullUnitMarkdown || q.fullMarkdown || q.rawSharedMarkdown)) {
+    stemMd = stemMd.replace(/<!--[\s\S]*?-->/g, (note) => /\bdistractor\s*=|:::\s*variant\b/i.test(note) ? '' : note);
+  }
   assertCleanPublicString(stemMd, 'ANSWER_LEAK', checked);
   const pub = { type: q.type, stemMd };
   if (!originalPair && q.title !== undefined) {
@@ -326,6 +420,8 @@ function projectPublic(q, originalPair = false, checked) {
       return { id: b.id ?? `b${idx}`, kind: b.kind ?? 'paragraph', md: b.md };
     });
   }
+  if (!legacy && (q.materialRefs || q.materials || q.groups || q.orderingItems || q.matchingOptions ||
+    q.wordMin !== undefined || q.wordMax !== undefined)) Object.assign(pub, publicQuestionFields(q));
   return pub;
 }
 
@@ -340,14 +436,6 @@ function checkRubric(q) {
   for (const [key, value] of Object.entries(q)) {
     if (ABSOLUTE_RUBRIC_POINT_KEY_RE.test(key)) throw new Error('ABSOLUTE_POINTS');
     checkRubric(value);
-  }
-  if (Array.isArray(q.criteria) && q.criteria.length > 0) {
-    const bps = q.criteria.map((c) => c?.weightBp);
-    if (bps.some((bp) => bp !== undefined)) {
-      if (!bps.every((w) => Number.isInteger(w) && w > 0 && w <= 10000) || bps.reduce((a, b) => a + b, 0) !== 10000) {
-        throw new Error('RUBRIC_WEIGHTS');
-      }
-    }
   }
 }
 
@@ -491,11 +579,11 @@ function decodeSlots(rows, sourceVersion, checked) {
   return slots;
 }
 
-function verifyRevision(revision, slots, allowOriginalPair, checked) {
+function verifyRevision(revision, slots, allowOriginalPair, checked, legacy = false) {
   const pub = slots.get('public');
   const restricted = slots.get('restricted');
   // 95461de0 扩展了公开投影，却保留了旧库的双槽表。两代原文都要逐字节匹配。
-  const matches = (original) => JSON.stringify(projectPublic(restricted.body, original, checked)) === pub.raw;
+  const matches = (original) => JSON.stringify(projectPublic(restricted.body, original, checked, legacy)) === pub.raw;
   if (createHash('sha256').update(restricted.raw).digest('hex') !== revision ||
       !((allowOriginalPair && matches(true)) || matches(false))) {
     throw new Error('REVISION_MISMATCH');
@@ -503,7 +591,10 @@ function verifyRevision(revision, slots, allowOriginalPair, checked) {
 }
 
 function componentColumns(layout) {
-  return `e.rev, ${layout.versioned ? 'e.component_schema_version' : '0'} AS sourceVersion, c.slot, c.body, ${validBody}`;
+  const old = layout.origin ? `EXISTS(SELECT 1 FROM entity_projection_origin o
+    WHERE o.space_id=e.space_id AND o.entity_id=e.id AND o.rev=e.rev)` : '0';
+  return `e.rev, ${layout.versioned ? 'e.component_schema_version' : '0'} AS sourceVersion,
+    ${old} AS oldProjection,c.slot,c.body,${validBody}`;
 }
 
 function decodeEntity(rows, layout, checked) {
@@ -515,8 +606,9 @@ function decodeEntity(rows, layout, checked) {
   if (!isDeepStrictEqual(slots.get('restricted').body.manifest, slots.get('manifest')?.body)) {
     throw new Error('COMPONENT_SHAPE');
   }
-  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual, checked);
-  return { revision, sourceVersion, slots };
+  const oldProjection = Boolean(rows[0].oldProjection);
+  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual, checked, sourceVersion === 0 || oldProjection);
+  return { revision, sourceVersion, slots, oldProjection };
 }
 
 function readComponents(db, space, id, layout = componentLayout(db), checked) {
@@ -593,20 +685,24 @@ export function readLockSource(db, space, id) {
 }
 
 export function readLockedComponent(db, lockId) {
+  const layout = componentLayout(db);
+  const version = layout?.bound ? `(SELECT source_version FROM snapshot_lock_items i
+    WHERE i.lock_id=l.lock_id AND i.position=-1)` : 'NULL';
   const rows = prepareComponentRead(db, `
-    WITH locked AS (SELECT rev,public,restricted FROM snapshot_locks WHERE lock_id=?),
+    WITH locked AS (SELECT rev,errata_epoch,public,restricted,${version} AS sourceVersion
+      FROM snapshot_locks l WHERE lock_id=?),
     slots AS (
-      SELECT rev,'public' AS slot,public AS body FROM locked
-      UNION ALL SELECT rev,'restricted',restricted FROM locked
+      SELECT rev,errata_epoch,sourceVersion,'public' AS slot,public AS body FROM locked
+      UNION ALL SELECT rev,errata_epoch,sourceVersion,'restricted',restricted FROM locked
     )
-    SELECT rev,slot,body,${validBody} FROM slots
+    SELECT rev,errata_epoch,sourceVersion,slot,body,${validBody} FROM slots
   `).all(lockId);
   if (!rows.length) return null;
-  const revision = rows[0].rev;
-  const slots = decodeSlots(rows, fieldRegistry.version);
-  // 锁没有独立版本。只有原双槽表可能同时留有最早的精简投影和升级后的完整投影。
-  const ddl = prepareComponentRead(db, "SELECT sql FROM sqlite_schema WHERE type='table' AND name='entity_components'").get()?.sql;
-  verifyRevision(revision, slots, ddl && ddlTokens(ddl) === dualSlots);
+  const { rev: revision, sourceVersion, errata_epoch: epoch } = rows[0];
+  const slots = decodeSlots(rows, sourceVersion ?? fieldRegistry.version);
+  // 只有发布绑定出现之前的旧锁没有记录组件版本。
+  const old = sourceVersion === 0 || (sourceVersion === null && epoch === 0);
+  verifyRevision(revision, slots, old && layout?.dual, undefined, old);
   return { revision, public: slots.get('public').body, restricted: slots.get('restricted').body };
 }
 
@@ -687,62 +783,165 @@ function assertNoPrivatePoolRef(value) {
   }
 }
 
-export function lock(db, from, id, to, key, weights, pool) {
-  if (!weights.every((w) => Number.isInteger(w) && w > 0 && w <= 10000) || weights.reduce((a, b) => a + b, 0) !== 10000) {
-    throw new Error('WEIGHTS');
+function preparePaper(db, space, id, weights) {
+  const layout = componentLayout(db);
+  const checked = checkedLockTexts.get(db);
+  const root = readComponents(db, space, id, layout, checked);
+  if (!root) throw new Error('ENTITY_NOT_FOUND');
+  const body = root.slots.get('restricted').body;
+  const manifest = paperManifest(body, weights);
+  const refs = [{ id, position: -1, slot: null, ...root }];
+  for (const [position, item] of manifest.entries()) {
+    const child = item.entityId && readComponents(db, space, item.entityId, layout, checked);
+    if (!child && body.type === 'course') continue;
+    if (!child) throw new Error('ENTITY_NOT_FOUND');
+    assertPaperChild(body, child.slots.get('restricted').body, position);
+    refs.push({ id: item.entityId, position, slot: item.id, ...child });
   }
+  for (const ref of refs) {
+    if (!ref.oldProjection) continue;
+    const visible = assertComponent('public', projectPublic(ref.slots.get('restricted').body));
+    ref.slots.set('public', { raw: JSON.stringify(visible), body: visible });
+  }
+  return refs;
+}
+
+export function lock(db, from, id, to, key, weights, pool) {
   return transaction(db, () => {
-    const { revision: rev, public: pub, restricted: body } = readLockSource(db, from, id);
-    if (from !== to) {
-      const inspect = (value) => {
-        if (typeof value === 'string') {
-          const rest = value.replace(/!\[[^\]]*\]\(media_public\/([a-f0-9]{64})\)/g, (_, mediaKey) => {
-            if (
-              !pool ||
-              pool.workspace !== db ||
-              createHash('sha256').update(pool.get(null, { actor: null, key: mediaKey })).digest('hex') !== mediaKey
-            ) {
-              throw new Error('UNMATERIALIZED_MEDIA');
-            }
-            return '';
-          });
-          if (/!\[|<img\b|artifacts_principal\/|media_public\//i.test(rest)) throw new Error('INVALID_MEDIA');
-        } else if (value && typeof value === 'object') {
-          Object.values(value).forEach(inspect);
-        }
-      };
-      inspect(JSON.parse(body));
-      db.prepare('INSERT OR IGNORE INTO entity_revisions(space_id,id,rev,body,parent_rev) VALUES(?,?,?,?,NULL)').run(
-        to,
-        id,
-        rev,
-        body,
-      );
-      if (db.prepare('SELECT body FROM entity_revisions WHERE space_id=? AND id=? AND rev=?').get(to, id, rev)?.body !== body) {
-        throw new Error('REVISION_COLLISION');
-      }
+    const refs = preparePaper(db, from, id, weights);
+    const root = refs[0];
+    const bodies = refs.map((ref) => ref.slots.get('restricted').body);
+    const copyOriginal = root.sourceVersion === 0 && !bodies[0].manifest && !bodies[0].questions;
+    bodies.forEach(assertNoPrivatePoolRef);
+    const visible = refs.map((ref) => ref.slots.get('public').body);
+    if (!bodies[0].manifest && bodies[0].questions) {
+      for (const item of bodies[0].questions) visible.push(embeddedPublic(item, bodies[0].type === 'practice'));
+    }
+    if (from !== to) materializeMedia(db, pool, from, to, bodies, visible);
+    const readRevision = db.prepare('SELECT body FROM entity_revisions WHERE space_id=? AND id=? AND rev=?');
+    const copy = db.prepare('INSERT OR IGNORE INTO entity_revisions(space_id,id,rev,body,parent_rev) VALUES(?,?,?,?,NULL)');
+    for (const ref of refs) {
+      const raw = ref.slots.get('restricted').raw;
+      if (readRevision.get(from, ref.id, ref.revision)?.body !== raw) throw new Error('REVISION_MISMATCH');
+      if (from === to) continue;
+      copy.run(to, ref.id, ref.revision, raw);
+      if (readRevision.get(to, ref.id, ref.revision)?.body !== raw) throw new Error('REVISION_COLLISION');
     }
     db.prepare(
-      'INSERT INTO snapshot_locks(lock_id,space_id,rev,errata_epoch,weights,public,restricted) VALUES(?,?,?,0,?,?,?)',
-    ).run(key, to, rev, JSON.stringify(weights), pub, body);
+      'INSERT INTO snapshot_locks(lock_id,space_id,rev,errata_epoch,weights,public,restricted) VALUES(?,?,?,?,?,?,?)',
+    ).run(key, to, root.revision, copyOriginal ? 0 : 1, JSON.stringify(weights),
+      root.slots.get('public').raw, root.slots.get('restricted').raw);
+    const bind = db.prepare(`INSERT INTO snapshot_lock_items
+      (lock_id,position,slot_id,entity_id,rev,source_version,public) VALUES(?,?,?,?,?,?,?)`);
+    for (const ref of refs) {
+      bind.run(key, ref.position, ref.slot, ref.id, ref.revision, ref.sourceVersion, ref.slots.get('public').raw);
+    }
     db.prepare(
       `WITH RECURSIVE deps(id) AS (
-        SELECT dst FROM knowledge_edges WHERE space_id=? AND src=? AND kind='Assesses'
+        SELECT e.dst FROM knowledge_edges e JOIN snapshot_lock_items i ON e.src=i.entity_id
+          WHERE e.space_id=? AND i.lock_id=? AND e.kind='Assesses'
         UNION
         SELECT e.dst FROM knowledge_edges e JOIN deps d ON e.src=d.id WHERE e.space_id=? AND e.kind='Derives'
       )
       INSERT INTO lock_concepts(lock_id,concept) SELECT ?,id FROM deps`,
-    ).run(from, id, from, key);
+    ).run(from, key, from, key);
   });
 }
 
+// 批量读取目标空间的冻结修订。这里只认锁单的修订号，绝不查询当前题库。
+function boundRevisions(db, space, lockId) {
+  const rows = prepareComponentRead(db, `
+    WITH bound AS (
+      SELECT i.position,i.slot_id,i.entity_id,i.rev,i.source_version,i.public,r.body AS restricted
+      FROM snapshot_lock_items i LEFT JOIN entity_revisions r
+        ON r.space_id=? AND r.id=i.entity_id AND r.rev=i.rev
+      WHERE i.lock_id=?
+    ), slots AS (
+      SELECT position,slot_id,entity_id,rev,source_version,'public' AS slot,public AS body FROM bound
+      UNION ALL
+      SELECT position,slot_id,entity_id,rev,source_version,'restricted',restricted FROM bound
+    )
+    SELECT *,${validBody} FROM slots ORDER BY position,slot`).all(space, lockId);
+  const result = new Map();
+  for (let i = 0; i < rows.length; i += 2) {
+    const { position, slot_id: slotId, entity_id: entityId, rev: revision, source_version: version } = rows[i];
+    const slots = decodeSlots(rows.slice(i, i + 2), version);
+    verifyRevision(revision, slots, version === 0 && componentLayout(db).dual, undefined, version === 0);
+    const restricted = slots.get('restricted').body;
+    assertNoPrivatePoolRef(restricted);
+    result.set(position, { slotId, entityId, revision, public: slots.get('public').body, restricted });
+  }
+  return result;
+}
+
+function embeddedPublic(original, practice) {
+  const question = practice
+    ? { type: original.kind === 'numeric' ? 'solve' : original.kind, stemMd: original.stemMd }
+    : original.type === 'short' ? { type: 'response', stemMd: original.stemMd } : original;
+  return assertComponent('public', projectPublic(question));
+}
+
+function embeddedItem(original, parent, index, entityId) {
+  if (!original) return { entityId, ...parent };
+  const visible = embeddedPublic(original, parent.restricted.type === 'practice');
+  return { entityId: original.id ?? `q_${index + 1}`, revision: parent.revision, public: visible, restricted: original };
+}
+
+export function readLockedPaper(db, spaceId, lockId) {
+  const row = prepareComponentRead(db, 'SELECT weights,errata_epoch FROM snapshot_locks WHERE space_id=? AND lock_id=?')
+    .get(spaceId, lockId);
+  if (!row) return null;
+  const parent = readLockedComponent(db, lockId);
+  const weights = JSON.parse(row.weights);
+  const errataEpoch = row.errata_epoch;
+  if (!Number.isSafeInteger(errataEpoch) || errataEpoch < 0) throw new Error('INVALID_EPOCH');
+  const body = parent.restricted;
+  assertNoPrivatePoolRef(body);
+  assertWeights(weights);
+  const bound = boundRevisions(db, spaceId, lockId);
+  const root = bound.get(-1);
+  if (!root && body.type === 'lecture' && body.manifest?.items.length && !body.questions?.length) {
+    throw new Error('LOCK_SOURCE_MISSING');
+  }
+  const manifest = root || errataEpoch ? paperManifest(body, weights) : [];
+  if (root && (root.revision !== parent.revision || !isDeepStrictEqual(root.public, parent.public))) {
+    throw new Error('REVISION_MISMATCH');
+  }
+  if ((bound.size || manifest.length) && !root) throw new Error('LOCK_SOURCE_MISSING');
+  if (root) bound.delete(-1);
+  const items = weights.map((weightBp, index) => {
+    const entry = manifest[index];
+    const slotId = entry?.id ?? `slot_${index}`;
+    const child = bound.get(index);
+    if (child) {
+      if (!entry || entry.id !== child.slotId || entry.entityId !== child.entityId) throw new Error('MANIFEST_REVISION');
+      assertPaperChild(body, child.restricted, index);
+      bound.delete(index);
+      return { ...child, weightBp };
+    }
+    if (entry && body.type !== 'course') throw new Error('LOCK_SOURCE_MISSING');
+    if (entry && !entry.entityId) {
+      const chapter = { type: 'lecture', stemMd: `第 ${index + 1} 题` };
+      return { slotId, weightBp, revision: parent.revision, entityId: `q_${index + 1}`, public: chapter, restricted: chapter };
+    }
+    const embedded = embeddedItem(body.questions?.[index], parent, index, root?.entityId ?? body.id ?? null);
+    return { slotId, weightBp, ...embedded };
+  });
+  if (bound.size) throw new Error('MANIFEST_REVISION');
+  return { ...parent, errataEpoch, weights, items };
+}
+
 export function compileSlots(md) {
-  const { units, issues } = parseDocument(md);
-  if (issues.some((x) => x.severity === 'error')) throw new Error('INVALID_DSL');
-  return units.flatMap((unit) =>
-    unit.questions.map((q) => {
-      const [student, teacher] = split(q);
-      return { id: q.id, unit: unit.id, public: JSON.parse(student), restricted: JSON.parse(teacher) };
-    }),
-  );
+  let slots;
+  try {
+    slots = compileDsl(md);
+  } catch (cause) {
+    if (cause instanceof SlotCompilationError) throw new Error('INVALID_DSL', { cause });
+    throw cause;
+  }
+  for (const q of slots) {
+    assertComponent('restricted', q.restricted);
+    assertComponent('public', q.public);
+  }
+  return slots;
 }

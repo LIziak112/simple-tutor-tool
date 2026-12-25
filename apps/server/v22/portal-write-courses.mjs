@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
+import { lock, readLockedPaper, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import {
   countEntityQuestions,
   isRealCourseEntity,
@@ -363,8 +363,10 @@ export function createCourseAssignmentWriteHandler({ db, stores, core, projectio
             for (const uid of gUnits) {
               const uEnt = entitiesById.get(uid);
               for (const it of uEnt?.manifestSlot?.items ?? []) {
+                if (!it.entityId && uEnt.type === 'course') continue;
                 const qe = entitiesById.get(it.entityId);
-                if (qe && qe.lifecycle !== 'deprecated') qEnts.push(qe);
+                if (!qe || qe.lifecycle === 'deprecated') throw new Error('ENTITY_NOT_FOUND');
+                qEnts.push(qe);
               }
             }
             const questions = qEnts.length > 0
@@ -436,9 +438,9 @@ export function createCourseAssignmentWriteHandler({ db, stores, core, projectio
           for (const addUuid of req.addStudentIds ?? []) {
             const stuId = fromContractUuid(addUuid);
             if (!curRuns.some((r) => r.student === stuId)) {
-              const lockRow = get('SELECT weights, restricted FROM snapshot_locks WHERE lock_id=? AND space_id=?', cRow.lock_id, actor.space);
-              const qs = safeJsonParse(lockRow?.restricted, {})?.questions ?? [{ type: 'short' }];
-              const kinds = qs.map(slotKindForQuestion);
+              const paper = readLockedPaper(db, actor.space, cRow.lock_id);
+              if (!paper) throw new Error('EVENT_CONFLICT');
+              const kinds = paper.items.map(({ restricted }) => slotKindForQuestion(restricted));
               const runId = `run_${cohortId.slice(0, 8)}_${randomUUID().slice(0, 8)}`;
               core.create(asTeacher, runId, stuId, cRow.lock_id, cRow.entity_id, kinds, { cohortId });
             }
