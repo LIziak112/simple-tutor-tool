@@ -295,6 +295,15 @@ test('Q02 普通和切片增量按实际消费方选门禁与单元池，混合�
   const all = gateTests(repo);
   const routing = 'tests/gates/p02-test-routing.test.mjs';
   const hygiene = 'tests/gates/test-harness-hygiene.test.mjs';
+  const consumerRouting = 'tests/gates/p02-consumer-routing.test.mjs';
+  const l0Build = 'tests/gates/p02-l0-build-inputs.test.mjs';
+  const fastBuild = 'scripts/fast-build.mjs';
+  const fastTypecheck = 'scripts/fast-typecheck.mjs';
+  const l0Types = [
+    'packages/ownclass-l0/index.d.ts', 'packages/ownclass-l0/contracts.ts',
+    'packages/ownclass-l0/contracts-primitives.ts', 'packages/ownclass-l0/ids/actor.ts',
+    'packages/ownclass-l0/ids/actor.d.ts', 'packages/ownclass-l0/package.json',
+  ];
   const flow = 'packages/ownclass-l3/flow.mjs';
   const config = 'apps/web/vitest.config.ts';
   const project = 'tests/gates/fixtures/p02-v22-project.mjs';
@@ -327,8 +336,11 @@ test('Q02 普通和切片增量按实际消费方选门禁与单元池，混合�
       'packages/kernel-runtime/src/write-lock.ts',
     ], [legacy]),
     ...single([config], [routing, hygiene], false),
-    ...single(['scripts/fast-build.mjs'], [routing, hygiene]),
-    ...single(['scripts/fast-typecheck.mjs'], [hygiene], false),
+    ...single([fastBuild], [consumerRouting, l0Build, routing, hygiene]),
+    ...single([fastTypecheck], [l0Build, hygiene], false),
+    ...single(l0Types, [...storage, l0Build].sort()),
+    ...single(['packages/ownclass-l0/registry.js'], storage),
+    [[fastBuild, fastTypecheck, l0Types[0], fastBuild], [...storage, consumerRouting, l0Build, routing, hygiene].sort(), true],
     ...single([
       'scripts/migrate-v3-to-v2_2.mjs', 'scripts/v22-migrator-paths.mjs', 'scripts/v22-migrator-protocols.mjs',
       'scripts/v22-migrator-reconcile.mjs', 'scripts/v22-migrator-reconcile-import.mjs',
@@ -380,6 +392,12 @@ test('Q02 普通和切片增量按实际消费方选门禁与单元池，混合�
           assert.deepEqual(models[0].deps, ['fast-build']);
         }
         if (files.includes(config)) assert.ok(nodes.some((node) => node.id === 'test:vitest'));
+        if (files.some(file => file === fastBuild || file === fastTypecheck || l0Types.includes(file))) {
+          assert.equal(plan.runTypecheck, true);
+          const checks = nodes.filter(node => node.id === 'fast-typecheck');
+          assert.equal(checks.length, 1);
+          assert.ok(checks[0].deps.includes('fast-build') && checks[0].args.includes('--skip-built'));
+        }
         if (files[0].startsWith('samples/')) assert.equal(plan.e2eMode, slice ? 'none' : 'all');
         if (files[0].startsWith('ops/')) {
           assert.deepEqual(plan.e2eFiles, ['tests/e2e/teacher-backup.test.mjs', 'tests/e2e/ops-hot-backup.test.mjs']);

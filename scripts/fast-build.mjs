@@ -24,6 +24,8 @@ const SERVER_DEPS = [
   'kernel-core', 'kernel-runtime', 'contract', 'grading', 'md-dsl',
   'ownclass-plugins', 'authority-store', 'annotation-store', 'cognitive-core',
 ];
+const L0_TYPE_CONSUMERS = new Set(['authority-store', 'workspace-shell']);
+export const L0_TYPE_INPUT_GLOBS = ['packages/ownclass-l0/package.json', 'packages/ownclass-l0/**/*.ts'];
 
 // 按关键路径优先级排列的全部 13 个构建目标与真实跨包依赖拓扑
 export const BUILD_TARGETS = [
@@ -132,6 +134,21 @@ function hashFileIfPresent(hash, label, absPath) {
   }
 }
 
+// L0 直接发布声明并从源码再导出类型。下游声明内容不变时，类型解析结果也可能变化。
+export function hashL0TypeInputs(hash, cwd, targetIds, dtsDigestCache) {
+  if (!targetIds.some((id) => L0_TYPE_CONSUMERS.has(id))) return;
+  const key = '@ownclass/l0';
+  if (!dtsDigestCache.has(key)) {
+    const inputs = fs.globSync(L0_TYPE_INPUT_GLOBS, { cwd, exclude: ['**/dist/**', '**/node_modules/**'] });
+    const h = crypto.createHash('sha256');
+    for (const rel of inputs.map((file) => file.split(path.sep).join('/')).sort()) {
+      hashFileIfPresent(h, rel, path.join(cwd, rel));
+    }
+    dtsDigestCache.set(key, h.digest('hex'));
+  }
+  hash.update(`dep:${key}:types:${dtsDigestCache.get(key)}\0`);
+}
+
 function computeRootEnvDigest(cwd) {
   const h = crypto.createHash('sha256');
   hashFileIfPresent(h, 'tsconfig.base.json', path.join(cwd, 'tsconfig.base.json'));
@@ -169,7 +186,9 @@ function computeTargetInputDigest(cwd, rootDigest, target, byId, dtsDigestCache)
     h.update('\0');
   }
 
-  for (const ancId of collectAncestors(target.id, byId)) {
+  const ancestors = collectAncestors(target.id, byId);
+  hashL0TypeInputs(h, cwd, [target.id, ...ancestors], dtsDigestCache);
+  for (const ancId of ancestors) {
     const anc = byId.get(ancId);
     hashFileIfPresent(h, `dep:${ancId}:pkg`, path.join(cwd, path.dirname(anc.tsconfig), 'package.json'));
     let dtsDigest = dtsDigestCache.get(ancId);
