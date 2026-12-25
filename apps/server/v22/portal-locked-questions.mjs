@@ -15,9 +15,10 @@ const publicFields = ['materialRefs', 'groups', 'materials', 'matchingOptions', 
   'wordMin', 'wordMax', 'prompts', 'items', 'blankCount'];
 
 export function lockedQuestions(db, runRow) {
-  const paper = readLockedPaper(db, runRow.space, runRow.lock);
-  if (!paper) throw new Error('EVENT_CONFLICT');
-  const state = safeJsonParse(runRow.state, { slots: [] });
+  const state = JSON.parse(runRow.state);
+  const versions = state.slots.map(slot => slot.versionId ?? null);
+  const paper = readLockedPaper(db, runRow.space, runRow.lock, { versions });
+  if (!paper || paper.items.length !== state.slots.length) throw new Error('EVENT_CONFLICT');
   const target = safeJsonParse(runRow.target, [])[2] || runRow.cohort_entity_id;
   return paper.items.map(({ entityId, slotId, revision, public: pub, restricted: q }, index) => {
     const publicStemMd = pub.stemMd || `第 ${index + 1} 题`;

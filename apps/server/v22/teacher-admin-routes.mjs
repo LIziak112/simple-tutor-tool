@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { loadOrCreateInstanceSecret } from './auth-security.mjs';
 import { buildActorProfile } from './portal-readonly-util.mjs';
@@ -156,33 +157,16 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
 
     if (req.url === '/teacher/errata') {
       ok(actor.role === 'teacher');
-      only('entityId', 'descriptor', 'newDescriptor', 'runs', 'affectedRuns', 'slot', 'nonce', 'newAutoBp');
-      const targetRuns = body.runs ?? body.affectedRuns;
-      const nextDescriptor = body.descriptor ?? body.newDescriptor;
-      ok(validId(body.entityId) && Array.isArray(targetRuns) && Number.isInteger(body.slot) && typeof body.nonce === 'string');
-      if (body.newAutoBp !== undefined && body.newAutoBp !== null) {
-        ok(Number.isInteger(body.newAutoBp) && body.newAutoBp >= 0 && body.newAutoBp <= 10000);
-      }
+      only('entityId', 'descriptor', 'newDescriptor', 'runs', 'affectedRuns', 'slot', 'nonce');
+      const { entityId, slot, nonce } = body;
+      if (body.runs !== undefined && body.affectedRuns !== undefined) ok(isDeepStrictEqual(body.runs, body.affectedRuns));
+      if (body.descriptor !== undefined && body.newDescriptor !== undefined) ok(isDeepStrictEqual(body.descriptor, body.newDescriptor));
+      const runs = body.runs ?? body.affectedRuns;
+      const descriptor = body.descriptor ?? body.newDescriptor;
+      ok(validId(entityId) && Array.isArray(runs) && runs.length && runs.every(validId));
+      ok(Number.isSafeInteger(slot) && slot >= 0 && typeof nonce === 'string' && nonce.length > 0);
       const startedNs = process.hrtime.bigint();
-      const results = core.atomically(() => {
-        if (nextDescriptor && typeof nextDescriptor === 'object') {
-          save(db, actor.space, body.entityId, nextDescriptor);
-        }
-        return targetRuns.map((runId) => {
-          ok(validId(runId));
-          const ack = core.write(actor, runId, `${body.nonce}:errata:${runId}`, { type: 'errata', i: body.slot });
-          if (typeof body.newAutoBp === 'number') {
-            const ep = core.inspect(actor, runId).slots[body.slot]?.epoch ?? 1;
-            core.write(actor, runId, `${body.nonce}:regrade:${runId}:e${ep}`, {
-              type: 'grade',
-              i: body.slot,
-              epoch: ep,
-              bp: body.newAutoBp,
-            });
-          }
-          return { runId, phaseAfterErrata: core.inspect(actor, runId).phase, immediateAckPhase: ack.phase };
-        });
-      });
+      const results = core.errata(actor, nonce, { entityId, descriptor, runs, slot });
       res.end(JSON.stringify({ ok: true, results, elapsedMs: Number(process.hrtime.bigint() - startedNs) / 1e6 }));
       return true;
     }

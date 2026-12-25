@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { readableMedia } from '../../../packages/ownclass-l1/lock-media.mjs';
-import { readLinkedEvent, readRunMarks } from '../../../packages/ownclass-l3/flow.mjs';
+import { readLinkedEvent, readRunMarks, reviewProtocolEpoch } from '../../../packages/ownclass-l3/flow.mjs';
 import { evaluateSlotRollupPolicy, SUPPORTED_ROLLUP_POLICIES } from '../../../packages/ownclass-l3/rollup.mjs';
 import { renderInkBenchHtml } from './ink-bench-page.mjs';
 import {
@@ -462,10 +462,10 @@ export function mountPortalV22Routes({
   function computeSlotRollupAndReflections(runId, slotIdx, slotState, policy) {
     const attempts = [];
     const markEvals = [];
-    for (const { seq, epoch, attempt, envelope, human, bp } of readRunMarks(db, runId, slotIdx)) {
+    for (const { seq, epoch, errataEpoch, attempt, envelope, human, bp } of readRunMarks(db, runId, slotIdx)) {
       if (attempt === undefined) {
         if (envelope?.exposure == null) throw new Error('LEGACY_SOURCE');
-        attempts.push({ seq, epoch, exposureWatermark: envelope.exposure });
+        attempts.push({ seq, epoch, errataEpoch, exposureWatermark: envelope.exposure });
       } else {
         markEvals.push({ seq, attemptSeq: attempt, epoch, bp, channel: human ? 'human' : 'auto' });
       }
@@ -479,10 +479,10 @@ export function mountPortalV22Routes({
     ).map(({ seq, attemptSeq, bp, linkedRun, lock }) => {
       const event = readLinkedEvent(db, seq)?.skeleton;
       const parent = attempts.find((a) => a.seq === attemptSeq);
-      if (event?.kind !== 'EvaluateSelf' || event.slot !== slotIdx || event.lockId !== lock || linkedRun !== runId ||
-          event.bp !== bp || event.parentSeqs?.length !== 1 || event.parentSeqs[0] !== attemptSeq ||
-          !parent || event.errataEpoch === null || event.errataEpoch < parent.epoch) throw new Error('EVENT_CONFLICT');
-      return { seq, attemptSeq, epoch: event.errataEpoch, bp, channel: 'self' };
+      if (event?.slot !== slotIdx || event.lockId !== lock || linkedRun !== runId || event.bp !== bp) {
+        throw new Error('EVENT_CONFLICT');
+      }
+      return { seq, attemptSeq, epoch: reviewProtocolEpoch(parent, event, slotState), bp, channel: 'self' };
     });
     const rollup = evaluateSlotRollupPolicy({ policy, currentSlotEpoch: slotState.epoch, attempts, evaluations: [...markEvals, ...selfEvals] });
     const reflections = all('SELECT stuck_at AS stuckAt, error_cause AS errorCause, note_text AS noteText FROM slot_reflections WHERE run_id=? AND slot=? ORDER BY reflection_seq ASC', runId, slotIdx);

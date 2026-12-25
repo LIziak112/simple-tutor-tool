@@ -223,7 +223,13 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         run('UPDATE cohort_sessions SET lock_id=?, entity_id=?, policy_json=? WHERE space_id=? AND cohort_id=?', lockId, paperId, JSON.stringify(policy), actor.space, cohortKey);
       }
       const prevOrd = get('SELECT COUNT(*) AS c FROM oc_runs WHERE space=? AND student=? AND cohort_id=?', actor.space, actor.id, cohortKey)?.c ?? 0;
-      core.create({ space: actor.space, id: 'system_practice', role: 'teacher' }, runId, actor.id, lockId, paperId, kinds, { cohortId: cohortKey });
+      const originEntityIds = qEnts.map(qe => (
+        !qe.restrictedSlot || qe.restrictedSlot.questions?.length || qe.manifestSlot?.items?.length ? null : qe.id
+      ));
+      core.create({ space: actor.space, id: 'system_practice', role: 'teacher' }, runId, actor.id, lockId, paperId, kinds, {
+        cohortId: cohortKey,
+        ...(originEntityIds.length ? { originEntityIds } : {}),
+      });
       run(
         'INSERT OR REPLACE INTO run_lineage(run_id,space_id,principal_id,parent_entity_id,source_run_id,attempt_ordinal,rollup_policy) VALUES(?,?,?,?,NULL,?,?)',
         runId,

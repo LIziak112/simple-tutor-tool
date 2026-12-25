@@ -98,7 +98,8 @@ function buildScratchEvidence(runId, idx, scratchDoc, rawRev, sealed) {
     document: parsed.data,
   };
 }
-import { readRunSettlement } from '../../../packages/ownclass-l3/flow.mjs';
+import { readLinkedEvent, readRunSettlement } from '../../../packages/ownclass-l3/flow.mjs';
+import { readQuestionGaps } from '../../../packages/ownclass-l4/projections.mjs';
 import {
   loadSpaceEntities,
   resolveEntityOrCohortTitle,
@@ -209,13 +210,13 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
     const lineage = get('SELECT attempt_ordinal, parent_entity_id FROM run_lineage WHERE run_id=?', runRow.id);
     const attemptNo = Number.isInteger(lineage?.attempt_ordinal) ? lineage.attempt_ordinal : 1;
 
-    if (pol.sourceType === 'course' && courseId) {
+    if ((pol.sourceType === 'course' && courseId) || pol.sourceType === 'lesson') {
       const unitId = String(pol.unitIds?.[0] || lineage?.parent_entity_id || runRow.cohort_entity_id || 'unit_1');
       const unitTitle = String(entById.get(unitId)?.title || pol.title || unitId);
       return {
-        sourceType: 'course',
+        sourceType: pol.sourceType,
         courseId,
-        courseName: courseName || '课程练习',
+        courseName: courseName || (courseId ? '课程练习' : null),
         assignmentId: null,
         assignmentTitle: null,
         unitId,
@@ -558,105 +559,88 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
   }
 
   function buildStudentWrongQuestions(actor, params = {}) {
-    const rows = all(
-      `SELECT r.*, l.public AS lock_public, l.restricted AS lock_restricted, l.weights AS lock_weights,
-              c.policy_json AS cohort_policy_json, c.released AS cohort_released, c.deadline_ms AS cohort_deadline_ms, c.entity_id AS cohort_entity_id
-       FROM oc_runs r
-       JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
-       LEFT JOIN cohort_sessions c ON c.cohort_id = r.cohort_id AND c.space_id = r.space
-       WHERE r.space = ? AND r.student = ?
-       ORDER BY r.id ASC`,
-      actor.space,
-      actor.id,
-    );
+    const includeCleared = params?.includeResolved !== false && params?.includeResolved !== 'false';
+    const gaps = readQuestionGaps(db, actor, { includeCleared });
+    const runs = new Map();
 
-    const byQid = new Map();
-    for (const runRow of rows) {
-      const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
-      if (st.phase !== 'RELEASED') continue;
-      const settlement = readRunSettlement(db, actor, runRow.id);
+    function releasedRun(id) {
+      if (runs.has(id)) return runs.get(id);
+      const row = kernelGateway.resolveRunRow(actor.space, id);
+      if (!row || row.id !== id || row.student !== actor.id) throw new Error('INVALID_OR_DENIED');
+      const state = JSON.parse(row.state);
+      if (state.phase !== 'RELEASED') throw new Error('PROJECTION_CATCHUP_PENDING');
+      const origin = describeRunOrigin(actor.space, row);
+      const sourceTitle = origin.sourceType === 'assignment'
+        ? origin.assignmentTitle || '练习作业'
+        : `${origin.unitTitle || '错题重练'} · 第 ${origin.attemptNo} 次`;
+      const run = { row, state, origin, sourceTitle, questions: kernelGateway.extractRunQuestions(row) };
+      runs.set(id, run);
+      return run;
+    }
 
-      const origin = describeRunOrigin(actor.space, runRow);
-      const questions = kernelGateway.extractRunQuestions(runRow);
-      const ledgers = kernelGateway.readLedgerMeta(runRow.id, questions.length);
-      const { submittedAt, startedAt } = resolveRunTimestamps(runRow, ledgers);
-      const subTime = submittedAt || startedAt;
-      const sourceTitle =
-        origin.sourceType === 'assignment'
-          ? String(origin.assignmentTitle || '练习作业')
-          : origin.sourceType === 'course'
-            ? `${origin.unitTitle || '单元'} · 第 ${origin.attemptNo} 次`
-            : `错题重练 · 第 ${origin.attemptNo} 次`;
-
-      questions.forEach((q, idx) => {
-        const slot = settlement.slots[idx];
-        if (!slot.submitted) return;
-        const info = inspectSlotState(runRow, idx, q, ledgers[idx], slot);
-        let bucket = byQid.get(q.id);
-        if (!bucket) {
-          bucket = { q, origin, rounds: [], pendingCount: 0, latestAnswerText: null, hadWrongOrUnsure: false };
-          byQid.set(q.id, bucket);
-        }
-        if (info.finalCorrect === null) {
-          bucket.pendingCount += 1;
-          return;
-        }
-        if (info.finalCorrect === false && (info.answered || info.teacherMark !== null)) {
-          bucket.hadWrongOrUnsure = true;
-        }
-        if (info.studentFlag === 'unsure') {
-          bucket.hadWrongOrUnsure = true;
-        }
-        bucket.q = q;
-        bucket.origin = origin;
-        bucket.latestAnswerText = info.answerText;
-        bucket.rounds.push({
-          attemptId: toContractUuid(runRow.id),
+    function readRound(targetKey, { runId, slot, attemptSeq, bp, seq }) {
+      const { row, state, questions, origin, sourceTitle } = releasedRun(runId);
+      const q = questions[slot];
+      const target = state.slots[slot]?.questionKey ?? JSON.parse(row.target)[2];
+      if (!q || target !== targetKey || !get('SELECT 1 FROM event_links WHERE run=? AND seq=?', runId, attemptSeq)) {
+        throw new Error('EVENT_CONFLICT');
+      }
+      // 归约策略可能选中较早的一次作答，题目、作答和时间必须指向同一条证据。
+      const { skeleton, payload } = readLinkedEvent(db, attemptSeq);
+      if (skeleton.kind !== 'Attempt' || skeleton.slot !== slot || skeleton.lockId !== row.lock) {
+        throw new Error('EVENT_CONFLICT');
+      }
+      const entry = payload?.entries?.[0]?.payload;
+      const answer = entry ? entry.value : payload?.body?.cmd?.answer;
+      const answerText = formatAnswerDisplayText(answer);
+      return {
+        seq, q, origin, answerText,
+        round: {
+          attemptId: toContractUuid(runId),
           sourceType: origin.sourceType,
-          correct: info.finalCorrect,
-          answered: info.answered,
-          studentFlag: info.studentFlag,
-          submittedAt: subTime,
+          correct: bp === 10000,
+          answered: entry?.kind === 'artifact_ref' || answerText !== null,
+          studentFlag: skeleton.envelope.studentFlag ?? null,
+          submittedAt: new Date(skeleton.occurredAt).toISOString(),
           sourceTitle,
           courseId: origin.courseId,
           courseName: origin.courseName,
-        });
-      });
+        },
+      };
     }
 
     const cards = [];
-    const includeResolved = params?.includeResolved !== false && params?.includeResolved !== 'false';
-    for (const [qid, b] of byQid.entries()) {
-      if (!b.hadWrongOrUnsure || b.rounds.length === 0) continue;
-      if (params?.knowledge && !b.q.knowledge.includes(String(params.knowledge))) continue;
-      const firstRound = b.rounds[0];
-      const lastRound = b.rounds.at(-1);
-      const resolved = Boolean(lastRound.correct && lastRound.studentFlag !== 'unsure');
-      if (!includeResolved && resolved) continue;
-      cards.push({
-        ...b.origin,
-        questionId: qid,
-        type: b.q.type,
-        difficulty: b.q.difficulty,
-        knowledge: b.q.knowledge,
-        stemMd: b.q.stemMd,
-        ...(b.q.options ? { options: b.q.options } : {}),
-        answers: b.q.answers,
-        solutionMd: b.q.solutionMd,
-        answerText: b.latestAnswerText,
-        firstCorrect: firstRound.correct,
-        resolved,
-        firstAt: firstRound.submittedAt,
-        lastAt: lastRound.submittedAt,
-        rounds: b.rounds,
-        wrongCount: b.rounds.filter((r) => !r.correct && r.answered).length,
-        correctCount: b.rounds.filter((r) => r.correct).length,
-        pendingCount: b.pendingCount,
-        originUnitId: b.q.unitId || null,
-        originUnitTitle: b.origin.unitTitle || b.origin.assignmentTitle || null,
-      });
+    for (const gap of gaps) {
+      const entries = gap.whyTrace.filter(item => item.type !== 'calibrate').map(item => readRound(gap.targetKey, item));
+      if (!entries.length) continue;
+      const { q, origin, answerText, seq } = entries.at(-1);
+      if (params?.knowledge && !q.knowledge.includes(String(params.knowledge))) continue;
+      const rounds = entries.map(item => item.round);
+      const card = {
+        ...origin,
+        questionId: q.id,
+        type: q.type,
+        difficulty: q.difficulty,
+        knowledge: q.knowledge,
+        stemMd: q.stemMd,
+        ...(q.options ? { options: q.options } : {}),
+        answers: q.answers,
+        solutionMd: q.solutionMd,
+        answerText,
+        firstCorrect: rounds[0].correct,
+        resolved: ['cleared', 'slip_exempt', 'shelved'].includes(gap.status),
+        firstAt: rounds[0].submittedAt,
+        lastAt: rounds.at(-1).submittedAt,
+        rounds,
+        wrongCount: rounds.filter(r => !r.correct && r.answered).length,
+        correctCount: rounds.filter(r => r.correct).length,
+        pendingCount: 0,
+        originUnitId: q.unitId,
+        originUnitTitle: origin.unitTitle || origin.assignmentTitle || null,
+      };
+      cards.push({ seq, card });
     }
-    return cards.sort((a, b) => b.lastAt.localeCompare(a.lastAt) || a.questionId.localeCompare(b.questionId));
+    return cards.sort((a, b) => b.seq - a.seq).map(item => item.card);
   }
 
   function buildStudentNotebook(actor, questionId) {
