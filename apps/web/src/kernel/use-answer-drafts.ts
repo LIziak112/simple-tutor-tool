@@ -25,6 +25,7 @@ export interface AnswerDraftSlot {
 interface DraftRow {
   slot: AnswerDraftSlot;
   intent?: DraftIntent | undefined;
+  unverified?: UnverifiedSave | undefined;
   readonly desired?: DraftValue | undefined;
   confirmed?: KernelAnswerDraft | undefined;
   conflict?: KernelAnswerDraft | undefined;
@@ -37,6 +38,10 @@ interface DraftIntent {
   readonly value: DraftValue;
   readonly clientMutationId: string;
 }
+
+type UnverifiedSave =
+  | { kind: 'sent'; intent: DraftIntent }
+  | { kind: 'replayed'; receipt: KernelAnswerDraft };
 
 function createDraftIntent(value: DraftValue): DraftIntent {
   return { value: Array.isArray(value) ? [...value] : value, clientMutationId: randomUuid() };
@@ -149,8 +154,6 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
     row.timer = undefined;
     if (row.work || row.conflict || (row.confirmed && row.desired === undefined)) return row.work;
     const requestSignal = () => AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]);
-    // 回执丢失后，云端可能已写入下一版，改回旧值也要重新校验版本。
-    let missingReceipt = row.status === 'error' && row.confirmed !== undefined;
     row.status = 'pending';
     redraw();
     row.work = (async () => {
@@ -171,8 +174,26 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
         if (row.desired === undefined && remote.revision !== 0) row.slot.apply(remote.value);
       }
       while (row.intent && row.confirmed) {
+        // 同号重发只会拿到当时的收据。读回失败时，下次只重试读取。
+        if (row.unverified?.kind === 'replayed') {
+          const { receipt } = row.unverified;
+          const latest = await client.getAnswerDraft(runId, nodeId, slotId, requestSignal());
+          if (ac.signal.aborted) return;
+          if (latest.status !== 'saved' || latest.draft.revision < receipt.revision) {
+            row.status = 'error';
+            return;
+          }
+          const remote = { ...latest.draft, value: normalizeSlotValue(row.slot, latest.draft.value) };
+          if (remote.revision !== receipt.revision || !sameValue(remote.value, receipt.value)) {
+            row.conflict = remote;
+            return;
+          }
+          row.confirmed = remote;
+          row.unverified = undefined;
+          continue;
+        }
         const intent = row.intent;
-        if (!missingReceipt && sameValue(intent.value, row.confirmed.value)) {
+        if (!row.unverified && sameValue(intent.value, row.confirmed.value)) {
           row.intent = undefined;
           break;
         }
@@ -182,6 +203,8 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
           return;
         }
         const expectedRevision = row.confirmed.revision;
+        const retry = row.unverified?.intent === intent;
+        row.unverified = { kind: 'sent', intent };
         const result = await client.saveAnswerDraft(
           runId,
           nodeId,
@@ -222,16 +245,17 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
             row.status = 'error';
             return;
           }
-          row.confirmed = saved;
-        } else {
-          if (row.intent !== intent) {
-            missingReceipt = true;
+          if (retry) {
+            row.unverified = { kind: 'replayed', receipt: saved };
             continue;
           }
+          row.confirmed = saved;
+        } else {
+          if (row.intent !== intent) continue;
           row.status = 'error';
           return;
         }
-        missingReceipt = false;
+        row.unverified = undefined;
       }
       row.status = undefined;
     })()
@@ -345,6 +369,7 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
     if (!remote || rows.get(row.slot.key) !== row) return;
     row.confirmed = remote;
     row.conflict = undefined;
+    row.unverified = undefined;
     row.status = undefined;
     if (choice === 'cloud') {
       row.intent = undefined;
