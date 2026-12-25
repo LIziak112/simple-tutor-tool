@@ -114,7 +114,106 @@ for(const i of [0,1]){
 console.log({states:seen.size,edges,flags})`),
 ];
 
-// 原稿来自三份受保护清单。对照稿的摘要在 c4c8f1cb 上按批准的行号和输入独立计算。
+// 以保留的第一版执行稿为起点，逐边核对答题次数、协议代次与细则纪元。
+const epochChecks = [
+  lines("const apply=(s,type,i=0)=>step(s,{type:type==='stale'?'grade':type,i,epoch:s.slots[i].epoch-(type==='stale'?1:0),bp:5000})",
+    `function initial(kinds){
+ const state=start(kinds)
+ for(const slot of state.slots){
+  a.deepEqual([slot.attemptCount,slot.epoch,slot.errataEpoch],[0,0,1])
+  a.equal(Boolean(slot.submitted),false)
+ }
+ return state
+}
+function apply(s,type,i=0,answer='student answer'){
+ const cmd=type==='attempt'?{type,i,answer}:
+  {type:type==='stale'?'grade':type,i,epoch:s.slots[i].epoch-(type==='stale'?1:0),bp:5000}
+ const result=step(s,cmd)
+ const corrected=type==='errata'&&s.phase!=='NOT_STARTED'
+ const active=s.slots[i]
+ const regrade=corrected&&active.attemptCount>0&&active.kind==='auto'
+ a.deepEqual(result.dispatch,regrade?[{i,epoch:active.epoch+1}]:[])
+ for(const [j,prior] of s.slots.entries()){
+  const next=result.state.slots[j]
+  const attempt=type==='attempt'&&i===j
+  const correction=corrected&&i===j
+  const repeat=attempt&&prior.attemptCount>0
+  a.equal(next.attemptCount,prior.attemptCount+Number(attempt))
+  a.equal(next.epoch,prior.epoch+Number(repeat||correction))
+  a.equal(next.errataEpoch,prior.errataEpoch+Number(correction))
+  a.equal(Boolean(next.submitted),prior.attemptCount>0||attempt)
+ }
+ return result
+}`),
+  lines("let queue=[start(['auto','auto'])],seen=new Set(),edges=0",
+    "let queue=[initial(['auto','auto'])],seen=new Set(),edges=0"),
+  lines("     expected.slots[i].epoch++",
+    `     expected.slots[i].epoch++
+     expected.slots[i].errataEpoch++`),
+  lines("let m=start(['manual'])",
+    "let m=initial(['manual'])"),
+  lines("let blank=start(['manual','auto'])",
+    "let blank=initial(['manual','auto'])"),
+  lines(" before.slots[i].epoch++",
+    ` before.slots[i].epoch++
+ before.slots[i].errataEpoch++`),
+  lines("console.log({states:seen.size,edges,flags})",
+    `let explicit=apply(initial(['manual','auto']),'begin').state
+explicit=apply(explicit,'attempt',0,null).state
+for(const t of ['seal','publish'])explicit=apply(explicit,t).state
+a.equal(explicit.phase,'SUBMITTED_FROZEN')
+a.deepEqual(explicit.slots.map(x=>[x.attemptCount,x.bp]),[[1,null],[0,null]])
+const evaluated=apply(explicit,'grade',0)
+a.equal(evaluated.state.phase,'RELEASED')
+a.equal(evaluated.state.slots[0].bp,5000)
+a.deepEqual(evaluated.events,['Govern.RunReleased'])
+console.log({states:seen.size,edges,flags})`),
+];
+
+// 同一学生、同一题锁。先验证独立场次拒绝且零写入，再核对教师明确开放的场次。
+const aiChecks = [
+  lines(" c.create({space,id:'t',role:'teacher'},space,'s',space,'q',['auto'])",
+    " c.create({space,id:'t',role:'teacher'},space==='B'?'B-unassigned':space,'s',space,'q',['auto'])"),
+  lines("await cmd(s,'begin')",
+    `const student={space:'B',id:'s',role:'student'},teacher={space:'B',id:'t',role:'teacher'}
+const unassigned='B-unassigned'
+await ask(s,'write',{run:unassigned,nonce:'start-unassigned',command:{type:'begin'}})
+const access=c.runAccess(student,unassigned)
+a.equal(access.phase,'IN_PROGRESS')
+a.deepEqual(access.ai.companion,{usable:false,reason:'assignment_closed'})
+const closedView=await (await ask(s,'view',{run:unassigned})).json()
+a.deepEqual(closedView,{question:{type:'fill',stemMd:'Solar'}})
+const records=()=>Object.fromEntries([
+ 'staging_proposals_v22','cognitive_records_v22','oc_runs','oc_pages','oc_commands','causal_events',
+ 'oc_marks','entities','knowledge_edges','participant_draft_meta','oc_views','cohort_sessions','event_links'
+].map(table=>[table,db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()]))
+const changes=()=>svc.db.prepare('SELECT total_changes() n').get().n
+const prior=records(),writes=changes()
+a.deepEqual(prior.staging_proposals_v22,[])
+a.deepEqual(prior.oc_marks,[])
+await ask(s,'ai',{run:unassigned,suggestion:'test'},403)
+a.equal(changes(),writes)
+a.deepEqual(records(),prior)
+c.createCohort(teacher,'open-B','B','q',{aiAssistance:'open',aiPolicyMode:'open_study'})
+c.create(teacher,'B','s','B','q',['auto'],{cohortId:'open-B'})
+await cmd(s,'begin')
+a.deepEqual(c.runAccess(student,'B').ai.companion,{usable:true,mode:'open_study',reason:'assignment_override'})
+a.deepEqual(await view(),closedView)`),
+  lines("const ai=await (await ask(s,'ai',{run:'B',suggestion:'test'})).json()",
+    `const {staging_proposals_v22:empty,...authorized}=records()
+const ai=await (await ask(s,'ai',{run:'B',suggestion:'test'})).json()
+a.deepEqual(ai.context,closedView)
+a.deepEqual(empty,[])
+const {staging_proposals_v22:staged,...unchanged}=records()
+a.deepEqual(staged.map(row=>({...row})),[{key:ai.key,id:'s',space:'B',run:'B',suggestion:'test'}])
+a.deepEqual(unchanged,authorized)`),
+  lines("await ask(s,'write',{run:'B',nonce:'p08-attempt',command:{type:'attempt',i:0,answer:'student answer'}})",
+    `await ask(s,'write',{run:'B',nonce:'p08-attempt',command:{type:'attempt',i:0,answer:'student answer'}})
+const attempts=db.prepare("SELECT run,actor,payload FROM event_links JOIN causal_events USING(seq) WHERE json_extract(skeleton_json,'$.kind')='Attempt'").all()
+a.deepEqual(attempts.map(x=>[x.run,x.actor,JSON.parse(x.payload).body.cmd]),[['B','s',{type:'attempt',i:0,answer:'student answer'}]])`),
+];
+
+// 原稿来自三份受保护清单。首版按 c4c8f1cb 计算，三份补充对照按 63ddad0c 留存的首版逐行独立计算。
 const inputs = new Map([
   ['g3/bounds.mjs', {
     original: '2fdbc656bc6d8294b5fea1ebf4c1ebbcccdde3730bd4221fb1d54529eed54bfb',
@@ -148,8 +247,10 @@ const inputs = new Map([
   }],
   ['g3/state.mjs', {
     original: 'e46ebf5b73eef8d2dbadb32673c049da4472ea6717c8a2257e450cf417f9b39b',
-    execution: '0c8776884aa9fadd535ac90a9e834b746921375acb3cf419a03dd5ebff2c48da',
+    first: '0c8776884aa9fadd535ac90a9e834b746921375acb3cf419a03dd5ebff2c48da',
+    execution: '211d109e823ab8b5a71eee1349f0cdc8dede85fac65315c4f8b459047648d0b3',
     edits: state,
+    additions: epochChecks,
   }],
   ['g3/targets.mjs', {
     original: 'f53264ce9bb48d1f3297c0e5b5c75b6717adb572314ebd375e011f0338b24f3c',
@@ -163,8 +264,10 @@ const inputs = new Map([
   }],
   ['g4/live.mjs', {
     original: '34601eb4459295d8ea6dc97e767a897e1e9ca3f2f4ac91273cea4191097e7efb',
-    execution: 'c0cdff71684024627587f02aa4dc55e2b52261767b0c3a8e637838bdadc49912',
+    first: 'c0cdff71684024627587f02aa4dc55e2b52261767b0c3a8e637838bdadc49912',
+    execution: 'ff98b7bf1b03dafeed27b81e8ecda5414b9623a068ca96eef20c1bc001737e67',
     edits: portal,
+    additions: aiChecks,
   }],
   ['g4/restore.mjs', {
     original: '5dbec18195e8b1a88abcc7008b9789929d6695e45c04f52dae6f1566c974112f',
@@ -173,8 +276,10 @@ const inputs = new Map([
   }],
   ['supplemental/proposals.mjs', {
     original: '082f46284fee6e092de59e7dd2b2441763bf39320476304b74d905aca89fd729',
-    execution: '96db71fc5f3e766274bc638459aef1ad5f012bfb2995677b77252a8982db8e34',
+    first: '96db71fc5f3e766274bc638459aef1ad5f012bfb2995677b77252a8982db8e34',
+    execution: '090f4d82c525368634cc2a0248279bf9278e7d05578a9456c6272164492fb14c',
     edits: portal,
+    additions: aiChecks,
   }],
   ['checks/authority.mjs', {
     original: 'ed4e1f410a6ca3f3c97ebfb1e044d5e661d2ce971933dfa78f3836b47ea9b7d8',
@@ -216,18 +321,25 @@ function transform(relPath, bytes, edits, reverse = false) {
 }
 
 export function assertP08Input(relPath, originalBytes, executionBytes) {
-  const { edits, execution } = checkedInput(relPath, originalBytes);
+  const { edits, execution, additions, first } = checkedInput(relPath, originalBytes);
   assert.ok(Buffer.isBuffer(executionBytes));
   assert.equal(hash('sha256', executionBytes), execution, `P08 execution digest mismatch for ${relPath}`);
-  const restored = transform(relPath, executionBytes, edits, true);
+  const previous = additions ? transform(relPath, executionBytes, additions, true) : executionBytes;
+  if (additions) assert.equal(hash('sha256', previous), first, `P08 first execution digest mismatch for ${relPath}`);
+  const restored = transform(relPath, previous, edits, true);
   assert.ok(restored.equals(originalBytes), `P08 original reconstruction mismatch for ${relPath}`);
   const rebuilt = transform(relPath, restored, edits);
-  assert.ok(rebuilt.equals(executionBytes), `P08 execution reconstruction mismatch for ${relPath}`);
+  assert.ok(rebuilt.equals(previous), `P08 execution reconstruction mismatch for ${relPath}`);
+  if (additions) {
+    const updated = transform(relPath, rebuilt, additions);
+    assert.ok(updated.equals(executionBytes), `Supplement reconstruction mismatch for ${relPath}`);
+  }
 }
 
 export function buildP08Input(relPath, originalBytes) {
-  const { edits } = checkedInput(relPath, originalBytes);
-  const executionBytes = transform(relPath, originalBytes, edits);
+  const { edits, additions } = checkedInput(relPath, originalBytes);
+  const previous = transform(relPath, originalBytes, edits);
+  const executionBytes = additions ? transform(relPath, previous, additions) : previous;
   assertP08Input(relPath, originalBytes, executionBytes);
   return executionBytes;
 }
