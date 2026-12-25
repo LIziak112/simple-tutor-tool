@@ -3,8 +3,18 @@ import { readLockedPaper } from '../ownclass-l1/assets.mjs';
 import { append, buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../ownclass-l2/kernel.mjs';
 
 export function lockedQuestions(db, row) {
-  const paper = readLockedPaper(db, row.space, row.lock);
-  if (!paper || paper.items.length !== row.state.slots.length) throw new Error('EVENT_CONFLICT');
+  let paper;
+  try {
+    paper = readLockedPaper(db, row.space, row.lock);
+  } catch (error) {
+    if (['LOCK_SOURCE_MISSING', 'COMPONENT_SHAPE', 'SCHEMA_VERSION', 'REVISION_MISMATCH', 'MANIFEST_REVISION'].includes(error.message)) {
+      error.code = 'LOCKED_PAPER_UNAVAILABLE';
+    }
+    throw error;
+  }
+  if (!paper || paper.items.length !== row.state.slots.length) {
+    throw Object.assign(new Error('EVENT_CONFLICT'), { code: 'LOCKED_PAPER_UNAVAILABLE' });
+  }
   // 事件保留整卷修订和槽下标。每题正文只取该下标绑定的冻结子修订。
   return paper.items.map(item => item.restricted);
 }

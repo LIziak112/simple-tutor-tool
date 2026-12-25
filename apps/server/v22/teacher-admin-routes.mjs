@@ -99,9 +99,20 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
         ok(Object.hasOwn(item, 'answer') !== Object.hasOwn(item, 'response'));
         return { slot: item.slot, answer: Object.hasOwn(item, 'answer') ? item.answer : item.response };
       });
-      const { autoGraded = [] } = core.submit(asStudent, body.run, body.nonce, answers, {
-        source: 'exam', seal: body.seal !== false,
-      });
+      let result;
+      try {
+        result = core.submit(asStudent, body.run, body.nonce, answers, {
+          source: 'exam', seal: body.seal !== false,
+        });
+      } catch (error) {
+        if (error.code !== 'LOCKED_PAPER_UNAVAILABLE') throw error;
+        res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: {
+          code: 'STATE_NOT_ALLOWED', message: '当前试卷无法提交，请联系老师', retryable: false,
+        } }));
+        return true;
+      }
+      const { autoGraded = [] } = result;
       const view = projections.assembleInteractionView(asStudent, body.run);
       res.end(JSON.stringify({
         runId: body.run,
