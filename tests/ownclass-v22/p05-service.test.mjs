@@ -363,7 +363,7 @@ test('P05 新版正式写入持久化判分前驱，L2 与 L3 在重启和移除
       const expected = {
         sourceVersion: 2, payload: erased ? null : JSON.parse(row.payload),
         skeleton: { ...skeleton, seq: row.seq, eventId: row.event_id, lockId: 'lock_manual', actorRole,
-          conceptIds: kind === 'EvaluateSelf' ? [] : concepts, occurredAt: row.occurred_at, recordedAt: row.recorded_at, bp },
+          conceptIds: concepts, occurredAt: row.occurred_at, recordedAt: row.recorded_at, bp },
       };
       assert.deepEqual(readEvent(room.svc.db, row.seq), expected);
       assert.deepEqual(readLinkedEvent(room.svc.db, row.seq), expected);
