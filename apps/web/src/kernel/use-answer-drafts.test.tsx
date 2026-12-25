@@ -68,6 +68,7 @@ it.each([
     .mockResolvedValueOnce(response(1, 'A'))
     .mockRejectedValueOnce(new TypeError('回执传输中断'))
     .mockResolvedValueOnce(response(2, value));
+  if (value === 'B') fetchImpl.mockResolvedValueOnce(response(2, 'B'));
   const { result, unmount, slot } = renderDrafts(fetchImpl);
   await act(async () => {
     await result.current.process(result.current.register(slot));
@@ -82,9 +83,17 @@ it.each([
   expect(result.current.valueAt(slot.key)).toBe(value);
   expect(slot.apply).toHaveBeenCalledExactlyOnceWith('A');
   unmount();
-  expect(fetchImpl).toHaveBeenCalledTimes(3);
   const first = checkSave(fetchImpl.mock.calls[1]!, 1, 'B');
   const retry = checkSave(fetchImpl.mock.calls[2]!, 1, value);
-  if (value === 'B') expect(retry).toBe(first);
-  else expect(retry).not.toBe(first);
+  if (value === 'B') {
+    expect(retry).toBe(first);
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    const [url, init] = fetchImpl.mock.calls[3]!;
+    expect(url).toBe('/api/kernel/runs/run/answer-drafts/question/response');
+    expect(init?.method).toBe('GET');
+    expect(init?.body).toBeUndefined();
+  } else {
+    expect(retry).not.toBe(first);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  }
 });

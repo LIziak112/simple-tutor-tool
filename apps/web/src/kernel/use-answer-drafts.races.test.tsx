@@ -218,3 +218,98 @@ it.each(['首屏登记', '稍后登记'])('P07 U15 换场次%s后释放旧 PUT�
     unmount();
   }
 });
+
+it.each([
+  { title: '只有甲保存，重发后仍为 A/1', concurrent: false, outage: false },
+  { title: '乙已改写为 B/2，甲须保留 A 并提示冲突', concurrent: true, outage: false },
+  { title: '读取 B/2 暂时失败，甲须保持未决且恢复后能识别冲突', concurrent: true, outage: true },
+])('P07 U15 重发历史收据，$title', async ({ concurrent, outage }) => {
+  const slot = draftSlot('scalar');
+  const a = { revision: 1, value: 'A' };
+  const b = { revision: 2, value: 'B' };
+  const writes: unknown[] = [];
+  const replays: KernelAnswerDraft[] = [];
+  const reads: (KernelAnswerDraft | '断网')[] = [];
+  const invalid: string[] = [];
+  const receipts = new Map<string, KernelAnswerDraft>();
+  let cloud: KernelAnswerDraft = { revision: 0, value: null };
+  let offline = false;
+
+  function device(name: '甲' | '乙') {
+    const fetchImpl: typeof fetch = async (url, init) => {
+      if (String(url) !== path(run, slot)) invalid.push(String(url));
+      if (init?.method === 'GET') {
+        if (name === '甲') reads.push(offline ? '断网' : cloud);
+        if (offline) throw new TypeError('当前版本暂时无法读取');
+        return Response.json({ ok: true, data: cloud });
+      }
+      const raw: unknown = JSON.parse(String(init?.body));
+      if (name === '甲') writes.push(raw);
+      const request = writeKernelAnswerDraftSchema.parse(raw);
+      const id = request.clientMutationId;
+      if (init?.method !== 'PUT' || !id) {
+        invalid.push('保存草稿的请求无效');
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      const prior = receipts.get(id);
+      if (prior) {
+        if (name === '甲') replays.push(prior);
+        return Response.json({ ok: true, data: prior });
+      }
+      if (request.expectedRevision !== cloud.revision) return Response.json({ ok: false, data: cloud }, { status: 409 });
+      cloud = { revision: cloud.revision + 1, value: request.value };
+      receipts.set(id, cloud);
+      if (name === '甲' && writes.length === 1) throw new TypeError('甲的首份保存回执丢失');
+      return Response.json({ ok: true, data: cloud });
+    };
+    return new OwnClassKernelClient({ baseUrl: '', fetchImpl });
+  }
+
+  const client = device('甲');
+  const { result, unmount } = renderHook(() => useAnswerDrafts(client, run));
+  try {
+    const lost = await act(async () => {
+      await result.current.process(result.current.register(slot));
+      result.current.queue(slot, 'A');
+      return result.current.flush();
+    });
+    expect(lost).toStrictEqual({ conflicted: false, unsettled: true });
+    expect(reads).toStrictEqual([{ revision: 0, value: null }]);
+    expect(writes).toHaveLength(1);
+    expect(cloud).toStrictEqual(a);
+    if (concurrent) {
+      const saved = await device('乙').saveAnswerDraft(run, nodeId, slot.slotId, {
+        expectedRevision: 1, value: 'B', clientMutationId: 'device_b_save',
+      });
+      expect(saved).toStrictEqual({ status: 'saved', draft: b });
+      expect(cloud).toStrictEqual(b);
+    }
+
+    offline = outage;
+    const retry = await act(async () => result.current.flush());
+    const { clientMutationId } = writeKernelAnswerDraftSchema.parse(writes[0]);
+    expect(clientMutationId).toBeDefined();
+    const original = { expectedRevision: 0, value: 'A', clientMutationId };
+    expect(writes).toStrictEqual([original, original]);
+    expect(replays).toStrictEqual([a]);
+    expect(result.current.valueAt(slot.key)).toBe('A');
+    expect(cloud).toStrictEqual(concurrent ? b : a);
+    const lastRead = reads.at(-1);
+    offline = false;
+    const final = outage ? await act(async () => result.current.flush()) : retry;
+    expect(invalid).toStrictEqual([]);
+    for (const write of writes) expect(write).toStrictEqual(original);
+    expect(slot.apply).not.toHaveBeenCalledWith('B');
+    expect({
+      final, local: result.current.valueAt(slot.key), conflict: result.current.rows[0]?.conflict, cloud,
+      ...(outage ? { retry, lastRead } : {}),
+    }).toStrictEqual({
+      final: { conflicted: concurrent, unsettled: concurrent }, local: 'A', conflict: concurrent ? b : undefined,
+      cloud: concurrent ? b : a,
+      ...(outage ? { retry: { conflicted: false, unsettled: true }, lastRead: '断网' } : {}),
+    });
+    if (concurrent) expect(reads.at(-1)).toStrictEqual(b);
+  } finally {
+    unmount();
+  }
+});
