@@ -36,18 +36,23 @@ function sameVerdict(input, basis) {
     (detail?.score === undefined || detail.score === bp / 10000);
 }
 
+// 首次手批和此后的原生确认共用当前作答的展示。旧原生页面只记了来源。
+export function followsManualGrade(verdict) {
+  return Boolean(verdict && !verdict.revoked && (verdict.initial || verdict.source === 'write'));
+}
+
 export function createVerdictWriter(get, run) {
   return function writeVerdict(actor, row, token, input, origin) {
     const { id, state } = row;
     const { slot: i, target, bp, epoch, rationale = null } = input;
     const slot = state.slots[i];
     const page = readPage(get, id, i);
-    if (origin === 'confirm' && page.data.manualVerdict?.source !== 'write') return null;
+    if (origin === 'confirm' && !followsManualGrade(page.data.manualVerdict)) return null;
     const delivery = page.data.deliveries?.at(-1);
     const previous = page.data.manualVerdict?.casRevision ?? 0;
     const basis = delivery?.entries?.length === 1
       ? { deliveryId: delivery.factId, slotId: delivery.entries[0].slotId, previous } : null;
-    const initial = Boolean(basis && previous === 0 && slot.kind === 'manual' && slot.submitted &&
+    const initial = Boolean(origin !== 'batch' && basis && previous === 0 && slot.kind === 'manual' && slot.submitted &&
       slot.bp === null && slot.epoch === epoch && state.phase !== 'NOT_STARTED' && (!target || sameVerdict(input, basis)));
     // 原生命令的迟到回包和重复批改仍交由状态机处理，不能生成手批事实。
     if (origin === 'write' && !initial) return null;
@@ -60,19 +65,21 @@ export function createVerdictWriter(get, run) {
     const casRevision = (page.data.lastManualRevision ?? previous) + 1;
     const factId = ('vrd_' + id + '_' + i + '_' + casRevision).replace(/[^A-Za-z0-9_.:-]/g, '_');
     const fact = { factId, casRevision, runSeq: casRevision };
+    const evaluationSeq = ['write', 'confirm'].includes(origin) ? input.evaluationSeq : undefined;
     const gradedAt = new Date().toISOString();
     const outcome = bp === 10000 ? 'correct' : bp ? 'partial' : 'incorrect';
     writePage(run, id, i, 'exam', page, {
       lastManualRevision: undefined,
       manualVerdict: {
         factId, operationId: token, casRevision, bp, outcome, rationale, revoked: false, gradedBy: actor.id, gradedAt,
-        ...(['write', 'confirm'].includes(origin) ? { source: 'write' } : {}),
+        ...(initial ? { initial } : {}),
+        ...(evaluationSeq === undefined ? {} : { source: 'write', evaluationSeq }),
       },
     });
     if (rationale) {
       writePage(run, id, i, 'red', readPage(get, id, i, 'red'), { teacherComment: rationale, teacherBp: bp, updatedAt: gradedAt });
     }
-    return { payload: { factId, rationale, bp }, receipt: { fact, basis, initial } };
+    return { payload: { factId, rationale, bp }, receipt: { fact, basis, initial, evaluationSeq } };
   };
 }
 
@@ -84,7 +91,8 @@ export function createGradeBatch(once, commitVerdict, commitPublication) {
     const request = batchRequest(items, release);
     const stepToken = item => token + ':g:' + item.slot + ':e' + item.epoch;
     const publicationToken = token + ':pub';
-    const commit = item => commitVerdict(actor, id, items.length === 1 ? token : stepToken(item), item, origin);
+    const single = items.length === 1 && !release && !first.confirm;
+    const commit = item => commitVerdict(actor, id, items.length === 1 ? token : stepToken(item), item, single ? origin : 'batch');
     const result = once(actor, id, request.type, token, request, () => {
       if (!first) {
         return { ack: release ? commitPublication(actor, id) : { phase: state.phase } };

@@ -7,7 +7,7 @@ import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
 import { evidenceWriter, exposureFor, lockedQuestions, recordObservation } from './evidence.mjs';
 import { deliveryFact, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
-import { createGradeBatch, createVerdictWriter } from './grading.mjs';
+import { createGradeBatch, createVerdictWriter, followsManualGrade } from './grading.mjs';
 import { start, step } from './run.mjs';
 
 const ok = (x) => {
@@ -518,10 +518,8 @@ export function connect(db, { deferDrain = false } = {}) {
     }
     const evaluated = type === 'confirm' || (type === 'grade' && prev.slots[i].bp === null && state.slots[i].bp !== null);
     if (evaluated) {
-      const payload = type === 'confirm'
-        ? writeVerdict(actor, row, options.token, { slot: i, bp: cmd.bp, epoch }, 'confirm')?.payload
-        : options.verdict;
-      addMark(actor, row, state, cmd, human, payload);
+      const evaluationSeq = addMark(actor, row, state, cmd, human);
+      options.onEvaluated?.(evaluationSeq);
     }
     const evaluations = readRunMarks(db, id);
     if (evaluated) {
@@ -551,7 +549,8 @@ export function connect(db, { deferDrain = false } = {}) {
         const grades = [{ slot: i, epoch: cmd.epoch, bp: cmd.bp }];
         return gradeBatch(actor, row, token, { grades, release: false, origin: 'write' }).ack;
       }
-      return once(actor, id, type, token, cmd, () => ({ ack: apply(actor, row, cmd, { token }) })).ack;
+      if (type === 'confirm') return once(actor, id, type, token, cmd, () => commitNativeVerdict(actor, row, token, cmd)).ack;
+      return once(actor, id, type, token, cmd, () => ({ ack: apply(actor, row, cmd) })).ack;
     });
   }
 
@@ -618,8 +617,8 @@ export function connect(db, { deferDrain = false } = {}) {
           const verdict = current.data.manualVerdict;
           writePage(run, id, slot, 'exam', current, {
             deliveries: [...previous, fact], submittedAt: fact.recordedAt,
-            // 重答后不能再显示上次原生手批，保留版本号以免下一笔复用旧事实号。
-            ...(verdict?.source === 'write' ? { manualVerdict: null, lastManualRevision: verdict.casRevision } : {}),
+            // 重答后不再展示上次手批，保留版本号以免下一笔复用旧事实号。
+            ...(followsManualGrade(verdict) ? { manualVerdict: null, lastManualRevision: verdict.casRevision } : {}),
             ...(companionInk ? { companionInk } : {}),
           });
           const cmd = command(item);
@@ -776,15 +775,25 @@ export function connect(db, { deferDrain = false } = {}) {
 
   const writeVerdict = createVerdictWriter(get, run);
 
+  // 原生回执指向批改命令，评价仍用原生载荷。只在确实产生评价时把它和门户事实绑定。
+  function commitNativeVerdict(actor, row, token, cmd) {
+    let receipt;
+    const ack = apply(actor, row, cmd, {
+      onEvaluated(evaluationSeq) {
+        const input = { slot: cmd.i, bp: cmd.bp, epoch: cmd.epoch, evaluationSeq };
+        const origin = cmd.type === 'confirm' ? 'confirm' : 'write';
+        receipt = writeVerdict(actor, row, token, input, origin)?.receipt;
+      },
+    });
+    return { ack, epoch: cmd.epoch, ...receipt };
+  }
+
   function commitVerdict(actor, id, token, input, origin) {
     const row = runFor(actor, id, 'teacher');
     const { slot: i, target, bp, epoch } = input;
     const cmd = { type: 'grade', i, epoch, bp };
+    if (origin === 'write') return commitNativeVerdict(actor, row, token, cmd);
     const verdict = writeVerdict(actor, row, token, input, origin);
-    if (origin === 'write') {
-      const ack = apply(actor, row, cmd, { verdict: verdict?.payload });
-      return { ack, epoch, ...verdict?.receipt };
-    }
     const state = structuredClone(row.state);
     const slot = state.slots[i];
     const seq = addMark(actor, row, state, cmd, true, verdict.payload);
