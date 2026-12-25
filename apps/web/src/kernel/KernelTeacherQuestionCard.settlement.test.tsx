@@ -3,7 +3,7 @@ import { KERNEL_ID_PATTERN, type RunId } from '@learning-kernel/core';
 import { OwnClassKernelClient } from '@ownclass/web-sdk';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
 
@@ -11,10 +11,11 @@ const runId = z.custom<RunId>(v => typeof v === 'string' && KERNEL_ID_PATTERN.te
 const slotId = 'slot_0';
 const unitId = 'auto_slot_0';
 const endpoint = '/api/kernel/runs/' + runId;
-const target = (i: number) => ({ scope: 'slot', deliveryId: 'del_p08_teacher_' + i + '_1', slotId, unitId });
+const target = (i: number) => ({ scope: 'slot', deliveryId: 'del_p08_teacher_' + i + '_1', nodeId: 'node_' + i, slotId, unitId });
+type Missing = 'nodeId' | 'unitId' | 'latestCasRevision';
 
 // 一张已封卷的手批卷。第 1 题明确交空，第 2 题从未提交，另两题有文字和实判分数。
-function bootstrap(size: 2 | 4, marked = false) {
+function bootstrap(size: 2 | 4, marked = false, missing?: Missing) {
   const rows = Array.from({ length: size }, (_, i) => {
     const nodeId = 'node_' + i;
     const itemId = 'item_p08_teacher_' + i;
@@ -38,6 +39,8 @@ function bootstrap(size: 2 | 4, marked = false) {
       entries: [{ slotId, payload }], isPostReveal: false,
     };
     const pending = i === 0 && !marked;
+    const binding = target(i);
+    const incomplete = pending && (missing === 'nodeId' || missing === 'unitId');
     const verdictFields = pending ? {} : { outcome: i === 3 ? 'partial' : 'incorrect', score: i === 3 ? 0.5 : 0 };
     const node = {
       ...base, allowedCommands: ['record_verdict'], hasPendingEval: pending, attemptCount: 1,
@@ -45,8 +48,10 @@ function bootstrap(size: 2 | 4, marked = false) {
       feedback: {
         verdictFields, assets: {},
         unitVerdicts: [{
-          target: target(i), status: pending ? 'pending' : 'resolved', ...verdictFields, diagnosticTags: [],
-          latestCasRevision: pending ? 0 : 1, ...(pending ? {} : { winningLane: 'manual', winningFactId: 'manual_' + i }),
+          target: incomplete ? { ...binding, [missing]: undefined } : binding,
+          status: pending ? 'pending' : 'resolved', ...verdictFields, diagnosticTags: [],
+          ...(!pending || missing !== 'latestCasRevision' ? { latestCasRevision: pending ? 0 : 1 } : {}),
+          ...(pending ? {} : { winningLane: 'manual', winningFactId: 'manual_' + i }),
         }],
       },
     };
@@ -63,18 +68,26 @@ function bootstrap(size: 2 | 4, marked = false) {
   };
 }
 
-async function mount(size: 2 | 4 = 4) {
+async function mount(size: 2 | 4 = 4, missing?: Missing) {
   const commands: unknown[] = [];
+  const transport: unknown[] = [];
+  vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    transport.push([String(url), init?.method, headers.get('x-portal'), headers.get('content-type'), init?.credentials]);
+    if (url !== endpoint + '/commands' || init?.method !== 'POST' || typeof init.body !== 'string') {
+      throw new Error('未预期的批改请求 ' + url);
+    }
+    commands.push(JSON.parse(init.body));
+    const fact = { factId: 'manual_0', casRevision: 1, runSeq: 10 };
+    return Response.json({ ok: true, value: { fact, view: bootstrap(size, true).initialView } });
+  });
   const client = new OwnClassKernelClient({
     baseUrl: '',
     fetchImpl: async (url, init) => {
-      if (url === endpoint + '/bootstrap' && init?.method === 'GET') return Response.json({ ok: true, value: bootstrap(size) });
-      if (url !== endpoint + '/commands' || init?.method !== 'POST' || typeof init.body !== 'string') {
-        throw new Error('未预期的批改请求 ' + url);
+      if (url === endpoint + '/bootstrap' && init?.method === 'GET') {
+        return Response.json({ ok: true, value: bootstrap(size, false, missing) });
       }
-      commands.push(JSON.parse(init.body));
-      const fact = { factId: 'manual_0', casRevision: 1, runSeq: 10 };
-      return Response.json({ ok: true, value: { fact, view: bootstrap(size, true).initialView } });
+      throw new Error('未预期的旧客户端请求 ' + url);
     },
   });
   const data = await client.getBootstrap(runId);
@@ -90,10 +103,13 @@ async function mount(size: 2 | 4 = 4) {
     if (!element) throw new Error('缺少题卡 ' + i);
     return within(element);
   };
-  return { commands, nav, card };
+  return { commands, transport, nav, card };
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe('P08 教师手批卷的待评空答和漏答', () => {
   it('总览与目录只计一道未做，另有一道待批、一道判错和一道部分得分', async () => {
@@ -123,16 +139,27 @@ describe('P08 教师手批卷的待评空答和漏答', () => {
   });
 
   it('通过原批改按钮判错时命令只指向该次明确交空的提交和槽', async () => {
-    const { card, commands } = await mount();
+    const { card, commands, transport } = await mount();
     const blank = card(0);
     expect(blank.getByRole('button', { name: /判对（人工/ })).toBeEnabled();
     fireEvent.click(blank.getByRole('button', { name: /判错（人工/ }));
     await waitFor(() => expect(blank.getByText(/^·\s*0\s*分$/)).toBeVisible());
-    expect(commands).toEqual([expect.objectContaining({
+    expect(transport).toEqual([[endpoint + '/commands', 'POST', 'teacher', 'application/json', 'include']]);
+    expect(commands).toEqual([{
       kind: 'record_verdict', action: 'assert', runId, lane: 'manual', target: target(0),
-      expectedRevision: 'append_only', outcome: 'incorrect', score: 0,
-    })]);
+      operationId: expect.any(String), expectedRevision: 0, outcome: 'incorrect', score: 0,
+    }]);
     expect(document.body).toHaveTextContent(/待批\s*0\s*题/);
+    expect(card(1).getByText('未提交')).toBeVisible();
+    expect(card(3).getByText(/^·\s*0\.5\s*分$/)).toBeVisible();
+  });
+
+  it.each(['nodeId', 'unitId', 'latestCasRevision'] as const)('待批空答缺少 %s 时保留待批并禁止写入', async missing => {
+    const { card, transport } = await mount(2, missing);
+    expect(card(0).getByText(/待(?:人工)?批(?:改)?$/)).toBeVisible();
+    expect(card(0).getByText(/缺少完整的批改目标或版本/)).toBeVisible();
+    expect(card(0).queryByRole('button', { name: /判对|判错|保存部分分|撤回人工批改/ })).toBeNull();
+    expect(transport).toHaveLength(0);
   });
 
   it('无尝试的题卡没有人工批改目标', async () => {

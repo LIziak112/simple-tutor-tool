@@ -654,40 +654,54 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
     });
 
     let failNetwork = true;
+    const target = { scope: 'slot', deliveryId: 'deliv_sub_1', nodeId, slotId, unitId: 'auto_response' };
+    const fact = { factId: 'manual_sub_1', casRevision: 1, runSeq: 3 };
+    function gradingView(marked: boolean) {
+      const fields = marked ? { outcome: 'correct', score: 1 } : {};
+      return {
+        ...initialView, runCompleted: marked,
+        projectionVersion: { ...initialView.projectionVersion, runSeq: marked ? 3 : 2 },
+        nodes: {
+          [nodeId]: {
+            ...initialView.nodes[nodeId], hasPendingEval: !marked,
+            feedback: {
+              verdictFields: fields,
+              unitVerdicts: [{
+                target, status: marked ? 'resolved' : 'pending', ...fields, latestCasRevision: marked ? 1 : 0,
+                ...(marked ? { winningFactId: fact.factId, winningLane: 'manual' } : {}),
+              }],
+            },
+          },
+        },
+      };
+    }
     const verdictOpIds: string[] = [];
+    const requests: unknown[] = [];
     const onCommandComplete = vi.fn();
 
-    const client = new OwnClassKernelClient({
-      baseUrl: '',
-      fetchImpl: async (input, init) => {
-        const url = new URL(String(input), 'http://kernel.test');
-        if (url.pathname.endsWith('/commands') && init?.method === 'POST') {
-          const cmd = JSON.parse(String(init.body ?? '{}')) as { operationId: string };
-          verdictOpIds.push(cmd.operationId);
-          if (failNetwork) {
-            return new Response('502 Bad Gateway', { status: 502 });
-          }
-          return Response.json({
-            ok: true,
-            value: {
-              fact: null,
-              view: {
-                ...initialView,
-                runCompleted: true,
-                projectionVersion: {
-                  restoreIncarnation: 1,
-                  runSeq: 3,
-                  policyRevision: 1,
-                  deadlineRevision: 1,
-                  authContextEpoch: 1,
-                },
-              },
-            },
-          });
-        }
-        throw new Error(`Unexpected teacher fetch: ${url.pathname}`);
-      },
+    const client = new OwnClassKernelClient({ baseUrl: '' });
+    const path = '/api/kernel/runs/' + runId + '/commands';
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input !== path || init?.method !== 'POST' || typeof init.body !== 'string') {
+        throw new Error('未预期的教师请求 ' + input);
+      }
+      const command = JSON.parse(init.body);
+      const headers = new Headers(init.headers);
+      requests.push([headers.get('x-portal'), headers.get('content-type'), init.credentials, command]);
+      verdictOpIds.push(command.operationId);
+      if (failNetwork) return new Response('502 Bad Gateway', { status: 502 });
+      return Response.json({ ok: true, value: { fact, view: gradingView(true) } });
     });
+
+    const readonly = render(
+      <MemoryRouter>
+        <KernelTeacherGradingWorkspace runId={runId} spec={spec} publicItems={publicItems} client={client} initialView={initialView} />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(/缺少完整的批改目标或版本/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /判对|判错|保存部分分/ })).toBeNull();
+    expect(requests).toEqual([]);
+    readonly.unmount();
 
     const firstMount = render(
       <MemoryRouter>
@@ -696,7 +710,7 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
           spec={spec}
           publicItems={publicItems}
           client={client}
-          initialView={initialView}
+          initialView={gradingView(false)}
           onCommandComplete={onCommandComplete}
         />
       </MemoryRouter>,
@@ -705,6 +719,7 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
     const passButtons = await screen.findAllByRole('button', { name: /判对/ });
     fireEvent.click(passButtons[0]!);
     await waitFor(() => expect(verdictOpIds).toHaveLength(1));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/未收到完整的批改结果/);
     expect(onCommandComplete).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(teacherGradingOpStorageKey(runId))).toContain(verdictOpIds[0]);
     expect(localStorage.getItem(teacherGradingOpStorageKey(runId))).toBeNull();
@@ -719,7 +734,7 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
           spec={spec}
           publicItems={publicItems}
           client={client}
-          initialView={initialView}
+          initialView={gradingView(false)}
           onCommandComplete={onCommandComplete}
         />
       </MemoryRouter>,
@@ -729,6 +744,13 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
     fireEvent.click(passButtonsAfterReload[0]!);
     await waitFor(() => expect(verdictOpIds).toHaveLength(2));
     expect(verdictOpIds[1]).toBe(verdictOpIds[0]);
+    expect(verdictOpIds[0]).toEqual(expect.stringMatching(/\S/));
+    const request = ['teacher', 'application/json', 'include', {
+      runId, kind: 'record_verdict', action: 'assert', target, expectedRevision: 0,
+      operationId: verdictOpIds[0], lane: 'manual', outcome: 'correct', score: 1,
+    }];
+    expect(requests).toEqual([request, request]);
+    expect(await screen.findByRole('button', { name: /撤回人工批改/ })).toBeEnabled();
     expect(onCommandComplete).toHaveBeenCalledTimes(1);
     expect(sessionStorage.getItem(teacherGradingOpStorageKey(runId))).toBeNull();
   });
