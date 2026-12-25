@@ -40,8 +40,9 @@ const container = choice('assignment', 'course', 'wrong', 'inline_lecture', 'ref
 const site = all({ authority: role, exposure: level, ai: level, container });
 const envelope = all({
   ...site.properties, authorityWeight: { ...numeric, minimum: 0 },
-  outputForm: literal('constructed'), studentFlag: nullable(choice('unsure', 'confident')),
+  outputForm: choice('constructed', 'recognition', 'cued'), studentFlag: nullable(choice('unsure', 'confident')),
 });
+const originalEnvelope = all({ ...envelope.properties, outputForm: literal('constructed') });
 const graderId = nullable(choice('ownclass.deterministic-v22', 'ownclass.teacher-rubric', 'ownclass.student-self-review'));
 const ruleVersion = nullable(choice('2.2.0', 'v2.2.0'));
 const parentSeqs = { ...array(positive), uniqueItems: true } as const;
@@ -56,7 +57,7 @@ function event<const K extends string, const P extends object, const H extends o
   const kind = literal(name);
   return { versions: {
     1: {
-      immutable: shape({ schemaVersion: literal(1), kind, ...skeleton, envelope }, oldRequired),
+      immutable: shape({ schemaVersion: literal(1), kind, ...skeleton, envelope: originalEnvelope }, oldRequired),
       redactable: historical ?? payload,
     },
     2: {

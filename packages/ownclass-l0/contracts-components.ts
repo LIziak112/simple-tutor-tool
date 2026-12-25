@@ -22,12 +22,11 @@ const slotDef = {
   ...shape({ id, index: integer, kind: text, label: text, placeholder: text, inputMode: text }, []),
   minProperties: 1,
 } as const;
-const publicBody = shape({
-  type: choice('judge', 'choice', 'multi', 'fill', 'solve', 'apply', 'find-error', 'response',
-    'matching', 'ordering', 'lecture', 'memo', 'course'),
+const required = ['type', 'stemMd'] as const;
+const publicFields = {
   stemMd: text, title: text, options: array(label), prompts: array(label), items: array(label),
   blankCount, blocks, slotDefs: array(slotDef), lifecycle: choice('incubating', 'active', 'deprecated'),
-}, ['type', 'stemMd']);
+} as const;
 const practiceBase = { type: literal('practice'), stemMd: text, title: text } as const;
 const publicPractice = shape(practiceBase, ['type', 'stemMd']);
 
@@ -37,16 +36,42 @@ const manifestItem = shape({
 }, ['id']);
 const manifest = shape({ items: array(manifestItem) }, ['items']);
 
+const rubricItem = shape({
+  id, title: id, desc: text, weightBp: { ...positive, maximum: 10000 },
+}, ['id', 'title']);
 export const rubric = shape({
-  items: { ...array(shape({ id, title: id, desc: text }, ['id', 'title'])), minItems: 1, maxItems: 8 },
+  items: { ...array(rubricItem), minItems: 1, maxItems: 8 },
   levels: literal(4),
 }, ['items', 'levels']);
 const materialRef = shape({ material: id, segs: id, slot: id, slots: id }, ['material']);
-const matchingOptions = shape({
-  allowRepeat: bool,
-  options: { ...array(shape({ id, text, distractor: bool }, ['id', 'text'])), minItems: 1 },
-}, ['options']);
-const orderingItem = shape({ id, text, fixedPosition: nullable(positive), distractor: bool }, ['id', 'text']);
+const materialFields = {
+  id, title: text, contentMd: text, mediaPaths: array(id),
+  anchors: array(shape({ id, order: integer }, ['id', 'order'])),
+  slots: array(shape({ id, order: integer, slotKind: choice('text', 'choice', 'match') }, ['id', 'order', 'slotKind'])),
+} as const;
+const groupFields = {
+  id, title: text, label: text, introMd: text, materialRefs: array(materialRef), questionIds: array(id),
+} as const;
+// 作者原文和干扰项标记只存在于受限稿。公开题面沿用原有的选填字段。
+const publicQuestion = {
+  ...publicFields, materialRefs: array(materialRef),
+  materials: array(shape(materialFields, ['id', 'contentMd'])),
+  groups: array(shape(groupFields, ['id', 'introMd'])),
+} as const;
+const option = shape({ id, text }, ['id', 'text']);
+function matchingPool<const T extends object>(item: T) {
+  return shape({ allowRepeat: bool, options: { ...array(item), minItems: 1 } }, ['options']);
+}
+const publicOrderingItem = shape({ id, text, fixedPosition: nullable(positive) }, ['id', 'text']);
+const publicBody = either(
+  shape({ ...publicFields, type: choice('lecture', 'memo', 'course') }, required),
+  shape({ ...publicQuestion, type: choice('judge', 'choice', 'multi', 'fill', 'solve', 'apply', 'find-error') }, required),
+  shape({ ...publicQuestion, type: literal('response'), wordMin: positive, wordMax: positive }, required),
+  shape({ ...publicQuestion, type: literal('matching'), matchingOptions: matchingPool(option) }, required),
+  shape({ ...publicQuestion, type: literal('ordering'), orderingItems: array(publicOrderingItem) }, required),
+);
+const matchingOptions = matchingPool(shape({ ...option.properties, distractor: bool }, option.required));
+const orderingItem = shape({ ...publicOrderingItem.properties, distractor: bool }, publicOrderingItem.required);
 const pairs = {
   type: 'object', propertyNames: { ...id, pattern: '^(?!(?:__proto__|constructor|prototype)$)' }, additionalProperties: id,
 } as const;
@@ -55,8 +80,9 @@ const questionBase = {
   difficulty: { ...positive, maximum: 5 }, knowledge: array(id), idExplicit: bool,
   unitId: id, questionLocalId: id, order: integer, version: positive, updatedAt: id,
   materialRefs: array(materialRef), rubric,
+  materials: array(shape({ ...materialFields, sourceMd: text }, ['id', 'contentMd', 'sourceMd'])),
+  groups: array(shape({ ...groupFields, sourceMd: text }, ['id', 'introMd', 'sourceMd'])),
 } as const;
-const required = ['type', 'stemMd'] as const;
 // 教师出卷的简写题由 /exam/submit 逐项判分，整组题目只入受限原稿。
 const choiceToken = either(integer, { ...text, pattern: '^\\s*[A-Za-z]\\s*$' });
 const answerKeys = ['kind', 'stemMd', 'answer'] as const;
