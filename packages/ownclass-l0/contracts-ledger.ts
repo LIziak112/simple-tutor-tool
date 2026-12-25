@@ -135,6 +135,18 @@ const govern = atSite(all({
   ),
   dispatch,
 }));
+const governV1 = either(govern, all({ observationType: literal('review_toggle') }));
+// 封卷只定格写过的草稿。清空后仍有正修订，未写过的页只能是零修订空串。
+const absentPage = all({ rev: literal(0), text: literal('') });
+const revisedPage = all({ rev: positive, text });
+const freezeDraft = all({ type: literal('freeze_draft'), i: slot, epoch });
+const frozenDraft = all({
+  body: either(
+    all({ cmd: freezeDraft, snapshot: revisedPage, round: either(revisedPage, absentPage) }),
+    all({ cmd: freezeDraft, snapshot: absentPage, round: revisedPage }),
+  ),
+  envelope: all({ ...site.properties, authority: literal('student') }),
+});
 const released = atSite(all({ type: literal('Govern.RunReleased'), id }));
 const unpublished = atSite(all({ type: literal('Govern.RunUnpublished'), id }));
 const legacyFlow = either(attempted, sealed, evaluated, hint, govern, released, unpublished);
@@ -261,7 +273,7 @@ export function eventRegistry({ compactReport, learningReport, rubric }:
     ObserveAid: event('ObserveAid', either(hint, companion, task, studentTask, socratic, studentChat, compactReport, all({
       observationType: choice('reveal', 'hint', 'scaffold_used', 'timer_span', 'deadline_extended', 'deadline_expired'),
     }))),
-    Govern: event('Govern', either(govern, all({ observationType: literal('review_toggle') }))),
+    Govern: event('Govern', either(governV1, frozenDraft), governV1),
     Evaluate: event('Evaluate', evaluation),
     EvaluateSelf: event('EvaluateSelf', selfEvaluation),
     Synthesize: event('Synthesize', synthesis),
