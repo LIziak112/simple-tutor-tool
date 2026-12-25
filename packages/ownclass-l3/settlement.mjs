@@ -29,14 +29,12 @@ function automaticScore(slots) {
   return weight === 0 ? null : Math.round(earned / weight);
 }
 
-function resolveSelfReviews(row, marks, reviews) {
+function resolveSelfReviews(row, attempts, reviews) {
   const winners = new Map();
-  if (!reviews.length) return winners;
-  const attempts = new Map(marks.filter(m => m.attempt === undefined).map(m => [m.seq, m]));
   for (const review of reviews) {
     const parent = attempts.get(review.parentSeqs?.[0]);
     assertEventMatch(parent && review.lockId === row.lock && review.parentSeqs.length === 1 &&
-      parent.i === review.slot && review.errataEpoch !== null && review.errataEpoch >= parent.epoch);
+      parent.slot === review.slot && review.errataEpoch !== null && review.errataEpoch >= parent.errataEpoch);
     const previous = winners.get(parent.seq);
     if (!previous || review.seq > previous.seq) winners.set(parent.seq, review);
   }
@@ -49,9 +47,9 @@ export function createSettlementReader(prepare, { readRunEvidence }, reduce) {
     const weights = JSON.parse(row.weights);
     assertEventMatch(state.slots.length === weights.length);
     const sealed = state.phase === 'SUBMITTED_FROZEN' || state.phase === 'RELEASED';
-    const { marks, selfReviews } = readRunEvidence(db, row.id);
+    const { marks, attempts, selfReviews } = readRunEvidence(db, row.id);
     const { decisions, ...summary } = reduce(weights, state.slots.map(s => s.epoch), marks, sealed, true);
-    const slots = resolveSlots(state, weights, decisions, resolveSelfReviews(row, marks, selfReviews));
+    const slots = resolveSlots(state, weights, decisions, resolveSelfReviews(row, attempts, selfReviews));
     const attemptAnchor = marks.findLast(m => m.attempt === undefined);
     return { state, summary, slots, attemptAnchor };
   }

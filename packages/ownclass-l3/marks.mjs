@@ -107,9 +107,10 @@ export function createMarkReader(prepare) {
     const rows = slot === undefined
       ? prepare(db, liveMarks + ' WHERE m.run=? ORDER BY m.seq').all(runId)
       : prepare(db, liveMarks + ' WHERE m.run=? AND m.slot=? ORDER BY m.seq').all(runId, slot);
-    if (!rows.length) return { marks: [], selfReviews };
-    const run = markRun(db, runId);
     const attempts = new Map();
+    if (!rows.length) return { marks: [], attempts, selfReviews };
+    const run = markRun(db, runId);
+    const ungradedSeals = new Set();
     const hasErased = hasTable(db, 'erased_mark_edges');
     const marks = rows.map((mark) => {
       const { seq, attempt, epoch, human } = mark;
@@ -118,15 +119,17 @@ export function createMarkReader(prepare) {
       const i = skeleton.slot;
       if (attempt === null) {
         attempts.set(seq, skeleton);
+        if (payload?.body?.type === 'Attempt') ungradedSeals.add(seq);
         const explicitBlank = payload?.body?.cmd?.answer === null || payload?.entries?.[0]?.payload?.kind === 'explicit_blank';
         return { i, seq, epoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope, explicitBlank };
       }
+      ungradedSeals.delete(attempt);
       // 早期规则判分沿用了教师调用身份。旧记录按判分器恢复其真实权重。
       const source = human ? 'teacher' : 'deterministic';
       const weight = skeleton.envelope?.authority === source ? skeleton.envelope.authorityWeight : authorityWeights[source];
       return { i, seq, attempt, epoch, human: Boolean(human), weight, bp: skeleton.bp };
     });
-    return { marks, selfReviews };
+    return { marks: ungradedSeals.size ? marks.filter(m => !ungradedSeals.has(m.seq)) : marks, attempts, selfReviews };
   }
 
   function readRunMarks(db, runId, slot) {
@@ -134,6 +137,7 @@ export function createMarkReader(prepare) {
   }
 
   function latestAttempt(db, row, i) {
+    if (!row.state.slots[i]?.submitted) throw new Error('INVALID_OR_DENIED');
     const mark = prepare(db, 'SELECT seq FROM oc_marks WHERE run=? AND slot=? AND attempt IS NULL ORDER BY seq DESC LIMIT 1').get(row.id, i);
     if (!mark) throw new Error('INVALID_OR_DENIED');
     const parent = readLinkedEvent(db, mark.seq)?.skeleton;
