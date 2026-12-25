@@ -4,6 +4,7 @@ import type {
   AssignmentCreateData,
   AssignmentCreateRequest,
   AssignmentDetailData,
+  AssignmentSealPreview,
   AssignmentUpdateRequest,
   Attachment,
   AttachmentListData,
@@ -40,6 +41,8 @@ import type {
   QuestionUpdateData,
   QuestionUpdateRequest,
   ReorderRequest,
+  SealExpiredAssignmentReceipt,
+  SealExpiredAssignmentRequest,
   SharedFileList,
   SharedImportRequest,
   SharedPreviewData,
@@ -145,6 +148,13 @@ export interface AssignmentsPorts {
     includeDeleted: boolean,
   ): Promise<TeacherAssignmentListData>;
   fetchAssignmentDetailApi(id: string): Promise<AssignmentDetailData>;
+  fetchAssignmentSealPreviewApi?(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<AssignmentSealPreview>;
+  sealExpiredAssignmentApi?(
+    request: SealExpiredAssignmentRequest,
+  ): Promise<SealExpiredAssignmentReceipt>;
   checkAssignmentApi(
     request: AssignmentCheckRequest,
   ): Promise<AssignmentCheckData>;

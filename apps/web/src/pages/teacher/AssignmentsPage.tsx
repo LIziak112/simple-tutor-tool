@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/select";
 import { AssignmentComposeWizard } from "@/features/assignments/AssignmentComposeWizard";
 import { AssignmentEditDialog } from "@/features/assignments/AssignmentEditDialog";
+import { AssignmentSealAction } from "@/features/assignments/AssignmentSealAction";
 import {
   useDeleteAssignment,
   useTeacherAssignments,
@@ -316,7 +317,8 @@ function AssignmentCard({
         </div>
 
         {!deleted && (
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <AssignmentSealAction assignment={assignment} />
             <Button
               variant="outline"
               className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"

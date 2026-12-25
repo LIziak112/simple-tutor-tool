@@ -1,3 +1,7 @@
+import {
+  assignmentSealPreviewRequestSchema,
+  assignmentSealPreviewSchema,
+} from "@tutor/contract";
 import type { ZodType } from "zod";
 import { z } from "zod";
 import type { HttpRuntime } from "./http-runtime";
@@ -96,6 +100,13 @@ export function createV22PortalQueryOverrides(
       queryV22(looseRecordSchema, "teacher.assignmentDetail", {
         id,
       }) as ReturnType<ClientServices["fetchAssignmentDetailApi"]>,
+    fetchAssignmentSealPreviewApi: (id, signal) =>
+      queryV22(
+        assignmentSealPreviewSchema.refine((data) => data.id === id),
+        "teacher.assignmentSealPreview",
+        assignmentSealPreviewRequestSchema.parse({ id }),
+        signal,
+      ),
     fetchTeacherAttemptsApi: (params) =>
       queryV22(
         looseRecordSchema,

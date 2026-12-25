@@ -128,6 +128,18 @@ export const UI_COPY = {
     subjectFilterGroupLabel: "学科筛选",
     statusFilterGroupLabel: "课程状态筛选",
   },
+  assignmentSeal: {
+    open: "结束延期窗口",
+    confirm: "确认封存",
+    caution: "确认后，过期未交的学生将按现有作答交卷，未开始的按白卷交卷。封存后无法恢复作答或再延期。",
+    unaffected: "仍在延期内或尚未到期的学生可以继续作答，已交卷的记录不变。",
+    empty: "目前没有过期未交的学生，无需封存。",
+    stale: "作业状态已变化，请重新预览人数后再确认。",
+    conflict: "本次请求与先前的操作不一致，请重新预览后再确认。",
+    unknown: "暂时没有收到封存结果。重试会核对原请求，不会重复封存。",
+    retry: "重试封存",
+    refresh: "重新预览",
+  },
   teacherWorkbench: {
     deskTitle: "今日教学台",
     deskPendingSubtitleSuffix: " 题待批主观作答，建议优先完成红笔批改。",

@@ -16,6 +16,8 @@ import {
   libraryFolderSchema,
   mediaUploadResultSchema,
   questionUpdateDataSchema,
+  sealExpiredAssignmentReceiptSchema,
+  sealExpiredAssignmentRequestSchema,
   sharedPreviewDataSchema,
   sharedPublishDataSchema,
   teacherAssignmentSchema,
@@ -44,10 +46,12 @@ export function createV22ManageContentMutationOverrides(
     schema: ZodType<T>,
     op: string,
     params: unknown = {},
+    signal?: AbortSignal,
   ): Promise<T> {
     return http.api.request(schema, "/portal/mutate", {
       method: "POST",
       json: { op, params },
+      ...(signal === undefined ? {} : { signal }),
     });
   }
 
@@ -208,6 +212,18 @@ export function createV22ManageContentMutationOverrides(
       }),
     deleteAssignmentApi: (id) =>
       mutate(nullDataSchema, "teacher.deleteAssignment", { id }),
+    sealExpiredAssignmentApi: (request) =>
+      mutate(
+        sealExpiredAssignmentReceiptSchema.refine(
+          (receipt) =>
+            receipt.id === request.id &&
+            receipt.version === request.version &&
+            receipt.clientMutationId === request.clientMutationId,
+        ),
+        "teacher.sealExpiredAssignment",
+        sealExpiredAssignmentRequestSchema.parse(request),
+        AbortSignal.timeout(30_000),
+      ),
 
     createLibraryFolderApi: (request) =>
       mutate(libraryFolderSchema, "teacher.createLibraryFolder", request),
