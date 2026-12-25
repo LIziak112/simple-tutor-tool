@@ -411,11 +411,19 @@ function compileComponent(schema) {
     const validator = z.fromJSONSchema(schema);
     return (body) => validator.safeParse(body).success;
   }
-  const byType = new Map();
-  for (const [type, variants] of groups) {
-    byType.set(type, z.fromJSONSchema(variants.length === 1 ? variants[0] : { anyOf: variants }));
-  }
-  return (body) => byType.get(body?.type)?.safeParse(body).success;
+  // 按声明对象复用校验器。一个枚举可以对应多个题型，同一题型也可能有多个合法分支。
+  const compiled = new WeakMap();
+  return (body) => {
+    const variants = groups.get(body?.type);
+    if (!variants) return false;
+    for (const variant of variants) {
+      // 缺少必填键的分支不可能匹配。普通讲义无需为带 questions 的试卷展开全部题型。
+      if (variants.length > 1 && variant.required.some((key) => !Object.hasOwn(body, key))) continue;
+      if (!compiled.has(variant)) compiled.set(variant, z.fromJSONSchema(variant));
+      if (compiled.get(variant).safeParse(body).success) return true;
+    }
+    return false;
+  };
 }
 
 function componentVersions(slot) {
