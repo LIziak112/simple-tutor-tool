@@ -1,11 +1,22 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { fieldRegistry } from '@ownclass/l0';
+import { openStores } from '../../packages/authority-store/v22/storage.mjs';
 import * as assets from '../../packages/ownclass-l1/assets.mjs';
-import { buildSkeleton, install, linkEdge, lock, save } from '../../packages/ownclass-l2/kernel.mjs';
-import { createHistory, immutableColumns, kinds, question } from './fixtures/p05-contracts.mjs';
+import {
+  append, appendImported, buildSkeleton, install, linkEdge, lock, readEvent, redact, save,
+} from '../../packages/ownclass-l2/kernel.mjs';
+import { V22_ERASURE_POLICY } from '../../scripts/audit-v22-erasure.mjs';
+import { validateErasurePolicy } from '../../scripts/v22-erasure-rules.mjs';
+import {
+  createHistory, governanceInput, governanceKinds, immutableColumns, insertOldEvent, kinds, oldSkeleton,
+  question, sample, writeInput,
+} from './fixtures/p05-contracts.mjs';
 
 // 按 portal-routes.mjs 的自评入口写入，只有正式前驱序号随样本变化。
 function selfReview() {
@@ -299,7 +310,7 @@ test('K01 L0 逐代公开非空字段树，物理两域、事件和组件均深�
   assert.equal(fieldRegistry.version, 2);
   assert.deepEqual(fieldRegistry.immutable, immutableColumns);
   assert.deepEqual(fieldRegistry.redactable, ['payload']);
-  assert.deepEqual(Object.keys(fieldRegistry.events).sort(), [...kinds].sort());
+  assert.deepEqual(Object.keys(fieldRegistry.events).sort(), [...kinds, ...governanceKinds].sort());
   for (const kind of kinds) {
     const { versions } = fieldRegistry.events[kind];
     assert.deepEqual(Object.keys(versions).sort(), kind === 'Event' ? ['0', '1', '2'] : ['1', '2']);
@@ -321,6 +332,85 @@ test('K01 L0 逐代公开非空字段树，物理两域、事件和组件均深�
   expectFields(fieldRegistry.components.restricted.versions[2].body, ['answers', 'solutionMd', 'matchingOptions']);
   expectFields(fieldRegistry.components.manifest.versions[2].body, ['items', 'id', 'entityId', 'parentId', 'weightBp']);
   checkFrozen(fieldRegistry, 'fieldRegistry');
+});
+
+for (const kind of governanceKinds) {
+  test('K01 ' + kind + ' 只登记第 2 版，空账本也能查出漏登的擦除规则', () => {
+    const { versions } = fieldRegistry.events[kind];
+    assert.deepEqual(Object.keys(versions), ['2']);
+    expectFields(versions[2].immutable, ['revision', 'slot', 'errataEpoch', 'parentSeqs', 'authorityWeight']);
+    expectFields(versions[2].redactable, ['type', 'i', 'epoch', 'envelope']);
+    if (kind === 'Govern.Errata') expectFields(versions[2].redactable, ['revision']);
+    assert.deepEqual(validateErasurePolicy(V22_ERASURE_POLICY), []);
+    const policy = structuredClone(V22_ERASURE_POLICY);
+    delete policy.events[kind];
+    assert.deepEqual(validateErasurePolicy(policy), [{ code: 'UNREGISTERED_ERASURE_EVENT', target: kind }]);
+  });
+
+  test('K01 ' + kind + ' 不得冒充旧版事件，也不能换成学生、零纪元或错误前驱数', t => {
+    const db = new Database(':memory:');
+    t.after(() => db.close());
+    createHistory(db, 1);
+    const { skeleton, payload } = governanceInput(kind === 'Govern.Errata'
+      ? { version: { versionId: 'unused', errataEpoch: 2, revision: 'a'.repeat(64) } } : { parent: 1 });
+    assert.deepEqual(buildSkeleton(skeleton), skeleton);
+    for (const fields of [
+      { envelope: { ...skeleton.envelope, authority: 'student', authorityWeight: 1 } },
+      { slot: null }, { errataEpoch: 0 }, { parentSeqs: kind === 'Govern.Errata' ? [1] : [] },
+    ]) assert.throws(() => buildSkeleton({ ...skeleton, ...fields }), { message: 'EVENT_SHAPE' });
+    const seq = insertOldEvent(db, 'fake-old', payload, {
+      actorRole: 'teacher', spaceId: 'space1', skeleton: oldSkeleton({ ...skeleton, schemaVersion: 1 }),
+    });
+    install(db);
+    assert.throws(() => readEvent(db, seq), { message: 'SCHEMA_VERSION' });
+  });
+}
+
+test('K01 撤回和勘误原生写入后可擦除，重启仍能核对原裁决和新修订的来源', t => {
+  const root = mkdtempSync(join(tmpdir(), 'oc-p05-govern-'));
+  let stores;
+  t.after(() => {
+    try { stores?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  stores = openStores(root);
+  const db = stores.workspace;
+  install(db);
+  const revision = save(db, 'space1', 'q1', question);
+  lock(db, 'space1', 'q1', 'space1', 'lock1', [10000]);
+  const attempt = append(db, writeInput(buildSkeleton, 'Attempt', sample('Attempt')));
+  const parent = append(db, writeInput(buildSkeleton, 'Evaluate', sample('Evaluate', attempt)));
+  const version = assets.appendLockedRevision(db, {
+    spaceId: 'space1', lockId: 'lock1', slot: 0, entityId: 'q1', previousVersionId: null,
+    descriptor: { ...question, stemMd: '请计算 2+2。' },
+  });
+  const inputs = [governanceInput({ parent }), governanceInput({ version })];
+  const rows = db => db.prepare('SELECT * FROM causal_events ORDER BY seq').all();
+  for (const input of inputs) {
+    const before = rows(db);
+    assert.throws(() => appendImported(db, input), { message: 'SCHEMA_VERSION' });
+    const payload = JSON.parse(input.payload);
+    const wrong = body => ({ ...input, payload: JSON.stringify({ ...payload, body }) });
+    assert.throws(() => append(db, wrong({ ...payload.body, i: 1 })), { message: 'EVENT_CONFLICT' });
+    assert.throws(() => append(db, wrong({ ...payload.body, answer: '私有作答' })), { message: 'EVENT_SHAPE' });
+    assert.deepEqual(rows(db), before);
+    const seq = append(db, input);
+    const event = readEvent(db, seq);
+    assert.equal(event.sourceVersion, 2);
+    assert.deepEqual(event.payload, payload);
+    assert.deepEqual(JSON.parse(rows(db).at(-1).skeleton_json), { ...input.skeleton, revision });
+  }
+  const before = rows(db);
+  for (const { eventId } of inputs) redact(db, eventId);
+  stores.close();
+  stores = openStores(root);
+  install(stores.workspace);
+  assert.deepEqual(rows(stores.workspace), before.map(row => row.seq > parent ? { ...row, payload: null } : row));
+  for (const row of before.slice(-2)) {
+    const event = readEvent(stores.workspace, row.seq);
+    assert.equal(event.payload, null);
+    assert.deepEqual(event.skeleton.parentSeqs, row.seq === parent + 1 ? [parent] : []);
+    assert.equal(event.skeleton.eventId, row.event_id);
+  }
 });
 
 test('K01 骨架只允许新写版本 2，原型链键不可充作事件种类', () => {

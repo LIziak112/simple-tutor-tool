@@ -1,10 +1,31 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 // 取自正式写端和旧端公开结构。期望值不从待测注册表读取。
 export const kinds = [
   'Event', 'Attempt', 'ObserveAid', 'Govern', 'Evaluate', 'EvaluateSelf',
   'Synthesize', 'Calibrate', 'Consume', 'Govern.RunReleased', 'Govern.RunUnpublished',
 ];
+
+// 旧十一类事件及其写入样本不变。以下两类只有第 2 版能证明目标。
+export const governanceKinds = ['Govern.VerdictRevoked', 'Govern.Errata'];
+
+export function governanceInput({ parent, version, slot = 0, lockId = 'lock1', spaceId = 'space1', epoch = 1 }) {
+  const envelope = { authority: 'teacher', exposure: 0, ai: 0, container: 'assignment' };
+  const kind = version ? 'Govern.Errata' : 'Govern.VerdictRevoked';
+  const errataEpoch = version?.errataEpoch ?? epoch;
+  const body = { type: kind, i: slot, epoch: errataEpoch };
+  if (version) body.revision = version.revision;
+  return {
+    eventId: version ? 'errata:' + version.versionId + ':' + randomUUID() : 'evt:' + randomUUID(),
+    lockId, spaceId, actorRole: 'teacher', occurred: 1700000000123, conceptIds: [], bp: null, errataEpoch,
+    skeleton: {
+      kind, spaceId, slot, errataEpoch, schemaVersion: 2, graderId: null, ruleVersion: null,
+      parentSeqs: version ? [] : [parent],
+      envelope: { ...envelope, authorityWeight: 9, outputForm: 'constructed', studentFlag: null },
+    },
+    payload: JSON.stringify({ body, envelope }),
+  };
+}
 
 export const immutableColumns = [
   'seq', 'event_id', 'lock_id', 'event_space', 'actor_role', 'errata_epoch', 'grader_id',
