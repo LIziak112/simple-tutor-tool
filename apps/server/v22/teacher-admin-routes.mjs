@@ -2,11 +2,6 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
-import {
-  DETERMINISTIC_GRADER_ID,
-  DETERMINISTIC_RULE_VERSION,
-  evaluateDeterministicSlot,
-} from '../../../packages/ownclass-l2/kernel.mjs';
 import { loadOrCreateInstanceSecret } from './auth-security.mjs';
 import { buildActorProfile } from './portal-readonly-util.mjs';
 
@@ -14,75 +9,6 @@ const ok = (cond) => {
   if (!cond) throw new Error('denied');
 };
 const validId = (x) => typeof x === 'string' && /^[\w-]{1,96}$/.test(x);
-
-function choiceTokenToIndex(val) {
-  if (Number.isInteger(val) && val >= 0) return val;
-  if (typeof val === 'string' && /^[A-Za-z]$/.test(val.trim())) {
-    return val.trim().toUpperCase().charCodeAt(0) - 65;
-  }
-  return -1;
-}
-
-function evaluateSlotOrShorthand(qDesc, rawAns) {
-  if (!qDesc || typeof qDesc !== 'object' || typeof qDesc.type === 'string') {
-    return evaluateDeterministicSlot(qDesc, rawAns);
-  }
-  if (typeof qDesc.kind === 'string' && Object.hasOwn(qDesc, 'answer')) {
-    if (qDesc.kind === 'choice') {
-      const expIdx = choiceTokenToIndex(qDesc.answer);
-      const stuIdx = rawAns && typeof rawAns === 'object' && Number.isInteger(rawAns.index) ? rawAns.index : choiceTokenToIndex(rawAns);
-      if (expIdx >= 0) {
-        return evaluateDeterministicSlot(
-          { type: 'choice', answers: { kind: 'choice', index: expIdx } },
-          stuIdx >= 0 ? { kind: 'choice', index: stuIdx } : undefined,
-        );
-      }
-    }
-    if (qDesc.kind === 'multi' && Array.isArray(qDesc.answer)) {
-      const expIdxs = qDesc.answer.map(choiceTokenToIndex).filter((n) => n >= 0);
-      const rawArr = Array.isArray(rawAns) ? rawAns : Array.isArray(rawAns?.indexes) ? rawAns.indexes : [];
-      return evaluateDeterministicSlot(
-        { type: 'multi', answers: { kind: 'multi', indexes: expIdxs } },
-        { kind: 'multi', indexes: rawArr.map(choiceTokenToIndex) },
-      );
-    }
-    if (qDesc.kind === 'judge') {
-      return evaluateDeterministicSlot(
-        { type: 'judge', answers: { kind: 'judge', value: Boolean(qDesc.answer) } },
-        rawAns && typeof rawAns === 'object' && rawAns.kind === 'judge' ? rawAns : { kind: 'judge', value: rawAns },
-      );
-    }
-    if (qDesc.kind === 'numeric') {
-      const tol = Number(qDesc.tolerance ?? 0);
-      if (tol > 0) {
-        const expNum = Number(qDesc.answer);
-        const stuNum = Number(rawAns);
-        if (Number.isFinite(expNum) && Number.isFinite(stuNum) && String(rawAns ?? '').trim() !== '') {
-          const hit = Math.abs(stuNum - expNum) <= tol;
-          return {
-            bp: hit ? 10000 : 0,
-            verdict: hit ? 'correct' : 'incorrect',
-            diagnostics: [hit ? 'deterministic_match' : 'deterministic_mismatch'],
-            graderId: DETERMINISTIC_GRADER_ID,
-            ruleVersion: DETERMINISTIC_RULE_VERSION,
-          };
-        }
-      }
-      return evaluateDeterministicSlot(
-        { type: 'solve', answers: { kind: 'final', answer: String(qDesc.answer) } },
-        rawAns === undefined || rawAns === null ? undefined : { kind: 'final', finalAnswer: String(rawAns) },
-      );
-    }
-  }
-  return evaluateDeterministicSlot(qDesc, rawAns);
-}
-
-function resolveSlotQuestionDescriptor(restrictedObj, slotIdx) {
-  if (!restrictedObj || typeof restrictedObj !== 'object') return null;
-  if (Array.isArray(restrictedObj.questions) && restrictedObj.questions[slotIdx]) return restrictedObj.questions[slotIdx];
-  if (Array.isArray(restrictedObj.items) && restrictedObj.items[slotIdx]) return restrictedObj.items[slotIdx];
-  return slotIdx === 0 ? restrictedObj : null;
-}
 
 export function createTeacherAdminRoutes({ dir, db, stores, core, projections, restoreWithAuthority }) {
   const backupSecret = loadOrCreateInstanceSecret(dir);
@@ -166,53 +92,22 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
       ok(['student', 'personal'].includes(actor.role));
       only('run', 'nonce', 'answers', 'seal');
       ok(validId(body.run) && typeof body.nonce === 'string' && body.nonce.length > 0 && Array.isArray(body.answers));
-      const out = transaction(db, () => {
-        const runRow = get(
-          'SELECT r.*, l.restricted FROM oc_runs r JOIN snapshot_locks l ON r.lock=l.lock_id AND r.space=l.space_id WHERE r.id=? AND r.space=? AND r.student=?',
-          body.run,
-          actor.space,
-          actor.id,
-        );
-        ok(runRow);
-        if (JSON.parse(runRow.state).phase === 'NOT_STARTED') {
-          core.write(asStudent, body.run, `${body.nonce}:begin`, { type: 'begin' });
-        }
-        const restrictedObj = JSON.parse(runRow.restricted);
-        const autoGraded = [];
-        for (const item of body.answers) {
-          ok(item && typeof item === 'object' && Number.isInteger(item.slot) && item.slot >= 0);
-          const ansVal = Object.hasOwn(item, 'answer') ? item.answer : item.response;
-          ok(ansVal !== undefined);
-          core.write(asStudent, body.run, `${body.nonce}:att:${item.slot}`, { type: 'attempt', i: item.slot, answer: ansVal });
-        }
-        if (body.seal !== false) {
-          core.write(asStudent, body.run, `${body.nonce}:seal`, { type: 'seal' });
-        }
-        const afterSealState = JSON.parse(get('SELECT state FROM oc_runs WHERE id=?', body.run).state);
-        const sysTeacher = { space: actor.space, id: `auto_grader_${actor.space}`, role: 'teacher' };
-        for (const item of body.answers) {
-          const slotState = afterSealState.slots[item.slot];
-          if (!slotState || slotState.kind !== 'auto' || slotState.bp !== null) continue;
-          const ansVal = Object.hasOwn(item, 'answer') ? item.answer : item.response;
-          const evalRes = evaluateSlotOrShorthand(resolveSlotQuestionDescriptor(restrictedObj, item.slot), ansVal);
-          if (evalRes.bp !== null) {
-            core.write(sysTeacher, body.run, `${body.nonce}:autograde:${item.slot}:e${slotState.epoch}`, {
-              type: 'grade',
-              i: item.slot,
-              epoch: slotState.epoch,
-              bp: evalRes.bp,
-            });
-            autoGraded.push({ slot: item.slot, bp: evalRes.bp, verdict: evalRes.verdict });
-          }
-        }
-        const view = projections.assembleInteractionView(asStudent, body.run);
-        return {
-          runId: body.run,
-          autoGraded: view.effectiveReleased ? autoGraded : autoGraded.map(({ slot }) => ({ slot })),
-          view,
-        };
+      ok(body.seal === undefined || typeof body.seal === 'boolean');
+      const answers = body.answers.map(item => {
+        ok(item && typeof item === 'object' && Number.isInteger(item.slot) && item.slot >= 0);
+        ok(Object.keys(item).every(key => ['answer', 'response', 'slot'].includes(key)));
+        ok(Object.hasOwn(item, 'answer') !== Object.hasOwn(item, 'response'));
+        return { slot: item.slot, answer: Object.hasOwn(item, 'answer') ? item.answer : item.response };
       });
-      res.end(JSON.stringify(out));
+      const { autoGraded = [] } = core.submit(asStudent, body.run, body.nonce, answers, {
+        source: 'exam', seal: body.seal !== false,
+      });
+      const view = projections.assembleInteractionView(asStudent, body.run);
+      res.end(JSON.stringify({
+        runId: body.run,
+        autoGraded: view.effectiveReleased ? autoGraded : autoGraded.map(({ slot }) => ({ slot })),
+        view,
+      }));
       return true;
     }
 
@@ -220,7 +115,7 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
       ok(actor.role === 'teacher' || actor.role === 'personal');
       only('run', 'nonce', 'newDeadlineMs');
       ok(validId(body.run) && typeof body.nonce === 'string' && body.nonce.length > 0);
-      const out = transaction(db, () => {
+      const out = core.atomically(() => {
         if (body.newDeadlineMs !== undefined && body.newDeadlineMs !== null) {
           ok(Number.isInteger(body.newDeadlineMs) && body.newDeadlineMs > 0);
           run('UPDATE oc_runs SET deadline_override_ms=? WHERE id=? AND space=?', body.newDeadlineMs, body.run, actor.space);
@@ -236,22 +131,19 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
       ok(actor.role === 'teacher' || actor.role === 'personal');
       only('run', 'nonce', 'grades', 'release');
       ok(validId(body.run) && typeof body.nonce === 'string' && body.nonce.length > 0);
-      const out = transaction(db, () => {
-        const stBefore = core.inspect(asTeacher, body.run);
-        for (const g of body.grades ?? []) {
-          ok(g && typeof g === 'object' && Number.isInteger(g.slot) && Number.isInteger(g.bp));
-          const slotObj = stBefore.slots[g.slot];
-          ok(slotObj);
-          const ep = Number.isInteger(g.epoch) ? g.epoch : slotObj.epoch;
-          const cmdType = g.confirm === true || (slotObj.kind === 'manual' && slotObj.bp !== null) ? 'confirm' : 'grade';
-          core.write(asTeacher, body.run, `${body.nonce}:g:${g.slot}:e${ep}`, {
-            type: cmdType,
-            i: g.slot,
-            epoch: ep,
-            bp: g.bp,
-          });
+      const grades = body.grades ?? [];
+      ok(Array.isArray(grades) && (body.release === undefined || typeof body.release === 'boolean'));
+      const out = core.atomically(() => {
+        const seen = new Set();
+        for (const g of grades) {
+          ok(g && Number.isInteger(g.slot) && Number.isInteger(g.bp) && !seen.has(g.slot));
+          ok(Object.keys(g).every(key => ['slot', 'epoch', 'bp', 'confirm'].includes(key)));
+          seen.add(g.slot);
+          const epoch = g.epoch ?? core.inspect(asTeacher, body.run).slots[g.slot]?.epoch;
+          const stepToken = body.nonce + ':g:' + g.slot + ':e' + epoch;
+          core.verdict(asTeacher, body.run, grades.length === 1 ? body.nonce : stepToken, { ...g, stepToken });
         }
-        const ack = body.release !== false ? core.write(asTeacher, body.run, `${body.nonce}:pub`, { type: 'publish' }) : null;
+        const ack = body.release !== false ? core.write(asTeacher, body.run, body.nonce + ':pub', { type: 'publish' }) : null;
         return { ok: true, runId: body.run, phase: ack?.phase ?? core.inspect(asTeacher, body.run).phase };
       });
       res.end(JSON.stringify(out));
@@ -268,7 +160,7 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
         ok(Number.isInteger(body.newAutoBp) && body.newAutoBp >= 0 && body.newAutoBp <= 10000);
       }
       const startedNs = process.hrtime.bigint();
-      const results = transaction(db, () => {
+      const results = core.atomically(() => {
         if (nextDescriptor && typeof nextDescriptor === 'object') {
           save(db, actor.space, body.entityId, nextDescriptor);
         }

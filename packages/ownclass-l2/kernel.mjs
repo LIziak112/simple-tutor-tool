@@ -4,7 +4,7 @@ import { fieldRegistry } from '../ownclass-l0/registry.js';
 import { assertSubmissionAnswer, buildSkeleton, eventView, prepareWrite, storedFields } from './event-contracts.mjs';
 import { assets, ensureL1Columns, prepareComponentSchema, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
 
-export { assertDeliveryEntries, buildSkeleton, decodeEventJson } from './event-contracts.mjs';
+export { assertDeliveryEntries, assertSubmissionAnswer, buildSkeleton, decodeEventJson } from './event-contracts.mjs';
 export { compileSlots, deprecateEntity, linkEdge, lock, save, validateManifest } from '../ownclass-l1/assets.mjs';
 
 assertValidatorCoverage();
@@ -71,6 +71,68 @@ export function evaluateDeterministicSlot(q, answer) {
     graderId: DETERMINISTIC_GRADER_ID,
     ruleVersion: DETERMINISTIC_RULE_VERSION,
   };
+}
+
+function choiceTokenToIndex(val) {
+  if (Number.isInteger(val) && val >= 0) return val;
+  if (typeof val === 'string' && /^[A-Za-z]$/.test(val.trim())) {
+    return val.trim().toUpperCase().charCodeAt(0) - 65;
+  }
+  return -1;
+}
+
+export function evaluateSlotOrShorthand(qDesc, rawAns) {
+  if (!qDesc || typeof qDesc !== 'object' || typeof qDesc.type === 'string') {
+    return evaluateDeterministicSlot(qDesc, rawAns);
+  }
+  if (typeof qDesc.kind === 'string' && Object.hasOwn(qDesc, 'answer')) {
+    if (qDesc.kind === 'choice') {
+      const expIdx = choiceTokenToIndex(qDesc.answer);
+      const stuIdx = rawAns && typeof rawAns === 'object' && Number.isInteger(rawAns.index) ? rawAns.index : choiceTokenToIndex(rawAns);
+      if (expIdx >= 0) {
+        return evaluateDeterministicSlot(
+          { type: 'choice', answers: { kind: 'choice', index: expIdx } },
+          stuIdx >= 0 ? { kind: 'choice', index: stuIdx } : undefined,
+        );
+      }
+    }
+    if (qDesc.kind === 'multi' && Array.isArray(qDesc.answer)) {
+      const expIdxs = qDesc.answer.map(choiceTokenToIndex).filter((n) => n >= 0);
+      const rawArr = Array.isArray(rawAns) ? rawAns : Array.isArray(rawAns?.indexes) ? rawAns.indexes : [];
+      return evaluateDeterministicSlot(
+        { type: 'multi', answers: { kind: 'multi', indexes: expIdxs } },
+        { kind: 'multi', indexes: rawArr.map(choiceTokenToIndex) },
+      );
+    }
+    if (qDesc.kind === 'judge') {
+      return evaluateDeterministicSlot(
+        { type: 'judge', answers: { kind: 'judge', value: Boolean(qDesc.answer) } },
+        rawAns && typeof rawAns === 'object' && rawAns.kind === 'judge' ? rawAns : { kind: 'judge', value: rawAns },
+      );
+    }
+    if (qDesc.kind === 'numeric') {
+      const tol = Number(qDesc.tolerance ?? 0);
+      if (tol > 0) {
+        const expNum = Number(qDesc.answer);
+        const stuNum = Number(rawAns);
+        if (Number.isFinite(expNum) && Number.isFinite(stuNum) && String(rawAns ?? '').trim() !== '') {
+          const hit = Math.abs(stuNum - expNum) <= tol;
+          return {
+            bp: hit ? 10000 : 0,
+            verdict: hit ? 'correct' : 'incorrect',
+            diagnostics: [hit ? 'deterministic_match' : 'deterministic_mismatch'],
+            graderId: DETERMINISTIC_GRADER_ID,
+            ruleVersion: DETERMINISTIC_RULE_VERSION,
+          };
+        }
+      }
+      return evaluateDeterministicSlot(
+        { type: 'solve', answers: { kind: 'final', answer: String(qDesc.answer) } },
+        rawAns === undefined || rawAns === null ? undefined : { kind: 'final', finalAnswer: String(rawAns) },
+      );
+    }
+  }
+  return evaluateDeterministicSlot(qDesc, rawAns);
 }
 
 export function score(q, answer) {
@@ -240,7 +302,8 @@ function storedGradeOfErasedEvent(event, parent) {
   const p = parent.skeleton;
   if (s.seq === null || s.kind !== 'Evaluate' || p.parentSeqs !== null || p.slot !== null || p.bp !== null) return false;
   if (event.sourceVersion < 2) return true;
-  if (s.actorRole !== 'teacher' || !s.envelope || s.ruleVersion !== DETERMINISTIC_RULE_VERSION) return false;
+  if (!s.envelope || s.ruleVersion !== DETERMINISTIC_RULE_VERSION) return false;
+  if (s.actorRole !== 'teacher' && !(s.actorRole === 'deterministic' && s.graderId === DETERMINISTIC_GRADER_ID)) return false;
   if (s.slot === null) {
     // eventView 已核对 review 配对查询所得的真实序号和骨架前驱。
     return parent.sourceVersion === 0 && /^submit:[a-zA-Z0-9_-]{1,128}$/.test(p.eventId) &&
@@ -259,7 +322,10 @@ function checkParents(db, event) {
     if (s.seq !== null && parentSeq >= s.seq) throw new Error('EVENT_CONFLICT');
     const parent = readEvent(db, parentSeq);
     if (!parent || parent.skeleton.lockId !== s.lockId) throw new Error('EVENT_CONFLICT');
-    if (s.kind === 'Calibrate') continue;
+    if (s.kind === 'Calibrate') {
+      if (s.slot !== null && s.slot !== parent.skeleton.slot) throw new Error('EVENT_CONFLICT');
+      continue;
+    }
     const p = parent.skeleton;
     const rubric = /^mig_rub_(?:self|final):/.exec(s.eventId);
     if (rubric) {

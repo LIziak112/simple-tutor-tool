@@ -1,7 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { readEntityComponents, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
+import { readEntityComponents, readLockedComponent } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
-import { append, buildSkeleton } from '../ownclass-l2/kernel.mjs';
 import { readLinkedEvent, readRunMarks, reduce } from '../ownclass-l3/flow.mjs';
 import { classifyRetrievalContext } from './classifier.mjs';
 
@@ -37,7 +35,7 @@ function computeRunArbitration(db, runRow) {
   return { state, weights, summary, attemptAnchor: evaluations.findLast((m) => m.attempt === undefined) };
 }
 
-export function attachProjections(db, core) {
+export function attachProjections(db, core, { deferDrain = false } = {}) {
   const run = (sql, ...args) => _prep(db, sql).run(...args);
   const get = (sql, ...args) => _prep(db, sql).get(...args);
   const all = (sql, ...args) => _prep(db, sql).all(...args);
@@ -300,6 +298,10 @@ export function attachProjections(db, core) {
 
   core.onTxCommit(({ runId, spaceId, studentId, cmdType, nextPhase, events, affectedTargets }) => {
     const targetKeys = affectedTargets.map((t) => parseEntityTarget(t).targetKey);
+    if (cmdType === 'calibrate') {
+      bumpGapTargets(spaceId, studentId, targetKeys);
+      return;
+    }
     if (nextPhase !== 'RELEASED' && !events.includes('Govern.RunUnpublished')) {
       for (const tk of targetKeys) {
         run(
@@ -334,7 +336,7 @@ export function attachProjections(db, core) {
   });
 
   core.onDrain(drainFacets);
-  drainFacets();
+  if (!deferDrain && !core.isPaused()) core.drain();
 
   function assembleInteractionView(actor, runId) {
     ok(actor && typeof actor.space === 'string' && typeof actor.id === 'string');
@@ -569,68 +571,6 @@ export function attachProjections(db, core) {
       .map((r) => JSON.parse(r.facet_json));
   }
 
-  function recordCalibration(actor, { targetKey, action, targetEventSeq = null, occurredAtMs = Date.now() }) {
-    ok(actor?.role === 'student' && typeof targetKey === 'string' && targetKey.trim().length > 0);
-    ok(['slip_exempt', 'shelved', 'reactivate'].includes(action));
-    const ack = transaction(db, () => {
-      let effectiveOccurredAt = occurredAtMs;
-      let lockId = null;
-      if (targetEventSeq !== null) {
-        const targetRun = get(
-          `SELECT r.lock
-           FROM event_links el
-           JOIN oc_runs r ON r.id = el.run
-           WHERE el.seq = ? AND r.space = ? AND r.student = ?`,
-          targetEventSeq,
-          actor.space,
-          actor.id,
-        );
-        ok(targetRun);
-        const target = readLinkedEvent(db, targetEventSeq);
-        ok(target && target.skeleton.lockId === targetRun.lock, 'EVENT_CONFLICT');
-        effectiveOccurredAt = target.skeleton.occurredAt;
-        lockId = target.skeleton.lockId;
-      } else {
-        const anyRun = get('SELECT lock FROM oc_runs WHERE space=? AND student=? ORDER BY id LIMIT 1', actor.space, actor.id);
-        ok(anyRun);
-        lockId = anyRun.lock;
-      }
-
-      const skel = buildSkeleton({
-        kind: 'Calibrate',
-        spaceId: actor.space,
-        parentSeqs: targetEventSeq !== null ? [targetEventSeq] : [],
-        envelope: { authority: 'student', exposure: 0, ai: 0, container: 'calibration' },
-      });
-      const eventSeq = append(db, {
-        eventId: 'cal:' + randomUUID(),
-        lockId,
-        spaceId: actor.space,
-        actorRole: 'student',
-        conceptIds: [],
-        occurred: occurredAtMs,
-        bp: null,
-        skeleton: skel,
-        payload: JSON.stringify({ targetKey, action, targetEventSeq }),
-      });
-      run(
-        `INSERT INTO learner_calibrations(event_seq, space_id, principal_id, target_key, target_event_seq, effective_occurred_at, action)
-         VALUES(?,?,?,?,?,?,?)`,
-        eventSeq,
-        actor.space,
-        actor.id,
-        targetKey,
-        targetEventSeq,
-        effectiveOccurredAt,
-        action,
-      );
-      bumpGapTargets(actor.space, actor.id, [targetKey]);
-      return { eventSeq, effectiveOccurredAt };
-    });
-    if (!core.isPaused()) core.drain();
-    return ack;
-  }
-
   async function exportLearningPackZip(actor, { courseId = null, cohortId = null } = {}) {
     ok(actor && ['teacher', 'student'].includes(actor.role));
     const checkFresh = () => {
@@ -687,10 +627,10 @@ export function attachProjections(db, core) {
     projectCourseCatalog,
     projectCohortRoster,
     readMistakeGaps,
-    recordCalibration,
+    recordCalibration: core.recordCalibration,
     exportLearningPackZip,
     readFacetOutbox,
     bumpGapTargets,
-    drainFacets,
+    drainFacets: () => { if (!core.isPaused()) core.drain(); },
   };
 }

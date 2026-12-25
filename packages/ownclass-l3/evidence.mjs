@@ -1,0 +1,67 @@
+import { randomUUID } from 'node:crypto';
+import { readLockedComponent } from '../ownclass-l1/assets.mjs';
+import { append, buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../ownclass-l2/kernel.mjs';
+
+export function lockedQuestions(db, row) {
+  const locked = readLockedComponent(db, row.lock);
+  if (!locked) throw new Error('EVENT_CONFLICT');
+  const body = locked.restricted;
+  return body.questions ?? body.items ?? [body];
+}
+
+function outputForm(question) {
+  const type = question?.type ?? question?.kind;
+  if (['choice', 'multi', 'judge', 'matching', 'ordering'].includes(type)) return 'recognition';
+  return type === 'fill' ? 'cued' : 'constructed';
+}
+
+function studentFlag(all, runId, slot) {
+  const flags = slot === null
+    ? all('SELECT student_flag FROM participant_draft_meta WHERE run=? AND student_flag IS NOT NULL', runId)
+    : all('SELECT student_flag FROM participant_draft_meta WHERE run=? AND slot=?', runId, slot);
+  if (flags.some(row => row.student_flag === 'unsure')) return 'unsure';
+  return flags.some(row => row.student_flag === 'confident') ? 'confident' : null;
+}
+
+export function evidenceWriter(db, { get, all, run, concepts }) {
+  function updateAi(row, state) {
+    if (get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='staging_proposals_v22'") &&
+        get('SELECT 1 FROM staging_proposals_v22 WHERE space=? AND run=? AND id=? LIMIT 1', row.space, row.id, row.student)) {
+      state.ai = Math.max(state.ai ?? 0, 1);
+    }
+  }
+
+  function record(actor, row, state, kind, {
+    slot = null, epoch = 0, bp = null, parent = null, body, payload,
+    authority = actor.role, occurred = Date.now(), question, eventId = 'evt:' + randomUUID(),
+  }) {
+    const prior = parent?.envelope;
+    const envelope = {
+      authority,
+      exposure: prior?.exposure ?? state.exposure ?? 0,
+      ai: prior?.ai ?? state.ai ?? 0,
+      container: prior?.container ?? row.policy.containerKind ?? 'assignment',
+    };
+    const graderId = kind === 'EvaluateSelf' ? 'ownclass.student-self-review'
+      : kind === 'Evaluate' ? (authority === 'teacher' ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID) : null;
+    const ruleVersion = kind === 'EvaluateSelf' ? 'v2.2.0' : graderId ? DETERMINISTIC_RULE_VERSION : null;
+    const skeleton = buildSkeleton({
+      kind, spaceId: row.space, slot, errataEpoch: epoch, graderId, ruleVersion,
+      parentSeqs: parent ? [parent.seq] : [],
+      envelope: {
+        ...envelope,
+        outputForm: prior?.outputForm ?? outputForm(question),
+        studentFlag: prior ? prior.studentFlag : studentFlag(all, row.id, slot),
+      },
+    });
+    const n = append(db, {
+      eventId, lockId: row.lock, spaceId: row.space, actorRole: authority, errataEpoch: epoch,
+      graderId, ruleVersion, conceptIds: parent?.conceptIds ?? concepts(row.lock),
+      occurred, bp, skeleton, payload: JSON.stringify(payload ?? { body, envelope }),
+    });
+    run('INSERT INTO event_links VALUES(?,?,?)', n, row.id, actor.id);
+    return n;
+  }
+
+  return { updateAi, record };
+}

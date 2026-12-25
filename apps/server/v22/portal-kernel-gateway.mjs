@@ -1,7 +1,5 @@
-import { studentAnswerFromScalar } from '@tutor/contract';
+import { writeKernelAnswerDraftSchema } from '@tutor/contract';
 import { randomUUID } from 'node:crypto';
-import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
-import { assertDeliveryEntries, evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 import { createKernelProjectionEngine, parseSlotIndex, renderMinimalInkPng, sha256Hex } from './portal-kernel-projection.mjs';
 
@@ -17,8 +15,6 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
     extractRunQuestions,
     readLedgerMeta,
     buildRunSpecAndView,
-    applyTeacherSlotVerdict,
-    revokeTeacherSlotVerdict,
     toContractUuid,
   } = kp;
 
@@ -240,266 +236,120 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
 
     const draftMatch = /^\/api\/kernel\/runs\/([^/]+)\/answer-drafts\/([^/]+)\/([^/]+)$/.exec(pathname);
     if ((req.method === 'GET' || req.method === 'PUT') && draftMatch) {
-      const rawRunId = decodeURIComponent(draftMatch[1]);
-      const nodeId = decodeURIComponent(draftMatch[2]);
-      const auth = authorizeRun(res, actor, rawRunId, portalHeader);
+      const body = req.method === 'PUT' ? await readReqJson(req) : null;
+      const auth = authorizeRun(res, actor, decodeURIComponent(draftMatch[1]), portalHeader);
       if (!auth) return true;
-      const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow) : auth.runRow;
-      const st = safeJsonParse(activeRow.state, { phase: 'NOT_STARTED', slots: [] });
-      const slotIdx = parseSlotIndex(nodeId);
-      if (slotIdx < 0 || !st.slots[slotIdx]) {
-        sendKernelError(res, 404, 'VALIDATION_FAILED', '题目槽位不存在', false);
+      const slot = parseSlotIndex(decodeURIComponent(draftMatch[2]));
+      const slotId = decodeURIComponent(draftMatch[3]);
+      const row = auth.runRow;
+      if (!safeJsonParse(row.state, {}).slots?.[slot]) {
+        sendKernelError(res, 404, 'VALIDATION_FAILED', '题目槽位不存在');
         return true;
       }
-      const curPage = readJsonPage(activeRow.id, slotIdx, 'exam');
-      const curObj = curPage.data && typeof curPage.data === 'object' ? curPage.data : {};
-      const curDraftRev = Number.isInteger(curObj.draftRevision) ? curObj.draftRevision : 0;
-      const curDraftVal = curObj.draftValue !== undefined ? curObj.draftValue : null;
-
+      function draftReply(status, response) {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(response));
+        return true;
+      }
       if (req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: true, data: { revision: curDraftRev, value: curDraftVal } }));
+        const page = readJsonPage(row.id, slot, 'exam').data;
+        return draftReply(200, { ok: true, data: { revision: page?.draftRevision ?? 0, value: page?.draftValue ?? null } });
+      }
+      if (auth.isTeacher || row.student !== actor.id) {
+        sendKernelError(res, 403, 'UNAUTHORIZED', '无权代写作答草稿');
         return true;
       }
-
-      if (['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase)) {
-        res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: false, error: 'DRAFT_LOCKED', message: '已交卷，草稿已锁定' }));
-        return true;
-      }
-      const body = await readReqJson(req);
-      const expectedRev = Number(body?.expectedRevision ?? 0);
-      if (expectedRev !== curDraftRev && body?.clientMutationId !== curObj.lastDraftMutationId) {
-        res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: false, data: { revision: curDraftRev, value: curDraftVal } }));
-        return true;
-      }
-      const nextRev = body?.clientMutationId && body.clientMutationId === curObj.lastDraftMutationId ? curDraftRev : curDraftRev + 1;
-      const nextVal = body?.value !== undefined ? body.value : null;
-      transaction(db, () => {
-        writeJsonPage(activeRow.id, slotIdx, 'exam', curPage.rev + 1, {
-          ...curObj,
-          draftRevision: nextRev,
-          draftValue: nextVal,
-          lastDraftMutationId: body?.clientMutationId ?? null,
-          updatedAt: new Date().toISOString(),
-        });
-        if (!st.slots[slotIdx].submitted && activeRow.student === actor.id) {
-          try {
-            core.recordDraftProgress(
-              { space: actor.space, id: activeRow.student, role: 'student' },
-              activeRow.id,
-              slotIdx,
-              {
-                answerText: typeof nextVal === 'string' ? nextVal : (nextVal !== null ? JSON.stringify(nextVal) : ''),
-                ...(body?.studentFlag !== undefined ? { studentFlag: body.studentFlag } : {}),
-                activeDeltaSec: 1,
-              },
-            );
-          } catch {
-            // Keep draft persistence resilient even after per-slot delivery
-          }
+      const input = writeKernelAnswerDraftSchema.safeParse(body);
+      if (!input.success) return draftReply(400, { ok: false, error: 'VALIDATION_FAILED' });
+      try {
+        const data = core.saveDraft({ space: actor.space, role: 'student', id: actor.id }, row.id, slot, slotId, input.data);
+        return draftReply(200, { ok: true, data });
+      } catch (error) {
+        if (error.message === 'DRAFT_LOCKED') {
+          return draftReply(409, { ok: false, error: 'DRAFT_LOCKED', message: '已交卷，草稿已锁定' });
         }
-      });
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, data: { revision: nextRev, value: nextVal } }));
-      return true;
+        if (error.code === 'WORKFLOW_MUTATION_CONFLICT') return draftReply(409, { ok: false, data: error.current });
+        throw error;
+      }
     }
 
     const cmdMatch = /^\/api\/kernel\/runs\/([^/]+)\/commands$/.exec(pathname);
     if (req.method === 'POST' && cmdMatch) {
+      const command = await readReqJson(req);
       const rawRunId = decodeURIComponent(cmdMatch[1]);
       const auth = authorizeRun(res, actor, rawRunId, portalHeader);
       if (!auth) return true;
-      const command = await readReqJson(req);
+      const { runRow } = auth;
+      const { id } = runRow;
       const kind = command?.kind;
-
-      if (kind === 'submit_delivery') {
-        if (auth.isTeacher && auth.runRow.student !== actor.id) {
-          sendKernelError(res, 403, 'UNAUTHORIZED', '教师视角不能代交学生作答', false);
-          return true;
-        }
-        const st = safeJsonParse(auth.runRow.state, { phase: 'NOT_STARTED', slots: [] });
-        // 自动开场会先落一条事实。已开场的请求沿用原封卷和收据检查顺序。
-        const openingEntries = st.phase === 'NOT_STARTED' ? assertDeliveryEntries(command.entries, command.companionInk) : null;
-        if (['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase)) {
-          sendKernelError(res, 409, 'STATE_NOT_ALLOWED', '该练习已交卷封存', false);
-          return true;
-        }
-        const slotIdx = parseSlotIndex(command.nodeId);
-        const questions = extractRunQuestions(auth.runRow);
-        if (slotIdx < 0 || slotIdx >= questions.length) {
-          sendKernelError(res, 400, 'VALIDATION_FAILED', '无效的题目节点', false);
-          return true;
-        }
-        const activeRow = ensureRunStarted(auth.runRow, questions);
-        const opId = String(command.operationId || `op_${randomUUID()}`);
-        const curPage = readJsonPage(activeRow.id, slotIdx, 'exam');
-        const curObj = curPage.data && typeof curPage.data === 'object' ? curPage.data : {};
-        const prevDeliveries = Array.isArray(curObj.deliveries) ? curObj.deliveries : [];
-        const existingDel = prevDeliveries.find((d) => d.operationId === opId);
-        if (existingDel) {
-          const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, activeRow.id), 'student', questions);
-          sendKernelOk(res, { fact: existingDel, view: built.view });
-          return true;
-        }
-
-        const entries = openingEntries ?? assertDeliveryEntries(command.entries, command.companionInk);
-        const firstPayload = entries[0]?.payload ?? { kind: 'explicit_blank' };
-        let answerForEval = null;
-        if (firstPayload.kind === 'scalar') answerForEval = firstPayload.value;
-        else if (firstPayload.kind === 'artifact_ref') answerForEval = `[ink:${firstPayload.ref.artifactId}]`;
-
-        const deliveryFact = {
-          envelopeVersion: 1,
-          payloadVersion: 1,
-          factId: `del_${activeRow.id}_${slotIdx}_${prevDeliveries.length + 1}`.replace(/[^A-Za-z0-9_.:-]/g, '_'),
-          runSeq: prevDeliveries.length + 1,
-          runId: activeRow.id,
-          operationId: opId,
-          payloadHash: `sha256:jcs-v1:${sha256Hex(JSON.stringify(entries))}`,
-          actorOpaqueId: activeRow.student,
-          actorKind: 'learner',
-          recordedAt: new Date().toISOString(),
-          kind: 'delivery',
-          nodeId: command.nodeId,
-          attemptId: `att_${command.nodeId}_1`,
-          entries,
-          ...(typeof command.clientElapsedMs === 'number' ? { clientElapsedMs: command.clientElapsedMs } : {}),
-          isPostReveal: false,
-        };
-
-        transaction(db, () => {
-          writeJsonPage(activeRow.id, slotIdx, 'exam', curPage.rev + 1, {
-            ...curObj,
-            deliveries: [...prevDeliveries, deliveryFact],
-            ...(command.companionInk ? { companionInk: command.companionInk } : {}),
-            submittedAt: deliveryFact.recordedAt,
+      const token = command?.operationId ?? randomUUID();
+      const allowed = {
+        submit_delivery: ['nodeId', 'attemptIntent', 'entries', 'companionInk', 'clientElapsedMs'],
+        record_observation: ['nodeId', 'observationType', 'meta'],
+        record_verdict: command?.action === 'revoke' ? ['action', 'revokedFactId']
+          : ['action', 'lane', 'target', 'expectedRevision', 'outcome', 'score', 'rationale'],
+        update_runtime_override: ['patch'],
+      };
+      const invalid = () => {
+        sendKernelError(res, 400, 'VALIDATION_FAILED', '命令或题目参数无效');
+        return true;
+      };
+      if (!Object.hasOwn(allowed, kind) || (command.runId !== undefined && ![id, rawRunId].includes(command.runId)) ||
+          typeof token !== 'string' || !token.length ||
+          !Object.keys(command).every(key => ['kind', 'runId', 'operationId', ...allowed[kind]].includes(key))) return invalid();
+      const learner = kind === 'submit_delivery' || kind === 'record_observation';
+      if (learner ? auth.isTeacher || runRow.student !== actor.id : !['teacher', 'personal'].includes(actor.role)) {
+        sendKernelError(res, 403, 'UNAUTHORIZED', '当前身份无权执行此操作');
+        return true;
+      }
+      const effective = { space: actor.space, role: learner ? 'student' : 'teacher', id: actor.id };
+      const questions = extractRunQuestions(runRow);
+      const slot = parseSlotIndex(command.nodeId);
+      if (learner && !questions[slot]) return invalid();
+      let fact;
+      try {
+        if (kind === 'submit_delivery') {
+          const { entries, companionInk, clientElapsedMs, attemptIntent } = command;
+          if (!Array.isArray(entries)) return invalid();
+          const result = core.submit(effective, id, token, [{ slot, entries, companionInk, clientElapsedMs }], {
+            source: 'portal', detail: { attemptIntent, clientElapsedMs },
           });
-          core.write(
-            { space: actor.space, id: activeRow.student, role: 'student' },
-            activeRow.id,
-            `sub:${opId}`,
-            { type: 'attempt', i: slotIdx, answer: answerForEval ?? '' },
-          );
-          const qDesc = questions[slotIdx];
-          if (qDesc.slotKind === 'auto' && qDesc.answers !== null) {
-            const evalRes = evaluateDeterministicSlot(qDesc, studentAnswerFromScalar(qDesc.type, answerForEval) ?? undefined);
-            if (evalRes.bp !== null) {
-              const latestRun = resolveRunRow(actor.space, activeRow.id);
-              const latestSt = safeJsonParse(latestRun.state, { slots: [] });
-              core.write(
-                { space: actor.space, id: 'system_auto_grader', role: 'teacher' },
-                activeRow.id,
-                `autograde:${opId}`,
-                { type: 'grade', i: slotIdx, epoch: latestSt.slots[slotIdx]?.epoch ?? 0, bp: evalRes.bp },
-              );
+          fact = result.fact;
+        } else if (kind === 'record_observation') {
+          const { observationType, meta } = command;
+          fact = core.observe(effective, id, token, { observationType, slot, meta }).fact;
+        } else if (kind === 'record_verdict') {
+          if (command.action === 'assert') {
+            const { target, outcome, lane, expectedRevision, score } = command;
+            if (!target?.deliveryId || (lane && lane !== 'manual') || !['correct', 'incorrect', 'partial', 'wrong'].includes(outcome)) {
+              return invalid();
             }
-          }
-        });
-        projections.drainFacets();
-        const refreshedRow = resolveRunRow(actor.space, activeRow.id);
-        const built = buildRunSpecAndView(actor, refreshedRow, 'student', questions);
-        sendKernelOk(res, { fact: deliveryFact, view: built.view });
-        return true;
+            const bp = outcome === 'correct' ? 10000 : outcome === 'partial' ? 5000 : 0;
+            const rationale = command.rationale?.trim() || null;
+            fact = core.verdict(effective, id, token, { target, bp, rationale, expectedRevision,
+              detail: { target, outcome, lane, expectedRevision, score, rationale },
+            }).fact;
+          } else if (command.action === 'revoke' && command.revokedFactId) {
+            fact = core.revoke(effective, id, token, command.revokedFactId).fact;
+          } else return invalid();
+        } else {
+          if (command.patch?.reviewReleased !== true || !runRow.cohort_id) return invalid();
+          const receipts = core.publishCohort(effective, runRow.cohort_id, token, command.patch);
+          fact = { factId: 'ovr_' + receipts[0].seq };
+        }
+        const refreshed = resolveRunRow(actor.space, id);
+        const { view } = buildRunSpecAndView(actor, refreshed, effective.role, questions);
+        sendKernelOk(res, { fact, view });
+      } catch (error) {
+        if (error.code === 'WORKFLOW_MUTATION_CONFLICT') {
+          sendKernelError(res, 409, error.code, '同一操作号已用于其他内容');
+        } else if (error.message === 'MISSING_VERDICT') {
+          sendKernelError(res, 404, 'STATE_NOT_ALLOWED', '未找到对应的作答或批改记录');
+        } else if (['RUN_FROZEN', 'NOT_OPEN'].includes(error.message)) {
+          sendKernelError(res, 409, 'STATE_NOT_ALLOWED', '当前练习不允许此操作');
+        } else if (error.message === 'INVALID_OR_DENIED') return invalid();
+        else throw error;
       }
-
-      if (kind === 'record_observation') {
-        const questions = extractRunQuestions(auth.runRow);
-        const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow, questions) : auth.runRow;
-        const st = safeJsonParse(activeRow.state, { phase: 'NOT_STARTED', slots: [] });
-        if (st.phase === 'IN_PROGRESS' && (command.observationType === 'hint' || command.observationType === 'reveal')) {
-          core.write(
-            { space: actor.space, id: activeRow.student, role: 'student' },
-            activeRow.id,
-            `obs:${command.operationId || randomUUID()}`,
-            { type: 'hint' },
-          );
-        }
-        const fact = {
-          factId: `obs_${randomUUID().replaceAll('-', '').slice(0, 16)}`,
-          kind: 'observation',
-          observationType: command.observationType || 'hint',
-          recordedAt: new Date().toISOString(),
-        };
-        const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, activeRow.id), auth.isTeacher ? 'teacher' : 'student', questions);
-        sendKernelOk(res, { fact, view: built.view });
-        return true;
-      }
-
-      if (kind === 'record_verdict') {
-        if (actor.role !== 'teacher' && actor.role !== 'personal') {
-          sendKernelError(res, 403, 'UNAUTHORIZED', '仅教师可录入人工批改结论', false);
-          return true;
-        }
-        const runRow = auth.runRow;
-        const questions = extractRunQuestions(runRow);
-        const asTeacher = { space: actor.space, id: actor.id, role: 'teacher' };
-
-        if (command.action === 'assert') {
-          const deliveryId = String(command.target?.deliveryId || '');
-          let slotIdx = -1;
-          for (let i = 0; i < questions.length; i += 1) {
-            const p = readJsonPage(runRow.id, i, 'exam').data;
-            if (Array.isArray(p?.deliveries) && p.deliveries.some((d) => d.factId === deliveryId)) {
-              slotIdx = i;
-              break;
-            }
-            if (`del_${runRow.id}_${i}_1`.replace(/[^A-Za-z0-9_.:-]/g, '_') === deliveryId) {
-              slotIdx = i;
-              break;
-            }
-          }
-          if (slotIdx < 0) slotIdx = 0;
-          const bp = command.outcome === 'correct' ? 10000 : command.outcome === 'partial' ? 5000 : 0;
-          const rationale = typeof command.rationale === 'string' && command.rationale.trim() ? command.rationale.trim() : null;
-          const opId = String(command.operationId || `mark_${randomUUID()}`);
-
-          const receipt = applyTeacherSlotVerdict({ runRow, asTeacher, slotIdx, bp, rationale, opId, questions });
-          const refreshed = resolveRunRow(actor.space, runRow.id);
-          const built = buildRunSpecAndView(actor, refreshed, 'teacher', questions);
-          sendKernelOk(res, { fact: receipt, view: built.view });
-          return true;
-        }
-
-        if (command.action === 'revoke') {
-          const revokedFactId = String(command.revokedFactId || '');
-          let hitSlot = -1;
-          for (let i = 0; i < questions.length; i += 1) {
-            const p = readJsonPage(runRow.id, i, 'exam').data;
-            if (p?.manualVerdict?.factId === revokedFactId) {
-              hitSlot = i;
-              break;
-            }
-          }
-          if (hitSlot < 0) {
-            sendKernelError(res, 404, 'STATE_NOT_ALLOWED', '未找到待撤回的批改记录', false);
-            return true;
-          }
-          const receipt = revokeTeacherSlotVerdict({ runRow, hitSlot, questions });
-          const refreshed = resolveRunRow(actor.space, runRow.id);
-          const built = buildRunSpecAndView(actor, refreshed, 'teacher', questions);
-          sendKernelOk(res, { fact: receipt, view: built.view });
-          return true;
-        }
-      }
-
-      if (kind === 'update_runtime_override') {
-        if (actor.role !== 'teacher' && actor.role !== 'personal') {
-          sendKernelError(res, 403, 'UNAUTHORIZED', '仅教师可调整发布控制', false);
-          return true;
-        }
-        const questions = extractRunQuestions(auth.runRow);
-        if (command.patch?.reviewReleased && auth.runRow.cohort_id) {
-          core.publishCohort({ space: actor.space, id: actor.id, role: 'teacher' }, auth.runRow.cohort_id, String(command.operationId || randomUUID()));
-        }
-        projections.drainFacets();
-        const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, auth.runRow.id), 'teacher', questions);
-        sendKernelOk(res, { fact: { factId: `ovr_${randomUUID().slice(0, 12)}` }, view: built.view });
-        return true;
-      }
-
-      sendKernelError(res, 400, 'VALIDATION_FAILED', '不支持的内核命令', false);
       return true;
     }
 
@@ -646,7 +496,6 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
     extractRunQuestions,
     readLedgerMeta,
     buildRunSpecAndView,
-    applyTeacherSlotVerdict,
     ensureRunStarted,
     toContractUuid,
   };
