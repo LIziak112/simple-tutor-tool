@@ -28,6 +28,8 @@ const publicBody = shape({
   stemMd: text, title: text, options: array(label), prompts: array(label), items: array(label),
   blankCount, blocks, slotDefs: array(slotDef), lifecycle: choice('incubating', 'active', 'deprecated'),
 }, ['type', 'stemMd']);
+const practiceBase = { type: literal('practice'), stemMd: text, title: text } as const;
+const publicPractice = shape(practiceBase, ['type', 'stemMd']);
 
 const manifestItem = shape({
   id, entityId: optionalId, parentId: optionalId, order: integer, weightBp: integer,
@@ -55,6 +57,18 @@ const questionBase = {
   materialRefs: array(materialRef), rubric,
 } as const;
 const required = ['type', 'stemMd'] as const;
+// 教师出卷的简写题由 /exam/submit 逐项判分，整组题目只入受限原稿。
+const choiceToken = either(integer, { ...text, pattern: '^\\s*[A-Za-z]\\s*$' });
+const answerKeys = ['kind', 'stemMd', 'answer'] as const;
+const practiceQuestion = either(
+  shape({ kind: literal('choice'), stemMd: text, answer: choiceToken }, answerKeys),
+  shape({ kind: literal('multi'), stemMd: text, answer: { ...array(choiceToken), minItems: 1 } }, answerKeys),
+  shape({ kind: literal('judge'), stemMd: text, answer: bool }, answerKeys),
+  shape({ kind: literal('numeric'), stemMd: text, answer: { type: 'number' },
+    tolerance: { type: 'number', minimum: 0 } }, answerKeys),
+);
+const practice = shape({ ...practiceBase, questions: { ...array(practiceQuestion), minItems: 1 } },
+  ['type', 'stemMd', 'questions']);
 const question = either(
   shape({ ...questionBase, type: literal('judge'),
     answers: shape({ kind: literal('judge'), value: bool }, ['kind', 'value']) }, required),
@@ -140,8 +154,10 @@ const context = nullable(shape({
   }, ['surface', 'layout', 'viewId'])),
   deviceId: optionalId,
 }, ['schemaVersion', 'content', 'session', 'view', 'deviceId']));
+const voiceFormats = ['webm', 'mp4', 'm4a', 'ogg', 'wav', 'mp3'] as const;
+const mediaDigest = { ...text, pattern: '^[0-9a-f]{64}$' } as const;
 const mediaFields = {
-  format: choice('webm', 'mp4', 'm4a', 'ogg', 'wav', 'mp3', 'png', 'jpg', 'webp', 'gif'),
+  format: choice(...voiceFormats, 'png', 'jpg', 'webp', 'gif'),
   bytes: positive, durationSec: nullable(integer),
 } as const;
 const memoBase = { type: literal('memo'), stemMd: text, title: text } as const;
@@ -153,11 +169,19 @@ const memoFields = {
 const memoContent = {
   createdAt: id, mediaKey: optionalId, media: nullable(shape(mediaFields, ['format', 'bytes', 'durationSec'])),
 } as const;
-const memoMeta = nullable(shape({
+// 旧语音记录以毫秒保留原时长，没有字节数和秒数字段。
+const legacyVoiceMeta = shape({
+  tags: array(text),
+  memoMedia: shape({
+    kind: literal('voice'), sha256: mediaDigest, format: choice(...voiceFormats),
+    durationMs: { ...integer, maximum: 600_000 },
+  }, ['kind', 'sha256', 'format', 'durationMs']),
+}, ['tags', 'memoMedia']);
+const memoMeta = nullable(either(legacyVoiceMeta, shape({
   ...memoFields, parentMemoSeq: nullable(positive), sourceUnavailable: bool,
   memoMedia: shape({ ...mediaFields, kind: choice('voice', 'image', 'ink'),
-    sha256: { ...text, pattern: '^[0-9a-f]{64}$' } }, ['kind', 'sha256', 'format', 'bytes', 'durationSec']),
-}, ['tags']));
+    sha256: mediaDigest }, ['kind', 'sha256', 'format', 'bytes', 'durationSec']),
+}, ['tags'])));
 function postedMemo<const K extends object, const C extends object>(kind: K, content: C) {
   const body = { ...memoBase, ...memoContent, kind, content };
   return either(
@@ -179,7 +203,7 @@ function component<const T extends object>(body: T) {
 }
 
 export const components = {
-  public: component(publicBody),
-  restricted: component(either(question, lecture, course, memo)),
+  public: component(either(publicBody, publicPractice)),
+  restricted: component(either(question, practice, lecture, course, memo)),
   manifest: component(manifest),
 } as const;
