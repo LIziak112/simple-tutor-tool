@@ -5,6 +5,16 @@ export function assertEventMatch(condition) {
   if (!condition) throw new Error('EVENT_CONFLICT');
 }
 
+export function reviewProtocolEpoch(parent, event, slotState) {
+  assertEventMatch(parent && event?.kind === 'EvaluateSelf' && event.parentSeqs?.length === 1 &&
+    event.parentSeqs[0] === parent.seq && Number.isSafeInteger(parent.epoch) && Number.isSafeInteger(parent.errataEpoch) &&
+    Number.isSafeInteger(event.errataEpoch) && event.errataEpoch >= parent.errataEpoch);
+  const legacy = slotState.errataEpoch === undefined || event.seq <= (slotState.legacyThroughSeq ?? 0);
+  const protocol = legacy ? event.errataEpoch : parent.epoch + Math.max(1, event.errataEpoch) - Math.max(1, parent.errataEpoch);
+  assertEventMatch(protocol >= parent.epoch && protocol <= slotState.epoch);
+  return protocol;
+}
+
 function resolveMark(event, mark, run, parent) {
   assertEventMatch(event);
   const { sourceVersion, skeleton, payload } = event;
@@ -61,7 +71,7 @@ export function createMarkReader(prepare) {
 
   function markRun(db, id) {
     if (id === undefined || !hasTable(db, 'oc_runs')) return null;
-    return prepare(db, `SELECT r.lock, r.space, l.space_id AS lockSpace FROM oc_runs r
+    return prepare(db, `SELECT r.lock, r.space, r.state, l.errata_epoch AS firstEpoch, l.space_id AS lockSpace FROM oc_runs r
       LEFT JOIN snapshot_locks l ON l.lock_id=r.lock WHERE r.id=?`).get(id);
   }
 
@@ -118,24 +128,31 @@ export function createMarkReader(prepare) {
     const attempts = new Map();
     if (!rows.length && !revocations.size) return { marks: [], attempts, selfReviews };
     const run = markRun(db, runId);
+    const slots = run?.state ? JSON.parse(run.state).slots : [];
+    const counts = new Map();
     const ungradedSeals = new Set();
     const hasErased = hasTable(db, 'erased_mark_edges');
     const marks = rows.map((mark) => {
-      const { seq, attempt, epoch, human } = mark;
+      const { seq, attempt, epoch: errataEpoch, human } = mark;
       if (hasErased) assertEventMatch(!prepare(db, 'SELECT 1 FROM erased_mark_edges WHERE seq=?').get(seq));
       const { skeleton, payload } = resolveMark(readEvent(db, seq), mark, run, attempts.get(attempt));
       const i = skeleton.slot;
+      const binding = slots?.[i];
+      if (attempt === null) counts.set(i, (counts.get(i) ?? 0) + 1);
+      const protocol = binding?.errataEpoch !== undefined && seq > (binding.legacyThroughSeq ?? 0) && errataEpoch > 0;
+      const epoch = protocol ? counts.get(i) - 1 + errataEpoch - Math.max(1, run.firstEpoch) : errataEpoch;
+      assertEventMatch(Number.isSafeInteger(epoch) && epoch >= 0);
       if (attempt === null) {
         attempts.set(seq, skeleton);
         if (payload?.body?.type === 'Attempt') ungradedSeals.add(seq);
         const explicitBlank = payload?.body?.cmd?.answer === null || payload?.entries?.[0]?.payload?.kind === 'explicit_blank';
-        return { i, seq, epoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope, explicitBlank };
+        return { i, seq, epoch, errataEpoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope, explicitBlank };
       }
       ungradedSeals.delete(attempt);
       // 早期规则判分沿用了教师调用身份。旧记录按判分器恢复其真实权重。
       const source = human ? 'teacher' : 'deterministic';
       const weight = skeleton.envelope?.authority === source ? skeleton.envelope.authorityWeight : authorityWeights[source];
-      return { i, seq, attempt, epoch, human: Boolean(human), weight, bp: skeleton.bp };
+      return { i, seq, attempt, epoch, errataEpoch, human: Boolean(human), weight, bp: skeleton.bp };
     });
     for (const [seq, revoked] of revocations) {
       const mark = marks.find(m => m.seq === seq);

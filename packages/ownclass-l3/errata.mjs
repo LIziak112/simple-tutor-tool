@@ -1,0 +1,131 @@
+import { randomUUID } from 'node:crypto';
+import * as assets from '../ownclass-l1/assets.mjs';
+import { gradeDelivery, prepareDelivery } from './delivery.mjs';
+import { runPaper } from './evidence.mjs';
+import { releaseIfReady, step } from './run.mjs';
+
+function match(condition) {
+  if (!condition) throw new Error('EVENT_CONFLICT');
+}
+
+function revisedQuestion(paper, row, slot, entityId) {
+  const item = paper.items[slot];
+  if (!item) return false;
+  const source = paper.restricted.manifest?.items?.length ? item.entityId : JSON.parse(row.target)[2];
+  return source === entityId;
+}
+
+function replayGrade(question, slot, event) {
+  const payload = event.payload;
+  if (!payload) return null;
+  const cmd = payload.body?.cmd;
+  if (cmd?.type === 'attempt' && cmd.i === slot && Object.hasOwn(cmd, 'answer')) {
+    return gradeDelivery(prepareDelivery(question, { slot, answer: cmd.answer }));
+  }
+  if (payload.entries?.length === 1) return gradeDelivery(prepareDelivery(question, { slot, entries: payload.entries }));
+  return null;
+}
+
+export function createErrata(db, {
+  all, get, atomically, once, runFor, record, readLinkedEvent, latestAttempt, readRunMarks, addMark, saveState, notify, ok,
+}) {
+  function complete(row, i) {
+    const state = structuredClone(row.state);
+    const slot = state.slots[i];
+    const job = slot.pendingRegrade;
+    if (!job) return false;
+    match(slot.kind === 'auto' && slot.submitted && slot.versionId === job.versionId && slot.epoch === job.epoch);
+    const dispatch = readLinkedEvent(db, job.dispatchSeq)?.skeleton;
+    match(dispatch?.kind === 'Govern.Errata' && dispatch.slot === i && dispatch.errataEpoch === slot.errataEpoch &&
+      dispatch.eventId.startsWith('errata:' + job.versionId + ':') &&
+      get('SELECT run FROM event_links WHERE seq=?', job.dispatchSeq)?.run === row.id);
+    const attempt = latestAttempt(db, row, i);
+    match(attempt.seq === job.attemptSeq && attempt.seq < job.dispatchSeq);
+    const { items } = runPaper(db, row);
+    const grader = { id: 'system_auto_grader', space: row.space, role: 'teacher' };
+    const grade = replayGrade(items[i].restricted, i, readLinkedEvent(db, attempt.seq));
+    const events = [];
+    delete slot.pendingRegrade;
+    if (grade) {
+      const { bp } = grade;
+      addMark(grader, row, state, { i, bp, epoch: job.epoch }, false);
+      if (slot.bp === null) {
+        slot.bp = bp;
+        if (state.phase === 'IN_PROGRESS') slot.unlocked = true;
+      }
+      releaseIfReady(state, events);
+    }
+    saveState(grader, row, { state, events, authority: 'deterministic' }, readRunMarks(db, row.id));
+    notify(row, 'regrade', state, events);
+    return Boolean(grade);
+  }
+
+  function correct(actor, row, i, revision) {
+    const previous = row.state.slots[i];
+    const attempt = previous.submitted ? latestAttempt(db, row, i) : null;
+    const prior = readRunMarks(db, row.id);
+    const retainHuman = attempt && prior.some(m => m.attempt === attempt.seq && m.human);
+    const { state, events, dispatch } = step(row.state, { type: 'errata', i, revision, retainHuman });
+    const slot = state.slots[i];
+    const epoch = slot.errataEpoch;
+    const type = 'Govern.Errata';
+    const dispatchSeq = record(actor, row, state, type, {
+      slot: i, epoch, eventId: 'errata:' + revision.versionId + ':' + randomUUID(),
+      body: { type, i, epoch, revision: revision.revision },
+    });
+    const { restricted, items } = runPaper(db, { ...row, state });
+    match(items[i].errataEpoch === epoch);
+    const hasAnswer = Boolean(items[i].restricted.answers || Object.hasOwn(items[i].restricted, 'answer'));
+    if (dispatch.length && hasAnswer) {
+      slot.pendingRegrade = { dispatchSeq, versionId: slot.versionId, attemptSeq: attempt.seq, epoch: slot.epoch };
+    }
+    saveState(actor, row, { state, events }, prior);
+    notify(row, state.phase === 'RELEASED' ? 'confirm' : 'errata', state, events);
+    if (slot.pendingRegrade && restricted.type !== 'practice') complete(runFor(actor, row.id, 'teacher'), i);
+    return { runId: row.id, phaseAfterErrata: runFor(actor, row.id, 'teacher').state.phase, immediateAckPhase: state.phase };
+  }
+
+  function errata(actor, nonce, command) {
+    ok(actor?.role === 'teacher' && command && Object.keys(command).every(k => ['entityId', 'descriptor', 'runs', 'slot'].includes(k)));
+    const { entityId, descriptor, runs, slot } = command;
+    ok(typeof entityId === 'string' && entityId && descriptor && typeof descriptor === 'object' && !Array.isArray(descriptor));
+    ok(Array.isArray(runs) && runs.length && new Set(runs).size === runs.length && Number.isSafeInteger(slot) && slot >= 0);
+    const request = { type: 'errata', entityId, descriptor, runs, slot };
+    return atomically(() => once(actor, null, 'errata', nonce, request, () => {
+      const targets = runs.map(id => {
+        const row = runFor(actor, id, 'teacher');
+        ok(revisedQuestion(runPaper(db, row), row, slot, entityId));
+        return row;
+      });
+      const branches = new Map();
+      const ack = targets.map(row => {
+        const previousVersionId = row.state.slots[slot].versionId ?? null;
+        const key = JSON.stringify([row.lock, previousVersionId]);
+        if (!branches.has(key)) {
+          branches.set(key, assets.appendLockedRevision(db, {
+            spaceId: actor.space, lockId: row.lock, slot, entityId, previousVersionId, descriptor,
+          }));
+        }
+        return correct(actor, row, slot, branches.get(key));
+      });
+      return { ack };
+    }).ack);
+  }
+
+  function drainErrata() {
+    if (db.inTransaction ?? db.isTransaction) return 0;
+    let processed = 0;
+    for (const { id, space } of all(`SELECT id,space FROM oc_runs WHERE instr(state,'"pendingRegrade":')>0 ORDER BY id`)) {
+      const grader = { id: 'system_auto_grader', space, role: 'teacher' };
+      atomically(() => {
+        const row = runFor(grader, id, 'teacher');
+        for (const [i, slot] of row.state.slots.entries()) {
+          if (slot.pendingRegrade && complete(runFor(grader, id, 'teacher'), i)) processed += 1;
+        }
+      });
+    }
+    return processed;
+  }
+
+  return { errata, drainErrata };
+}

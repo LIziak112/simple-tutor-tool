@@ -1,4 +1,4 @@
-import { readEntityComponents, readLockedComponent } from '../ownclass-l1/assets.mjs';
+import { readEntityComponents, readLockedPaper } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
 import { computeRunArbitration, readLinkedEvent } from '../ownclass-l3/flow.mjs';
 import { classifyRetrievalContext } from './classifier.mjs';
@@ -326,7 +326,7 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
       };
     }
 
-    const locked = readLockedComponent(db, row.lock);
+    const locked = readLockedPaper(db, row.space, row.lock, { versions: state.slots.map(s => s.versionId ?? null) });
     const questionPayload = isTeacher || effectiveReleased ? locked.restricted : locked.public;
     const slots = decisions.map((s, slotIdx) => {
       const meta = core.readDraftMeta(actor, runId, slotIdx);

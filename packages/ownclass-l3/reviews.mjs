@@ -13,7 +13,7 @@ export function createReviews(db, {
         ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
         const parent = latestAttempt(db, row, slot);
         const eventSeq = record(actor, row, state, 'EvaluateSelf', {
-          slot, epoch: state.slots[slot].epoch, bp, parent, payload: { selfReviewBp: bp, slot },
+          slot, epoch: state.slots[slot].errataEpoch ?? Math.max(1, parent.errataEpoch), bp, parent, payload: { selfReviewBp: bp, slot },
         });
         run('INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)', eventSeq, id, slot, parent.seq, bp);
         afterCommit(db, afterWrite);
@@ -42,7 +42,7 @@ export function createReviews(db, {
           const { rev } = page(actor, id, slot, 'red');
           write(actor, id, 'red:' + token, { type: 'draft', i: slot, layer: 'red', rev, text: redPenInk });
         }
-        const eventSeq = record(actor, row, state, 'Synthesize', { slot, epoch: state.slots[slot].epoch, parent, payload });
+        const eventSeq = record(actor, row, state, 'Synthesize', { slot, epoch: state.slots[slot].errataEpoch ?? Math.max(1, parent.errataEpoch), parent, payload });
         run('INSERT INTO slot_reflections(event_seq,run_id,slot,stuck_at,error_cause,note_text) VALUES(?,?,?,?,?,?)',
           eventSeq, id, slot, stuckAt, errorCause, noteText);
         afterCommit(db, afterWrite);

@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { readComponent, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
+import { readComponent, transaction } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
 import { afterCommit } from '../ownclass-l1/transaction.mjs';
 import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
-import { evidenceWriter, exposureFor, lockedQuestions, questionKeys, recordObservation } from './evidence.mjs';
+import { evidenceWriter, exposureFor, lockedQuestions, questionKeys, recordObservation, runPaper } from './evidence.mjs';
+import { createErrata } from './errata.mjs';
+export { reviewProtocolEpoch } from './marks.mjs';
 import { deliveryFact, frozenDrafts, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
 import { createGradeBatch, createVerdictWriter } from './grading.mjs';
 import { releaseIfReady, start, step } from './run.mjs';
@@ -195,14 +197,14 @@ export function connect(db, { deferDrain = false } = {}) {
     const teacher = a.role === 'teacher';
     ok(teacher || a.role === 'student');
     const row = get(
-      `SELECT r.student, r.score, r.lock, json_extract(r.state,'$.phase') phase
+      `SELECT r.student, r.score, r.lock, r.space, r.state, json_extract(r.state,'$.phase') phase
        FROM oc_runs r JOIN snapshot_locks l
        ON r.lock=l.lock_id AND r.space=l.space_id WHERE r.space=? AND r.id=?`,
       a.space,
       id,
     );
     ok(row && (teacher || (row.student === a.id && row.phase !== 'NOT_STARTED')));
-    const locked = readLockedComponent(db, row.lock);
+    const locked = runPaper(db, { ...row, state: JSON.parse(row.state) });
     const res = { question: teacher ? locked.restricted : locked.public };
     if (teacher || row.phase === 'RELEASED') {
       Object.assign(res, { score: row.score, concepts: concepts(row.lock) });
@@ -238,7 +240,7 @@ export function connect(db, { deferDrain = false } = {}) {
       });
   }
 
-  function drain() {
+  function drainProjections() {
     if (db.inTransaction ?? db.isTransaction) return;
     transaction(db, () => {
       for (const { target, v } of all('SELECT target, v FROM oc_views WHERE applied < v')) {
@@ -253,7 +255,6 @@ export function connect(db, { deferDrain = false } = {}) {
       for (const hook of drainHooks) hook();
     });
   }
-  if (!deferDrain) drain();
 
   function createCohort(t, cohortId, lockId, entityId, policy = {}, deadlineMs = null) {
     check(t);
@@ -279,13 +280,13 @@ export function connect(db, { deferDrain = false } = {}) {
     ok(t.role === 'teacher');
     const target = key({ space: t.space, id: student }, entity);
     transaction(db, () => {
-      const row = get('SELECT weights FROM snapshot_locks WHERE lock_id=? AND space_id=?', lockId, t.space);
+      const row = get('SELECT weights,errata_epoch FROM snapshot_locks WHERE lock_id=? AND space_id=?', lockId, t.space);
       ok(row && JSON.parse(row.weights).length === kinds.length);
       if (opts.cohortId) {
         const cohort = get('SELECT * FROM cohort_sessions WHERE cohort_id=? AND space_id=?', opts.cohortId, t.space);
         ok(cohort && cohort.lock_id === lockId && cohort.entity_id === entity);
       }
-      const state = start(kinds);
+      const state = start(kinds, Math.max(1, row.errata_epoch));
       if (opts.originEntityIds !== undefined) {
         ok(Array.isArray(opts.originEntityIds) && opts.originEntityIds.length === kinds.length);
         const questions = lockedQuestions(db, { space: t.space, lock: lockId, state });
@@ -455,7 +456,7 @@ export function connect(db, { deferDrain = false } = {}) {
   }
 
   function afterWrite() {
-    if (!paused) drain();
+    if (!paused) drainProjections();
   }
 
   const runFor = (actor, id, role) => readRunRow(db, actor, id, role);
@@ -506,7 +507,8 @@ export function connect(db, { deferDrain = false } = {}) {
   }
 
   function addMark(actor, row, state, cmd, human, payload) {
-    const { i, epoch, bp } = cmd;
+    const { i, bp } = cmd;
+    const epoch = state.slots[i].errataEpoch ?? Math.max(1, cmd.epoch);
     const parent = latestAttempt(db, row, i);
     const mark = record(actor, row, state, 'Evaluate', {
       authority: human ? 'teacher' : 'deterministic',
@@ -553,13 +555,13 @@ export function connect(db, { deferDrain = false } = {}) {
     const kind = type === 'attempt' ? 'Attempt' : type === 'hint' ? 'ObserveAid' : 'Govern';
     const seq = record(actor, row, state, kind, {
       authority: automatic ? 'deterministic' : actor.role,
-      slot: i ?? options.observedSlot ?? null, epoch: type === 'attempt' ? state.slots[i].epoch : epoch ?? 0,
+      slot: i ?? options.observedSlot ?? null, epoch: type === 'attempt' ? state.slots[i].errataEpoch ?? 1 : epoch ?? 0,
       body: { cmd, dispatch, ...(type === 'attempt' ? freeze(i) : {}) },
       payload: options.observationType === 'reveal' ? { observationType: 'reveal' } : undefined,
       question: options.question,
     });
     if (type === 'attempt') {
-      run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', id, seq, i, state.slots[i].epoch);
+      run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', id, seq, i, state.slots[i].errataEpoch ?? 1);
     }
     if (type === 'seal' && prev.phase !== state.phase) {
       const questions = lockedQuestions(db, row);
@@ -814,6 +816,7 @@ export function connect(db, { deferDrain = false } = {}) {
     const state = structuredClone(row.state);
     const slot = state.slots[i];
     const seq = addMark(actor, row, state, cmd, true, verdict.payload);
+    delete slot.pendingRegrade;
     Object.assign(slot, { bp, needs_human_recheck: false });
     if (state.phase === 'SUBMITTED_FROZEN' && publicationAllowed(row)) state.published = true;
     const events = [];
@@ -845,6 +848,16 @@ export function connect(db, { deferDrain = false } = {}) {
   const revoke = createRevoker(db, {
     atomically, get, run, runFor, once, record, readLinkedEvent, readRunMarks, latestAttempt, reduce, saveState, notify,
   });
+
+  const { errata, drainErrata } = createErrata(db, {
+    all, get, atomically, once, runFor, record, readLinkedEvent, latestAttempt, readRunMarks, addMark, saveState, notify, ok,
+  });
+
+  function drain() {
+    drainErrata();
+    drainProjections();
+  }
+  if (!deferDrain) drain();
 
   function publishCohort(actor, cohortId, token, detail) {
     check(actor);
@@ -954,6 +967,8 @@ export function connect(db, { deferDrain = false } = {}) {
     verdict,
     gradeAndRelease,
     revoke,
+    errata,
+    drainErrata,
     prepare,
     read: (a, e) => prepare(a, e)(),
     drain,
