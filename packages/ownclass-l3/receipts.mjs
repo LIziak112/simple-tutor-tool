@@ -36,6 +36,10 @@ export function createReceipts(db) {
     const operationKey = digest([...owner, kind, nonce]);
     const requestDigest = digest(request);
     const detail = options.detail === undefined ? null : digest(options.detail);
+    if (options.alternateKind) {
+      const alternate = byOperation.get(digest([...owner, options.alternateKind, nonce]));
+      if (alternate && JSON.parse(alternate.receipt).group === options.group) conflict();
+    }
     const saved = byOperation.get(operationKey);
     if (saved) {
       const receipt = JSON.parse(saved.receipt);
@@ -59,7 +63,7 @@ export function createReceipts(db) {
       } while (byKey.get(k));
     }
     const { ack, ...data } = perform();
-    insert.run(k, JSON.stringify(body), JSON.stringify(ack), operationKey, requestDigest, JSON.stringify({ detail, data }));
+    insert.run(k, JSON.stringify(body), JSON.stringify(ack), operationKey, requestDigest, JSON.stringify({ detail, data, group: options.group }));
     return { ...data, ack };
   };
 }

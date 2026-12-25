@@ -133,19 +133,10 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
       ok(validId(body.run) && typeof body.nonce === 'string' && body.nonce.length > 0);
       const grades = body.grades ?? [];
       ok(Array.isArray(grades) && (body.release === undefined || typeof body.release === 'boolean'));
-      const out = core.atomically(() => {
-        const seen = new Set();
-        for (const g of grades) {
-          ok(g && Number.isInteger(g.slot) && Number.isInteger(g.bp) && !seen.has(g.slot));
-          ok(Object.keys(g).every(key => ['slot', 'epoch', 'bp', 'confirm'].includes(key)));
-          seen.add(g.slot);
-          const epoch = g.epoch ?? core.inspect(asTeacher, body.run).slots[g.slot]?.epoch;
-          const stepToken = body.nonce + ':g:' + g.slot + ':e' + epoch;
-          core.verdict(asTeacher, body.run, grades.length === 1 ? body.nonce : stepToken, { ...g, stepToken });
-        }
-        const ack = body.release !== false ? core.write(asTeacher, body.run, body.nonce + ':pub', { type: 'publish' }) : null;
-        return { ok: true, runId: body.run, phase: ack?.phase ?? core.inspect(asTeacher, body.run).phase };
-      });
+      for (const grade of grades) {
+        ok(grade && typeof grade === 'object' && Object.keys(grade).every(key => ['slot', 'epoch', 'bp', 'confirm'].includes(key)));
+      }
+      const out = core.gradeAndRelease(asTeacher, body.run, body.nonce, { grades, release: body.release !== false });
       res.end(JSON.stringify(out));
       return true;
     }

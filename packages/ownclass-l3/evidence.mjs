@@ -9,6 +9,21 @@ export function lockedQuestions(db, row) {
   return body.questions ?? body.items ?? [body];
 }
 
+export function exposureFor(state, slot) {
+  return state.slots[slot]?.exposure ?? state.exposure ?? 0;
+}
+
+export function recordObservation(previous, state, slot, observationType) {
+  if (observationType === 'reveal') state.exposure = 3;
+  if (state.slots.length === 1) return;
+  // 旧场次只有全卷水位，保留既有暴露。新提示只提升所指题目，无题号的原生命令仍作用于全卷。
+  const level = observationType === 'reveal' ? 3 : 2;
+  for (const [i, item] of state.slots.entries()) {
+    const before = exposureFor(previous, i);
+    item.exposure = slot === null || slot === i ? Math.max(before, level) : before;
+  }
+}
+
 function outputForm(question) {
   const type = question?.type ?? question?.kind;
   if (['choice', 'multi', 'judge', 'matching', 'ordering'].includes(type)) return 'recognition';
@@ -38,7 +53,7 @@ export function evidenceWriter(db, { get, all, run, concepts }) {
     const prior = parent?.envelope;
     const envelope = {
       authority,
-      exposure: prior?.exposure ?? state.exposure ?? 0,
+      exposure: prior?.exposure ?? exposureFor(state, slot),
       ai: prior?.ai ?? state.ai ?? 0,
       container: prior?.container ?? row.policy.containerKind ?? 'assignment',
     };
