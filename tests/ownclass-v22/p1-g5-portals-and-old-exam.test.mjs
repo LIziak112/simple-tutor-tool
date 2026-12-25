@@ -183,9 +183,28 @@ test('G5 (P1-1): Old-Exam full lifecycle (4 migration sections, answered_once/NU
     });
     svc.core.write(studentActor, 'run_sec_frozen', 'b_frz', { type: 'begin' });
     svc.core.write(studentActor, 'run_sec_frozen', 'att_frz_0', { type: 'attempt', i: 0, answer: 'x=3' });
+    // 保留仅交第一槽的对照，封卷后第二槽不得补判，原作答和已判结果也不能变动。
+    db.exec('SAVEPOINT unanswered_slot');
+    try {
+      svc.core.write(studentActor, 'run_sec_frozen', 'seal_frz', { type: 'seal' });
+      svc.core.write(teacherActor, 'run_sec_frozen', 'g_frz_0', { type: 'grade', i: 0, epoch: 0, bp: 10000 });
+      const marks = () => db.prepare('SELECT * FROM oc_marks WHERE run=? ORDER BY seq').all('run_sec_frozen');
+      const original = marks();
+      assert.deepEqual(original.map(m => [m.slot, m.attempt]), [[0, null], [0, original[0].seq]]);
+      const changes = () => db.prepare('SELECT total_changes() AS n').get().n;
+      const before = changes();
+      assert.throws(() => svc.core.write(teacherActor, 'run_sec_frozen', 'g_frz_1',
+        { type: 'grade', i: 1, epoch: 0, bp: 8000 }), /INVALID_OR_DENIED/);
+      assert.equal(changes(), before);
+      assert.deepEqual(marks(), original);
+    } finally {
+      db.exec('ROLLBACK TO unanswered_slot; RELEASE unanswered_slot');
+    }
+    svc.core.write(studentActor, 'run_sec_frozen', 'att_frz_1', { type: 'attempt', i: 1, answer: 'step1,step2' });
     svc.core.write(studentActor, 'run_sec_frozen', 'seal_frz', { type: 'seal' });
     svc.core.write(teacherActor, 'run_sec_frozen', 'g_frz_0', { type: 'grade', i: 0, epoch: 0, bp: 10000 });
     svc.core.write(teacherActor, 'run_sec_frozen', 'g_frz_1', { type: 'grade', i: 1, epoch: 0, bp: 8000 });
+    assert.deepEqual(svc.core.inspect(teacherActor, 'run_sec_frozen').slots.map(slot => slot.bp), [10000, 8000]);
     const frozenStudentView = svc.projections.assembleInteractionView(studentActor, 'run_sec_frozen');
     assert.equal(frozenStudentView.phase, 'SUBMITTED_FROZEN');
     assert.equal(frozenStudentView.score, undefined);

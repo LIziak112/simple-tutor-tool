@@ -144,9 +144,18 @@ test('M08', t => {
 });
 
 test('M09', t => {
-  let state = start(['auto']);
-  for (const type of ['begin', 'seal', 'publish']) state = step(state, { type }).state;
-  const released = step(state, { type: 'grade', i: 0, epoch: 0, bp: 7500 });
+  const active = step(start(['auto']), { type: 'begin' }).state;
+  const publish = current => step(step(current, { type: 'seal' }).state, { type: 'publish' }).state;
+  const grade = { type: 'grade', i: 0, epoch: 0, bp: 7500 };
+  const empty = publish(active);
+  const original = structuredClone(empty);
+  assert.equal(empty.phase, 'RELEASED');
+  assert.throws(() => step(empty, grade), /INVALID_OR_DENIED/);
+  assert.deepEqual(empty, original);
+  const answer = step(active, { type: 'attempt', i: 0, answer: '3' }).state;
+  const state = publish(answer);
+  assert.equal(state.phase, 'SUBMITTED_FROZEN');
+  const released = step(state, grade);
   assert.equal(released.state.phase, 'RELEASED');
   assert.deepEqual(released.events, ['Govern.RunReleased']);
   const corrected = step(released.state, { type: 'errata', i: 0 });

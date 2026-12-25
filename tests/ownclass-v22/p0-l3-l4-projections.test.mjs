@@ -247,10 +247,39 @@ test('L3-L4 End-to-End Business Projections (4.1 / 4.2 / 4.5), Draft answered_on
     ).json();
     assert.equal(pLegacy.changeCount, null);
 
+    // 单独封存原有草稿或提示，未交付的两槽都不能产生评分。回滚后再走真实交付流程。
+    function rejectUnanswered(run, bp) {
+      db.exec('SAVEPOINT unanswered');
+      try {
+        const closed = core.write(stuActor, run, 'empty-seal', { type: 'seal' });
+        assert.equal(closed.phase, 'SUBMITTED_FROZEN');
+        const changes = () => db.prepare('SELECT total_changes() AS n').get().n;
+        const before = changes();
+        for (const i of [0, 1]) {
+          assert.throws(() => core.write(tchActor, run, 'empty-grade-' + i, { type: 'grade', i, epoch: 0, bp }),
+            /INVALID_OR_DENIED/);
+          assert.equal(changes(), before);
+        }
+        assert.deepEqual(db.prepare('SELECT * FROM oc_marks WHERE run=?').all(run), []);
+      } finally {
+        db.exec('ROLLBACK TO unanswered; RELEASE unanswered');
+      }
+      assert.equal(core.inspect(tchActor, run).phase, 'IN_PROGRESS');
+    }
+    rejectUnanswered('run-1', 5000);
+    for (const [i, answer] of ['x=3', 'new-step'].entries()) {
+      const sent = await post('/write', {
+        run: 'run-1', nonce: 'answer-' + i, command: { type: 'attempt', i, answer },
+      }, { cookie: stuCookie });
+      assert.equal(sent.status, 200);
+      assert.equal((await sent.json()).phase, 'IN_PROGRESS');
+    }
+
     // 4) Module 4.5 Interaction View before release hides analysisMd & unreleased scores
     await post('/write', { run: 'run-1', nonce: 'n2', command: { type: 'seal' } }, { cookie: stuCookie });
     await post('/write', { run: 'run-1', nonce: 'n3', command: { type: 'grade', i: 0, epoch: 0, bp: 5000 } }, { cookie: tchCookie });
     await post('/write', { run: 'run-1', nonce: 'n4', command: { type: 'grade', i: 1, epoch: 0, bp: 5000 } }, { cookie: tchCookie });
+    assert.deepEqual(core.inspect(tchActor, 'run-1').slots.map(slot => slot.bp), [5000, 5000]);
 
     const preReleaseView = await (await post('/view/interaction', { run: 'run-1' }, { cookie: stuCookie })).json();
     assert.equal(preReleaseView.effectiveReleased, false);
@@ -309,9 +338,13 @@ test('L3-L4 End-to-End Business Projections (4.1 / 4.2 / 4.5), Draft answered_on
     core.create(tchActor, 'run-2', 'stu-link-1', 'lock-eq-1', 'q-eq', ['auto', 'manual']);
     core.write(stuActor, 'run-2', 'r2-1', { type: 'begin' });
     core.write(stuActor, 'run-2', 'r2-2', { type: 'hint' });
+    rejectUnanswered('run-2', 10000);
+    core.write(stuActor, 'run-2', 'r2-answer-0', { type: 'attempt', i: 0, answer: '3' });
+    core.write(stuActor, 'run-2', 'r2-answer-1', { type: 'attempt', i: 1, answer: '两边同时除以 2' });
     core.write(stuActor, 'run-2', 'r2-3', { type: 'seal' });
     core.write(tchActor, 'run-2', 'r2-4', { type: 'grade', i: 0, epoch: 0, bp: 10000 });
     core.write(tchActor, 'run-2', 'r2-5', { type: 'grade', i: 1, epoch: 0, bp: 10000 });
+    assert.deepEqual(core.inspect(tchActor, 'run-2').slots.map(slot => slot.bp), [10000, 10000]);
     core.write(tchActor, 'run-2', 'r2-6', { type: 'publish' });
 
     const fragileGaps = await (await post('/facets/gaps', { includeCleared: false }, { cookie: stuCookie })).json();
