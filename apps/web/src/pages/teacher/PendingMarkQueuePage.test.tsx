@@ -42,6 +42,7 @@ function makeCard(overrides: Partial<PendingMarkCard> = {}): PendingMarkCard {
     deliveryId: "deliv_card_1",
     slotId: "response",
     targetUnitId: "auto_response",
+    latestCasRevision: 0,
     studentId: STUDENT_A,
     studentName: "张三",
     type: "solve",
@@ -89,6 +90,44 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+function targetOf(card: PendingMarkCard) {
+  return {
+    scope: "slot", deliveryId: card.deliveryId, nodeId: card.nodeId,
+    slotId: card.slotId, unitId: card.targetUnitId,
+  };
+}
+
+function markResponse(card: PendingMarkCard, factId: string, casRevision: number, body: Record<string, unknown>) {
+  const { runId, nodeId, slotId, deliveryId } = card;
+  const marked = body["action"] === "assert";
+  const verdictFields = marked ? {
+    outcome: body["outcome"], score: body["score"], rationale: body["rationale"],
+  } : {};
+  const delivery = {
+    runId, nodeId, factId: deliveryId, entries: [{
+      slotId, payload: { kind: "artifact_ref", ref: { driverId: "ownclass.ink", artifactId: "ink_card_1", revision: 1 } },
+    }],
+  };
+  const node = {
+    nodeId, allowedCommands: ["record_verdict"], hasPendingEval: !marked,
+    attempts: [{ deliveries: [delivery] }],
+    feedback: {
+      verdictFields,
+      unitVerdicts: [{
+        target: targetOf(card), status: marked ? "resolved" : "pending", latestCasRevision: casRevision,
+        ...verdictFields, ...(marked ? { winningLane: "manual", winningFactId: factId } : {}),
+      }],
+    },
+  };
+  return jsonResponse({
+    ok: true,
+    value: {
+      fact: { factId, casRevision, runSeq: casRevision },
+      view: { runId, nodes: { [nodeId]: node } },
+    },
+  });
+}
+
 function setPendingMarks(cards: PendingMarkCard[]): void {
   const payload: { ok: true; data: PendingMarkListData } = {
     ok: true,
@@ -121,7 +160,7 @@ beforeEach(() => {
   coursesResponder = async () =>
     jsonResponse({ ok: true, data: { courses: [] } });
   let seq = 0;
-  kernelCommandResponder = async ({ runId, portalHeader }) => {
+  kernelCommandResponder = async ({ portalHeader, body }) => {
     if (portalHeader !== "teacher") {
       return jsonResponse(
         {
@@ -136,13 +175,7 @@ beforeEach(() => {
       );
     }
     seq += 1;
-    return jsonResponse({
-      ok: true,
-      value: {
-        fact: { factId: `vf_manual_${seq}`, casRevision: seq },
-        view: { runId, nodes: {} },
-      },
-    });
+    return markResponse(makeCard(), `vf_manual_${seq}`, seq, body);
   };
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -191,8 +224,11 @@ beforeEach(() => {
     const cmdMatch = url.pathname.match(/^\/api\/kernel\/runs\/([^/]+)\/commands$/);
     if (cmdMatch && (init?.method ?? "GET").toUpperCase() === "POST") {
       const runId = decodeURIComponent(cmdMatch[1] ?? "");
-      const rawBody = typeof init?.body === "string" ? init.body : "{}";
-      const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+      if (typeof init?.body !== "string" || init.credentials !== "include" ||
+          headers.get("content-type") !== "application/json" || headers.get("x-portal") !== "teacher") {
+        throw new Error("教师批改请求缺少正文、身份或请求头");
+      }
+      const parsedBody = JSON.parse(init.body);
       const cmd: RecordedKernelCommand = {
         runId,
         portalHeader: headers.get("x-portal"),
@@ -254,6 +290,35 @@ describe("PendingMarkQueuePage 快捷键与导航", () => {
 });
 
 describe("PendingMarkQueuePage V3 Kernel 批改与进度", () => {
+  it.each(["旧卡缺版本", "目标单元无效"])("%s 时仅可查看，键盘和按钮均不得提交", async issue => {
+    const card = { ...makeCard() };
+    if (issue === "旧卡缺版本") delete card.latestCasRevision;
+    else card.targetUnitId = "缺失的评分单元";
+    setPendingMarks([card]);
+    renderPage();
+    await screen.findByRole("article", { name: "待批卡片：张三" });
+    expect(screen.getByText(/缺少完整的批改目标或版本/)).toBeVisible();
+    const wrong = screen.getByRole("button", { name: /标错（2）/ });
+    expect(wrong).toBeDisabled();
+    fireEvent.click(wrong);
+    for (const key of ["1", "2", "u"]) fireEvent.keyDown(window, { key });
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/1");
+    expect(recordedCommands).toEqual([]);
+    expect(forbiddenLegacyUrls).toEqual([]);
+  });
+
+  it("无效回执不能算作批完，也不能用来撤销", async () => {
+    setPendingMarks([makeCard()]);
+    kernelCommandResponder = async () => jsonResponse({ ok: true, value: { fact: null } });
+    renderPage();
+    await screen.findByRole("article", { name: "待批卡片：张三" });
+    fireEvent.keyDown(window, { key: "1" });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/批改未保存.*批改结果不完整/);
+    expect(screen.getByRole("button", { name: /撤销上一题/ })).toBeDisabled();
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/1");
+    expect(recordedCommands).toHaveLength(1);
+  });
+
   it("lesson（讲练）来源卡片：徽章「讲练」+ 上下文为讲义标题", async () => {
     setPendingMarks([
       makeCard({
@@ -309,13 +374,14 @@ describe("PendingMarkQueuePage V3 Kernel 批改与进度", () => {
       action: "assert",
       runId: "run_card_1",
       lane: "manual",
-      expectedRevision: "append_only",
+      expectedRevision: 0,
       outcome: "correct",
       score: 1,
       rationale: "过程清晰",
       target: {
         scope: "slot",
         deliveryId: "deliv_card_1",
+        nodeId: "node_unit_2",
         slotId: "response",
         unitId: "auto_response",
       },
@@ -340,6 +406,8 @@ describe("PendingMarkQueuePage V3 Kernel 批改与进度", () => {
       kind: "record_verdict",
       action: "assert",
       lane: "manual",
+      expectedRevision: 0,
+      target: targetOf(makeCard()),
       outcome: "incorrect",
       score: 0,
     });
@@ -350,7 +418,7 @@ describe("PendingMarkQueuePage V3 Kernel 批改与进度", () => {
     expect(screen.getByTestId("mark-progress")).toHaveTextContent("1/1");
   });
 
-  it("批改失败回滚：卡片插回原位并显示错误提示，进度回到 0/1", async () => {
+  it.each([503, 409])("批改失败回滚（HTTP %i），卡片插回原位并显示错误提示，进度回到 0/1", async status => {
     setPendingMarks([makeCard({ studentName: "张三" })]);
     kernelCommandResponder = async () =>
       jsonResponse(
@@ -362,14 +430,14 @@ describe("PendingMarkQueuePage V3 Kernel 批改与进度", () => {
             retryable: true,
           },
         },
-        409,
+        status,
       );
     renderPage();
     await screen.findByRole("article", { name: "待批卡片：张三" });
 
     fireEvent.keyDown(window, { key: "2" });
     await waitFor(() =>
-      expect(screen.getByRole("alert")).toHaveTextContent("批改未保存"),
+      expect(screen.getByRole("alert")).toHaveTextContent(status === 409 ? "批改记录已更新，请刷新后核对" : "批改未保存"),
     );
     await waitFor(() =>
       expect(
@@ -377,6 +445,42 @@ describe("PendingMarkQueuePage V3 Kernel 批改与进度", () => {
       ).toBeInTheDocument(),
     );
     expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/1");
+    expect(recordedCommands).toHaveLength(1);
+  });
+
+  it("待批队列遇版本冲突锁定提交，刷新后只用新版本与新操作号重试", async () => {
+    const oldCard = makeCard({ latestCasRevision: 2 });
+    const freshCard = makeCard({ latestCasRevision: 4 });
+    setPendingMarks([oldCard]);
+    kernelCommandResponder = async ({ body }) => {
+      if (recordedCommands.length === 1) {
+        return jsonResponse({
+          ok: false, error: { code: "WORKFLOW_MUTATION_CONFLICT", message: "记录已更新，请刷新后重试" },
+        }, 409);
+      }
+      setPendingMarks([]);
+      return markResponse(freshCard, "vf_after_refresh", 5, body);
+    };
+    renderPage();
+    await screen.findByRole("article", { name: "待批卡片：张三" });
+    fireEvent.keyDown(window, { key: "1" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("批改记录已更新，请刷新后核对");
+    expect(screen.getByRole("button", { name: /标错（2）/ })).toBeDisabled();
+    fireEvent.keyDown(window, { key: "1" });
+    expect(recordedCommands).toHaveLength(1);
+    setPendingMarks([freshCard]);
+    fireEvent.click(screen.getByRole("button", { name: "刷新待批队列" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /标错（2）/ })).toBeEnabled());
+    fireEvent.keyDown(window, { key: "1" });
+    await screen.findByText("本组待批题已全部批完");
+    await waitFor(() => expect(recordedCommands).toHaveLength(2));
+    expect(recordedCommands.map(c => c.body["expectedRevision"])).toEqual([2, 4]);
+    for (const command of recordedCommands) {
+      expect(command.body).toMatchObject({
+        action: "assert", target: targetOf(oldCard), score: 1, operationId: expect.any(String),
+      });
+    }
+    expect(recordedCommands[0]?.body["operationId"]).not.toBe(recordedCommands[1]?.body["operationId"]);
   });
 });
 
@@ -419,6 +523,7 @@ describe("PendingMarkQueuePage 撤销（U）", () => {
       runId: "run_card_1",
       revokedFactId: "vf_manual_1",
       expectedRevision: 1,
+      target: targetOf(makeCard()),
     });
     await waitFor(() =>
       expect(
@@ -725,17 +830,18 @@ describe("PendingMarkQueuePage F-04 实时派生回插与 F-05 幂等 operationI
       jsonResponse({ ok: true, data: { marks: serverGradedZhang ? [cardLi] : [cardZhang, cardLi] } });
 
     let assertCalls = 0;
-    kernelCommandResponder = async ({ runId, body }) => {
+    kernelCommandResponder = async ({ body }) => {
       if (body["action"] === "assert") {
         assertCalls += 1;
         if (assertCalls === 1) {
           return jsonResponse({ ok: false, error: { code: "STATE_NOT_ALLOWED", message: "网关响应超时", retryable: true } }, 504);
         }
         serverGradedZhang = true;
-        return jsonResponse({ ok: true, value: { fact: { factId: "vf_idempotent_1", casRevision: 1 }, view: { runId, nodes: {} } } });
+        return markResponse(cardZhang, "vf_idempotent_1", 1, body);
       }
       serverGradedZhang = false;
-      return jsonResponse({ ok: true, value: { fact: { factId: "vf_rev_1", casRevision: 2 }, view: { runId, nodes: {} } } });
+      cardZhang.latestCasRevision = 2;
+      return markResponse(cardZhang, "vf_rev_1", 2, body);
     };
 
     renderPage();
@@ -752,6 +858,7 @@ describe("PendingMarkQueuePage F-04 实时派生回插与 F-05 幂等 operationI
     const firstOpId = recordedCommands[0]?.body["operationId"];
     expect(typeof firstOpId).toBe("string");
     expect(recordedCommands[1]?.body["operationId"]).toBe(firstOpId);
+    expect(recordedCommands[1]).toEqual(recordedCommands[0]);
 
     await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：李四" })).toBeInTheDocument());
     expect(screen.getByTestId("mark-progress")).toHaveTextContent("1/2");
@@ -764,6 +871,7 @@ describe("PendingMarkQueuePage F-04 实时派生回插与 F-05 幂等 operationI
     await waitFor(() => expect(recordedCommands).toHaveLength(3));
     expect(recordedCommands[2]?.body).toMatchObject({
       kind: "record_verdict", action: "revoke", revokedFactId: "vf_idempotent_1", expectedRevision: 1,
+      target: targetOf(cardZhang),
     });
     expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/2");
   });
@@ -777,18 +885,19 @@ describe("PendingMarkQueuePage F-04 实时派生回插与 F-05 幂等 operationI
     let failNextAssert = true;
     let seq = 0;
     kernelCommandResponder = async ({ runId, body }) => {
+      const card = runId === cardLi.runId ? cardLi : cardZhang;
       if (body["action"] === "assert") {
         if (failNextAssert) {
           failNextAssert = false;
           return jsonResponse({ ok: false, error: { code: "STATE_NOT_ALLOWED", message: "保存暂时失败", retryable: true } }, 500);
         }
         seq += 1;
-        const target = body["target"] as { deliveryId?: string };
-        serverRemaining.delete(target?.deliveryId === "deliv_card_2" ? cardLi.id : cardZhang.id);
-        return jsonResponse({ ok: true, value: { fact: { factId: `vf_tail_${seq}`, casRevision: seq }, view: { runId, nodes: {} } } });
+        serverRemaining.delete(card.id);
+        return markResponse(card, `vf_tail_${seq}`, seq === 2 ? 3 : 1, body);
       }
-      serverRemaining.add(body["revokedFactId"] === "vf_tail_1" ? cardLi.id : cardZhang.id);
-      return jsonResponse({ ok: true, value: { fact: { factId: `vf_tail_rev_${seq}`, casRevision: seq + 10 }, view: { runId, nodes: {} } } });
+      serverRemaining.add(card.id);
+      card.latestCasRevision = 2;
+      return markResponse(card, `vf_tail_rev_${seq}`, 2, body);
     };
 
     renderPage();
@@ -815,6 +924,7 @@ describe("PendingMarkQueuePage F-04 实时派生回插与 F-05 幂等 operationI
     expect(screen.getByText("第 2 / 2 张")).toBeInTheDocument();
     expect(screen.getByLabelText(/评语/)).toHaveValue("李四尾卡评语");
     expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/2");
+    await waitFor(() => expect(screen.getByRole("button", { name: /标错（2）/ })).toBeEnabled());
 
     fireEvent.keyDown(window, { key: "1" });
     await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：张三" })).toBeInTheDocument());
@@ -828,5 +938,16 @@ describe("PendingMarkQueuePage F-04 实时派生回插与 F-05 幂等 operationI
     await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：张三" })).toBeInTheDocument());
     expect(screen.getByText("第 1 / 1 张")).toBeInTheDocument();
     expect(screen.getByTestId("mark-progress")).toHaveTextContent("1/2");
+    await waitFor(() => expect(recordedCommands).toHaveLength(6));
+    expect(recordedCommands.map(({ runId, body }) => [
+      runId, body["action"], body["expectedRevision"], body["target"], body["revokedFactId"],
+    ])).toEqual([
+      [cardLi.runId, "assert", 0, targetOf(cardLi), undefined],
+      [cardLi.runId, "assert", 0, targetOf(cardLi), undefined],
+      [cardLi.runId, "revoke", 1, targetOf(cardLi), "vf_tail_1"],
+      [cardLi.runId, "assert", 2, targetOf(cardLi), undefined],
+      [cardZhang.runId, "assert", 0, targetOf(cardZhang), undefined],
+      [cardZhang.runId, "revoke", 1, targetOf(cardZhang), "vf_tail_3"],
+    ]);
   });
 });
