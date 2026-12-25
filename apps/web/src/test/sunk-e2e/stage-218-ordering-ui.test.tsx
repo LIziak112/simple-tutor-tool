@@ -301,27 +301,59 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
     expect(within(markedCard).queryByRole('region', { name: '排序自评' })).toBeNull();
   });
 
-  it('教师批改工作台支持对已交排序题执行人工判对与判错命令提交', async () => {
+  it('排序题只收到旧的空批改列表时保留只读题面，不能发出人工命令', async () => {
     const scalar = JSON.stringify({ kind: 'ordering', sequence: ['it-2', 'it-4'] });
     const teacherNode = makeSubmittedNode(nodeQ1, scalar, { hasPendingEval: false, allowedCommands: ['record_verdict'], feedback: { unitVerdicts: [] } });
     const initialView: ProjectedView = {
       runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1, nodes: { [nodeQ1]: teacherNode },
     };
-    const commands: unknown[] = [];
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetchImpl);
+    render(
+      <MemoryRouter>
+        <KernelTeacherGradingWorkspace runId={runId} spec={makeSpec(true)} publicItems={makePublicItems(false)} client={new OwnClassKernelClient({ baseUrl: '', fetchImpl })} initialView={initialView} />
+      </MemoryRouter>,
+    );
+    const card = within(await findById(`grade-${nodeQ1}`));
+    expect(card.getByText(/缺少完整的批改目标或版本/)).toBeVisible();
+    expect(card.queryByRole('button', { name: /判对|判错|保存部分分|撤回人工批改/ })).toBeNull();
+    expect(fetchImpl.mock.calls.filter(([url]) => String(url).endsWith('/commands'))).toHaveLength(0);
+  });
 
+  it('教师批改工作台支持对已交排序题执行人工判对与判错命令提交', async () => {
+    const scalar = JSON.stringify({ kind: 'ordering', sequence: ['it-2', 'it-4'] });
+    const teacherNode = makeSubmittedNode(nodeQ1, scalar, { hasPendingEval: false, allowedCommands: ['record_verdict'] });
+    const target = { scope: 'slot', nodeId: nodeQ1, deliveryId, slotId, unitId: 'auto_response' };
+    const prior = { factId: 'manual_218_prior', casRevision: 3, runSeq: 10 };
+    const wrong = { factId: 'manual_218_wrong', casRevision: 4, runSeq: 11 };
+    const correct = { factId: 'manual_218_correct', casRevision: 5, runSeq: 12 };
+    function gradedView(fact: typeof prior, outcome: 'correct' | 'incorrect', score: number) {
+      const verdictFields = { outcome, score };
+      return {
+        runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
+        projectionVersion: { restoreIncarnation: 1, runSeq: fact.runSeq, policyRevision: 1, deadlineRevision: 1, authContextEpoch: 1 },
+        nodes: { [nodeQ1]: { ...teacherNode, feedback: {
+          verdictFields, unitVerdicts: [{
+            target, status: 'resolved', ...verdictFields, diagnosticTags: [], winningLane: 'manual',
+            winningFactId: fact.factId, latestCasRevision: fact.casRevision,
+          }],
+        } } },
+      };
+    }
+    const commands: unknown[] = [];
     const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
       const url = new URL(String(input), 'http://kernel.test');
-      if (url.pathname.endsWith('/commands')) {
-        const body = JSON.parse(String(init?.body)) as { outcome: 'correct' | 'incorrect'; score: number };
-        commands.push(body);
-        return Response.json({
-          ok: true,
-          value: { fact: null, view: { ...initialView, nodes: { [nodeQ1]: { ...teacherNode, feedback: { unitVerdicts: [], verdictFields: { outcome: body.outcome, score: body.score } } } } } },
-        });
-      }
-      throw new Error(`Unexpected fetch: ${url.pathname}`);
+      if (url.pathname !== `/api/kernel/runs/${runId}/commands`) throw new Error(`Unexpected fetch: ${url.pathname}`);
+      expect(init?.method).toBe('POST');
+      expect(new Headers(init?.headers).get('x-portal')).toBe('teacher');
+      commands.push(JSON.parse(String(init?.body)));
+      const value = commands.length === 1
+        ? { fact: wrong, view: gradedView(wrong, 'incorrect', 0) }
+        : { fact: correct, view: gradedView(correct, 'correct', 1) };
+      return Response.json({ ok: true, value });
     });
-
+    vi.stubGlobal('fetch', fetchImpl);
+    const initialView = gradedView(prior, 'correct', 1);
     render(
       <MemoryRouter>
         <KernelTeacherGradingWorkspace runId={runId} spec={makeSpec(true)} publicItems={makePublicItems(false)} client={new OwnClassKernelClient({ baseUrl: '', fetchImpl })} initialView={initialView} />
@@ -331,11 +363,19 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
     const section = await findById(`grade-${nodeQ1}`);
     fireEvent.click(within(section).getByRole('button', { name: '判错（人工 · 0 分）' }));
     await waitFor(() => expect(commands).toHaveLength(1));
-    expect(commands[0]).toMatchObject({ kind: 'record_verdict', lane: 'manual', expectedRevision: 'append_only', outcome: 'incorrect', score: 0 });
+    expect(commands[0]).toEqual({
+      kind: 'record_verdict', runId, target, lane: 'manual', action: 'assert', operationId: expect.any(String),
+      expectedRevision: 3, outcome: 'incorrect', score: 0,
+    });
+    await waitFor(() => expect(within(section).getByText(/^·\s*0\s*分$/)).toBeVisible());
 
     fireEvent.click(within(section).getByRole('button', { name: '判对（人工 · 1 分）' }));
     await waitFor(() => expect(commands).toHaveLength(2));
-    expect(commands[1]).toMatchObject({ kind: 'record_verdict', lane: 'manual', outcome: 'correct', score: 1 });
+    expect(commands[1]).toEqual({
+      kind: 'record_verdict', runId, target, lane: 'manual', action: 'assert', operationId: expect.any(String),
+      expectedRevision: 4, outcome: 'correct', score: 1,
+    });
+    await waitFor(() => expect(within(section).getByText(/^·\s*1\s*分$/)).toBeVisible());
   });
 
   it('学生端已公布答卷回显教师评语，盲测未公布时严禁渲染评语区块', async () => {
