@@ -7,7 +7,7 @@ description: Exhaustively verify OwnClass live state machines (AI companion task
 
 ## Sync Anchor
 
-- **sync_commit**: `bb96a12d4a4e81cec855b473b4700fde8fc71ecf`
+- **sync_commit**: `6431a7db48ab402f16bec643c2b40172038530f0`
 - **Known findings baseline**: `specs/statechart/known-findings.json`
 - **Real-code scratch mutations (19 mutations / 17 invariants)**: `specs/statechart/mutations.mjs`
 
