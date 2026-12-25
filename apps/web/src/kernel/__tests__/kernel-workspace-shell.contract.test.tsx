@@ -489,7 +489,10 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     await inkDraftVault.writeStrict(key, JSON.stringify('17'));
     const page = directRun('LOCKED_EXPIRED');
     await screen.findByText(/第二题题干/);
-    expect(screen.getByText(/作答已截止/)).toBeInTheDocument();
+    const notice = screen.getByText('作答已截止，目前只能查看。老师延期后可刷新状态。');
+    expect(notice).toHaveAttribute('role', 'status');
+    const header = screen.getByRole('banner');
+    expect.soft(within(header).queryByText('作答已截止 · 只读')?.closest('[role="status"]')).toBeTruthy();
     expect(screen.getByRole('textbox')).toBeDisabled();
     expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
     expect.soft(document.body.textContent).not.toContain('已交卷');
