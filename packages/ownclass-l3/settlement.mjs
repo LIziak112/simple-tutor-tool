@@ -1,4 +1,5 @@
 import { assertEventMatch } from './marks.mjs';
+import { canReadFeedback } from './access.mjs';
 
 function resolveSlots(state, weights, decisions, selfReviews) {
   return state.slots.map(({ kind, epoch }, slot) => {
@@ -41,9 +42,9 @@ function resolveSelfReviews(row, attempts, reviews) {
   return winners;
 }
 
-export function createSettlementReader(prepare, { readRunEvidence }, reduce) {
+export function createSettlementReader(readRunRow, { readRunEvidence }, reduce) {
   function computeRunArbitration(db, row) {
-    const state = JSON.parse(row.state);
+    const state = typeof row.state === 'string' ? JSON.parse(row.state) : row.state;
     const weights = JSON.parse(row.weights);
     assertEventMatch(state.slots.length === weights.length);
     const sealed = state.phase === 'SUBMITTED_FROZEN' || state.phase === 'RELEASED';
@@ -55,19 +56,9 @@ export function createSettlementReader(prepare, { readRunEvidence }, reduce) {
   }
 
   function readRunSettlement(db, actor, runId) {
-    const teacher = actor?.role === 'teacher';
-    if ((!teacher && actor?.role !== 'student') ||
-        ![actor.id, actor.space, runId].every(x => typeof x === 'string' && x.length)) {
-      throw new Error('INVALID_OR_DENIED');
-    }
-    const row = prepare(db, `SELECT r.id, r.lock, r.student, r.state, l.weights, c.policy_json
-      FROM oc_runs r JOIN snapshot_locks l ON l.lock_id=r.lock AND l.space_id=r.space
-      LEFT JOIN cohort_sessions c ON c.cohort_id=r.cohort_id AND c.space_id=r.space
-      WHERE r.space=? AND r.id=?`).get(actor.space, runId);
-    if (!row || (!teacher && row.student !== actor.id)) throw new Error('INVALID_OR_DENIED');
+    const row = readRunRow(db, actor, runId);
+    const teacher = actor.role === 'teacher';
     const { state, slots, summary } = computeRunArbitration(db, row);
-    const policy = JSON.parse(row.policy_json ?? '{}');
-    const perQuestion = policy.allowPerQuestionFeedback === true || policy.isLesson === true;
     const effectiveReleased = state.phase === 'RELEASED';
     const visible = teacher || effectiveReleased;
     return {
@@ -81,7 +72,8 @@ export function createSettlementReader(prepare, { readRunEvidence }, reduce) {
       } : {}),
       slots: visible ? slots : slots.map(s => {
         const { slot, kind, weightBp, submitted, explicitBlank } = s;
-        return { slot, kind, weightBp, submitted, explicitBlank, ...(perQuestion && submitted ? { bp: s.bp } : {}) };
+        const feedback = canReadFeedback(row, actor.role, submitted);
+        return { slot, kind, weightBp, submitted, explicitBlank, ...(feedback ? { bp: s.bp } : {}) };
       }),
     };
   }

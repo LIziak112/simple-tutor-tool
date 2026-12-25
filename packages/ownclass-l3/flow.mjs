@@ -7,9 +7,12 @@ import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
 import { evidenceWriter, exposureFor, lockedQuestions, recordObservation } from './evidence.mjs';
 import { deliveryFact, frozenDrafts, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
-import { createGradeBatch, createVerdictWriter, followsManualGrade } from './grading.mjs';
+import { createGradeBatch, createVerdictWriter } from './grading.mjs';
 import { releaseIfReady, start, step } from './run.mjs';
 import { createSettlementReader } from './settlement.mjs';
+import { createReviews } from './reviews.mjs';
+import { createAccessReader, canExtend, publicationAllowed } from './access.mjs';
+import { checkDelivery, targetSlot } from './verdict-targets.mjs';
 
 const ok = (x) => {
   if (!x) throw new Error('INVALID_OR_DENIED');
@@ -99,8 +102,9 @@ export function reduce(weights, epochs, events, sealed, includeSlots = false) {
 
 const marks = createMarkReader(_prep);
 const { readLinkedEvent, readRunMarks, latestAttempt } = marks;
-export const { readRunSettlement, computeRunArbitration } = createSettlementReader(_prep, marks, reduce);
-export { readLinkedEvent, readRunMarks };
+const { readRunRow, readRunAccess } = createAccessReader(_prep);
+export const { readRunSettlement, computeRunArbitration } = createSettlementReader(readRunRow, marks, reduce);
+export { readLinkedEvent, readRunMarks, readRunAccess };
 
 export function connect(db, { deferDrain = false } = {}) {
   const run = (sql, ...p) => _prep(db, sql).run(...p);
@@ -358,9 +362,7 @@ export function connect(db, { deferDrain = false } = {}) {
       ok(studentFlag === null || studentFlag === 'unsure' || studentFlag === 'confident');
     }
     return transaction(db, () => {
-      const row = get('SELECT state FROM oc_runs WHERE id=? AND space=? AND student=?', runId, a.space, a.id);
-      ok(row);
-      const st = JSON.parse(row.state);
+      const { state: st } = runFor(a, runId, 'student');
       ok(st.phase === 'IN_PROGRESS' && st.slots[slot] && !st.slots[slot].submitted);
       const cur = get('SELECT * FROM participant_draft_meta WHERE run=? AND slot=?', runId, slot) ?? {
         answered_once: 0,
@@ -418,7 +420,21 @@ export function connect(db, { deferDrain = false } = {}) {
     const row = get('SELECT state FROM oc_runs WHERE id=? AND space=? AND student=?', id, a.space, a.id);
     ok(row && JSON.parse(row.state).slots[i]);
     const current = get('SELECT rev, content AS text FROM oc_pages WHERE run=? AND slot=? AND layer=?', id, i, layer);
-    return current ? { ...current } : { rev: 0, text: '' };
+    if (!current) return { rev: 0, text: '' };
+    if (layer === 'exam' || layer === 'red') {
+      const { data } = readPage(get, id, i, layer);
+      const disclosed = JSON.parse(row.state).phase === 'RELEASED';
+      if (!disclosed && (data.manualVerdict || data.lastManualRevision || data.teacherComment || data.annotation?.authorRole === 'teacher')) {
+        delete data.manualVerdict;
+        delete data.lastManualRevision;
+        delete data.teacherComment;
+        delete data.teacherBp;
+        if (data.annotation?.authorRole === 'teacher') delete data.annotation;
+        if (layer === 'red') delete data.updatedAt;
+        return Object.keys(data).length ? { rev: current.rev, text: json(data) } : { rev: 0, text: '' };
+      }
+    }
+    return { ...current };
   }
 
   function atomically(work) {
@@ -429,19 +445,7 @@ export function connect(db, { deferDrain = false } = {}) {
     if (!paused) drain();
   }
 
-  function runFor(actor, id, role) {
-    check(actor);
-    ok(actor.role === role);
-    const row = get(
-      `SELECT r.*, l.weights, c.policy_json, c.released AS cohort_released FROM oc_runs r
-       JOIN snapshot_locks l ON r.lock=l.lock_id AND l.space_id=r.space
-       LEFT JOIN cohort_sessions c ON c.cohort_id=r.cohort_id AND c.space_id=r.space
-       WHERE r.id=? AND r.space=?`,
-      id, actor.space,
-    );
-    ok(row && (role === 'teacher' || row.student === actor.id));
-    return { ...row, policy: JSON.parse(row.policy_json ?? '{}'), state: JSON.parse(row.state) };
-  }
+  const runFor = (actor, id, role) => readRunRow(db, actor, id, role);
 
   function notify(row, type, state, events, extraEntities = []) {
     const previous = all('SELECT target FROM oc_deps WHERE run=?', row.id).map(x => x.target);
@@ -467,6 +471,9 @@ export function connect(db, { deferDrain = false } = {}) {
 
   function saveState(actor, row, { state, events, authority = actor.role }, evaluations) {
     const released = state.phase === 'RELEASED';
+    if (state.phase !== row.state.phase || state.published !== row.state.published) {
+      state.policyRevision = (row.state.policyRevision ?? 1) + 1;
+    }
     const score = released ? reduce(JSON.parse(row.weights), state.slots.map(s => s.epoch), evaluations, true).score : null;
     if (released) ok(score !== null);
     run('UPDATE oc_runs SET state=?, score=? WHERE id=?', json(state), score, row.id);
@@ -491,6 +498,14 @@ export function connect(db, { deferDrain = false } = {}) {
     const { type, i, epoch, bp } = cmd;
     const { id, state: prev } = row;
     if (i !== undefined) ok(Number.isInteger(i) && prev.slots[i]);
+    if (type === 'begin' && prev.phase === 'LOCKED_EXPIRED') throw new Error('NOT_OPEN');
+    if (type === 'extend') {
+      if (!canExtend(row)) throw new Error('NOT_OPEN');
+      if (cmd.newDeadlineMs !== undefined || row.deadlineMs !== null) {
+        ok(Number.isSafeInteger(cmd.newDeadlineMs) && cmd.newDeadlineMs > row.now);
+        run('UPDATE oc_runs SET deadline_override_ms=? WHERE id=? AND space=?', cmd.newDeadlineMs, id, row.space);
+      }
+    }
     if (type === 'draft') {
       const { layer, rev, text } = cmd;
       const current = page(actor, id, i, layer);
@@ -503,6 +518,11 @@ export function connect(db, { deferDrain = false } = {}) {
     }
     const freeze = slot => ({ snapshot: page(actor, id, slot, 'exam'), round: page(actor, id, slot, 'round') });
     const { state, events, dispatch } = step(prev, cmd);
+    if (type === 'extend') state.deadlineRevision = (prev.deadlineRevision ?? 1) + 1;
+    if (type === 'seal' && state.phase === 'SUBMITTED_FROZEN' && publicationAllowed(row)) {
+      state.published = true;
+      releaseIfReady(state, events);
+    }
     if (type === 'hint') recordObservation(prev, state, options.observedSlot, options.observationType);
     if (prev.phase === 'IN_PROGRESS') updateAi(row, state);
     const human = options.human ?? (state.slots[i]?.kind === 'manual');
@@ -547,7 +567,8 @@ export function connect(db, { deferDrain = false } = {}) {
       type === 'draft' ? ['type', 'i', 'layer', 'rev', 'text']
         : type === 'attempt' ? ['type', 'i', 'answer']
           : ['grade', 'confirm'].includes(type) ? ['type', 'i', 'epoch', 'bp']
-            : type === 'errata' ? ['type', 'i'] : ['type'];
+            : type === 'extend' && Object.hasOwn(cmd, 'newDeadlineMs') ? ['type', 'newDeadlineMs']
+              : type === 'errata' ? ['type', 'i'] : ['type'];
     ok(Object.keys(cmd).every(k => allowed.includes(k)) && allowed.every(k => Object.hasOwn(cmd, k)));
     if (type === 'attempt') return submit(actor, id, token, [{ slot: i, answer }], { source: 'write' }).ack;
     if (type === 'hint') return observe(actor, id, token).ack;
@@ -615,18 +636,20 @@ export function connect(db, { deferDrain = false } = {}) {
       const result = once(actor, id, body.type, token, request, () => {
         let active = source === 'write' ? row : beginIfNeeded(actor, row, source === 'exam' ? token + ':begin' : 'auto_begin:' + id);
         if (['SUBMITTED_FROZEN', 'RELEASED'].includes(active.state.phase)) throw new Error('RUN_FROZEN');
+        if (first && active.state.phase !== 'IN_PROGRESS') throw new Error('NOT_OPEN');
         const facts = [];
         let ack;
         for (const item of deliveries) {
           const { slot, companionInk, question } = item;
           const current = readPage(get, id, slot);
           const previous = current.data.deliveries ?? [];
+          if (source === 'portal') checkDelivery(item, previous, detail?.attemptIntent);
           const fact = deliveryFact(active, item, token, previous.length + 1, exposureFor(active.state, slot));
           const verdict = current.data.manualVerdict;
           writePage(run, id, slot, 'exam', current, {
             deliveries: [...previous, fact], submittedAt: fact.recordedAt,
             // 重答后不再展示上次手批，保留版本号以免下一笔复用旧事实号。
-            ...(followsManualGrade(verdict) ? { manualVerdict: null, lastManualRevision: verdict.casRevision } : {}),
+            ...(verdict ? { manualVerdict: null, lastManualRevision: verdict.casRevision } : {}),
             ...(companionInk ? { companionInk } : {}),
           });
           const cmd = command(item);
@@ -702,50 +725,9 @@ export function connect(db, { deferDrain = false } = {}) {
     });
   }
 
-  function selfReview(actor, id, token, slot, bp) {
-    return atomically(() => {
-      const row = runFor(actor, id, 'student');
-      const request = { type: 'self_review', slot, bp };
-      return once(actor, id, request.type, token, request, () => {
-        const state = row.state;
-        ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
-        const parent = latestAttempt(db, row, slot);
-        const eventSeq = record(actor, row, state, 'EvaluateSelf', {
-          slot, epoch: state.slots[slot].epoch, bp, parent, payload: { selfReviewBp: bp, slot },
-        });
-        run('INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)', eventSeq, id, slot, parent.seq, bp);
-        afterCommit(db, afterWrite);
-        const scoreAuto = readRunSettlement(db, actor, id).slots[slot].scoreAuto ?? null;
-        return { ack: { eventSeq, attemptSeq: parent.seq, scoreSelf: bp, scoreAuto } };
-      }).ack;
-    });
-  }
-
-  function reflect(actor, id, token, slot, { stuckAt, errorCause, noteText, redPenInk, text }) {
-    return atomically(() => {
-      const row = runFor(actor, id, 'student');
-      const payload = { stuckAt, errorCause, noteText };
-      const request = { type: 'reflection', slot, ...payload, redPenInk };
-      return once(actor, id, request.type, token, request, () => {
-        const state = row.state;
-        ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
-        const parent = latestAttempt(db, row, slot);
-        if (typeof redPenInk === 'string' && redPenInk.length > 0) {
-          const { rev } = page(actor, id, slot, 'red');
-          write(actor, id, 'red:' + token, { type: 'draft', i: slot, layer: 'red', rev, text: redPenInk });
-        }
-        const eventSeq = record(actor, row, state, 'Synthesize', { slot, epoch: state.slots[slot].epoch, parent, payload });
-        run('INSERT INTO slot_reflections(event_seq,run_id,slot,stuck_at,error_cause,note_text) VALUES(?,?,?,?,?,?)',
-          eventSeq, id, slot, stuckAt, errorCause, noteText);
-        const { revision } = get('SELECT count(*) AS revision FROM slot_reflections WHERE run_id=? AND slot=?', id, slot);
-        afterCommit(db, afterWrite);
-        return {
-          ack: { eventSeq, redLayer: page(actor, id, slot, 'red') },
-          correction: { revision, text: text ?? noteText, stuckAt, errorCause, note: noteText, updatedAt: new Date().toISOString() },
-        };
-      }, { detail: text });
-    });
-  }
+  const { selfReview, reflect } = createReviews(db, {
+    get, run, ok, atomically, runFor, once, latestAttempt, record, afterWrite, readRunSettlement, page, write,
+  });
 
   function recordCalibration(actor, { targetKey, action, targetEventSeq = null, occurredAtMs, nonce = randomUUID() }) {
     principal(actor);
@@ -808,7 +790,7 @@ export function connect(db, { deferDrain = false } = {}) {
     const slot = state.slots[i];
     const seq = addMark(actor, row, state, cmd, true, verdict.payload);
     Object.assign(slot, { bp, needs_human_recheck: false });
-    if (target && (row.policy.disclosure !== 'on_cohort_release' || row.cohort_released === 1)) state.published = true;
+    if (state.phase === 'SUBMITTED_FROZEN' && publicationAllowed(row)) state.published = true;
     const events = [];
     releaseIfReady(state, events);
     saveState(actor, row, { state, events }, readRunMarks(db, id));
@@ -822,9 +804,7 @@ export function connect(db, { deferDrain = false } = {}) {
   function verdict(actor, id, token, input) {
     return atomically(() => {
       const row = runFor(actor, id, 'teacher');
-      const slot = input.target ? row.state.slots.findIndex((s, index) =>
-        readPage(get, id, index).data.deliveries?.some(d => d.factId === input.target.deliveryId)) : input.slot;
-      if (!Number.isInteger(slot) || !row.state.slots[slot]) throw new Error('MISSING_VERDICT');
+      const slot = targetSlot(get, row, input.target);
       return gradeBatch(actor, row, token, { grades: [{ ...input, slot }], release: false, origin: 'portal' });
     });
   }
@@ -957,6 +937,7 @@ export function connect(db, { deferDrain = false } = {}) {
 
   return {
     view,
+    runAccess: (actor, runId) => readRunAccess(db, actor, runId),
     search,
     output,
     page,

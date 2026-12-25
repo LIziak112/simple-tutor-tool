@@ -1,5 +1,6 @@
 import { readPage, writePage } from './delivery.mjs';
 import { conflict } from './receipts.mjs';
+import { checkRevision, verdictId } from './verdict-targets.mjs';
 
 function prepareGrades(state, grades, origin) {
   const seen = new Set();
@@ -31,8 +32,9 @@ function sameVerdict(input, basis) {
   const { target, expectedRevision, rationale, detail, bp } = input;
   if (!basis || !target || rationale || target.scope !== 'slot') return false;
   return target.deliveryId === basis.deliveryId && target.slotId === basis.slotId &&
+    (target.nodeId === undefined || target.nodeId === basis.nodeId) &&
     (target.unitId === undefined || target.unitId === 'auto_' + basis.slotId) &&
-    Object.keys(target).every(k => ['scope', 'deliveryId', 'slotId', 'unitId'].includes(k)) &&
+    Object.keys(target).every(k => ['scope', 'deliveryId', 'slotId', 'unitId', 'nodeId'].includes(k)) &&
     (expectedRevision === undefined || expectedRevision === 'append_only' || expectedRevision === basis.previous) &&
     (detail?.score === undefined || detail.score === bp / 10000);
 }
@@ -52,7 +54,7 @@ export function createVerdictWriter(get, run) {
     const delivery = page.data.deliveries?.at(-1);
     const previous = page.data.manualVerdict?.casRevision ?? 0;
     const basis = delivery?.entries?.length === 1
-      ? { deliveryId: delivery.factId, slotId: delivery.entries[0].slotId, previous } : null;
+      ? { deliveryId: delivery.factId, nodeId: delivery.nodeId, slotId: delivery.entries[0].slotId, previous } : null;
     const initial = Boolean(origin !== 'batch' && basis && previous === 0 && slot.kind === 'manual' && slot.submitted &&
       slot.bp === null && slot.epoch === epoch && state.phase !== 'NOT_STARTED' && (!target || sameVerdict(input, basis)));
     // 原生命令的迟到回包和重复批改仍交由状态机处理，不能生成手批事实。
@@ -60,11 +62,10 @@ export function createVerdictWriter(get, run) {
     if (slot.epoch !== epoch) throw new Error('INVALID_OR_DENIED');
     if (target) {
       if (delivery?.factId !== target.deliveryId) conflict();
-      if (target.slotId && !delivery.entries.some(entry => entry.slotId === target.slotId)) throw new Error('INVALID_OR_DENIED');
+      checkRevision(input.expectedRevision, previous, previous === 0);
     }
-    if (typeof input.expectedRevision === 'number' && input.expectedRevision !== previous) conflict();
     const casRevision = (page.data.lastManualRevision ?? previous) + 1;
-    const factId = ('vrd_' + id + '_' + i + '_' + casRevision).replace(/[^A-Za-z0-9_.:-]/g, '_');
+    const factId = verdictId(id, i, casRevision);
     const fact = { factId, casRevision, runSeq: casRevision };
     const evaluationSeq = ['write', 'confirm'].includes(origin) ? input.evaluationSeq : undefined;
     const gradedAt = new Date().toISOString();
@@ -73,6 +74,7 @@ export function createVerdictWriter(get, run) {
       lastManualRevision: undefined,
       manualVerdict: {
         factId, operationId: token, casRevision, bp, outcome, rationale, revoked: false, gradedBy: actor.id, gradedAt,
+        deliveryId: delivery?.factId,
         ...(initial ? { initial } : {}),
         ...(evaluationSeq === undefined ? {} : { source: 'write', evaluationSeq }),
       },

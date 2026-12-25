@@ -338,21 +338,12 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
     );
     ok(row && (isTeacher || row.student === actor.id));
     const { state, slots: decisions, summary } = computeRunArbitration(db, row);
-    const effectiveReleased = state.phase === 'RELEASED';
-    const allowedCommands = isTeacher
-      ? ['expire', 'extend', 'grade', 'confirm', 'publish', 'errata']
-      : state.phase === 'NOT_STARTED'
-        ? ['begin']
-        : state.phase === 'IN_PROGRESS'
-          ? ['draft', 'attempt', 'hint', 'seal']
-          : state.phase === 'LOCKED_EXPIRED'
-            ? ['seal']
-            : ['draft_red', 'draft_book'];
+    const { phase, effectiveReleased, allowedCommands } = core.runAccess(actor, runId);
 
     if (!isTeacher && state.phase === 'NOT_STARTED') {
       return {
         runId: row.id,
-        phase: state.phase,
+        phase,
         effectiveReleased: false,
         allowedCommands,
         question: null,
@@ -392,7 +383,7 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
     return {
       runId: row.id,
       cohortId: row.cohort_id ?? null,
-      phase: state.phase,
+      phase,
       effectiveReleased,
       allowedCommands,
       question: questionPayload,
