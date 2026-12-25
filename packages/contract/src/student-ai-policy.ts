@@ -32,8 +32,26 @@ export const aiTeachingModeSchema = z.enum([
 ]);
 export type AiTeachingMode = z.infer<typeof aiTeachingModeSchema>;
 
-/** 新教师/未配置时的默认模式（AI 出口默认开放伴学，需求 §1/§3.1） */
+/** 教师未配置时的偏好。只有场次明确允许伴学，才可使用该偏好。 */
 export const DEFAULT_AI_TEACHER_MODE: AiTeachingMode = "open_study";
+
+/** 普通提案仅暂存。只有教师显式申请批阅，才按交卷状态核准批阅材料。 */
+export const aiStagingRequestSchema = z
+  .object({
+    run: z.string().min(1),
+    suggestion: z.string().trim().min(1),
+    purpose: z.literal("rubric_opinion").optional(),
+  })
+  .strict();
+
+/** 服务端签发的任务依据，仅保存在任务记录中。 */
+export const aiRunAdmissionSchema = z
+  .object({
+    purpose: z.enum(["companion", "attempt_review", "rubric_opinion"]),
+    policyVersion: z.string().min(1),
+    resultVersion: z.string().min(1),
+  })
+  .strict();
 
 /**
  * 配置输入模式：三显式值 + inherit（仅用于学生/作业覆盖的请求与存储回显）。
@@ -63,7 +81,7 @@ type AiPolicyReason = z.infer<typeof aiPolicyReasonSchema>;
 /**
  * 有效裁决结果：服务端输出，不是学生可提交的可信字段。
  * usable=false（作答中不可用）时不携带回答尺度；usable=true 时 mode 必填；
- * 本题完成后 usable 恒 true、mode 恒 open_study（reason=completed）。
+ * completed 是历史配置的原因值。当前场次须分别核准伴学、交卷后批阅与放榜后复盘。
  */
 export const aiPolicyResolutionSchema = z
   .object({

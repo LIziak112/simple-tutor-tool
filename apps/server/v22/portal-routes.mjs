@@ -68,7 +68,7 @@ export function mountPortalV22Routes({
   const kernelGateway = createKernelGateway({ db, stores, core, projections, uuidMapper });
   const learnerWriter = createLearnerWriteHandler({ db, stores, core, projections, uuidMapper, kernelGateway });
   const memosWriter = createMemosAndOutboxHandler({ db, stores, uuidMapper });
-  const aiWriter = createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learnerWriter });
+  const aiWriter = createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learnerWriter, core });
   const handleTeacherReadonlyOp = createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMapper, learnerWriter, memosWriter, aiWriter });
   const handleLearnerReadonlyOp = createLearnerReadonlyQueryHandler({ db, projections, uuidMapper, learnerWriter, memosWriter, aiWriter });
   const orgWriter = createOrgWriteHandler({ db, sessions, hash, verify, uuidMapper });
@@ -511,7 +511,7 @@ export function mountPortalV22Routes({
 
     const spSetRow = get('SELECT * FROM space_settings_v22 WHERE space_id=?', actor.space);
     const spaceSettings = {
-      aiSettings: spSetRow?.ai_settings_json ? JSON.parse(spSetRow.ai_settings_json) : null,
+      aiSettings: isPrivileged && spSetRow?.ai_settings_json ? aiWriter.readTeacherAiSettings(actor.space) : null,
       practiceFeedback: spSetRow?.practice_feedback_json ? JSON.parse(spSetRow.practice_feedback_json) : null,
       capabilityProfile: spSetRow?.capability_profile_json ? JSON.parse(spSetRow.capability_profile_json) : null,
       courseMeta: spSetRow?.course_meta_json ? JSON.parse(spSetRow.course_meta_json) : null,
@@ -641,7 +641,8 @@ export function mountPortalV22Routes({
       studentCompanions: [],
     };
     for (const cr of cogRows) {
-      const parsed = JSON.parse(cr.body_json);
+      const parsed = aiWriter.snapshotRecord(actor, cr);
+      if (!parsed) continue;
       const item = { id: cr.record_id, principalId: cr.principal_id, runId: cr.run_id, authorRole: cr.author_role, createdAt: cr.created_at, body: parsed };
       if (cr.category === 'learning_report') cognitive.learningReports.push(item);
       else if (cr.category === 'attempt_review') cognitive.attemptReviews.push(item);
@@ -882,6 +883,7 @@ export function mountPortalV22Routes({
   }
 
   return {
+    aiWriter,
     provisionPersonal,
     grantAdmin,
     handleRestRoute,

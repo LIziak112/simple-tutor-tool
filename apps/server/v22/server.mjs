@@ -5,7 +5,9 @@ import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { aiStagingRequestSchema } from '@tutor/contract';
 import { openStores } from '../../../packages/authority-store/v22/storage.mjs';
+import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { install } from '../../../packages/ownclass-l2/kernel.mjs';
 import { connect } from '../../../packages/ownclass-l3/flow.mjs';
 import { attachProjections } from '../../../packages/ownclass-l4/projections.mjs';
@@ -469,12 +471,13 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
           only('run', 'nonce', 'command');
           return reply(core.write(effectiveActor, rid, body.nonce, body.command));
         case '/ai': {
-          only('run', 'suggestion');
-          check(typeof body.suggestion === 'string');
-          const context = core.view(effectiveActor, rid);
-          const propKey = token();
-          run('INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)', propKey, a.id, a.space, rid, body.suggestion);
-          return reply({ key: propKey, context });
+          const request = aiStagingRequestSchema.parse(body);
+          return reply(transaction(db, () => {
+            const propKey = token();
+            const context = portal.aiWriter.nativeContext(a, request, propKey);
+            run('INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)', propKey, a.id, a.space, rid, body.suggestion);
+            return { key: propKey, context };
+          }));
         }
         case '/scores':
         case '/zip': {
@@ -501,6 +504,7 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
   const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : addr.address;
   return {
     url: `http://${displayHost}:${addr.port}`,
+    aiTasks: portal.aiWriter.queue,
     legacyReadOnly: stores.legacyReadOnly,
     db,
     core,
@@ -527,6 +531,7 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
       return ready;
     },
     async close() {
+      portal.aiWriter.close();
       await new Promise((done) => server.close(done));
       sessions.clear();
       stores.close();

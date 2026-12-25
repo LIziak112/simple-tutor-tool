@@ -1,5 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
+  aiAttemptReviewCreateRequestSchema,
+  aiAttemptReviewPreviewQuerySchema,
+  aiPolicyInheritableModeSchema,
+  aiStatusQuerySchema,
+  aiTaskCreateRequestSchema,
+  aiTaskFollowupRequestSchema,
+  aiTeacherSettingsPutRequestSchema,
   AI_ATTEMPT_REVIEW_ALLOWED_ACTIONS,
   AI_PROMPT_SLOTS,
   AI_SHARE_DEFAULT_VALID_HOURS,
@@ -8,11 +15,26 @@ import {
   DEFAULT_AI_PROMPT_BODIES,
   DEFAULT_AI_TEACHER_MODE,
 } from '@tutor/contract';
+import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
+import { createAiJobs, requireAiAccess } from './portal-ai-jobs.mjs';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 
 const sha256Hex = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
 
-export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learnerWriter }) {
+function parseInput(schema, input) {
+  const value = schema.safeParse(input);
+  if (!value.success) throw Object.assign(new Error('请核对请求内容'), { status: 400, code: 'VALIDATION_ERROR' });
+  return value.data;
+}
+
+function nextRevision(previous) {
+  const revision = (previous?.aiPolicyRevision ?? 0) + 1;
+  requireAiAccess(Number.isSafeInteger(revision) && revision > 0);
+  return revision;
+}
+
+export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learnerWriter, core }) {
+  const jobs = createAiJobs({ db, core, kernelGateway, learnerWriter, uuidMapper });
   const { toContractUuid, fromContractUuid } = uuidMapper;
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -96,22 +118,25 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
     };
   }
 
-  function saveTeacherAiSettings(spaceId, reqBody) {
+  function saveTeacherAiSettings(spaceId, input) {
+    const reqBody = parseInput(aiTeacherSettingsPutRequestSchema, input);
     const cur = readTeacherAiSettings(spaceId);
     const prev = get('SELECT * FROM space_settings_v22 WHERE space_id=?', spaceId);
-    const next = {
-      defaultMode: ['open_study', 'guided_only', 'post_submit_only'].includes(reqBody?.defaultMode) ? reqBody.defaultMode : cur.defaultMode,
-      promptsOpen: reqBody?.promptsOpen !== undefined ? (reqBody.promptsOpen ? String(reqBody.promptsOpen).trim() : null) : cur.promptsOpen,
-      promptsGuided: reqBody?.promptsGuided !== undefined ? (reqBody.promptsGuided ? String(reqBody.promptsGuided).trim() : null) : cur.promptsGuided,
-      promptsReview: reqBody?.promptsReview !== undefined ? (reqBody.promptsReview ? String(reqBody.promptsReview).trim() : null) : cur.promptsReview,
-      updatedAt: new Date().toISOString(),
-    };
+    const { baseUpdatedAt, ...updates } = reqBody;
+    if (baseUpdatedAt && baseUpdatedAt !== cur.updatedAt) {
+      throw Object.assign(new Error('配置已更新，请刷新后再保存。'), { status: 409, code: 'AI_SETTINGS_STALE' });
+    }
+    const previous = JSON.parse(prev?.ai_settings_json ?? '{}');
+    const updatedAt = new Date(Math.max(Date.now(), Date.parse(cur.updatedAt) + 1)).toISOString();
+    const next = { ...cur, ...updates, updatedAt };
+    const aiPolicyRevision = Object.keys(updates).some(key => cur[key] !== next[key])
+      ? nextRevision(previous) : previous.aiPolicyRevision;
     run(
       `INSERT INTO space_settings_v22(space_id, ai_settings_json, practice_feedback_json, capability_profile_json, course_meta_json)
        VALUES(?,?,?,?,?)
        ON CONFLICT(space_id) DO UPDATE SET ai_settings_json=excluded.ai_settings_json`,
       spaceId,
-      JSON.stringify(next),
+      JSON.stringify({ ...previous, ...next, aiPolicyRevision }),
       prev?.practice_feedback_json ?? null,
       prev?.capability_profile_json ?? null,
       prev?.course_meta_json ?? null,
@@ -161,75 +186,49 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
     return readTeacherAiPrompts(actor);
   }
 
-  function computePolicyResolution(spaceId, { studentIdRaw = null, cohortIdRaw = null, completed = false } = {}) {
-    if (completed) {
-      return { usable: true, mode: 'open_study', reason: 'completed' };
-    }
-    const settings = readTeacherAiSettings(spaceId);
-    let asgMode = 'inherit';
-    if (cohortIdRaw) {
-      const cRow = get('SELECT policy_json FROM cohort_sessions WHERE space_id=? AND cohort_id=?', spaceId, cohortIdRaw);
-      const pol = safeJsonParse(cRow?.policy_json, {});
-      if (['open_study', 'guided_only', 'post_submit_only'].includes(pol.aiPolicyMode)) asgMode = pol.aiPolicyMode;
-    }
-    let stuMode = 'inherit';
-    if (studentIdRaw) {
-      const sRow = get('SELECT ai_policy_override FROM space_member_profiles WHERE space_id=? AND principal_id=?', spaceId, studentIdRaw);
-      const parsed = safeJsonParse(sRow?.ai_policy_override, sRow?.ai_policy_override);
-      const m = typeof parsed === 'string' ? parsed : parsed?.mode;
-      if (['open_study', 'guided_only', 'post_submit_only'].includes(m)) stuMode = m;
-    }
-    if (asgMode !== 'inherit') {
-      return asgMode === 'post_submit_only'
-        ? { usable: false, reason: 'assignment_closed' }
-        : { usable: true, mode: asgMode, reason: 'assignment_override' };
-    }
-    if (stuMode !== 'inherit') {
-      return stuMode === 'post_submit_only'
-        ? { usable: false, reason: 'student_closed' }
-        : { usable: true, mode: stuMode, reason: 'student_override' };
-    }
-    return settings.defaultMode === 'post_submit_only'
-      ? { usable: false, reason: 'teacher_default_closed' }
-      : { usable: true, mode: settings.defaultMode, reason: 'teacher_default' };
+  function policySubject(actor, subject) {
+    const assignment = subject?.type === 'assignment';
+    requireAiAccess(assignment || !subject?.type || subject.type === 'student');
+    const id = fromContractUuid(subject?.id ?? subject?.studentId ?? subject);
+    const row = assignment
+      ? get('SELECT policy_json AS value FROM cohort_sessions WHERE space_id=? AND cohort_id=?', actor.space, id)
+      : get(`SELECT p.ai_policy_override AS value FROM space_member_profiles p
+          JOIN memberships m ON m.id=p.principal_id AND m.space=p.space_id AND m.role='student'
+          WHERE p.space_id=? AND p.principal_id=?`, actor.space, id);
+    requireAiAccess(row);
+    const raw = row.value;
+    const previous = aiPolicyInheritableModeSchema.safeParse(raw).success ? raw : JSON.parse(raw ?? 'null');
+    const mode = (assignment ? previous?.aiPolicyMode : typeof previous === 'string' ? previous : previous?.mode) ?? 'inherit';
+    return { assignment, id, previous, mode: parseInput(aiPolicyInheritableModeSchema, mode) };
   }
 
   function readAiPolicyOverride(actor, subject) {
-    const type = subject?.type === 'assignment' ? 'assignment' : 'student';
-    const rawId = fromContractUuid(subject?.id ?? subject?.studentId ?? subject);
-    if (type === 'assignment') {
-      const cRow = get('SELECT policy_json FROM cohort_sessions WHERE space_id=? AND cohort_id=?', actor.space, rawId);
-      const pol = safeJsonParse(cRow?.policy_json, {});
-      const mode = ['open_study', 'guided_only', 'post_submit_only'].includes(pol.aiPolicyMode) ? pol.aiPolicyMode : 'inherit';
-      return { mode, resolution: computePolicyResolution(actor.space, { cohortIdRaw: rawId }) };
-    }
-    const sRow = get('SELECT ai_policy_override FROM space_member_profiles WHERE space_id=? AND principal_id=?', actor.space, rawId);
-    const parsed = safeJsonParse(sRow?.ai_policy_override, sRow?.ai_policy_override);
-    const m = typeof parsed === 'string' ? parsed : parsed?.mode;
-    const mode = ['open_study', 'guided_only', 'post_submit_only'].includes(m) ? m : 'inherit';
-    return { mode, resolution: computePolicyResolution(actor.space, { studentIdRaw: rawId }) };
+    const { assignment, id, mode } = policySubject(actor, subject);
+    const matches = all(`SELECT id FROM oc_runs WHERE space=? AND ${assignment ? 'cohort_id' : 'student'}=? LIMIT 2`,
+      actor.space, id);
+    const resolution = matches.length === 1 && actor.role === 'teacher'
+      ? core.runAccess(actor, matches[0].id).ai.companion
+      : { usable: false, reason: 'assignment_closed' };
+    return { mode, resolution };
   }
 
-  function putAiPolicyOverride(actor, subject, modeVal) {
-    const mode = ['open_study', 'guided_only', 'post_submit_only', 'inherit'].includes(modeVal) ? modeVal : 'inherit';
-    const type = subject?.type === 'assignment' ? 'assignment' : 'student';
-    const rawId = fromContractUuid(subject?.id ?? subject?.studentId ?? subject);
-    if (type === 'assignment') {
-      const cRow = get('SELECT policy_json FROM cohort_sessions WHERE space_id=? AND cohort_id=?', actor.space, rawId);
-      if (!cRow) return { ok: false, status: 404, error: 'NOT_FOUND', message: '作业不存在' };
-      const pol = { ...safeJsonParse(cRow.policy_json, {}), aiPolicyMode: mode };
-      run('UPDATE cohort_sessions SET policy_json=? WHERE space_id=? AND cohort_id=?', JSON.stringify(pol), actor.space, rawId);
-      return { ok: true, data: { mode, resolution: computePolicyResolution(actor.space, { cohortIdRaw: rawId }) } };
-    }
-    const sRow = get('SELECT 1 FROM space_member_profiles WHERE space_id=? AND principal_id=?', actor.space, rawId);
-    if (!sRow) return { ok: false, status: 404, error: 'STUDENT_NOT_FOUND', message: '学生不存在' };
-    run(
-      'UPDATE space_member_profiles SET ai_policy_override=? WHERE space_id=? AND principal_id=?',
-      mode === 'inherit' ? null : JSON.stringify({ mode }),
-      actor.space,
-      rawId,
-    );
-    return { ok: true, data: { mode, resolution: computePolicyResolution(actor.space, { studentIdRaw: rawId }) } };
+  function putAiPolicyOverride(actor, subject, input) {
+    const mode = parseInput(aiPolicyInheritableModeSchema, input);
+    return transaction(db, () => {
+      const { assignment, id, previous, mode: oldMode } = policySubject(actor, subject);
+      if (mode !== oldMode) {
+        const aiPolicyRevision = nextRevision(previous);
+        if (assignment) {
+          const policy = { ...previous, aiPolicyMode: mode, aiPolicyRevision };
+          run('UPDATE cohort_sessions SET policy_json=? WHERE space_id=? AND cohort_id=?', JSON.stringify(policy), actor.space, id);
+        } else {
+          const policy = { ...(typeof previous === 'object' ? previous : {}), mode, aiPolicyRevision };
+          run('UPDATE space_member_profiles SET ai_policy_override=? WHERE space_id=? AND principal_id=?',
+            JSON.stringify(policy), actor.space, id);
+        }
+      }
+      return { ok: true, data: readAiPolicyOverride(actor, subject) };
+    });
   }
 
   function formatConnectionRow(r, idx = 0) {
@@ -357,20 +356,52 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
     };
   }
 
-  function loadAllStudentAiTasks(actor) {
-    const rows = all(
-      "SELECT record_id, run_id, body_json, created_at FROM cognitive_records_v22 WHERE space_id=? AND principal_id=? AND category='student_companion' ORDER BY created_at DESC",
-      actor.space,
-      actor.id,
-    );
-    return rows
-      .map((r) => ({ row: r, body: safeJsonParse(r.body_json, null) }))
-      .filter((x) => x.body && x.body.kind === 'ai_task');
+  function ownedRecords(actor, category) {
+    requireAiAccess(actor.role === 'student' || actor.role === 'personal');
+    return all(`SELECT * FROM cognitive_records_v22
+      WHERE space_id=? AND principal_id=? AND author_role=? AND category=? ORDER BY created_at DESC`,
+      actor.space, actor.id, actor.role, category)
+      .map(row => ({ row, body: JSON.parse(row.body_json) }));
+  }
+
+  function visibleRecords(actor, category) {
+    return ownedRecords(actor, category).filter(({ row, body }) => jobs.current(row, body));
+  }
+
+  const loadAllStudentAiTasks = actor => visibleRecords(actor, 'student_companion');
+  const loadAttemptReviews = actor => visibleRecords(actor, 'attempt_review');
+
+  function existingRecord(actor, category, input) {
+    const existing = ownedRecords(actor, category).find(e => e.body.mutationId === input.mutationId);
+    if (!existing) return null;
+    requireAiAccess(jobs.current(existing.row, existing.body));
+    if (existing.body.inputHash !== sha256Hex(JSON.stringify(input))) {
+      throw Object.assign(new Error('同一操作号已用于其他内容'), { status: 409, code: 'WORKFLOW_MUTATION_CONFLICT' });
+    }
+    return existing;
+  }
+
+  function storeRecord(actor, category, id, scope, input, values) {
+    const createdAt = new Date().toISOString();
+    const proposalKey = 'prop_' + id.replaceAll('-', '');
+    const body = {
+      ...values, proposalKey, admission: scope.admission, attemptId: input.attemptId,
+      mutationId: input.mutationId, inputHash: sha256Hex(JSON.stringify(input)),
+      status: 'created', createdAt, updatedAt: createdAt,
+    };
+    const proposal = category === 'student_companion'
+      ? { kind: 'companion_task', taskId: id, questionId: input.questionId, question: input.question }
+      : { kind: 'attempt_review_proposal', reviewId: id, attemptId: input.attemptId, purpose: input.purpose };
+    run('INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)', proposalKey, actor.id, actor.space, scope.row.id,
+      JSON.stringify(proposal));
+    run(`INSERT INTO cognitive_records_v22(record_id,space_id,principal_id,category,run_id,author_role,body_json,created_at)
+      VALUES(?,?,?,?,?,?,?,?)`, id, actor.space, actor.id, category, scope.row.id, actor.role, JSON.stringify(body), createdAt);
+    return { row: { record_id: id, created_at: createdAt }, body };
   }
 
   function toPublicAiTask(entry) {
     const b = entry.body;
-    const status = b.status || 'created';
+    const status = b.status === 'created' && jobs.claimed(entry.row.record_id) ? 'claimed' : b.status;
     return {
       id: toContractUuid(entry.row.record_id),
       attemptId: b.attemptId,
@@ -378,7 +409,7 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
       questionRevisionId: b.questionRevisionId,
       channel: b.channel || 'mcp',
       status,
-      modeAtSend: b.modeAtSend || 'open_study',
+      modeAtSend: b.modeAtSend,
       question: b.question,
       beforeSubmit: Boolean(b.beforeSubmit),
       contextVersion: b.contextVersion || 'ctx_v1',
@@ -405,208 +436,99 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
   }
 
   function getStudentAiStatus(actor, query = {}) {
-    const attemptUuid = query?.attemptId ? String(query.attemptId) : null;
-    const runRow = attemptUuid ? kernelGateway.resolveRunRow(actor.space, attemptUuid) : null;
-    const st = safeJsonParse(runRow?.state, { phase: 'NOT_STARTED' });
-    const completed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase);
-    const resolution = computePolicyResolution(actor.space, {
-      studentIdRaw: actor.id,
-      cohortIdRaw: runRow?.cohort_id ?? null,
-      completed,
-    });
+    const input = parseInput(aiStatusQuerySchema, query);
+    const { ai } = requireAiAccess(jobs.resolve(actor, input, 'status'));
     const conns = listAiConnections(actor).connections;
-    const defConn = conns.find((c) => c.isDefault) ?? conns[0] ?? null;
+    const defConn = conns.find(c => c.isDefault) ?? conns[0];
     const tasks = loadAllStudentAiTasks(actor)
-      .map(toPublicAiTask)
-      .filter((t) => (!attemptUuid || t.attemptId === attemptUuid) && (!query?.questionId || t.questionId === query.questionId));
+      .filter(({ body }) => body.attemptId === input.attemptId && body.questionId === input.questionId && !body.archivedAt)
+      .map(toPublicAiTask);
     return {
-      resolution,
-      completed,
+      resolution: ai.companion,
+      completed: ai.canReview,
       channelDefault: defConn?.channel ?? 'mcp',
       connectionReady: conns.length > 0,
       firstUseRequired: false,
       taskSummary: {
         total: tasks.length,
-        active: tasks.filter((t) => ['created', 'dispatching', 'claimed', 'uncertain'].includes(t.status)).length,
-        unreadReplies: tasks.filter((t) => t.status === 'replied' && !t.replyDeliveredAt).length,
+        active: tasks.filter(t => ['created', 'dispatching', 'claimed', 'uncertain'].includes(t.status)).length,
+        unreadReplies: tasks.filter(t => t.status === 'replied' && !t.replyDeliveredAt).length,
       },
     };
   }
 
-  /**
-   * Creates an AI companion task strictly isolated in `staging_proposals_v22` + `cognitive_records_v22` (INV-AI-8).
-   * Zero writes to `causal_events`, `oc_marks`, `entities`, or `knowledge_edges`.
-   */
-  function createStudentAiTask(actor, reqBody) {
-    const attemptId = String(reqBody?.attemptId || toContractUuid(actor.id));
-    const runRow = kernelGateway.resolveRunRow(actor.space, attemptId);
-    const st = safeJsonParse(runRow?.state, { phase: 'NOT_STARTED' });
-    const completed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase);
-    const resolution = computePolicyResolution(actor.space, {
-      studentIdRaw: actor.id,
-      cohortIdRaw: runRow?.cohort_id ?? null,
-      completed,
+  function createStudentAiTask(actor, request) {
+    const input = parseInput(aiTaskCreateRequestSchema, request);
+    requireAiAccess(input.purpose === undefined || input.purpose === 'help');
+    return transaction(db, () => {
+      const scope = requireAiAccess(jobs.resolve(actor, input, 'companion'));
+      const existing = existingRecord(actor, 'student_companion', input);
+      if (existing) return { ok: true, data: toPublicAiTask(existing) };
+      const taskId = randomUUID();
+      const snapshotAt = new Date().toISOString();
+      const entry = storeRecord(actor, 'student_companion', taskId, scope, input, {
+        kind: 'ai_task', questionId: input.questionId, questionRevisionId: scope.question.questionRevisionId,
+        channel: input.channel, modeAtSend: scope.ai.companion.mode, question: input.question,
+        beforeSubmit: true, contextVersion: 'ctx_' + taskId, snapshotAt, materials: [],
+        messages: [{ id: randomUUID(), taskId, role: 'student', contentMd: input.question, createdAt: snapshotAt }],
+        facts: [{ id: randomUUID(), taskId, type: 'task_created', beforeSubmit: true, serverTs: snapshotAt }],
+      });
+      return { ok: true, data: toPublicAiTask(entry) };
     });
-    if (!resolution.usable) {
-      return { ok: false, status: 403, error: 'AI_POLICY_DISABLED', message: '当前策略未开放作答中 AI 求助' };
-    }
-    const existing = loadAllStudentAiTasks(actor).find((e) => e.body.mutationId && e.body.mutationId === reqBody?.mutationId);
-    if (existing) {
-      return { ok: true, data: toPublicAiTask(existing) };
-    }
-
-    const taskId = randomUUID();
-    const nowIso = new Date().toISOString();
-    const questionText = String(reqBody?.question || '').trim();
-    if (!questionText) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '提问内容不能为空' };
-
-    const channel = ['inapp', 'mcp', 'link'].includes(reqBody?.channel) ? reqBody.channel : 'mcp';
-    const propKey = `prop_${taskId.replaceAll('-', '')}`;
-    const targetRunId = runRow?.id ?? `detached_${attemptId.slice(0, 12)}`;
-
-    run(
-      'INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)',
-      propKey,
-      actor.id,
-      actor.space,
-      targetRunId,
-      JSON.stringify({ kind: 'companion_task', taskId, questionId: reqBody.questionId, question: questionText }),
-    );
-
-    const msgId = randomUUID();
-    const factId = randomUUID();
-    const recordBody = {
-      kind: 'ai_task',
-      proposalKey: propKey,
-      mutationId: reqBody?.mutationId ?? null,
-      attemptId,
-      questionId: String(reqBody?.questionId || 'q_1'),
-      questionRevisionId: String(reqBody?.questionRevisionId || toContractUuid(`rev_${targetRunId}_${reqBody?.questionId || '0'}`)),
-      channel,
-      status: 'created',
-      modeAtSend: resolution.mode || 'open_study',
-      question: questionText,
-      beforeSubmit: !completed,
-      contextVersion: `ctx_${sha256Hex(`${targetRunId}:${reqBody?.questionId}:${nowIso}`).slice(0, 16)}`,
-      snapshotAt: nowIso,
-      hasReply: false,
-      replyDeliveredAt: null,
-      errorText: null,
-      retryCount: 0,
-      archivedAt: null,
-      materials: [],
-      messages: [{ id: msgId, taskId, role: 'student', contentMd: questionText, createdAt: nowIso }],
-      facts: [{ id: factId, taskId, type: 'task_created', beforeSubmit: !completed, serverTs: nowIso }],
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    run(
-      `INSERT INTO cognitive_records_v22(record_id, space_id, principal_id, category, run_id, author_role, body_json, created_at)
-       VALUES(?,?,?,'student_companion',?,?,?,?)`,
-      taskId,
-      actor.space,
-      actor.id,
-      runRow?.id ?? null,
-      actor.role,
-      JSON.stringify(recordBody),
-      nowIso,
-    );
-    return { ok: true, data: toPublicAiTask({ row: { record_id: taskId, created_at: nowIso }, body: recordBody }) };
   }
 
-  function mutateStudentAiTask(actor, taskIdUuid, action, payload = {}) {
-    const rawId = fromContractUuid(taskIdUuid);
-    const entry = loadAllStudentAiTasks(actor).find((e) => e.row.record_id === rawId || toContractUuid(e.row.record_id) === taskIdUuid);
-    if (!entry) return { ok: false, status: 404, error: 'NOT_FOUND', message: 'AI 任务不存在' };
-    const b = { ...entry.body };
-    const nowIso = new Date().toISOString();
-    const pubId = toContractUuid(entry.row.record_id);
+  function updateRecord(entry, body) {
+    const { row } = entry;
+    const result = run('UPDATE cognitive_records_v22 SET body_json=? WHERE record_id=? AND body_json=?',
+      JSON.stringify(body), row.record_id, row.body_json);
+    requireAiAccess(result.changes === 1);
+    return { row, body };
+  }
 
-    if (action === 'opened') {
-      if (b.hasReply && !b.replyDeliveredAt) {
-        b.replyDeliveredAt = nowIso;
-        b.facts = [...(b.facts ?? []), { id: randomUUID(), taskId: pubId, type: 'reply_delivered', beforeSubmit: b.beforeSubmit, serverTs: nowIso }];
+  function mutateStudentAiTask(actor, taskId, action, payload = {}) {
+    return transaction(db, () => {
+      const entry = loadAllStudentAiTasks(actor).find(e => e.row.record_id === taskId);
+      if (!entry) return { ok: false, status: 404, error: 'NOT_FOUND', message: 'AI 任务不存在' };
+      const b = { ...entry.body };
+      const now = new Date().toISOString();
+      const fact = type => ({ id: randomUUID(), taskId, type, beforeSubmit: b.beforeSubmit, serverTs: now });
+      if (action === 'opened') {
+        requireAiAccess(b.hasReply && b.status === 'replied');
+        if (b.replyDeliveredAt) return { ok: true, data: toPublicAiTask(entry) };
+        b.replyDeliveredAt = now;
+        b.facts = [...b.facts, fact('reply_delivered')];
+      } else {
+        const followup = action === 'followup' ? parseInput(aiTaskFollowupRequestSchema, payload) : null;
+        if (followup && b.followupId === followup.mutationId) {
+          requireAiAccess(b.messages.findLast(m => m.role === 'student')?.contentMd === followup.question);
+          return { ok: true, data: { task: toPublicAiTask(entry), messages: b.messages } };
+        }
+        requireAiAccess(!b.archivedAt && toPublicAiTask(entry).allowedActions.includes(action));
+        if (action === 'cancel') {
+          b.status = 'cancelled';
+          b.facts = [...b.facts, fact('cancelled')];
+        } else if (action === 'archive') {
+          b.archivedAt = now;
+          b.facts = [...b.facts, fact('archived')];
+        } else if (action === 'resume' || action === 'retry') {
+          b.status = 'created';
+          b.errorText = null;
+          if (action === 'retry') b.retryCount = (b.retryCount ?? 0) + 1;
+        } else if (followup) {
+          b.messages = [...b.messages, { id: randomUUID(), taskId, role: 'student', contentMd: followup.question, createdAt: now }];
+          b.followupId = followup.mutationId;
+          b.status = 'created';
+        } else requireAiAccess(false);
+        b.updatedAt = now;
       }
-    } else if (action === 'cancel') {
-      b.status = 'cancelled';
-      b.updatedAt = nowIso;
-      b.facts = [...(b.facts ?? []), { id: randomUUID(), taskId: pubId, type: 'cancelled', beforeSubmit: b.beforeSubmit, serverTs: nowIso }];
-    } else if (action === 'archive') {
-      b.archivedAt = nowIso;
-      b.facts = [...(b.facts ?? []), { id: randomUUID(), taskId: pubId, type: 'archived', beforeSubmit: b.beforeSubmit, serverTs: nowIso }];
-    } else if (action === 'resume' || action === 'retry') {
-      b.status = 'created';
-      b.retryCount = (Number(b.retryCount) || 0) + (action === 'retry' ? 1 : 0);
-      b.updatedAt = nowIso;
-    } else if (action === 'followup') {
-      const q = String(payload?.question || '').trim();
-      if (!q) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '追问不能为空' };
-      b.messages = [...(b.messages ?? []), { id: randomUUID(), taskId: pubId, role: 'student', contentMd: q, createdAt: nowIso }];
-      b.status = 'created';
-      b.updatedAt = nowIso;
-    }
-
-    run('UPDATE cognitive_records_v22 SET body_json=? WHERE record_id=? AND space_id=?', JSON.stringify(b), entry.row.record_id, actor.space);
-    const pubTask = toPublicAiTask({ row: entry.row, body: b });
-    if (action === 'followup') {
-      return { ok: true, data: { task: pubTask, messages: b.messages } };
-    }
-    return { ok: true, data: pubTask };
-  }
-
-  function computeAttemptReviewCounts(actor, attemptIdUuid) {
-    const detail = learnerWriter.buildTeacherAttemptDetail(actor, attemptIdUuid);
-    const qs = detail.ok ? detail.data.questions : [{ answered: true, finalCorrect: null, questionId: 'q_1' }];
-    const total = Math.max(1, qs.length);
-    let correctCount = 0;
-    let incorrectCount = 0;
-    let unansweredCount = 0;
-    let pendingCount = 0;
-    let hasAnswerCount = 0;
-    let missingAnswerCount = 0;
-    for (const q of qs) {
-      if (q.answered) hasAnswerCount += 1;
-      else missingAnswerCount += 1;
-      if (q.finalCorrect === true) correctCount += 1;
-      else if (q.finalCorrect === false) incorrectCount += 1;
-      else if (!q.answered) unansweredCount += 1;
-      else pendingCount += 1;
-    }
-    if (hasAnswerCount + missingAnswerCount !== total) {
-      missingAnswerCount = total - hasAnswerCount;
-    }
-    const gradedCount = correctCount + incorrectCount;
-    return {
-      questionIds: qs.map((q) => q.questionId || 'q_1'),
-      counts: {
-        total,
-        correctCount,
-        incorrectCount,
-        unansweredCount,
-        pendingCount,
-        unknownAnswerCount: 0,
-        hasAnswerCount,
-        missingAnswerCount,
-        gradedCount,
-        accuracyAmongGraded: gradedCount > 0 ? Number((correctCount / gradedCount).toFixed(4)) : null,
-      },
-    };
-  }
-
-  function loadAttemptReviews(actor) {
-    return all(
-      "SELECT record_id, run_id, body_json, created_at FROM cognitive_records_v22 WHERE space_id=? AND principal_id=? AND category='attempt_review' ORDER BY created_at DESC",
-      actor.space,
-      actor.id,
-    )
-      .map((r) => ({ row: r, body: safeJsonParse(r.body_json, null) }))
-      .filter((x) => x.body);
+      const task = toPublicAiTask(updateRecord(entry, b));
+      return { ok: true, data: action === 'followup' ? { task, messages: b.messages } : task };
+    });
   }
 
   function toPublicAttemptReview(entry) {
     const b = entry.body;
-    const status = b.status || 'created';
+    const status = b.status === 'created' && jobs.claimed(entry.row.record_id) ? 'claimed' : b.status;
     return {
       id: toContractUuid(entry.row.record_id),
       attemptId: b.attemptId,
@@ -627,82 +549,73 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
     };
   }
 
-  function previewAttemptReview(actor, attemptIdUuid) {
-    const { counts } = computeAttemptReviewCounts(actor, attemptIdUuid);
-    const ver = `prv_${sha256Hex(`${attemptIdUuid}:${JSON.stringify(counts)}`).slice(0, 16)}`;
-    return {
-      attemptId: attemptIdUuid,
-      questionCount: counts.total,
-      counts,
-      fieldNotes: ['题面与公开选项', '你的作答与判分结果', '受控参考答案（仅在已放榜后用于复盘）'],
-      notes: ['复盘提案仅进入待审与认知记录区（staging_proposals），绝不直接改动成绩与错题本'],
-      opaquePreviewVersion: ver,
-      readyAt: new Date().toISOString(),
+  function reviewPreview(actor, attemptId) {
+    const input = parseInput(aiAttemptReviewPreviewQuerySchema, { attemptId });
+    const scope = requireAiAccess(jobs.resolve(actor, input, 'attempt_review'));
+    const { counts, questionIds } = jobs.reviewSummary(scope);
+    const version = sha256Hex(JSON.stringify([actor.space, actor.id, attemptId, scope.admission, counts, questionIds]));
+    const preview = {
+      attemptId, questionCount: counts.total, counts,
+      fieldNotes: ['题面与公开选项', '你的作答与判分结果', '放榜后可见的参考答案与解析'],
+      notes: ['复盘建议不会改动成绩与错题本。'],
+      opaquePreviewVersion: 'prv_' + version, readyAt: new Date().toISOString(),
     };
+    return { scope, questionIds, preview };
   }
 
-  function createAttemptReview(actor, reqBody) {
-    const attemptId = String(reqBody?.attemptId || '');
-    const existing = loadAttemptReviews(actor).find((e) => e.body.mutationId === reqBody?.mutationId);
-    if (existing) {
-      return { task: toPublicAttemptReview(existing), created: false };
-    }
-    const { counts, questionIds } = computeAttemptReviewCounts(actor, attemptId);
-    const revId = randomUUID();
-    const nowIso = new Date().toISOString();
-    const runRow = kernelGateway.resolveRunRow(actor.space, attemptId);
-    const propKey = `revprop_${revId.replaceAll('-', '')}`;
-    run(
-      'INSERT INTO staging_proposals_v22 VALUES(?,?,?,?,?)',
-      propKey,
-      actor.id,
-      actor.space,
-      runRow?.id ?? `rev_${attemptId.slice(0, 12)}`,
-      JSON.stringify({ kind: 'attempt_review_proposal', reviewId: revId, attemptId, purpose: reqBody?.purpose }),
-    );
-    const body = {
-      mutationId: reqBody?.mutationId ?? null,
-      proposalKey: propKey,
-      attemptId,
-      status: 'created',
-      purpose: String(reqBody?.purpose || '整体复盘分析').trim(),
-      counts,
-      questionIds,
-      snapshotVersion: String(reqBody?.expectedPreviewVersion || `snap_${revId.slice(0, 12)}`),
-      generation: 0,
-      retryCount: 0,
-      errorText: null,
-      result: null,
-      openedAt: null,
-      archivedAt: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    run(
-      `INSERT INTO cognitive_records_v22(record_id, space_id, principal_id, category, run_id, author_role, body_json, created_at)
-       VALUES(?,?,?,'attempt_review',?,?,?,?)`,
-      revId,
-      actor.space,
-      actor.id,
-      runRow?.id ?? null,
-      actor.role,
-      JSON.stringify(body),
-      nowIso,
-    );
-    return {
-      task: toPublicAttemptReview({ row: { record_id: revId, created_at: nowIso }, body }),
-      created: true,
-    };
+  function previewAttemptReview(actor, attemptId) {
+    return reviewPreview(actor, attemptId).preview;
+  }
+
+  function createAttemptReview(actor, request) {
+    const input = parseInput(aiAttemptReviewCreateRequestSchema, request);
+    return transaction(db, () => {
+      const { scope, questionIds, preview } = reviewPreview(actor, input.attemptId);
+      if (preview.opaquePreviewVersion !== input.expectedPreviewVersion) {
+        throw Object.assign(new Error('作答或成绩已更新，请重新预览。'), { status: 409, code: 'AI_PREVIEW_STALE' });
+      }
+      const existing = existingRecord(actor, 'attempt_review', input);
+      if (existing) return { task: toPublicAttemptReview(existing), created: false };
+      const entry = storeRecord(actor, 'attempt_review', randomUUID(), scope, input, {
+        kind: 'attempt_review', purpose: input.purpose, counts: preview.counts, questionIds,
+        snapshotVersion: preview.opaquePreviewVersion, generation: 0, result: null,
+      });
+      return { task: toPublicAttemptReview(entry), created: true };
+    });
+  }
+
+  function mutateReview(actor, { taskId, action }) {
+    return transaction(db, () => {
+      const entry = loadAttemptReviews(actor).find(e => e.row.record_id === taskId);
+      if (!entry) return { ok: false, status: 404, error: 'NOT_FOUND', message: '复盘任务不存在' };
+      const b = { ...entry.body };
+      const now = new Date().toISOString();
+      requireAiAccess(toPublicAttemptReview(entry).allowedActions.includes(action));
+      if (action === 'cancel') b.status = 'cancelled';
+      if (action === 'archive') b.archivedAt = now;
+      if (action === 'open') b.openedAt ??= now;
+      if (action === 'retry') {
+        b.status = 'created';
+        b.errorText = null;
+        b.retryCount = (b.retryCount ?? 0) + 1;
+      }
+      if (action === 'retry' || action === 'cancel') b.updatedAt = now;
+      return { ok: true, data: toPublicAttemptReview(updateRecord(entry, b)) };
+    });
   }
 
   function handleAiMutateOp(actor, op, params = {}) {
+    if (['teacher.saveCapabilityProfile', 'teacher.savePracticeFeedbackSettings', 'teacher.saveAiSettings',
+      'teacher.saveAiPrompts', 'teacher.putAiPolicyOverride'].includes(op)) {
+      requireAiAccess(actor.role === 'teacher' || actor.role === 'personal');
+    }
     switch (op) {
       case 'teacher.saveCapabilityProfile':
         return { ok: true, data: saveCapabilityProfile(actor.space, params) };
       case 'teacher.savePracticeFeedbackSettings':
         return { ok: true, data: savePracticeFeedbackSettings(actor.space, params) };
       case 'teacher.saveAiSettings':
-        return { ok: true, data: saveTeacherAiSettings(actor.space, params) };
+        return { ok: true, data: transaction(db, () => saveTeacherAiSettings(actor.space, params)) };
       case 'teacher.saveAiPrompts':
         return { ok: true, data: saveTeacherAiPrompts(actor, params) };
       case 'teacher.putAiPolicyOverride':
@@ -732,20 +645,8 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
         return mutateStudentAiTask(actor, params.taskId, params.action);
       case 'student.createAiAttemptReview':
         return { ok: true, data: createAttemptReview(actor, params) };
-      case 'student.aiAttemptReviewAction': {
-        const rawId = fromContractUuid(params.taskId);
-        const hit = loadAttemptReviews(actor).find((e) => e.row.record_id === rawId || toContractUuid(e.row.record_id) === params.taskId);
-        if (!hit) return { ok: false, status: 404, error: 'NOT_FOUND', message: '复盘任务不存在' };
-        const now = new Date().toISOString();
-        const b = { ...hit.body };
-        if (params.action === 'cancel') b.status = 'cancelled';
-        if (params.action === 'archive') b.archivedAt = now;
-        if (params.action === 'open') b.openedAt = now;
-        if (params.action === 'retry') { b.status = 'created'; b.retryCount = (Number(b.retryCount) || 0) + 1; }
-        b.updatedAt = now;
-        run('UPDATE cognitive_records_v22 SET body_json=? WHERE record_id=? AND space_id=?', JSON.stringify(b), hit.row.record_id, actor.space);
-        return { ok: true, data: toPublicAttemptReview({ row: hit.row, body: b }) };
-      }
+      case 'student.aiAttemptReviewAction':
+        return mutateReview(actor, params);
       default:
         return null;
     }
@@ -766,6 +667,7 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
       res.end(JSON.stringify({ ok: false, error, message }));
     };
     if (!actor) { sendErr(401, 'UNAUTHORIZED', '请先登录'); return true; }
+    if (pathname.startsWith('/api/student/ai/')) requireAiAccess(['student', 'personal'].includes(actor.role));
     const readJson = async () => {
       const chunks = [];
       for await (const b of req) chunks.push(b);
@@ -849,7 +751,7 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
     }
 
     if (req.method === 'GET' && pathname === '/api/student/ai/attempt-reviews/preview') {
-      const attemptId = parsedUrl.searchParams.get('attemptId') || toContractUuid(actor.id);
+      const attemptId = parsedUrl.searchParams.get('attemptId');
       sendOk(previewAttemptReview(actor, attemptId));
       return true;
     }
@@ -878,7 +780,7 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
         sendOk({
           task: toPublicAttemptReview(hit),
           result: hit.body.result ?? null,
-          questionIds: hit.body.questionIds ?? ['q_1'],
+          questionIds: hit.body.questionIds,
         });
         return true;
       }
@@ -894,7 +796,27 @@ export function createAiAndStagingHandler({ db, uuidMapper, kernelGateway, learn
     return false;
   }
 
+  function snapshotRecord(actor, row) {
+    const body = JSON.parse(row.body_json);
+    if (row.category === 'learning_report') return body;
+    if (!body.admission) {
+      if (actor.role === 'teacher') return body;
+      if (row.category === 'student_companion' && body.transcriptId && !row.run_id) {
+        return { transcriptId: body.transcriptId, content: body.content };
+      }
+      return null;
+    }
+    if (actor.role !== 'teacher' && (actor.id !== row.principal_id || row.author_role !== actor.role)) return null;
+    if (!jobs.current(row, body)) return null;
+    const { admission, inputHash, proposalKey, ...publicBody } = body;
+    return publicBody;
+  }
+
   return {
+    snapshotRecord,
+    nativeContext: jobs.nativeContext,
+    queue: jobs.queue,
+    close: jobs.close,
     handleRestRoute,
     handleAiMutateOp,
     readCapabilityProfile,
