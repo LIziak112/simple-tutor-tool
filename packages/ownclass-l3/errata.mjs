@@ -4,6 +4,7 @@ import { afterCommit } from '../ownclass-l1/transaction.mjs';
 import { gradeDelivery, prepareDelivery } from './delivery.mjs';
 import { runPaper } from './evidence.mjs';
 import { bindRuleEpochs } from './marks.mjs';
+import { digest } from './receipts.mjs';
 import { releaseIfReady, step } from './run.mjs';
 
 function match(condition) {
@@ -108,7 +109,7 @@ export function createErrata(db, {
       if (restricted.questions?.[i] && !restricted.manifest?.items?.length) afterCommit(db, signal);
       else complete(runFor(actor, row.id, 'teacher'), i);
     }
-    return { runId: row.id, phaseAfterErrata: runFor(actor, row.id, 'teacher').state.phase, immediateAckPhase: state.phase };
+    return { phaseAfterErrata: runFor(actor, row.id, 'teacher').state.phase, immediateAckPhase: state.phase };
   }
 
   function errata(actor, nonce, command) {
@@ -117,25 +118,39 @@ export function createErrata(db, {
     ok(typeof entityId === 'string' && entityId && descriptor && typeof descriptor === 'object' && !Array.isArray(descriptor));
     ok(Array.isArray(runs) && runs.length && new Set(runs).size === runs.length && Number.isSafeInteger(slot) && slot >= 0);
     const request = { type: 'errata', entityId, descriptor, runs, slot };
-    return atomically(() => once(actor, null, 'errata', nonce, request, () => {
-      const targets = runs.map(id => {
-        const row = runFor(actor, id, 'teacher');
-        ok(revisedQuestion(runPaper(db, row), row, slot, entityId));
-        return row;
-      });
-      const branches = new Map();
-      const ack = targets.map(row => {
-        const previousVersionId = row.state.slots[slot].versionId ?? null;
-        const key = JSON.stringify([row.lock, previousVersionId]);
-        if (!branches.has(key)) {
-          branches.set(key, appendLockedRevision(db, {
-            spaceId: actor.space, lockId: row.lock, slot, entityId, previousVersionId, descriptor,
-          }));
-        }
-        return correct(actor, row, slot, branches.get(key));
-      });
-      return { ack };
-    }).ack);
+    return atomically(() => {
+      if (get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memberships'")) {
+        ok(get("SELECT 1 FROM memberships WHERE space=? AND id=? AND role='teacher'", actor.space, actor.id));
+      }
+      let targets;
+      function resolveTargets() {
+        return targets ??= runs.map(id => {
+          const row = runFor(actor, id, 'teacher');
+          const ordinal = get('SELECT seq FROM run_order WHERE rid=?', id)?.seq;
+          ok(ordinal && revisedQuestion(runPaper(db, row), row, slot, entityId));
+          return { row, ordinal };
+        });
+      }
+      const binding = () => digest(resolveTargets().map(({ row, ordinal }) =>
+        [row.space, row.student, row.id, ordinal, row.lock, row.cohort_id, row.target]));
+      const receipt = once(actor, null, 'errata', nonce, request, () => {
+        const branches = new Map();
+        const ack = resolveTargets().map(({ row }) => {
+          const previousVersionId = row.state.slots[slot].versionId ?? null;
+          const key = JSON.stringify([row.lock, previousVersionId]);
+          if (!branches.has(key)) {
+            branches.set(key, appendLockedRevision(db, {
+              spaceId: actor.space, lockId: row.lock, slot, entityId, previousVersionId, descriptor,
+            }));
+          }
+          return correct(actor, row, slot, branches.get(key));
+        });
+        return { ack, binding: binding() };
+      }, { body: { type: 'errata' }, token: 'errata:' + digest(nonce) });
+      ok(receipt.binding === binding() && receipt.ack.length === targets.length);
+      return receipt.ack.map(({ phaseAfterErrata, immediateAckPhase }, i) =>
+        ({ runId: targets[i].row.id, phaseAfterErrata, immediateAckPhase }));
+    });
   }
 
   function drainErrata({ onError } = {}) {
