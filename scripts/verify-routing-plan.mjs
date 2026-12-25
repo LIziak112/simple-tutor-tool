@@ -62,6 +62,7 @@ export const UNIT_TEST_GLOBS = [
 const MANAGED_MJS_TEST_GLOBS = [...UNIT_TEST_GLOBS, GATE_TEST_GLOB, 'tests/e2e/*.test.mjs'];
 const V22_PACKAGE_GLOBS = ['packages/ownclass-l[0-4]/**', 'packages/authority-store/v22/**'];
 const V22_MIGRATOR_GLOBS = ['scripts/migrate-v3-to-v2_2.mjs', 'scripts/v22-migrator-*.mjs'];
+const V22_ERASURE_AUDIT = 'scripts/audit-v22-erasure.mjs';
 const V22_SHARED_GLOBS = [
   'packages/{contract,grading}/src/**/*.ts',
   'packages/md-dsl/src/index.ts',
@@ -74,19 +75,21 @@ const TYPECHECK_SCRIPTS = [FAST_BUILD, FAST_TYPECHECK];
 const TEST_ROUTING_INPUTS = ['apps/web/vitest.config.ts', FAST_BUILD];
 const NODE_TEST_REPORTER = 'scripts/node-test-reporter.mjs';
 const SQLITE_RUNTIME_GLOB = 'packages/better-sqlite3/{lib/index.js,package.json}';
+const V22_STORAGE_GATE = 'tests/gates/p02-v22-storage.test.mjs';
 const TARGETED_GATE_ROUTES = [
   {
     inputs: ['apps/server/v22/**', ...V22_PACKAGE_GLOBS, 'packages/better-sqlite3/**', ...V22_SHARED_GLOBS],
     gates: [
       'tests/gates/erasure-ledger-parity.test.mjs',
-      'tests/gates/p02-v22-storage.test.mjs',
+      V22_STORAGE_GATE,
       'tests/gates/sqlite-workspace-smoke.test.mjs',
     ],
   },
   {
     inputs: [
       ...V22_SHARED_GLOBS, SQLITE_RUNTIME_GLOB,
-      'packages/ownclass-l1/{assets,zip}.mjs', 'packages/ownclass-l2/kernel.mjs',
+      'packages/ownclass-l0/{package.json,registry.js,contracts-ledger.ts,contracts-components.ts}',
+      'packages/ownclass-l1/{assets,zip}.mjs', 'packages/ownclass-l2/{kernel,event-contracts}.mjs',
       'packages/ownclass-l3/{flow,rollup,run}.mjs', 'packages/ownclass-l4/{classifier,projections}.mjs',
       'specs/verify-models.mjs',
     ],
@@ -120,6 +123,8 @@ const UNIT_IMPACT_GLOBS = [
   'samples/qm/{valid-04-七选五,valid-05-固定项排序}.md',
   'samples/v2/{练习样例,讲义样例}.md',
   ...V22_MIGRATOR_GLOBS,
+  V22_ERASURE_AUDIT,
+  'scripts/v22-erasure-{policy.json,rules.mjs}',
   'scripts/check-purity.mjs',
   FAST_BUILD,
   'scripts/v22-guard.mjs',
@@ -157,7 +162,7 @@ const GATE_IMPACT_GLOBS = [
   'scripts/check-*.mjs',
   'scripts/v22-guard.mjs',
   'scripts/v22-source-lexer.mjs',
-  'scripts/audit-v22-erasure.mjs',
+  V22_ERASURE_AUDIT,
   'scripts/v22-erasure-*',
   'scripts/mutant-*.mjs',
   'scripts/run-mutant-audit.mjs',
@@ -277,13 +282,10 @@ export function collectChangedFiles(cwd, opts = {}) {
     return { files, deletedFiles: findMissingFiles(cwd, files), source: 'explicit', baseRef: opts.base || null };
   }
 
+  // 把改名拆成删除和新增，旧路径的使用者也需要复验。
+  const diffNames = (...args) => tryGitNullLines(cwd, ['diff', '--no-renames', '--name-only', '-z', ...args, '--']) ?? [];
   const headSha = tryRevParseCommit(cwd, 'HEAD');
-  const tracked = headSha
-    ? (tryGitNullLines(cwd, ['diff', '--name-only', '-z', 'HEAD', '--']) ?? [])
-    : [
-        ...(tryGitNullLines(cwd, ['diff', '--name-only', '-z']) ?? []),
-        ...(tryGitNullLines(cwd, ['diff', '--cached', '--name-only', '-z']) ?? []),
-      ];
+  const tracked = headSha ? diffNames('HEAD') : [...diffNames(), ...diffNames('--cached')];
   const untracked = tryGitNullLines(cwd, ['ls-files', '-z', '--others', '--exclude-standard']) ?? [];
   const worktreeSet = new Set([...tracked, ...untracked]);
 
@@ -300,7 +302,7 @@ export function collectChangedFiles(cwd, opts = {}) {
   const mergeBase = headSha && baseCommit ? tryMergeBase(cwd, headSha, targetBase) : null;
 
   if (mergeBase && headSha && mergeBase !== headSha) {
-    const committed = tryGitNullLines(cwd, ['diff', '--name-only', '-z', `${mergeBase}..HEAD`, '--']) ?? [];
+    const committed = diffNames(`${mergeBase}..HEAD`);
     const files = [...new Set([...committed, ...worktreeSet])].sort();
     const source = worktreeSet.size > 0 ? `merge-base:${targetBase}+worktree` : `merge-base:${targetBase}`;
     return { files, deletedFiles: findMissingFiles(cwd, files), source, baseRef: mergeBase };
@@ -317,7 +319,7 @@ export function collectChangedFiles(cwd, opts = {}) {
 
   const parentSha = headSha ? tryRevParseCommit(cwd, 'HEAD~1') : null;
   if (headSha && parentSha) {
-    const committed = tryGitNullLines(cwd, ['diff', '--name-only', '-z', `${parentSha}..HEAD`, '--']) ?? [];
+    const committed = diffNames(`${parentSha}..HEAD`);
     const files = [...new Set(committed)].sort();
     return { files, deletedFiles: findMissingFiles(cwd, files), source: 'HEAD~1..HEAD', baseRef: parentSha };
   }
@@ -466,6 +468,7 @@ export function planChangedVerification(changedFiles, opts = {}) {
     files.some((f) => ROOT_INFRA_FILES.has(f) || matchesAnyGlob(f, GATE_IMPACT_GLOBS));
   const targetedGates = new Set();
   if (!gatesHit) {
+    if (files.includes('tests/ownclass-v22/fixtures/p05-contracts.mjs')) targetedGates.add(V22_STORAGE_GATE);
     const sources = files.filter((f) =>
       !isPkgOrSpecTestFile(f) && /\.(?:[cm]?[jt]sx?|sql|json)$/i.test(f) &&
       !/\/(?:__tests__|tests?|fixtures?|dist)\//.test(f));

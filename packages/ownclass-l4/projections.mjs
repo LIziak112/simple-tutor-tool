@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { transaction } from '../ownclass-l1/assets.mjs';
+import { readEntityComponents, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
 import { append, buildSkeleton } from '../ownclass-l2/kernel.mjs';
-import { reduce } from '../ownclass-l3/flow.mjs';
+import { readLinkedEvent, readRunMarks, reduce } from '../ownclass-l3/flow.mjs';
 import { classifyRetrievalContext } from './classifier.mjs';
 
 const ok = (x, code = 'INVALID_OR_DENIED') => {
@@ -27,28 +27,14 @@ function computeRunArbitration(db, runRow) {
   const state = JSON.parse(runRow.state);
   const weights = JSON.parse(runRow.weights);
   const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase);
-  const evaluations = _prep(db, 'SELECT m.*, e.bp FROM oc_marks m JOIN causal_events e USING(seq) WHERE run=?')
-    .all(runRow.id)
-    .map((m) =>
-      m.attempt === null
-        ? { i: m.slot, seq: m.seq }
-        : {
-            i: m.slot,
-            seq: m.seq,
-            attempt: m.attempt,
-            epoch: m.epoch,
-            human: !!m.human,
-            weight: m.human ? 9 : 1,
-            bp: m.bp,
-          },
-    );
+  const evaluations = readRunMarks(db, runRow.id);
   const summary = reduce(
     weights,
     state.slots.map((s) => s.epoch),
     evaluations,
     sealed,
   );
-  return { state, weights, summary };
+  return { state, weights, summary, attemptAnchor: evaluations.findLast((m) => m.attempt === undefined) };
 }
 
 export function attachProjections(db, core) {
@@ -123,38 +109,23 @@ export function attachProjections(db, core) {
 
     const timeline = [];
     for (const r of releasedRuns) {
-      const { summary } = computeRunArbitration(db, r);
+      const { summary, attemptAnchor } = computeRunArbitration(db, r);
       if (summary.status !== 'EVALUATED' || summary.score === null) continue;
-      const attemptAnchor =
-        get(
-          `SELECT e.seq, e.occurred_at, e.skeleton_json
-           FROM oc_marks m JOIN causal_events e USING(seq)
-           WHERE m.run = ? AND m.attempt IS NULL
-           ORDER BY e.seq DESC LIMIT 1`,
-          r.id,
-        ) ??
-        get(
-          `SELECT e.seq, e.occurred_at, e.skeleton_json
-           FROM event_links el JOIN causal_events e USING(seq)
-           WHERE el.run = ?
-           ORDER BY e.seq ASC LIMIT 1`,
-          r.id,
-        );
+      const env = attemptAnchor?.envelope;
+      ok(env?.exposure != null && env.ai != null && env.container != null, 'LEGACY_SOURCE');
       const runEventSeqs = all('SELECT seq FROM event_links WHERE run=? ORDER BY seq', r.id).map((x) => x.seq);
-      const skel = attemptAnchor?.skeleton_json ? JSON.parse(attemptAnchor.skeleton_json) : {};
-      const env = skel.envelope ?? {};
       timeline.push({
         kind: 'verdict',
-        occurredAt: attemptAnchor?.occurred_at ?? 0,
-        seq: attemptAnchor?.seq ?? 0,
+        occurredAt: attemptAnchor.occurredAt,
+        seq: attemptAnchor.seq,
         runEventSeqs,
         runId: r.id,
         bp: summary.score,
         needsHumanRecheck: summary.needs_human_recheck,
-        exposureWatermark: env.exposure ?? 0,
-        aiLevel: env.ai ?? 0,
-        containerKind: env.container ?? 'assignment',
-        studentFlag: env.studentFlag ?? null,
+        exposureWatermark: env.exposure,
+        aiLevel: env.ai,
+        containerKind: env.container,
+        studentFlag: env.studentFlag,
       });
     }
 
@@ -167,6 +138,15 @@ export function attachProjections(db, core) {
       targetKey,
     );
     for (const c of calibrations) {
+      const event = readLinkedEvent(db, c.event_seq);
+      ok(event?.skeleton.kind === 'Calibrate' && event.skeleton.spaceId === spaceId, 'EVENT_CONFLICT');
+      const { skeleton, payload } = event;
+      ok((skeleton.parentSeqs?.[0] ?? null) === c.target_event_seq, 'EVENT_CONFLICT');
+      if (payload?.targetKey !== undefined) {
+        ok(payload.targetKey === targetKey && payload.action === c.action && payload.targetEventSeq === c.target_event_seq, 'EVENT_CONFLICT');
+      }
+      const anchor = c.target_event_seq === null ? skeleton : readLinkedEvent(db, c.target_event_seq)?.skeleton;
+      ok(anchor?.lockId === skeleton.lockId && anchor.occurredAt === c.effective_occurred_at, 'EVENT_CONFLICT');
       timeline.push({
         kind: 'calibrate',
         occurredAt: c.effective_occurred_at,
@@ -361,7 +341,7 @@ export function attachProjections(db, core) {
     const isTeacher = actor.role === 'teacher';
     ok(isTeacher || actor.role === 'student');
     const row = get(
-      `SELECT r.*, l.weights, l.errata_epoch, l.public AS public_body, l.restricted AS restricted_body
+      `SELECT r.*, l.weights
        FROM oc_runs r
        JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
        WHERE r.space = ? AND r.id = ?`,
@@ -381,8 +361,6 @@ export function attachProjections(db, core) {
             ? ['seal']
             : ['draft_red', 'draft_book'];
 
-    const questionPayload =
-      isTeacher || effectiveReleased ? JSON.parse(row.restricted_body) : JSON.parse(row.public_body);
     if (!isTeacher && state.phase === 'NOT_STARTED') {
       return {
         runId: row.id,
@@ -394,6 +372,8 @@ export function attachProjections(db, core) {
       };
     }
 
+    const locked = readLockedComponent(db, row.lock);
+    const questionPayload = isTeacher || effectiveReleased ? locked.restricted : locked.public;
     const slots = state.slots.map((s, slotIdx) => {
       const meta = core.readDraftMeta(actor, runId, slotIdx);
       const layers = {};
@@ -448,21 +428,9 @@ export function attachProjections(db, core) {
       courseId,
     );
     ok(ent && (actor.role === 'teacher' || ent.lifecycle !== 'deprecated'));
-    const pubRow = get(
-      "SELECT body FROM entity_components WHERE space_id=? AND id=? AND slot='public'",
-      actor.space,
-      courseId,
-    );
-    const manRow = get(
-      "SELECT body FROM entity_components WHERE space_id=? AND id=? AND slot='manifest'",
-      actor.space,
-      courseId,
-    );
-    ok(pubRow);
-    const pub = JSON.parse(pubRow.body);
-    const manifest = manRow ? JSON.parse(manRow.body) : { items: [] };
+    const { public: pub, manifest } = readEntityComponents(db, actor.space, courseId);
 
-    const visibleItems = manifest.items.filter((item) => {
+    const visibleItems = (manifest?.items ?? []).filter((item) => {
       if (actor.role === 'teacher') return true;
       if (item.visible === false) return false;
       if (item.publishAtMs !== undefined && item.publishAtMs !== null && item.publishAtMs > nowMs) return false;
@@ -608,19 +576,20 @@ export function attachProjections(db, core) {
       let effectiveOccurredAt = occurredAtMs;
       let lockId = null;
       if (targetEventSeq !== null) {
-        const targetEv = get(
-          `SELECT e.seq, e.occurred_at, e.lock_id, r.student, r.space
-           FROM causal_events e
-           JOIN event_links el USING(seq)
+        const targetRun = get(
+          `SELECT r.lock
+           FROM event_links el
            JOIN oc_runs r ON r.id = el.run
-           WHERE e.seq = ? AND r.space = ? AND r.student = ?`,
+           WHERE el.seq = ? AND r.space = ? AND r.student = ?`,
           targetEventSeq,
           actor.space,
           actor.id,
         );
-        ok(targetEv);
-        effectiveOccurredAt = targetEv.occurred_at;
-        lockId = targetEv.lock_id;
+        ok(targetRun);
+        const target = readLinkedEvent(db, targetEventSeq);
+        ok(target && target.skeleton.lockId === targetRun.lock, 'EVENT_CONFLICT');
+        effectiveOccurredAt = target.skeleton.occurredAt;
+        lockId = target.skeleton.lockId;
       } else {
         const anyRun = get('SELECT lock FROM oc_runs WHERE space=? AND student=? ORDER BY id LIMIT 1', actor.space, actor.id);
         ok(anyRun);

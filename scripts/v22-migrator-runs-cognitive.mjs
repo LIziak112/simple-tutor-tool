@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { lock, save, transaction } from '../packages/ownclass-l1/assets.mjs';
-import { buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../packages/ownclass-l2/kernel.mjs';
+import { assertComponent, lock, readLockSource, save, transaction } from '../packages/ownclass-l1/assets.mjs';
+import { appendImported, buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../packages/ownclass-l2/kernel.mjs';
 import { reduce } from '../packages/ownclass-l3/flow.mjs';
 import {
   buildQuestionEntityFromDslOrPayload,
@@ -28,27 +28,16 @@ function prep(db, sql) {
   return s;
 }
 
-function fastAppendCausal(wsDb, { eventId, lockId, spaceId, actorRole, errataEpoch = 0, graderId = null, ruleVersion = null, conceptIds = [], occurred, bp, skeleton, payload }) {
-  const normalizedConcepts = JSON.stringify([...new Set(conceptIds)].sort());
-  const skeletonJson = JSON.stringify(skeleton);
-  return prep(
-    wsDb,
-    `INSERT INTO causal_events(
-      event_id, lock_id, event_space, actor_role, errata_epoch, grader_id, rule_version,
-      concept_ids, occurred_at, recorded_at, bp, skeleton_json, payload
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(eventId, lockId, spaceId, actorRole, errataEpoch, graderId, ruleVersion, normalizedConcepts, occurred, occurred, bp, skeletonJson, payload).lastInsertRowid;
+function importedEventId(prefix, sourceDb, table, ...primaryKey) {
+  return `${prefix}:${sha256Hex(JSON.stringify([sourceDb, table, ...primaryKey]))}`;
 }
 
 function fastLockSnapshot(wsDb, spaceId, entityId, lockId, weights) {
-  const entRow = prep(wsDb, 'SELECT rev FROM entities WHERE space_id=? AND id=?').get(spaceId, entityId);
-  if (!entRow) failMigration('LOCK_ENTITY_NOT_FOUND', `${spaceId}:${entityId}`);
-  const pub = prep(wsDb, "SELECT body FROM entity_components WHERE space_id=? AND id=? AND slot='public'").get(spaceId, entityId).body;
-  const body = prep(wsDb, "SELECT body FROM entity_components WHERE space_id=? AND id=? AND slot='restricted'").get(spaceId, entityId).body;
+  const { revision, public: pub, restricted } = readLockSource(wsDb, spaceId, entityId);
   prep(
     wsDb,
     'INSERT INTO snapshot_locks(lock_id,space_id,rev,errata_epoch,weights,public,restricted) VALUES(?,?,?,0,?,?,?)',
-  ).run(lockId, spaceId, entRow.rev, JSON.stringify(weights), pub, body);
+  ).run(lockId, spaceId, revision, JSON.stringify(weights), pub, restricted);
   prep(
     wsDb,
     `WITH RECURSIVE deps(id) AS (
@@ -235,8 +224,14 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
       if (!prep(wsDb, 'SELECT 1 FROM entities WHERE space_id=? AND id=?').get(spId, qn.origin.parentEntityId)) {
         save(wsDb, spId, qn.origin.parentEntityId, qn.questionObj);
       } else {
-        const frozenBody = JSON.stringify(qn.questionObj);
-        prep(wsDb, 'INSERT OR IGNORE INTO entity_revisions(space_id,id,rev,body,parent_rev) VALUES(?,?,?,?,NULL)').run(spId, qn.origin.parentEntityId, sha256Hex(frozenBody), frozenBody);
+        const frozenBody = JSON.stringify(assertComponent('restricted', qn.questionObj));
+        const revision = sha256Hex(frozenBody);
+        const id = qn.origin.parentEntityId;
+        const saved = prep(wsDb, `INSERT INTO entity_revisions(space_id,id,rev,body,parent_rev)
+          VALUES(?,?,?,?,NULL) ON CONFLICT(space_id,id,rev) DO NOTHING`).run(spId, id, revision, frozenBody);
+        if (!saved.changes && prep(wsDb, 'SELECT body FROM entity_revisions WHERE space_id=? AND id=? AND rev=?').get(spId, id, revision)?.body !== frozenBody) {
+          throw new Error('REVISION_COLLISION');
+        }
       }
     }
 
@@ -261,6 +256,8 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
     const lockId = `lock_${runRow.run_id}`;
     const weights = distributeEqualWeights(questionNodes.length);
     fastLockSnapshot(wsDb, spId, primaryParentEntity, lockId, weights);
+    const conceptIds = prep(wsDb, 'SELECT concept FROM lock_concepts WHERE lock_id=? ORDER BY concept')
+      .all(lockId).map(({ concept }) => concept);
 
     let cohortId = null;
     let cohortReleased = true;
@@ -441,7 +438,7 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
 
     for (const f of facts) {
       const fj = JSON.parse(f.fact_json);
-      const occurredMs = Number.isFinite(Date.parse(f.recorded_at)) ? Date.parse(f.recorded_at) : Date.now();
+      const occurredMs = Date.parse(f.recorded_at);
       const slotIdx = f.node_id !== null && nodeIdxMap.has(f.node_id) ? nodeIdxMap.get(f.node_id) : 0;
 
       if (f.kind === 'delivery') {
@@ -454,30 +451,36 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         const expLevel = fj.isPostReveal === true || (hintsBySlot.get(slotIdx) ?? 0) > 0 ? 2 : 0;
         runExposure = Math.max(runExposure, expLevel);
 
-        for (const entry of fj.entries ?? []) {
+        if (!Array.isArray(fj.entries)) throw new Error('EVENT_SHAPE');
+        for (const entry of fj.entries) {
           const artRef = entry?.payload?.kind === 'artifact_ref' ? entry.payload.ref ?? entry.payload.artifactRef : null;
           if (artRef?.artifactId && artRef?.revision) copyInkPair(artRef.artifactId, artRef.revision, 'fact_ink');
         }
 
         const skel = buildSkeleton({ kind: 'Attempt', spaceId: spId, slot: slotIdx, errataEpoch: curEpoch, envelope: { authority: 'student', exposure: expLevel, ai: 0, container: hla?.source_type ?? 'assignment', studentFlag: flag } });
-        const seq = fastAppendCausal(wsDb, {
+        const seq = appendImported(wsDb, {
           eventId: `mig_att:${f.fact_id}`,
           lockId,
+          conceptIds,
           spaceId: spId,
           actorRole: 'student',
           errataEpoch: curEpoch,
           occurred: occurredMs,
           bp: null,
           skeleton: skel,
-          payload: JSON.stringify({ entries: fj.entries ?? [], activeSec: ql?.active_sec ?? null, changeCount: ql ? ql.change_count : null }),
+          payload: JSON.stringify({ entries: fj.entries, activeSec: ql?.active_sec ?? null, changeCount: ql ? ql.change_count : null }),
         });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
         prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,NULL,?,0)').run(runRow.run_id, seq, slotIdx, curEpoch);
-        deliverySeqByFactId.set(f.fact_id, { seq, slotIdx, epoch: curEpoch });
+        deliverySeqByFactId.set(f.fact_id, { seq, slotIdx, epoch: curEpoch, nodeId: f.node_id, entries: fj.entries });
         latestAttemptSeqBySlot.set(slotIdx, { seq, epoch: curEpoch });
         recordMapped('ownclass.db', 'facts', f.fact_id, 'causal_events', String(seq), 'FACT_ATTEMPT');
       } else if (f.kind === 'verdict') {
-        const delivInfo = (fj.target?.deliveryId ? deliverySeqByFactId.get(fj.target.deliveryId) : null) ?? latestAttemptSeqBySlot.get(slotIdx);
+        const delivInfo = deliverySeqByFactId.get(fj.target?.deliveryId);
+        if (fj.target?.scope === 'slot' && (
+          !delivInfo || (f.node_id !== null && f.node_id !== delivInfo.nodeId) ||
+          !delivInfo.entries.some((entry) => entry.slotId === fj.target.slotId)
+        )) throw new Error('EVENT_CONFLICT');
         const rawRatio = typeof fj.score === 'number' ? fj.score : fj.outcome === 'correct' ? 1 : fj.outcome === 'incorrect' ? 0 : null;
         const bp = rawRatio !== null ? Math.max(0, Math.min(10000, Math.round(rawRatio * 10000))) : null;
         const isSelf = fj.isSelfAuthored === true || fj.lane === 'self';
@@ -486,7 +489,11 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         if (delivInfo && slotsState[delivInfo.slotIdx] && bp !== null) {
           if (isSelf) {
             const skel = buildSkeleton({ kind: 'EvaluateSelf', spaceId: spId, slot: delivInfo.slotIdx, errataEpoch: delivInfo.epoch, graderId: 'ownclass.student-self-review', ruleVersion: DETERMINISTIC_RULE_VERSION, parentSeqs: [delivInfo.seq], envelope: { authority: 'student', exposure: 2, ai: 0, container: hla?.source_type ?? 'assignment' } });
-            const seq = fastAppendCausal(wsDb, { eventId: `mig_self:${f.fact_id}`, lockId, spaceId: spId, actorRole: 'student', errataEpoch: delivInfo.epoch, graderId: skel.graderId, ruleVersion: skel.ruleVersion, occurred: occurredMs, bp, skeleton: skel, payload: JSON.stringify({ selfReviewBp: bp }) });
+            const seq = appendImported(wsDb, {
+              eventId: `mig_self:${f.fact_id}`, lockId, spaceId: spId, conceptIds, actorRole: 'student',
+              errataEpoch: delivInfo.epoch, graderId: skel.graderId, ruleVersion: skel.ruleVersion, occurred: occurredMs, bp, skeleton: skel,
+              payload: JSON.stringify({ selfReviewBp: bp }),
+            });
             prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
             prep(wsDb, 'INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)').run(seq, runRow.run_id, delivInfo.slotIdx, delivInfo.seq, bp);
             recordMapped('ownclass.db', 'facts', f.fact_id, 'slot_self_reviews', String(seq), 'FACT_SELF_VERDICT');
@@ -494,7 +501,11 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
             slotsState[delivInfo.slotIdx].bp = bp;
             if (!isSubmitted) slotsState[delivInfo.slotIdx].unlocked = true;
             const skel = buildSkeleton({ kind: 'Evaluate', spaceId: spId, slot: delivInfo.slotIdx, errataEpoch: delivInfo.epoch, graderId: isManual ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID, ruleVersion: DETERMINISTIC_RULE_VERSION, parentSeqs: [delivInfo.seq], envelope: { authority: isManual ? 'teacher' : 'system', authorityWeight: isManual ? 9 : 5, exposure: runExposure, ai: 0, container: hla?.source_type ?? 'assignment' } });
-            const seq = fastAppendCausal(wsDb, { eventId: `mig_eval:${f.fact_id}`, lockId, spaceId: spId, actorRole: isManual ? 'teacher' : 'system', errataEpoch: delivInfo.epoch, graderId: skel.graderId, ruleVersion: skel.ruleVersion, occurred: occurredMs, bp, skeleton: skel, payload: JSON.stringify({ outcome: fj.outcome, diagnostics: fj.diagnosticTags ?? [] }) });
+            const seq = appendImported(wsDb, {
+              eventId: `mig_eval:${f.fact_id}`, lockId, spaceId: spId, conceptIds, actorRole: isManual ? 'teacher' : 'system',
+              errataEpoch: delivInfo.epoch, graderId: skel.graderId, ruleVersion: skel.ruleVersion, occurred: occurredMs, bp, skeleton: skel,
+              payload: JSON.stringify({ outcome: fj.outcome, diagnostics: fj.diagnosticTags ?? [] }),
+            });
             prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
             prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,?,?,?)').run(runRow.run_id, seq, delivInfo.slotIdx, delivInfo.seq, delivInfo.epoch, isManual ? 1 : 0);
             recordMapped('ownclass.db', 'facts', f.fact_id, 'causal_events', String(seq), 'FACT_VERDICT');
@@ -504,7 +515,10 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         }
       } else {
         const skel = buildSkeleton({ kind: fj.observationType === 'review_toggle' ? 'Govern' : 'ObserveAid', spaceId: spId, envelope: { authority: 'system', exposure: runExposure, ai: 0, container: hla?.source_type ?? 'assignment' } });
-        const seq = fastAppendCausal(wsDb, { eventId: `mig_obs:${f.fact_id}`, lockId, spaceId: spId, actorRole: 'system', occurred: occurredMs, bp: null, skeleton: skel, payload: JSON.stringify({ observationType: fj.observationType }) });
+        const seq = appendImported(wsDb, {
+          eventId: `mig_obs:${f.fact_id}`, lockId, spaceId: spId, conceptIds, actorRole: 'system', occurred: occurredMs, bp: null, skeleton: skel,
+          payload: JSON.stringify({ observationType: fj.observationType }),
+        });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
         recordMapped('ownclass.db', 'facts', f.fact_id, 'causal_events', String(seq), 'FACT_OBSERVATION');
       }
@@ -512,9 +526,14 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
 
     for (const rr of rubForRun.all(runRow.namespace_id, runRow.run_id)) {
       const slotIdx = nodeIdxMap.get(rr.node_id) ?? 0;
+      const occurred = Date.parse(rr.updated_at);
       let attInfo = latestAttemptSeqBySlot.get(slotIdx);
       if (!attInfo) {
-        const aSeq = fastAppendCausal(wsDb, { eventId: `mig_rub_att:${runRow.run_id}:${slotIdx}`, lockId, spaceId: spId, actorRole: 'student', occurred: Date.parse(rr.updated_at) || Date.now(), bp: null, skeleton: buildSkeleton({ kind: 'Attempt', spaceId: spId, slot: slotIdx, errataEpoch: 0 }), payload: JSON.stringify({ syntheticForRubric: true }) });
+        const aSeq = appendImported(wsDb, {
+          eventId: `mig_rub_att:${runRow.run_id}:${slotIdx}`, lockId, spaceId: spId, conceptIds, actorRole: 'student', occurred, bp: null,
+          skeleton: buildSkeleton({ kind: 'Attempt', spaceId: spId, slot: slotIdx, errataEpoch: 0 }),
+          payload: JSON.stringify({ syntheticForRubric: true }),
+        });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(aSeq, runRow.run_id, studentPid);
         prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,NULL,0,0)').run(runRow.run_id, aSeq, slotIdx);
         attInfo = { seq: aSeq, epoch: 0 };
@@ -527,14 +546,26 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         const bp = Math.max(0, Math.min(10000, Math.round(ratio * 10000)));
         slotsState[slotIdx].bp = bp;
         const skelE = buildSkeleton({ kind: 'Evaluate', spaceId: spId, slot: slotIdx, errataEpoch: attInfo.epoch, graderId: 'ownclass.teacher-rubric', ruleVersion: DETERMINISTIC_RULE_VERSION, parentSeqs: [attInfo.seq], envelope: { authority: 'teacher', authorityWeight: 9, exposure: runExposure, ai: 0, container: 'assignment' } });
-        const eSeq = fastAppendCausal(wsDb, { eventId: `mig_rub_final:${runRow.run_id}:${rr.node_id}`, lockId, spaceId: spId, actorRole: 'teacher', errataEpoch: attInfo.epoch, graderId: skelE.graderId, ruleVersion: skelE.ruleVersion, occurred: Date.parse(rr.updated_at) || Date.now(), bp, skeleton: skelE, payload: rr.final_json });
+        const eSeq = appendImported(wsDb, {
+          eventId: `mig_rub_final:${runRow.run_id}:${rr.node_id}`, lockId, spaceId: spId, conceptIds, actorRole: 'teacher',
+          errataEpoch: attInfo.epoch, graderId: skelE.graderId, ruleVersion: skelE.ruleVersion, occurred, bp, skeleton: skelE,
+          payload: rr.final_json,
+        });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(eSeq, runRow.run_id, studentPid);
         prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,?,?,1)').run(runRow.run_id, eSeq, slotIdx, attInfo.seq, attInfo.epoch);
       }
       if (rr.self_json) {
         const sj = JSON.parse(rr.self_json);
         const sBp = Math.max(0, Math.min(10000, Math.round((typeof sj.scoreRatio === 'number' ? sj.scoreRatio : sj.correct === true ? 1 : 0) * 10000)));
-        const sSeq = fastAppendCausal(wsDb, { eventId: `mig_rub_self:${runRow.run_id}:${rr.node_id}`, lockId, spaceId: spId, actorRole: 'student', errataEpoch: attInfo.epoch, occurred: Date.parse(rr.updated_at) || Date.now(), bp: sBp, skeleton: buildSkeleton({ kind: 'EvaluateSelf', spaceId: spId, slot: slotIdx, errataEpoch: attInfo.epoch, graderId: 'ownclass.student-self-review', ruleVersion: DETERMINISTIC_RULE_VERSION, parentSeqs: [attInfo.seq] }), payload: rr.self_json });
+        const skeleton = buildSkeleton({
+          kind: 'EvaluateSelf', spaceId: spId, slot: slotIdx, errataEpoch: attInfo.epoch,
+          graderId: 'ownclass.student-self-review', ruleVersion: DETERMINISTIC_RULE_VERSION, parentSeqs: [attInfo.seq],
+        });
+        const sSeq = appendImported(wsDb, {
+          eventId: `mig_rub_self:${runRow.run_id}:${rr.node_id}`, lockId, spaceId: spId, conceptIds, actorRole: 'student',
+          errataEpoch: attInfo.epoch, graderId: skeleton.graderId, ruleVersion: skeleton.ruleVersion, occurred, bp: sBp, skeleton,
+          payload: rr.self_json,
+        });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(sSeq, runRow.run_id, studentPid);
         prep(wsDb, 'INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)').run(sSeq, runRow.run_id, slotIdx, attInfo.seq, sBp);
       }
@@ -543,7 +574,13 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
 
     for (const [slotIdx, refs] of reflectionsBySlot.entries()) {
       for (const [rIdx, refObj] of refs.entries()) {
-        const seq = fastAppendCausal(wsDb, { eventId: `mig_ref:${runRow.run_id}:${slotIdx}:${rIdx}`, lockId, spaceId: spId, actorRole: 'student', occurred: Date.now(), bp: null, skeleton: buildSkeleton({ kind: 'Synthesize', spaceId: spId, slot: slotIdx, envelope: { authority: 'student', exposure: 2, ai: 0, container: 'reflection' } }), payload: JSON.stringify(refObj) });
+        // 旧反思表没有时间列。未封存时沿用迁入观察时间，不借用其他行的时间。
+        const occurred = refObj?.sealedAt == null ? Date.now() : Date.parse(refObj.sealedAt);
+        const seq = appendImported(wsDb, {
+          eventId: `mig_ref:${runRow.run_id}:${slotIdx}:${rIdx}`, lockId, spaceId: spId, conceptIds, actorRole: 'student', occurred, bp: null,
+          skeleton: buildSkeleton({ kind: 'Synthesize', spaceId: spId, slot: slotIdx, envelope: { authority: 'student', exposure: 2, ai: 0, container: 'reflection' } }),
+          payload: JSON.stringify(refObj),
+        });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
         prep(wsDb, 'INSERT INTO slot_reflections(event_seq,run_id,slot,stuck_at,error_cause,note_text) VALUES(?,?,?,?,?,?)').run(seq, runRow.run_id, slotIdx, String(refObj?.stuckAt ?? ''), String(refObj?.errorCause ?? ''), String(refObj?.note ?? refObj?.text ?? ''));
       }
@@ -552,20 +589,32 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
     for (const corr of corrForRun.all(runRow.namespace_id, runRow.run_id)) {
       const slotIdx = nodeIdxMap.get(corr.node_id) ?? 0;
       prep(wsDb, 'INSERT OR REPLACE INTO oc_pages(run,slot,layer,rev,content) VALUES(?,?,?,?,?)').run(runRow.run_id, slotIdx, 'red', Math.max(1, Number(corr.revision ?? 1)), corr.text);
-      const seq = fastAppendCausal(wsDb, { eventId: `mig_corr:${runRow.run_id}:${corr.node_id}`, lockId, spaceId: spId, actorRole: 'student', occurred: Date.parse(corr.updated_at) || Date.now(), bp: null, skeleton: buildSkeleton({ kind: 'Synthesize', spaceId: spId, slot: slotIdx, envelope: { authority: 'student', exposure: 2, ai: 0, container: 'reflection' } }), payload: JSON.stringify({ text: corr.text, stuckAt: corr.stuck_at, errorCause: corr.error_cause, noteBody: corr.note_body }) });
+      const seq = appendImported(wsDb, {
+        eventId: `mig_corr:${runRow.run_id}:${corr.node_id}`, lockId, spaceId: spId, conceptIds, actorRole: 'student', occurred: Date.parse(corr.updated_at), bp: null,
+        skeleton: buildSkeleton({ kind: 'Synthesize', spaceId: spId, slot: slotIdx, envelope: { authority: 'student', exposure: 2, ai: 0, container: 'reflection' } }),
+        payload: JSON.stringify({ text: corr.text, stuckAt: corr.stuck_at, errorCause: corr.error_cause, noteBody: corr.note_body }),
+      });
       prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
       prep(wsDb, 'INSERT INTO slot_reflections(event_seq,run_id,slot,stuck_at,error_cause,note_text) VALUES(?,?,?,?,?,?)').run(seq, runRow.run_id, slotIdx, corr.stuck_at || '', corr.error_cause || '', corr.note_body ?? corr.text ?? '');
       recordMapped('ownclass.db', 'host_question_corrections', `${corr.namespace_id}:${corr.run_id}:${corr.node_id}`, 'slot_reflections', `${runRow.run_id}:${slotIdx}`, 'RED_PEN_CORRECTION');
     }
 
     if (isSubmitted) {
-      const ts = Date.parse(hla?.submitted_at ?? runRow.created_at) || Date.now();
+      const ts = Date.parse(hla?.submitted_at ?? runRow.created_at);
       for (let sIdx = 0; sIdx < slotsState.length; sIdx += 1) {
         if (!slotsState[sIdx].submitted) {
-          const bSeq = fastAppendCausal(wsDb, { eventId: `mig_blank:${runRow.run_id}:${sIdx}`, lockId, spaceId: spId, actorRole: 'student', occurred: ts, bp: 0, skeleton: buildSkeleton({ kind: 'Attempt', spaceId: spId, slot: sIdx, errataEpoch: 0 }), payload: JSON.stringify({ blankSealed: true }) });
+          const bSeq = appendImported(wsDb, {
+            eventId: `mig_blank:${runRow.run_id}:${sIdx}`, lockId, spaceId: spId, conceptIds, actorRole: 'student', occurred: ts, bp: 0,
+            skeleton: buildSkeleton({ kind: 'Attempt', spaceId: spId, slot: sIdx, errataEpoch: 0 }),
+            payload: JSON.stringify({ blankSealed: true }),
+          });
           prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(bSeq, runRow.run_id, studentPid);
           prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,NULL,0,0)').run(runRow.run_id, bSeq, sIdx);
-          const zSeq = fastAppendCausal(wsDb, { eventId: `mig_blank_eval:${runRow.run_id}:${sIdx}`, lockId, spaceId: spId, actorRole: 'system', occurred: ts, bp: 0, skeleton: buildSkeleton({ kind: 'Evaluate', spaceId: spId, slot: sIdx, errataEpoch: 0, parentSeqs: [bSeq] }), payload: JSON.stringify({ blankZero: true }) });
+          const zSeq = appendImported(wsDb, {
+            eventId: `mig_blank_eval:${runRow.run_id}:${sIdx}`, lockId, spaceId: spId, conceptIds, actorRole: 'system', occurred: ts, bp: 0,
+            skeleton: buildSkeleton({ kind: 'Evaluate', spaceId: spId, slot: sIdx, errataEpoch: 0, parentSeqs: [bSeq] }),
+            payload: JSON.stringify({ blankZero: true }),
+          });
           prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(zSeq, runRow.run_id, studentPid);
           prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,?,0,0)').run(runRow.run_id, zSeq, sIdx, bSeq);
           slotsState[sIdx].submitted = true;
@@ -679,7 +728,12 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         lock(wsDb, spId, le.lecture_id, spId, lockForEvent, [10000], stores);
       }
       if (lockForEvent) {
-        const seq = fastAppendCausal(wsDb, { eventId: `mig_lec:${le.namespace_id}:${le.student_id}:${le.event_id}`, lockId: lockForEvent, spaceId: spId, actorRole: 'student', occurred: Date.parse(le.recorded_at) || Date.now(), bp: null, skeleton: buildSkeleton({ kind: 'Consume', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'lecture' } }), payload: le.payload_json });
+        const seq = appendImported(wsDb, {
+          eventId: importedEventId('mig_lec', 'ownclass.db', 'host_lecture_events', le.namespace_id, le.student_id, le.lecture_id, le.event_id),
+          lockId: lockForEvent, spaceId: spId, conceptIds: [], actorRole: 'student', occurred: Date.parse(le.recorded_at), bp: null,
+          skeleton: buildSkeleton({ kind: 'Consume', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'lecture' } }),
+          payload: le.payload_json,
+        });
         recordMapped('ownclass.db', 'host_lecture_events', `${le.namespace_id}:${le.student_id}:${le.lecture_id}:${le.event_id}`, 'causal_events', String(seq), 'LECTURE_CONSUME');
       } else {
         recordQuarantined('ownclass.db', 'host_lecture_events', `${le.namespace_id}:${le.student_id}:${le.event_id}`, 'ORPHAN_LECTURE_EVENT', le);
@@ -748,17 +802,28 @@ export function migrateCognitiveAndCalibrations(ctx, idState, assetState) {
       }
 
       const recId = `${spId}:${pid}:${tr.transcript_id}`;
+      const source = { namespaceId: tr.namespace_id, learnerOpaqueId: tr.learner_opaque_id, transcriptId: tr.transcript_id };
       prep(wsDb, 'INSERT OR REPLACE INTO cognitive_records_v22(record_id,space_id,principal_id,category,run_id,author_role,body_json,created_at) VALUES(?,?,?,?,?,?,?,?)').run(recId, spId, pid, category, linkedRunId, authorRole, tr.content_json, tr.created_at);
 
       const lockForCog = ensureSpaceLockForPrincipal(spId, pid);
       if (category === 'learning_report') {
         const repEntId = `report_${sha256Hex(recId).slice(0, 16)}`;
         save(wsDb, spId, repEntId, { type: 'lecture', title: sanitizePublicMarkdown(parsed?.title ?? '教师签发学情报告', mediaMap), stemMd: sanitizePublicMarkdown(parsed?.markdown ?? parsed?.summary ?? '学情报告', mediaMap), reportPayload: parsed });
-        fastAppendCausal(wsDb, { eventId: `mig_rep:${recId}`, lockId: lockForCog, spaceId: spId, actorRole: 'teacher', occurred: Date.parse(tr.created_at) || Date.now(), bp: null, skeleton: buildSkeleton({ kind: 'Synthesize', spaceId: spId, envelope: { authority: 'teacher', authorityWeight: 9, exposure: 0, ai: 0, container: 'report' } }), payload: tr.content_json });
+        appendImported(wsDb, {
+          eventId: importedEventId('mig_rep', 'ownclass.cognitive.db', 'chat_session_transcripts', tr.namespace_id, tr.learner_opaque_id, tr.transcript_id),
+          lockId: lockForCog, spaceId: spId, conceptIds: [], actorRole: 'teacher', occurred: Date.parse(tr.created_at), bp: null,
+          skeleton: buildSkeleton({ kind: 'Synthesize', spaceId: spId, envelope: { authority: 'teacher', authorityWeight: 9, exposure: 0, ai: 0, container: 'report' } }),
+          payload: tr.content_json,
+        }, source);
       } else if (category === 'teacher_rubric_proposal') {
         prep(wsDb, 'INSERT OR REPLACE INTO staging_proposals_v22(key,id,space,run,suggestion) VALUES(?,?,?,?,?)').run(`prop_${sha256Hex(recId).slice(0, 24)}`, pid, spId, linkedRunId ?? '', tr.content_json);
       } else if (category === 'student_companion') {
-        fastAppendCausal(wsDb, { eventId: `mig_comp:${recId}`, lockId: lockForCog, spaceId: spId, actorRole: 'student', occurred: Date.parse(tr.created_at) || Date.now(), bp: null, skeleton: buildSkeleton({ kind: 'ObserveAid', spaceId: spId, envelope: { authority: 'student', exposure: 1, ai: 1, container: 'ai_companion' } }), payload: tr.content_json });
+        appendImported(wsDb, {
+          eventId: importedEventId('mig_comp', 'ownclass.cognitive.db', 'chat_session_transcripts', tr.namespace_id, tr.learner_opaque_id, tr.transcript_id),
+          lockId: lockForCog, spaceId: spId, conceptIds: [], actorRole: 'student', occurred: Date.parse(tr.created_at), bp: null,
+          skeleton: buildSkeleton({ kind: 'ObserveAid', spaceId: spId, envelope: { authority: 'student', exposure: 1, ai: 1, container: 'ai_companion' } }),
+          payload: tr.content_json,
+        }, source);
       }
       recordMapped('ownclass.cognitive.db', 'chat_session_transcripts', `${tr.namespace_id}:${tr.learner_opaque_id}:${tr.transcript_id}`, 'cognitive_records_v22', recId, `CHAT_${category.toUpperCase()}`);
     }
@@ -776,8 +841,13 @@ export function migrateCognitiveAndCalibrations(ctx, idState, assetState) {
       }
       const lockForCal = ensureSpaceLockForPrincipal(spId, pid);
       const action = mo.kind === 'user_delete_tombstone' ? 'shelved' : 'reactivate';
-      const occ = Date.parse(mo.updated_at) || Date.now();
-      const seq = fastAppendCausal(wsDb, { eventId: `mig_mem_cal:${spId}:${pid}:${mo.memory_id}`, lockId: lockForCal, spaceId: spId, actorRole: 'student', occurred: occ, bp: null, skeleton: buildSkeleton({ kind: 'Calibrate', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'calibration' } }), payload: JSON.stringify({ memoryId: mo.memory_id, kind: mo.kind, editedContent: mo.edited_content }) });
+      const occ = Date.parse(mo.updated_at);
+      const seq = appendImported(wsDb, {
+        eventId: importedEventId('mig_mem_cal', 'ownclass.cognitive.db', 'memory_user_overrides', mo.namespace_id, mo.learner_opaque_id, mo.memory_id),
+        lockId: lockForCal, spaceId: spId, conceptIds: [], actorRole: 'student', occurred: occ, bp: null,
+        skeleton: buildSkeleton({ kind: 'Calibrate', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'calibration' } }),
+        payload: JSON.stringify({ memoryId: mo.memory_id, kind: mo.kind, editedContent: mo.edited_content }),
+      });
       prep(wsDb, 'INSERT INTO learner_calibrations(event_seq,space_id,principal_id,target_key,target_event_seq,effective_occurred_at,action) VALUES(?,?,?,?,NULL,?,?)').run(seq, spId, pid, `memory:${mo.memory_id}`, occ, action);
       recordMapped('ownclass.cognitive.db', 'memory_user_overrides', `${mo.namespace_id}:${mo.learner_opaque_id}:${mo.memory_id}`, 'learner_calibrations', String(seq), 'CALIBRATE_MEMORY_OVERRIDE');
     }
@@ -795,8 +865,13 @@ export function migrateCognitiveAndCalibrations(ctx, idState, assetState) {
       }
       const lockForCal = ensureSpaceLockForPrincipal(spId, pid);
       const action = sr.status === 'skipped' ? 'shelved' : 'reactivate';
-      const occ = Date.parse(`${sr.study_day_key}T00:00:00.000Z`) || Date.now();
-      const seq = fastAppendCausal(wsDb, { eventId: `mig_sched_cal:${spId}:${pid}:${sr.schedule_id}`, lockId: lockForCal, spaceId: spId, actorRole: 'student', occurred: occ, bp: null, skeleton: buildSkeleton({ kind: 'Calibrate', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'calibration' } }), payload: JSON.stringify({ scheduleId: sr.schedule_id, itemId: sr.item_id, status: sr.status, studyDayKey: sr.study_day_key }) });
+      const occ = Date.parse(`${sr.study_day_key}T00:00:00.000Z`);
+      const seq = appendImported(wsDb, {
+        eventId: importedEventId('mig_sched_cal', 'ownclass.cognitive.db', 'study_schedule_records', sr.namespace_id, sr.learner_opaque_id, sr.schedule_id),
+        lockId: lockForCal, spaceId: spId, conceptIds: [], actorRole: 'student', occurred: occ, bp: null,
+        skeleton: buildSkeleton({ kind: 'Calibrate', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'calibration' } }),
+        payload: JSON.stringify({ scheduleId: sr.schedule_id, itemId: sr.item_id, status: sr.status, studyDayKey: sr.study_day_key }),
+      });
       prep(wsDb, 'INSERT INTO learner_calibrations(event_seq,space_id,principal_id,target_key,target_event_seq,effective_occurred_at,action) VALUES(?,?,?,?,NULL,?,?)').run(seq, spId, pid, sr.item_id, occ, action);
       recordMapped('ownclass.cognitive.db', 'study_schedule_records', `${sr.namespace_id}:${sr.learner_opaque_id}:${sr.schedule_id}`, 'learner_calibrations', String(seq), `CALIBRATE_SCHEDULE_${sr.status.toUpperCase()}`);
     }
@@ -813,7 +888,12 @@ export function migrateCognitiveAndCalibrations(ctx, idState, assetState) {
         continue;
       }
       const lockForTr = ensureSpaceLockForPrincipal(spId, pid);
-      const seq = fastAppendCausal(wsDb, { eventId: `mig_trail:${spId}:${pid}:${et.trail_id}`, lockId: lockForTr, spaceId: spId, actorRole: 'student', occurred: Date.parse(et.updated_at) || Date.now(), bp: null, skeleton: buildSkeleton({ kind: 'Consume', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'exploration' } }), payload: et.trail_json });
+      const seq = appendImported(wsDb, {
+        eventId: importedEventId('mig_trail', 'ownclass.cognitive.db', 'exploration_trails', et.namespace_id, et.learner_opaque_id, et.trail_id),
+        lockId: lockForTr, spaceId: spId, conceptIds: [], actorRole: 'student', occurred: Date.parse(et.updated_at), bp: null,
+        skeleton: buildSkeleton({ kind: 'Consume', spaceId: spId, envelope: { authority: 'student', exposure: 0, ai: 0, container: 'exploration' } }),
+        payload: et.trail_json,
+      });
       recordMapped('ownclass.cognitive.db', 'exploration_trails', `${et.namespace_id}:${et.learner_opaque_id}:${et.trail_id}`, 'causal_events', String(seq), 'EXPLORATION_CONSUME');
     }
 

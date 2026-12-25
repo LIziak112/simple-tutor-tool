@@ -50,7 +50,7 @@ export const targets = [
   {
     id: 'M06b_restricted_question_leak', module: projections,
     intent: '未放榜的学生只读公开题面，受限答案与题解不能进入视图。',
-    pattern: /isTeacher \|\| effectiveReleased(?= \? JSON\.parse\(row\.restricted_body\))/,
+    pattern: /isTeacher \|\| effectiveReleased(?= \? locked\.restricted : locked\.public;)/,
     replace: 'true',
   },
   {

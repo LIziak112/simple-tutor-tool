@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
+import { readLinkedEvent, readRunMarks } from '../../../packages/ownclass-l3/flow.mjs';
 import { evaluateSlotRollupPolicy, SUPPORTED_ROLLUP_POLICIES } from '../../../packages/ownclass-l3/rollup.mjs';
 import { renderInkBenchHtml } from './ink-bench-page.mjs';
 import {
@@ -15,7 +16,7 @@ import {
 } from './auth-security.mjs';
 import { createLearnerReadonlyQueryHandler } from './portal-readonly-learner.mjs';
 import { createTeacherReadonlyQueryHandler } from './portal-readonly-teacher.mjs';
-import { buildActorProfile, createContractUuidMapper, safeJsonParse } from './portal-readonly-util.mjs';
+import { buildActorProfile, createContractUuidMapper, loadSpaceEntities, safeJsonParse } from './portal-readonly-util.mjs';
 import { createKernelGateway } from './portal-kernel-gateway.mjs';
 import { createAiAndStagingHandler } from './portal-write-ai.mjs';
 import { createBinaryWriteHandler } from './portal-write-binary.mjs';
@@ -457,23 +458,30 @@ export function mountPortalV22Routes({
   }
 
   function computeSlotRollupAndReflections(runId, slotIdx, slotState, policy) {
-    const attempts = all(
-      `SELECT m.seq, m.epoch, e.skeleton_json FROM oc_marks m JOIN causal_events e USING(seq)
-       WHERE m.run=? AND m.slot=? AND m.attempt IS NULL ORDER BY m.seq ASC`,
-      runId,
-      slotIdx,
-    ).map((row) => ({ seq: row.seq, epoch: row.epoch, exposureWatermark: JSON.parse(row.skeleton_json).envelope?.exposure ?? 0 }));
-    const markEvals = all(
-      `SELECT m.seq, m.attempt AS attemptSeq, m.epoch, m.human, e.bp FROM oc_marks m JOIN causal_events e USING(seq)
-       WHERE m.run=? AND m.slot=? AND m.attempt IS NOT NULL ORDER BY m.seq ASC`,
-      runId,
-      slotIdx,
-    ).map((m) => ({ seq: m.seq, attemptSeq: m.attemptSeq, epoch: m.epoch, bp: m.bp, channel: m.human ? 'human' : 'auto' }));
+    const attempts = [];
+    const markEvals = [];
+    for (const { seq, epoch, attempt, envelope, human, bp } of readRunMarks(db, runId, slotIdx)) {
+      if (attempt === undefined) {
+        if (envelope?.exposure == null) throw new Error('LEGACY_SOURCE');
+        attempts.push({ seq, epoch, exposureWatermark: envelope.exposure });
+      } else {
+        markEvals.push({ seq, attemptSeq: attempt, epoch, bp, channel: human ? 'human' : 'auto' });
+      }
+    }
     const selfEvals = all(
-      'SELECT event_seq AS seq, attempt_seq AS attemptSeq, bp FROM slot_self_reviews WHERE run_id=? AND slot=? ORDER BY review_seq ASC',
+      `SELECT s.event_seq AS seq, s.attempt_seq AS attemptSeq, s.bp, l.run AS linkedRun, r.lock
+       FROM slot_self_reviews s LEFT JOIN event_links l ON l.seq=s.event_seq LEFT JOIN oc_runs r ON r.id=s.run_id
+       WHERE s.run_id=? AND s.slot=? ORDER BY s.review_seq`,
       runId,
       slotIdx,
-    ).map((sr) => ({ seq: sr.seq, attemptSeq: sr.attemptSeq, epoch: slotState.epoch, bp: sr.bp, channel: 'self' }));
+    ).map(({ seq, attemptSeq, bp, linkedRun, lock }) => {
+      const event = readLinkedEvent(db, seq)?.skeleton;
+      const parent = attempts.find((a) => a.seq === attemptSeq);
+      if (event?.kind !== 'EvaluateSelf' || event.slot !== slotIdx || event.lockId !== lock || linkedRun !== runId ||
+          event.bp !== bp || event.parentSeqs?.length !== 1 || event.parentSeqs[0] !== attemptSeq ||
+          !parent || event.errataEpoch === null || event.errataEpoch < parent.epoch) throw new Error('EVENT_CONFLICT');
+      return { seq, attemptSeq, epoch: event.errataEpoch, bp, channel: 'self' };
+    });
     const rollup = evaluateSlotRollupPolicy({ policy, currentSlotEpoch: slotState.epoch, attempts, evaluations: [...markEvals, ...selfEvals] });
     const reflections = all('SELECT stuck_at AS stuckAt, error_cause AS errorCause, note_text AS noteText FROM slot_reflections WHERE run_id=? AND slot=? ORDER BY reflection_seq ASC', runId, slotIdx);
     return { rollup, reflections };
@@ -535,30 +543,17 @@ export function mountPortalV22Routes({
         }))
       : [];
 
-    const entities = all(
-      `SELECT e.id, e.rev, e.lifecycle, e.superseded_by AS supersededBy,
-              cp.body AS publicBody,
-              cr.body AS restrictedBody,
-              cm.body AS manifestBody
-       FROM entities e
-       LEFT JOIN entity_components cp ON cp.space_id=e.space_id AND cp.id=e.id AND cp.slot='public'
-       LEFT JOIN entity_components cr ON cr.space_id=e.space_id AND cr.id=e.id AND cr.slot='restricted'
-       LEFT JOIN entity_components cm ON cm.space_id=e.space_id AND cm.id=e.id AND cm.slot='manifest'
-       WHERE e.space_id=? ${isPrivileged ? '' : "AND e.lifecycle != 'deprecated'"}
-       ORDER BY e.id`,
-      actor.space,
-    ).map((r) => {
-      const pub = r.publicBody ? JSON.parse(r.publicBody) : null;
+    const entities = loadSpaceEntities(db, actor.space, { includeDeprecated: isPrivileged, publicOnly: !isPrivileged }).map((r) => {
       return {
         id: r.id,
         rev: r.rev,
         lifecycle: r.lifecycle,
         supersededBy: r.supersededBy,
-        type: pub?.type ?? null,
-        title: pub?.title ?? null,
-        publicSlot: pub,
-        ...(isPrivileged && r.restrictedBody ? { restrictedSlot: JSON.parse(r.restrictedBody) } : {}),
-        ...(isPrivileged && r.manifestBody ? { manifestSlot: JSON.parse(r.manifestBody) } : {}),
+        type: r.type,
+        title: r.publicSlot.title ?? null,
+        publicSlot: r.publicSlot,
+        ...(isPrivileged ? { restrictedSlot: r.restrictedSlot } : {}),
+        ...(isPrivileged && r.manifestSlot ? { manifestSlot: r.manifestSlot } : {}),
       };
     });
 
@@ -589,13 +584,8 @@ export function mountPortalV22Routes({
     );
 
     const sharedLibrary = isPrivileged
-      ? all(
-          `SELECT e.id, e.rev, cp.body AS publicBody
-           FROM entities e
-           JOIN entity_components cp ON cp.space_id=e.space_id AND cp.id=e.id AND cp.slot='public'
-           WHERE e.space_id='shared_library'
-           ORDER BY e.id`,
-        ).map((r) => ({ id: r.id, rev: r.rev, publicSlot: JSON.parse(r.publicBody) }))
+      ? loadSpaceEntities(db, 'shared_library', { includeDeprecated: true, publicOnly: true })
+        .map(({ id, rev, publicSlot }) => ({ id, rev, publicSlot }))
       : [];
 
     const runRows = isPrivileged

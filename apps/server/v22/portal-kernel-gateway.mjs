@@ -1,7 +1,7 @@
 import { studentAnswerFromScalar } from '@tutor/contract';
 import { randomUUID } from 'node:crypto';
 import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
-import { evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
+import { assertDeliveryEntries, evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 import { createKernelProjectionEngine, parseSlotIndex, renderMinimalInkPng, sha256Hex } from './portal-kernel-projection.mjs';
 
@@ -317,8 +317,10 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
           sendKernelError(res, 403, 'UNAUTHORIZED', '教师视角不能代交学生作答', false);
           return true;
         }
+        const st = safeJsonParse(auth.runRow.state, { phase: 'NOT_STARTED', slots: [] });
+        // 自动开场会先落一条事实。已开场的请求沿用原封卷和收据检查顺序。
+        const openingEntries = st.phase === 'NOT_STARTED' ? assertDeliveryEntries(command.entries) : null;
         const activeRow = ensureRunStarted(auth.runRow);
-        const st = safeJsonParse(activeRow.state, { phase: 'NOT_STARTED', slots: [] });
         if (['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase)) {
           sendKernelError(res, 409, 'STATE_NOT_ALLOWED', '该练习已交卷封存', false);
           return true;
@@ -340,11 +342,11 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
           return true;
         }
 
-        const entries = Array.isArray(command.entries) ? command.entries : [];
+        const entries = openingEntries ?? assertDeliveryEntries(command.entries);
         const firstPayload = entries[0]?.payload ?? { kind: 'explicit_blank' };
         let answerForEval = null;
         if (firstPayload.kind === 'scalar') answerForEval = firstPayload.value;
-        else if (firstPayload.kind === 'artifact_ref') answerForEval = `[ink:${firstPayload.ref?.artifactId || 'ink'}]`;
+        else if (firstPayload.kind === 'artifact_ref') answerForEval = `[ink:${firstPayload.ref.artifactId}]`;
 
         const deliveryFact = {
           envelopeVersion: 1,
@@ -404,16 +406,12 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
         const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow) : auth.runRow;
         const st = safeJsonParse(activeRow.state, { phase: 'NOT_STARTED', slots: [] });
         if (st.phase === 'IN_PROGRESS' && (command.observationType === 'hint' || command.observationType === 'reveal')) {
-          try {
-            core.write(
-              { space: actor.space, id: activeRow.student, role: 'student' },
-              activeRow.id,
-              `obs:${command.operationId || randomUUID()}`,
-              { type: 'hint' },
-            );
-          } catch {
-            // Ignore duplicate hint observation
-          }
+          core.write(
+            { space: actor.space, id: activeRow.student, role: 'student' },
+            activeRow.id,
+            `obs:${command.operationId || randomUUID()}`,
+            { type: 'hint' },
+          );
         }
         const fact = {
           factId: `obs_${randomUUID().replaceAll('-', '').slice(0, 16)}`,
