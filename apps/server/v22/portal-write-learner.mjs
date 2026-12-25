@@ -306,7 +306,12 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         sendErr(404, 'NOT_FOUND', '作答记录不存在');
         return true;
       }
-      sendOk(buildAttemptPayload(actor, sealStudentRun(actor, target)));
+      try {
+        sendOk(buildAttemptPayload(actor, sealStudentRun(actor, target)));
+      } catch (error) {
+        if (error.message !== 'NOT_OPEN') throw error;
+        sendErr(409, 'STATE_NOT_ALLOWED', '当前场次不能交卷，请刷新作答状态');
+      }
       return true;
     };
 

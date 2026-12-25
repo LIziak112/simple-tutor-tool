@@ -14,6 +14,7 @@ import { releaseIfReady, start, step } from './run.mjs';
 import { createSettlementReader } from './settlement.mjs';
 import { createReviews } from './reviews.mjs';
 import { createAccessReader, canExtend, publicationAllowed } from './access.mjs';
+import { createAssignmentSealing } from './assignment-sealing.mjs';
 import { checkDelivery, createRevoker, targetSlot, writeVerdictComment } from './verdict-targets.mjs';
 
 const ok = (x) => {
@@ -526,6 +527,10 @@ export function connect(db, { deferDrain = false } = {}) {
     const { id, state: prev } = row;
     if (i !== undefined) ok(Number.isInteger(i) && prev.slots[i]);
     if (type === 'begin' && prev.phase === 'LOCKED_EXPIRED') throw new Error('NOT_OPEN');
+    // 只校验新命令。已经交卷的同号重试由 once 返回当时的回执。
+    if (type === 'seal' && prev.phase !== (actor.role === 'system' ? 'LOCKED_EXPIRED' : 'IN_PROGRESS')) {
+      throw Object.assign(new Error('NOT_OPEN'), { code: 'SEAL_NOT_OPEN' });
+    }
     if (type === 'extend') {
       if (!canExtend(row)) throw new Error('NOT_OPEN');
       if (cmd.newDeadlineMs !== undefined || row.deadlineMs !== null) {
@@ -543,7 +548,9 @@ export function connect(db, { deferDrain = false } = {}) {
            DO UPDATE SET rev=excluded.rev, content=excluded.content`, id, i, layer, rev + 1, text);
       return { rev: rev + 1 };
     }
-    const freeze = slot => ({ snapshot: page(actor, id, slot, 'exam'), round: page(actor, id, slot, 'round') });
+    // 自动封存由系统签章，原有草稿仍归这张卷的作答人。
+    const owner = actor.role === 'system' ? { space: row.space, id: row.student, role: 'student' } : actor;
+    const freeze = slot => ({ snapshot: page(owner, id, slot, 'exam'), round: page(owner, id, slot, 'round') });
     const { state, events, dispatch } = step(prev, cmd);
     if (type === 'extend') state.deadlineRevision = (prev.deadlineRevision ?? 1) + 1;
     if (type === 'seal' && state.phase === 'SUBMITTED_FROZEN' && publicationAllowed(row)) {
@@ -568,7 +575,7 @@ export function connect(db, { deferDrain = false } = {}) {
     if (type === 'seal' && prev.phase !== state.phase) {
       const questions = lockedQuestions(db, row);
       for (const draft of frozenDrafts(state.slots, freeze)) {
-        record(actor, row, state, 'Govern', { ...draft, question: questions[draft.slot] });
+        record(owner, row, state, 'Govern', { ...draft, question: questions[draft.slot] });
       }
     }
     const evaluated = type === 'confirm' || (type === 'grade' && prev.slots[i].bp === null && state.slots[i].bp !== null);
@@ -610,6 +617,10 @@ export function connect(db, { deferDrain = false } = {}) {
       return once(actor, id, type, token, cmd, () => ({ ack: apply(actor, row, cmd) })).ack;
     });
   }
+
+  const { sealExpired, previewAssignmentSeal, sealExpiredAssignment } = createAssignmentSealing({
+    get, all, run, atomically, once, runFor, apply,
+  });
 
   function beginIfNeeded(actor, row, token) {
     if (row.state.phase !== 'NOT_STARTED') return row;
@@ -963,6 +974,9 @@ export function connect(db, { deferDrain = false } = {}) {
     recordDraftProgress,
     inspect,
     write,
+    sealExpired,
+    previewAssignmentSeal,
+    sealExpiredAssignment,
     atomically,
     saveDraft,
     submit,

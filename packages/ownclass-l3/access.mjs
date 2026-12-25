@@ -28,7 +28,7 @@ function commands(row, role) {
   switch (phase) {
     case 'NOT_STARTED': return ['begin'];
     case 'IN_PROGRESS': return ['draft', 'attempt', 'hint', 'seal'];
-    case 'LOCKED_EXPIRED': return ['seal'];
+    case 'LOCKED_EXPIRED': return [];
     case 'SUBMITTED_FROZEN':
     case 'RELEASED': return ['draft_red', 'draft_book'];
     default: return deny();

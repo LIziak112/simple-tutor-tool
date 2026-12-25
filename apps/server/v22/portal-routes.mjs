@@ -1,4 +1,8 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  assignmentSealPreviewRequestSchema, assignmentSealPreviewSchema,
+  sealExpiredAssignmentRequestSchema, sealExpiredAssignmentReceiptSchema,
+} from '@tutor/contract';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { readableMedia } from '../../../packages/ownclass-l1/lock-media.mjs';
 import { readLinkedEvent, readRunMarks, reviewProtocolEpoch } from '../../../packages/ownclass-l3/flow.mjs';
@@ -693,6 +697,33 @@ export function mountPortalV22Routes({
     const asTeacher = actor.role === 'personal' ? { ...actor, role: 'teacher' } : actor;
 
     if (await binaryWriter.handleBinaryAuthedJsonPost(req, res, actor, body)) {
+      return true;
+    }
+    const previewSeal = req.url === '/portal/query' && body.op === 'teacher.assignmentSealPreview';
+    if (previewSeal || (req.url === '/portal/mutate' && body.op === 'teacher.sealExpiredAssignment')) {
+      only('op', 'params');
+      if (actor.role !== 'teacher') return sendAuthJsonError(res, 403, 'FORBIDDEN', '只有教师可以结束延期窗口');
+      const schema = previewSeal ? assignmentSealPreviewRequestSchema : sealExpiredAssignmentRequestSchema;
+      const parsed = schema.safeParse(body.params);
+      if (!parsed.success) return sendAuthJsonError(res, 400, 'VALIDATION_ERROR', '请重新核对作业和封存信息');
+      const { id } = parsed.data;
+      const cohortId = uuidMapper.fromContractUuid(id);
+      try {
+        const data = previewSeal
+          ? assignmentSealPreviewSchema.parse({ id, ...core.previewAssignmentSeal(actor, cohortId) })
+          : core.atomically(() => sealExpiredAssignmentReceiptSchema.parse(
+            core.sealExpiredAssignment(actor, cohortId, parsed.data),
+          ));
+        res.end(JSON.stringify({ ok: true, data }));
+      } catch (error) {
+        if (error.code === 'WORKFLOW_MUTATION_CONFLICT') {
+          return sendAuthJsonError(res, 409, error.code, '同一操作号已用于其他内容');
+        }
+        if (['ASSIGNMENT_NOT_FOUND', 'ASSIGNMENT_SEAL_STALE', 'NO_EXPIRED_RUNS', 'FORBIDDEN'].includes(error.code)) {
+          return sendAuthJsonError(res, error.status, error.code, error.message);
+        }
+        return sendAuthJsonError(res, 409, 'STATE_NOT_ALLOWED', '作答状态无法确认，请刷新后重试');
+      }
       return true;
     }
     if (req.url === '/portal/mutate') {

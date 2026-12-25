@@ -307,7 +307,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
     const view = {
       runId: runRow.id,
       runCompleted: sealed,
-      deadlinePassed,
+      deadlinePassed: deadlinePassed || access.phase === 'LOCKED_EXPIRED',
       ...(deadlineMs !== null ? { effectiveDeadline: resolveIsoTimestamp(deadlineMs) } : {}),
       policyRevision,
       deadlineRevision,
