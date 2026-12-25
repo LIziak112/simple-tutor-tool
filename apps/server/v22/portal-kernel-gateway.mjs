@@ -64,10 +64,10 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
     return { runRow, isTeacher, originErasureSeq: tomb.originErasureSeq };
   }
 
-  function ensureRunStarted(runRow, questions) {
+  function ensureRunStarted(runRow) {
     const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
     if (st.phase === 'NOT_STARTED') {
-      if (!questions) extractRunQuestions(runRow);
+      extractRunQuestions(runRow);
       core.write({ space: runRow.space, id: runRow.student, role: 'student' }, runRow.id, `auto_begin:${runRow.id}`, { type: 'begin' });
       return resolveRunRow(runRow.space, runRow.id);
     }
@@ -213,7 +213,7 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
       const auth = authorizeRun(res, actor, rawRunId, portalHeader);
       if (!auth) return true;
       const questions = extractRunQuestions(auth.runRow);
-      const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow, questions) : auth.runRow;
+      const activeRow = auth.runRow;
       const built = buildRunSpecAndView(actor, activeRow, auth.isTeacher ? 'teacher' : 'student', questions);
       if (mode === 'view') {
         sendKernelOk(res, built.view);
@@ -286,7 +286,7 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
       const allowed = {
         submit_delivery: ['nodeId', 'attemptIntent', 'entries', 'companionInk', 'clientElapsedMs'],
         record_observation: ['nodeId', 'observationType', 'meta'],
-        record_verdict: command?.action === 'revoke' ? ['action', 'revokedFactId']
+        record_verdict: command?.action === 'revoke' ? ['action', 'revokedFactId', 'expectedRevision', 'target']
           : ['action', 'lane', 'target', 'expectedRevision', 'outcome', 'score', 'rationale'],
         update_runtime_override: ['patch'],
       };
@@ -321,16 +321,22 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
         } else if (kind === 'record_verdict') {
           if (command.action === 'assert') {
             const { target, outcome, lane, expectedRevision, score } = command;
-            if (!target?.deliveryId || (lane && lane !== 'manual') || !['correct', 'incorrect', 'partial', 'wrong'].includes(outcome)) {
+            if (!target?.deliveryId || (lane !== undefined && lane !== 'manual') ||
+                !['correct', 'incorrect', 'partial', 'wrong'].includes(outcome) ||
+                (command.rationale != null && typeof command.rationale !== 'string')) {
               return invalid();
             }
-            const bp = outcome === 'correct' ? 10000 : outcome === 'partial' ? 5000 : 0;
+            if (score !== undefined && (!Number.isFinite(score) || score < 0 || score > 1)) return invalid();
+            const bp = score === undefined
+              ? (outcome === 'correct' ? 10000 : outcome === 'partial' ? 5000 : 0)
+              : Math.round(score * 10000);
+            if (outcome === 'partial' ? bp <= 0 || bp >= 10000 : bp !== (outcome === 'correct' ? 10000 : 0)) return invalid();
             const rationale = command.rationale?.trim() || null;
             fact = core.verdict(effective, id, token, { target, bp, rationale, expectedRevision,
               detail: { target, outcome, lane, expectedRevision, score, rationale },
             }).fact;
           } else if (command.action === 'revoke' && command.revokedFactId) {
-            fact = core.revoke(effective, id, token, command.revokedFactId).fact;
+            fact = core.revoke(effective, id, token, command.revokedFactId, command.expectedRevision, command.target).fact;
           } else return invalid();
         } else {
           if (command.patch?.reviewReleased !== true || !runRow.cohort_id) return invalid();
@@ -342,7 +348,7 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
         sendKernelOk(res, { fact, view });
       } catch (error) {
         if (error.code === 'WORKFLOW_MUTATION_CONFLICT') {
-          sendKernelError(res, 409, error.code, '同一操作号已用于其他内容');
+          sendKernelError(res, 409, error.code, '记录已更新或操作号已用于其他内容，请刷新后重试');
         } else if (error.message === 'MISSING_VERDICT') {
           sendKernelError(res, 404, 'STATE_NOT_ALLOWED', '未找到对应的作答或批改记录');
         } else if (['RUN_FROZEN', 'NOT_OPEN'].includes(error.message)) {
@@ -359,7 +365,11 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
       const nodeId = decodeURIComponent(annMatch[2]);
       const auth = authorizeRun(res, actor, rawRunId, portalHeader);
       if (!auth) return true;
-      const slotIdx = Math.max(0, parseSlotIndex(nodeId));
+      const slotIdx = parseSlotIndex(nodeId);
+      if (!JSON.parse(auth.runRow.state).slots[slotIdx]) {
+        sendKernelError(res, 404, 'STATE_NOT_ALLOWED', '作答节点不存在');
+        return true;
+      }
       const isCorrectionOrTeacher = parsedUrl.searchParams.get('phase') === 'correction' || auth.isTeacher;
       const layer = isCorrectionOrTeacher ? 'red' : 'round';
       const cur = readJsonPage(auth.runRow.id, slotIdx, layer);
@@ -407,7 +417,11 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
       const nodeId = decodeURIComponent(scratchMatch[2]);
       const auth = authorizeRun(res, actor, rawRunId, portalHeader);
       if (!auth) return true;
-      const slotIdx = Math.max(0, parseSlotIndex(nodeId));
+      const slotIdx = parseSlotIndex(nodeId);
+      if (!JSON.parse(auth.runRow.state).slots[slotIdx]) {
+        sendKernelError(res, 404, 'STATE_NOT_ALLOWED', '作答节点不存在');
+        return true;
+      }
       const isCorrection = parsedUrl.searchParams.get('phase') === 'correction';
       const layer = isCorrection ? 'book' : 'round';
       const cur = readJsonPage(auth.runRow.id, slotIdx, layer);

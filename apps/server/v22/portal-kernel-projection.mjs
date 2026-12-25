@@ -55,10 +55,8 @@ function renderMinimalInkPng(hasStrokes = true) {
 
 function parseSlotIndex(nodeId) {
   if (typeof nodeId !== 'string') return -1;
-  const m = /^node_(\d+)$/.exec(nodeId);
-  if (m) return Number(m[1]);
-  const n = Number(nodeId);
-  return Number.isInteger(n) && n >= 0 ? n : -1;
+  const match = /^(?:node_)?(0|[1-9]\d*)$/.exec(nodeId);
+  return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : -1;
 }
 
 export { parseSlotIndex, renderMinimalInkPng, sha256Hex };
@@ -234,7 +232,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
         const manual = answersReleased ? examObj.manualVerdict : null;
         const hasManual = slotState.winningChannel === 'human' && manual && !manual.revoked;
         const revision = manual?.casRevision ?? 0;
-        if (hasManual) totalRunSeq += revision;
+        totalRunSeq += revision;
         const verdictFields = {
           ...(outcome ? { outcome, score: bp / 10000 } : {}),
           ...(hasManual && manual.rationale ? { rationale: manual.rationale } : {}),
@@ -247,7 +245,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
             ...(q.solutionMd ? { solutionMd: q.solutionMd } : {}),
           },
           unitVerdicts: latestDel ? [{
-            target: { scope: 'slot', deliveryId: latestDel.factId, slotId, unitId },
+            target: { scope: 'slot', deliveryId: latestDel.factId, nodeId, slotId, unitId },
             status: outcome ? 'resolved' : 'pending',
             ...verdictFields,
             diagnosticTags: [],

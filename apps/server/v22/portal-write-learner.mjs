@@ -11,6 +11,7 @@ import {
   sanitizePublicText,
 } from './portal-readonly-util.mjs';
 import { createLearnerProjectionEngine } from './portal-learner-projections.mjs';
+import { parseSlotIndex } from './portal-kernel-projection.mjs';
 
 const submitRequest = z.strictObject({
   runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
@@ -80,6 +81,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
   }
 
   function resolveSubmission(actor, source, runId) {
+    if (!['student', 'personal'].includes(actor.role) || (runId !== undefined && typeof runId !== 'string')) return null;
     const assignment = source.sourceType === 'assignment';
     const cohortId = assignment ? source.assignmentId : practiceCohortKey(actor.space, source);
     const row = runId === undefined
@@ -310,25 +312,30 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
       if (req.method === 'POST' && action === 'submit') {
         return submit({ sourceType: 'assignment', assignmentId: rawCohortOrRun });
       }
-      let runRow = latestRun(actor, rawCohortOrRun, rawCohortOrRun);
+      const body = req.method === 'POST' && action === 'attempt' ? await readJson() : undefined;
+      const source = { sourceType: 'assignment', assignmentId: rawCohortOrRun };
+      let runRow = resolveSubmission(actor, source, body?.runId);
       if (!runRow) {
         sendErr(404, 'ASSIGNMENT_NOT_FOUND', '作业不存在或未指派给你');
         return true;
       }
       const pol = safeJsonParse(runRow.cohort_policy_json, {});
       const allowedFeedbackModes = pol.allowPerQuestionFeedback ? ['per_question', 'after_attempt'] : ['after_attempt'];
-      const title = describeRunOrigin(actor.space, runRow).assignmentTitle || '课程作业';
+      const origin = describeRunOrigin(actor.space, runRow);
 
       if (req.method === 'GET' && action === 'session') {
         const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED' });
         const attempt = st.phase === 'NOT_STARTED' ? null : buildAttemptPayload(actor, runRow);
-        sendOk({ title, allowedFeedbackModes, attempt });
+        sendOk({ title: origin.assignmentTitle || '课程作业', allowedFeedbackModes, attempt });
         return true;
       }
       if (req.method === 'POST' && action === 'attempt') {
-        const body = await readJson();
         const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
         if (body?.redo && ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase) && pol.allowRedo !== false) {
+          if (runRow.cohort_id && latestRun(actor, runRow.cohort_id)?.id !== runRow.id) {
+            sendErr(409, 'STATE_NOT_ALLOWED', '本次作答之后已有新记录，请刷新后重试');
+            return true;
+          }
           const newRunId = `run_${String(runRow.cohort_id || 'asg').slice(0, 8)}_${randomUUID().slice(0, 8)}`;
           const kinds = st.slots.map((s) => s.kind || 'manual');
           const targetEntity = safeJsonParse(runRow.target, [])[2] || runRow.cohort_entity_id;
@@ -338,17 +345,24 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
             });
             run(
               'INSERT OR REPLACE INTO run_lineage(run_id,space_id,principal_id,parent_entity_id,source_run_id,attempt_ordinal,rollup_policy) VALUES(?,?,?,?,?,?,?)',
-              newRunId, actor.space, actor.id, targetEntity, runRow.id, runs.length + 1, 'latest_attempt',
+              newRunId, actor.space, actor.id, targetEntity, runRow.id, origin.attemptNo + 1, 'latest_attempt',
             );
             core.write({ space: actor.space, id: actor.id, role: 'student' }, newRunId, `begin:${newRunId}`, { type: 'begin' });
             writeRunMetaJson(newRunId, { startedAt: new Date().toISOString(), feedbackMode: body?.feedbackMode || 'after_attempt' });
           });
           runRow = kernelGateway.resolveRunRow(actor.space, newRunId);
-        } else {
-          if (st.phase === 'NOT_STARTED') {
-            writeRunMetaJson(runRow.id, { startedAt: new Date().toISOString(), feedbackMode: body?.feedbackMode || 'after_attempt' });
+        } else if (st.phase === 'NOT_STARTED') {
+          try {
+            runRow = core.atomically(() => {
+              const started = kernelGateway.ensureRunStarted(runRow);
+              writeRunMetaJson(started.id, { startedAt: new Date().toISOString(), feedbackMode: body?.feedbackMode || 'after_attempt' });
+              return started;
+            });
+          } catch (error) {
+            if (error.message !== 'NOT_OPEN') throw error;
+            sendErr(409, 'STATE_NOT_ALLOWED', '当前作业已过截止时间');
+            return true;
           }
-          runRow = kernelGateway.ensureRunStarted(runRow);
         }
         sendOk(buildAttemptPayload(actor, runRow));
         return true;
@@ -506,7 +520,11 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
       const runRow = kernelGateway.resolveRunRow(actor.space, decodeURIComponent(revFactPut[1]));
       if (!runRow || runRow.student !== actor.id) { sendErr(404, 'NOT_FOUND', '作答记录不存在'); return true; }
       const nodeId = decodeURIComponent(revFactPut[2]);
-      const slotIdx = Math.max(0, Number(nodeId.replace('node_', '')) || 0);
+      const slotIdx = parseSlotIndex(nodeId);
+      if (!JSON.parse(runRow.state).slots[slotIdx]) {
+        sendErr(404, 'STATE_NOT_ALLOWED', '作答节点不存在');
+        return true;
+      }
       const body = await readJson();
       if (body?.kind === 'flag') {
         const flagVal = body.flag === 'unsure' || body.flag === 'confident' ? body.flag : null;
@@ -520,12 +538,17 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         return true;
       }
       if (body?.kind === 'correction') {
+        const { expectedRevision } = body;
+        if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) {
+          sendErr(400, 'VALIDATION_FAILED', '订正版本无效');
+          return true;
+        }
         const stuckAt = String(body.stuckAt || '');
         const errorCause = String(body.errorCause || '');
         const noteText = String(body.note ?? body.text ?? '');
         const student = { space: actor.space, id: actor.id, role: 'student' };
         const { correction } = core.reflect(student, runRow.id, body.operationId ?? randomUUID(), slotIdx, {
-          stuckAt, errorCause, noteText, text: body.text,
+          stuckAt, errorCause, noteText, text: body.text, expectedRevision,
         });
         sendOk({ nodeId, correction });
         return true;
