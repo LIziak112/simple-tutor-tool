@@ -13,7 +13,7 @@ import {
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bindPracticePreferenceAccount, savePracticePreference } from '@/features/practice-prefs/practice-preference-store';
-import { runIdToUuid } from '@/lib/uuid';
+import { aiLearningFixture, aiPortalRequest } from '@/test/kernel-ai-learning-fixture';
 import {
   KernelAiCompanionDock,
   setAiCompanionDisplayMode,
@@ -85,7 +85,11 @@ afterEach(() => {
 describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic ink material upload & dock toggle', () => {
   const RUN_ID = 'run_track5_ai';
   const QUESTION_ID = 'q_quadratic_1';
-  const ATTEMPT_ID = runIdToUuid(RUN_ID);
+  const ATTEMPT_ID = 'dea80000-cafe-4050-b101-000000000021';
+  const PUBLIC_ID = 'public_quadratic';
+  const lesson = () => aiLearningFixture({
+    runId: RUN_ID, attemptId: ATTEMPT_ID, questions: { [QUESTION_ID]: PUBLIC_ID },
+  });
   const TASK_ID = '11111111-2222-4333-8444-555555555555';
   const MAT_DRAFT_ID = '22222222-3333-4444-8555-666666666661';
   const MAT_FORMAL_ID = '22222222-3333-4444-8555-666666666662';
@@ -105,7 +109,7 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
 
   function makeTask(overrides: Partial<AiTaskPublic> = {}): AiTaskPublic {
     return {
-      id: TASK_ID, attemptId: ATTEMPT_ID, questionId: QUESTION_ID,
+      id: TASK_ID, attemptId: ATTEMPT_ID, questionId: PUBLIC_ID,
       questionRevisionId: `${RUN_ID}:${QUESTION_ID}:item_1@1`,
       channel: 'inapp', status: 'replied', modeAtSend: 'guided_only', question: '帮我看卡在哪一步',
       beforeSubmit: true, contextVersion: 'ctx-v1', snapshotAt: '2026-12-09T08:00:00.000Z',
@@ -174,17 +178,20 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: makeOpenStatus(false) });
         }
-        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({
             ok: true,
             data: { tasks: currentTask ? [currentTask] : [], nextCursor: null },
           });
         }
-        if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
-          const req = aiTaskCreateRequestSchema.parse(JSON.parse(String(init.body)));
+        if (action?.op === 'student.createAiTask') {
+          const req = aiTaskCreateRequestSchema.parse(action.params);
+          expect(req.attemptId).toBe(ATTEMPT_ID);
+          expect(req.questionId).toBe(PUBLIC_ID);
           expect(req.materials).toEqual({
             annotation: false,
             draft: true,
@@ -249,7 +256,7 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
             data: { materials: savedMaterials, totalBytes: 138 },
           });
         }
-        if (url === `/api/student/ai/tasks/${TASK_ID}` && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_ID) {
           return jsonResponse({
             ok: true,
             data: { task: currentTask, messages: currentMessages, facts: [] },
@@ -261,8 +268,9 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
 
     const { container } = render(
       <MemoryRouter>
-        <KernelFormalQuestionAiSection runId={RUN_ID} questionId={QUESTION_ID} />
+        <KernelFormalQuestionAiSection runId={RUN_ID} nodeId={QUESTION_ID} />
       </MemoryRouter>,
+      { wrapper: lesson().Host },
     );
 
     const chip = await screen.findByRole('button', { name: '检查我上面的手写推导' });
@@ -301,16 +309,17 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: makeOpenStatus(true) });
         }
-        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
         }
         if (url.includes('/api/v3/annotations/')) {
           return jsonResponse({ ok: true, value: { revision: 0, draft: null } });
         }
-        if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
+        if (action?.op === 'student.createAiTask') {
           const created = makeTask({ status: 'created', hasReply: false, materials: [] });
           return jsonResponse({ ok: true, data: created }, 201);
         }
@@ -319,7 +328,7 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
           materialPayloads.push(parsed);
           return jsonResponse({ ok: true, data: { materials: [], totalBytes: 0 } });
         }
-        if (url === `/api/student/ai/tasks/${TASK_ID}` && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_ID) {
           return jsonResponse({
             ok: true,
             data: { task: makeTask(), messages: [], facts: [] },
@@ -331,8 +340,9 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
 
     render(
       <MemoryRouter>
-        <KernelFormalQuestionAiSection runId={RUN_ID} questionId={QUESTION_ID} />
+        <KernelFormalQuestionAiSection runId={RUN_ID} nodeId={QUESTION_ID} />
       </MemoryRouter>,
+      { wrapper: lesson().Host },
     );
 
     const postChip = await screen.findByRole('button', { name: '为什么我的解法不对' });

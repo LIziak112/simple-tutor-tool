@@ -14,7 +14,7 @@ import {
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bindPracticePreferenceAccount } from '@/features/practice-prefs/practice-preference-store';
-import { runIdToUuid } from '@/lib/uuid';
+import { aiLearningFixture, aiPortalRequest } from '@/test/kernel-ai-learning-fixture';
 import { extractVisibleQuestionStemContext } from '../ai-material-png-encoder';
 import { buildLocalQuestionFallbackPrompt } from '../ai-question-local-fallback';
 import {
@@ -85,9 +85,14 @@ function verifyRealDecodedPng(base64Body: string): {
 }
 
 const RUN_ID = 'run_wave1c_suite';
-const ATTEMPT_ID = runIdToUuid(RUN_ID);
+const ATTEMPT_ID = '07f06c0e-8c20-44de-874a-657774d4ae21';
 const Q_A = 'q_wave1c_a';
 const Q_B = 'q_wave1c_b';
+const publicA = 'question_algebra';
+const publicB = 'question_geometry';
+const lesson = () => aiLearningFixture({
+  runId: RUN_ID, attemptId: ATTEMPT_ID, questions: { [Q_A]: publicA, [Q_B]: publicB }, accountId: 'stu_1',
+});
 const TASK_MCP_ID = '11111111-aaaa-4111-8111-111111111101';
 const TASK_LINK_ID = '11111111-bbbb-4111-8111-111111111102';
 const MAT_ID_1 = '22222222-cccc-4222-8222-222222222201';
@@ -103,7 +108,7 @@ function makeStatus(overrides: Partial<AiStatusData> = {}): AiStatusData {
 
 function makeTask(overrides: Partial<AiTaskPublic> = {}): AiTaskPublic {
   return {
-    id: TASK_MCP_ID, attemptId: ATTEMPT_ID, questionId: Q_A,
+    id: TASK_MCP_ID, attemptId: ATTEMPT_ID, questionId: publicA,
     questionRevisionId: `${RUN_ID}:${Q_A}:item_a@1`, channel: 'mcp', status: 'created',
     modeAtSend: 'guided_only', question: '请检查我的手写过程', beforeSubmit: true,
     contextVersion: 'ctx-v1', snapshotAt: '2026-12-13T08:00:00.000Z',
@@ -163,10 +168,11 @@ describe('Wave 1C — X-07: MCP and Link channels capture and upload checked mat
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('/api/student/ai/status?')) return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'mcp' }) });
-      if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
-      if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
-        const req = aiTaskCreateRequestSchema.parse(JSON.parse(String(init.body)));
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'mcp' }) });
+      if (action?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      if (action?.op === 'student.createAiTask') {
+        const req = aiTaskCreateRequestSchema.parse(action.params);
         expect(req.channel).toBe('mcp');
         expect(req.materials).toEqual({ annotation: false, draft: true, formalInk: false });
         callOrder.push('create:mcp');
@@ -188,13 +194,13 @@ describe('Wave 1C — X-07: MCP and Link channels capture and upload checked mat
         serverMcpTask = { ...serverMcpTask, materials: saved };
         return jsonResponse({ ok: true, data: { materials: saved, totalBytes: 512 } });
       }
-      if (url === `/api/student/ai/tasks/${TASK_MCP_ID}` && (!init?.method || init.method === 'GET')) {
+      if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_MCP_ID) {
         return jsonResponse({ ok: true, data: { task: serverMcpTask, messages: [], facts: [] } });
       }
       throw new Error(`Unexpected URL: ${url}`);
     }));
 
-    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_A} /></MemoryRouter>);
+    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_A} /></MemoryRouter>, { wrapper: lesson().Host });
     fireEvent.change(await screen.findByLabelText('本题求助问题'), { target: { value: 'MCP 工具帮我看草稿' } });
     fireEvent.click(screen.getByLabelText('附带演算草稿'));
     fireEvent.click(screen.getByRole('button', { name: '发送求助' }));
@@ -211,10 +217,11 @@ describe('Wave 1C — X-07: MCP and Link channels capture and upload checked mat
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('/api/student/ai/status?')) return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'link' }) });
-      if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
-      if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
-        const req = aiTaskCreateRequestSchema.parse(JSON.parse(String(init.body)));
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'link' }) });
+      if (action?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      if (action?.op === 'student.createAiTask') {
+        const req = aiTaskCreateRequestSchema.parse(action.params);
         expect(req.channel).toBe('link');
         callOrder.push('1:create-link-task');
         serverLinkTask = makeTask({ id: TASK_LINK_ID, channel: 'link', question: req.question, allowedActions: ['dispatch', 'share', 'cancel'] });
@@ -240,13 +247,13 @@ describe('Wave 1C — X-07: MCP and Link channels capture and upload checked mat
           data: { ticketUrl: `https://ownclass.test/api/public/ai/share/${TASK_LINK_ID}.auto_tok`, snapshotAt: '2026-12-13T08:00:00.000Z', expiresAt: '2026-12-14T08:00:00.000Z' },
         });
       }
-      if (url === `/api/student/ai/tasks/${TASK_LINK_ID}` && (!init?.method || init.method === 'GET')) {
+      if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_LINK_ID) {
         return jsonResponse({ ok: true, data: { task: serverLinkTask, messages: [], facts: [] } });
       }
       throw new Error(`Unexpected URL: ${url}`);
     }));
 
-    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_A} /></MemoryRouter>);
+    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_A} /></MemoryRouter>, { wrapper: lesson().Host });
     fireEvent.change(await screen.findByLabelText('本题求助问题'), { target: { value: '生成带草稿图的分享链接' } });
     fireEvent.click(screen.getByLabelText('附带演算草稿'));
     fireEvent.click(screen.getByRole('button', { name: '发送求助' }));
@@ -473,21 +480,22 @@ describe('Wave 1C — E-D1: Tall ink multi-page slicing (>4096px), pre-capture f
     const uploadedBatches: Array<ReturnType<typeof aiMaterialBatchUploadRequestSchema.parse>> = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('/api/student/ai/status?')) return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'inapp' }) });
-      if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
-      if (url === '/api/student/ai/tasks' && init?.method === 'POST') return jsonResponse({ ok: true, data: makeTask({ id: TASK_MCP_ID, channel: 'inapp' }) }, 201);
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'inapp' }) });
+      if (action?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      if (action?.op === 'student.createAiTask') return jsonResponse({ ok: true, data: makeTask({ id: TASK_MCP_ID, channel: 'inapp' }) }, 201);
       if (url === `/api/student/ai/tasks/${TASK_MCP_ID}/materials` && init?.method === 'POST') {
         const parsed = aiMaterialBatchUploadRequestSchema.parse(JSON.parse(String(init.body)));
         uploadedBatches.push(parsed);
         return jsonResponse({ ok: true, data: { materials: [], totalBytes: 0 } });
       }
-      if (url === `/api/student/ai/tasks/${TASK_MCP_ID}` && (!init?.method || init.method === 'GET')) {
+      if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_MCP_ID) {
         return jsonResponse({ ok: true, data: { task: makeTask({ id: TASK_MCP_ID, channel: 'inapp', status: 'replied' }), messages: [], facts: [] } });
       }
       throw new Error(`Unexpected URL: ${url}`);
     }));
 
-    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_A} /></MemoryRouter>);
+    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_A} /></MemoryRouter>, { wrapper: lesson().Host });
     fireEvent.change(await screen.findByLabelText('本题求助问题'), { target: { value: '测试截图异常拦截' } });
     fireEvent.click(screen.getByLabelText('附带演算草稿'));
     fireEvent.click(screen.getByRole('button', { name: '发送求助' }));
@@ -506,24 +514,25 @@ describe('Wave 1C — E-D3: Per-question draft input and material checkbox isola
   it('isolates questionInput and materialSelection across Question A and Question B and clears only the sent question draft', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('/api/student/ai/status?')) return jsonResponse({ ok: true, data: makeStatus() });
-      if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
-      if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
-        const req = aiTaskCreateRequestSchema.parse(JSON.parse(String(init.body)));
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') return jsonResponse({ ok: true, data: makeStatus() });
+      if (action?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      if (action?.op === 'student.createAiTask') {
+        const req = aiTaskCreateRequestSchema.parse(action.params);
         return jsonResponse({ ok: true, data: makeTask({ questionId: req.questionId, question: req.question, status: 'replied' }) }, 201);
       }
       if (url.includes('/materials') && init?.method === 'POST') return jsonResponse({ ok: true, data: { materials: [], totalBytes: 0 } });
       if (url.includes('/api/v3/annotations/')) return jsonResponse({ ok: true, value: { draft: null } });
-      if (url.includes(`/api/student/ai/tasks/${TASK_MCP_ID}`)) return jsonResponse({ ok: true, data: { task: makeTask({ status: 'replied' }), messages: [], facts: [] } });
+      if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_MCP_ID) return jsonResponse({ ok: true, data: { task: makeTask({ status: 'replied' }), messages: [], facts: [] } });
       throw new Error(`Unexpected URL: ${url}`);
     }));
 
-    const view = render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_A} accountId="stu_1" /></MemoryRouter>);
+    const view = render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_A} accountId="stu_1" /></MemoryRouter>, { wrapper: lesson().Host });
     fireEvent.change(await screen.findByLabelText('本题求助问题'), { target: { value: '第A题卡在配方' } });
     fireEvent.click(screen.getByLabelText('附带题面圈画'));
     expect(screen.getByLabelText('附带题面圈画')).toBeChecked();
 
-    view.rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_B} accountId="stu_1" /></MemoryRouter>);
+    view.rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_B} accountId="stu_1" /></MemoryRouter>);
     await screen.findByText('本题求助记录（0）');
     expect(screen.getByLabelText('本题求助问题')).toHaveValue('');
     expect(screen.getByLabelText('附带题面圈画')).not.toBeChecked();
@@ -531,7 +540,7 @@ describe('Wave 1C — E-D3: Per-question draft input and material checkbox isola
     fireEvent.change(screen.getByLabelText('本题求助问题'), { target: { value: '第B题辅助线怎么连' } });
     fireEvent.click(screen.getByLabelText('附带正式手写'));
 
-    view.rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_A} accountId="stu_1" /></MemoryRouter>);
+    view.rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_A} accountId="stu_1" /></MemoryRouter>);
     expect(await screen.findByLabelText('本题求助问题')).toHaveValue('第A题卡在配方');
     expect(screen.getByLabelText('附带题面圈画')).toBeChecked();
     expect(screen.getByLabelText('附带正式手写')).not.toBeChecked();
@@ -540,7 +549,7 @@ describe('Wave 1C — E-D3: Per-question draft input and material checkbox isola
     await waitFor(() => expect(screen.getByLabelText('本题求助问题')).toHaveValue(''));
     expect(screen.getByLabelText('附带题面圈画')).not.toBeChecked();
 
-    view.rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_B} accountId="stu_1" /></MemoryRouter>);
+    view.rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_B} accountId="stu_1" /></MemoryRouter>);
     expect(await screen.findByLabelText('本题求助问题')).toHaveValue('第B题辅助线怎么连');
     expect(screen.getByLabelText('附带正式手写')).toBeChecked();
   });
@@ -561,9 +570,10 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('/api/student/ai/status?')) return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'link' }) });
-      if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) return jsonResponse({ ok: true, data: { tasks: [currentTask], nextCursor: null } });
-      if (url === `/api/student/ai/tasks/${TASK_LINK_ID}` && (!init?.method || init.method === 'GET')) {
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') return jsonResponse({ ok: true, data: makeStatus({ channelDefault: 'link' }) });
+      if (action?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [currentTask], nextCursor: null } });
+      if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_LINK_ID) {
         return jsonResponse({
           ok: true,
           data: { task: currentTask, messages: [{ id: '33333333-3333-4333-8333-333333333301', taskId: TASK_LINK_ID, role: 'student', contentMd: currentTask.question, createdAt: currentTask.createdAt }], facts: [] },
@@ -597,7 +607,7 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
       throw new Error(`Unexpected URL: ${url}`);
     }));
 
-    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_A} /></MemoryRouter>);
+    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_A} /></MemoryRouter>, { wrapper: lesson().Host });
     expect(await screen.findByText('初始待处理提问')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '修改待处理问题' }));
@@ -636,7 +646,7 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
 
   it('H15b & H15c [1C E-D2/X-09]: preserves active link share controls across question switches and keeps link/mcp channels clickable when default inapp channel is unready', async () => {
     const runId = '01950000-0000-7000-8000-000000000150';
-    const attemptId = runIdToUuid(runId);
+    const attemptId = '91d0fe69-1612-4491-bc7e-f816d1d03f89';
     const q1 = 'an_q1';
     const q2 = 'an_q2';
     const taskId = '77777777-7777-4777-8777-777777777777';
@@ -656,7 +666,8 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? 'GET').toUpperCase();
-      if (url.includes('/api/student/ai/status')) {
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') {
         return jsonResponse({
           ok: true,
           data: {
@@ -667,14 +678,14 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
           },
         });
       }
-      if (url.includes('/api/student/ai/tasks?') && method === 'GET') {
-        const isQ1 = url.includes(`questionId=${q1}`);
+      if (action?.op === 'student.aiTasks') {
+        const isQ1 = action.params.questionId === q1;
         return jsonResponse({
           ok: true,
           data: { tasks: isQ1 && pausedLinkTaskCreated ? [makePublicTask('paused', ['resume', 'cancel'])] : [], nextCursor: null },
         });
       }
-      if (url.endsWith('/api/student/ai/tasks') && method === 'POST') {
+      if (action?.op === 'student.createAiTask') {
         pausedLinkTaskCreated = true;
         return jsonResponse({ ok: true, data: makePublicTask('created', ['share', 'cancel']) }, 201);
       }
@@ -684,7 +695,7 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
           data: { ticketUrl: 'https://www.ownclass.top/s/ai-share/tok_live_150', snapshotAt: '2026-12-13T10:00:01.000Z', expiresAt: '2026-12-14T10:00:00.000Z' },
         });
       }
-      if (url.endsWith(`/api/student/ai/tasks/${taskId}`) && method === 'GET') {
+      if (action?.op === 'student.aiTaskDetail' && action.params.id === taskId) {
         return jsonResponse({
           ok: true,
           data: {
@@ -698,23 +709,24 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
     }));
 
     const { rerender } = render(
-      <MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q1} accountId="stu_150" /></MemoryRouter>,
+      <MemoryRouter><KernelFormalQuestionAiSection runId={runId} nodeId="chapter_1" questionId={q1} accountId="stu_150" /></MemoryRouter>,
+      { wrapper: aiLearningFixture({ runId, attemptId, accountId: 'stu_150', questions: { chapter_1: q1, chapter_2: q2 } }).Host },
     );
     await screen.findByRole('button', { name: '分享链接', pressed: true });
     fireEvent.change(screen.getByLabelText('本题求助问题'), { target: { value: '求切入点' } });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送求助' })); });
     await screen.findByRole('button', { name: '撤销分享链接' });
 
-    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q2} accountId="stu_150" /></MemoryRouter>);
+    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} nodeId="chapter_2" questionId={q2} accountId="stu_150" /></MemoryRouter>);
     await waitFor(() => expect(screen.getByText('本题求助记录（0）')).toBeTruthy());
 
-    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q1} accountId="stu_150" /></MemoryRouter>);
+    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} nodeId="chapter_1" questionId={q1} accountId="stu_150" /></MemoryRouter>);
     await waitFor(() => expect(screen.getByText('本题求助记录（1）')).toBeTruthy());
     expect(screen.queryByRole('button', { name: '撤销分享链接' })).not.toBeNull();
     expect(screen.queryByRole('button', { name: '刷新查看状态' })).not.toBeNull();
 
     defaultChannelBroken = true;
-    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q2} accountId="stu_150" /></MemoryRouter>);
+    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} nodeId="chapter_2" questionId={q2} accountId="stu_150" /></MemoryRouter>);
     await screen.findByLabelText('AI 助教连接引导');
     const linkBtn = screen.getByRole('button', { name: '分享链接' }) as HTMLButtonElement;
     expect(linkBtn.disabled).toBe(false);
@@ -739,14 +751,15 @@ describe('Wave 1C — E-D4 & X-10: Account-isolated Dock preferences, /s/setting
   });
 
   it('shows upfront guidance card linking to /s/settings and disables online send when AI connection is unconfigured', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('/api/student/ai/status?')) return jsonResponse({ ok: true, data: makeStatus({ channelDefault: null, connectionReady: false }) });
-      if (url.includes('/api/student/ai/tasks?')) return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') return jsonResponse({ ok: true, data: makeStatus({ channelDefault: null, connectionReady: false }) });
+      if (action?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
       throw new Error(`Unexpected URL: ${url}`);
     }));
 
-    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} questionId={Q_A} /></MemoryRouter>);
+    render(<MemoryRouter><KernelFormalQuestionAiSection runId={RUN_ID} nodeId={Q_A} /></MemoryRouter>, { wrapper: lesson().Host });
     const settingsLink = await screen.findByRole('link', { name: '前往设置配置 AI 连接' });
     expect(settingsLink).toHaveAttribute('href', '/s/settings');
     expect(screen.getByLabelText('本题求助问题')).toBeDisabled();

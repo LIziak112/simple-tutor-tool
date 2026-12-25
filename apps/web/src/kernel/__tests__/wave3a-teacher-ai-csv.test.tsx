@@ -41,6 +41,7 @@ import {
   TestPortalProvider,
   testPortalRoutes,
 } from '@/test/portal-fixture';
+import { aiLearningFixture, aiPortalRequest } from '@/test/kernel-ai-learning-fixture';
 import { KernelFormalQuestionAiSection } from '../KernelFormalQuestionAiSection';
 import { KernelTeacherQuestionCard } from '../KernelTeacherQuestionCard';
 
@@ -597,12 +598,13 @@ describe('Wave 3A — X-17: Unified AI channel labels & /s/settings?from=... rou
 
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: unconfiguredStatus });
         }
-        if (url.includes('/api/student/ai/tasks?')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
         }
         if (url.includes('/api/student/devices')) {
@@ -613,17 +615,15 @@ describe('Wave 3A — X-17: Unified AI channel labels & /s/settings?from=... rou
     );
 
     const activeAttemptUrl = '/s/runs/run_w3a_active?q=node_2';
-    const runtime = createTestRuntime({
-      portal: 'student',
-      view: 'learning',
-      subject: { type: 'student', id: 'stu_w3a_id' },
-      routes: testPortalRoutes,
+    const { Host } = aiLearningFixture({
+      runId: 'run_w3a_active', attemptId: '3296402a-4959-42ee-9282-52302597e34e',
+      accountId: 'stu_w3a_id', questions: { node_2: 'question_from_course' },
     });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
       <QueryClientProvider client={queryClient}>
-        <TestPortalProvider runtime={runtime}>
+        <Host>
           <MemoryRouter initialEntries={[activeAttemptUrl]}>
             <LocationProbe />
             <Routes>
@@ -632,7 +632,7 @@ describe('Wave 3A — X-17: Unified AI channel labels & /s/settings?from=... rou
                 element={
                   <KernelFormalQuestionAiSection
                     runId="run_w3a_active"
-                    questionId="node_2"
+                    nodeId="node_2"
                     accountId="stu_w3a_id"
                   />
                 }
@@ -640,7 +640,7 @@ describe('Wave 3A — X-17: Unified AI channel labels & /s/settings?from=... rou
               <Route path="/s/settings" element={<StudentSettingsPage />} />
             </Routes>
           </MemoryRouter>
-        </TestPortalProvider>
+        </Host>
       </QueryClientProvider>,
     );
 

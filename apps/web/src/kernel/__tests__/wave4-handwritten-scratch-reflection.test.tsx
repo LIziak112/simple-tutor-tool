@@ -15,6 +15,7 @@ import { inkDraftVault, resetInkDraftVaultForTest } from '../ink-vault/ink-draft
 import { useAttemptReviewSupplementalData } from '../KernelAttemptResultSummary.js';
 import { KernelAttemptWorkspace, resolveValidatedLocalScope } from '../KernelAttemptWorkspace.js';
 import { KernelCorrectionWorkspace, KernelReviewWorkspaceContext } from '../KernelCorrectionWorkspace.js';
+import { aiLearningFixture, aiPortalRequest } from '@/test/kernel-ai-learning-fixture';
 import { KernelFormalQuestionAiSection } from '../KernelFormalQuestionAiSection.js';
 import { KernelNodeFeedbackSection } from '../KernelNodeFeedbackSection.js';
 import { KernelSealedScratchpad } from '../KernelScratchpadPanel.js';
@@ -448,36 +449,33 @@ describe('Wave 4 — B-D2 手写题独立演草纸协同 & B-D6 结构化卡点/
     expect(capturedItems.every((it) => it.pngBase64.length > 32)).toBe(true);
 
     // 验证 KernelFormalQuestionAiSection 在手写题上可同时勾选「附带演算草稿」与「附带正式手写」
-    const aiFetchSpy = vi.fn<typeof fetch>(async (input) => {
-      const url = new URL(String(input), 'http://kernel.test');
-      if (url.pathname === '/api/student/ai/status') {
+    const aiFetchSpy = vi.fn<typeof fetch>(async (input, init) => {
+      const action = aiPortalRequest(input, init);
+      if (action?.op === 'student.aiStatus') {
         return Response.json({
           ok: true,
           data: {
             completed: false,
             channelDefault: 'inapp',
-            connections: [
-              {
-                id: '00000000-0000-4000-8000-000000000011',
-                channel: 'inapp',
-                label: '内置助教',
-                model: 'gpt-test',
-                verifyStatus: 'verified',
-                updatedAt: '2026-12-13T08:00:00.000Z',
-              },
-            ],
-            resolution: { usable: true, mode: 'guided_only', reason: 'open' },
+            connectionReady: true, firstUseRequired: false,
+            taskSummary: { total: 0, active: 0, unreadReplies: 0 },
+            resolution: { usable: true, mode: 'guided_only', reason: 'teacher_default' },
           },
         });
       }
-      return Response.json({ ok: true, data: { tasks: [] } });
+      expect(action?.op).toBe('student.aiTasks');
+      return Response.json({ ok: true, data: { tasks: [], nextCursor: null } });
     });
     vi.stubGlobal('fetch', aiFetchSpy);
 
     const { unmount: unmountAi } = render(
       <MemoryRouter>
-        <KernelFormalQuestionAiSection runId={RUN_ID} questionId={qSolve} accountId={STU_ID} />
+        <KernelFormalQuestionAiSection runId={RUN_ID} nodeId={qSolve} accountId={STU_ID} />
       </MemoryRouter>,
+      { wrapper: aiLearningFixture({
+        runId: RUN_ID, accountId: STU_ID, attemptId: '34754deb-710f-421d-85a8-4ae997aef321',
+        bootstrap: { runId: RUN_ID, spec, publicItems: [solveItem] },
+      }).Host },
     );
     const draftCheckbox = (await screen.findByLabelText('附带演算草稿')) as HTMLInputElement;
     const formalCheckbox = screen.getByLabelText('附带正式手写') as HTMLInputElement;
