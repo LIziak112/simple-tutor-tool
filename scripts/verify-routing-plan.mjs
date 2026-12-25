@@ -101,7 +101,7 @@ const TARGETED_GATE_ROUTES = [
   },
   { inputs: [SQLITE_RUNTIME_GLOB], gates: ['tests/gates/p02-v22-guard.test.mjs'] },
   { inputs: TEST_ROUTING_INPUTS, gates: ['tests/gates/p02-test-routing.test.mjs'] },
-  { inputs: [FAST_BUILD], gates: ['tests/gates/p02-consumer-routing.test.mjs'] },
+  { inputs: [FAST_BUILD, 'specs/statechart/live-ts-loader.mjs'], gates: ['tests/gates/p02-consumer-routing.test.mjs'] },
   { inputs: [...TYPECHECK_SCRIPTS, ...L0_TYPE_INPUT_GLOBS], gates: ['tests/gates/p02-l0-build-inputs.test.mjs'] },
   {
     inputs: [...TEST_ROUTING_INPUTS, FAST_TYPECHECK, ...V22_MIGRATOR_GLOBS],
