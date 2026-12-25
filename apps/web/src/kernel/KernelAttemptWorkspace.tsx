@@ -110,6 +110,7 @@ export interface KernelAttemptWorkspaceProps {
   readonly client: OwnClassKernelClient;
   readonly toolPlacement?: ToolPlacementConfig | undefined;
   readonly readOnly?: boolean | undefined;
+  readonly expired?: boolean | undefined;
   readonly initialView?: ProjectedView | undefined;
   readonly latestServerView?: ProjectedView | undefined;
   readonly onActiveViewChange?: ((view: ProjectedView) => void) | undefined;
@@ -539,6 +540,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }
 
   const view = projection.view;
+  const expired = readOnly && (p.expired ?? (view.deadlinePassed === true && !view.runCompleted));
+  const onRedoAttempt = expired ? undefined : p.onRedoAttempt;
   const { cards, cardByNodeId, answeredCount, submittedCount } = memoizedQuestionStatus;
   const unansweredCount = cards.length - answeredCount;
   const showCardSubmitBar = isPerQuestionMode && (isLesson || layoutMode === 'list');
@@ -588,7 +591,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
         items: seg.items.filter((item) => matchesReviewFilter(activeResultFilter, item.nodeSpec.nodeId, cardByNodeId.get(item.nodeSpec.nodeId), flags.unsure, p.reviewSupplemental)),
       })).filter((seg) => seg.items.length > 0);
 
-  const saveIndicator = resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt);
+  const saveIndicator = resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt, expired);
   const resolvedTitle =
     isLesson && (!p.headerTitle || p.headerTitle === '边学边练')
       ? (inferLessonLectureTitle(isLesson, p.publicItems) ?? p.headerTitle ?? '边学边练')
@@ -653,7 +656,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
               const nodeFlagged = flags.flagged.has(nid);
               const nodeUnsure = flags.unsure.has(nid) || Boolean(p.reviewSupplemental?.unsureFromFacts.has(nid));
               const reviewFact = p.reviewSupplemental?.reviewFactByNodeId.get(nid);
-              const allowUnsureToggle = !isLesson && (!readOnly || reviewFact?.canFlag !== false);
+              const allowUnsureToggle = !isLesson && !expired && (!readOnly || reviewFact?.canFlag !== false);
               return (
                 <div
                   key={nid}
@@ -676,7 +679,11 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       {isLesson && (canWholeSubmit || readOnly || p.bottomNoticesSlot) ? (
         <div data-slot="lesson-inline-completion" className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-5 py-4 text-sm shadow-[var(--card-shadow)]">
           <div className="space-y-1">
-            {readOnly ? <span role="status" className="font-medium text-foreground">已交卷，当前为只读结果</span> : <span className="text-xs text-muted-foreground">阅读完本节讲义并完成随堂练习后，点击右侧按钮保存本轮讲练记录</span>}
+            {readOnly ? (
+              <span role="status" className="font-medium text-foreground">
+                {expired ? '作答已截止，目前只能查看' : '已交卷，当前为只读结果'}
+              </span>
+            ) : <span className="text-xs text-muted-foreground">阅读完本节讲义并完成随堂练习后，点击右侧按钮保存本轮讲练记录</span>}
             {p.bottomNoticesSlot}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -697,7 +704,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
                 {lessonBusy ? UI_COPY.attemptGuards.submittingAction : UI_COPY.attemptGuards.confirmSubmitAction}
               </Button>
             ) : null}
-            {readOnly && p.onRedoAttempt ? <Button type="button" variant="outline" className="min-h-11 px-4" onClick={p.onRedoAttempt}>再做一次</Button> : null}
+            {readOnly && onRedoAttempt ? <Button type="button" variant="outline" className="min-h-11 px-4" onClick={onRedoAttempt}>再做一次</Button> : null}
           </div>
         </div>
       ) : null}
@@ -818,14 +825,14 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
               focusCabinMode
             />
             <KernelAttemptAnswerCard
-              open={answerCardOpen} onClose={() => setAnswerCardOpen(false)} items={cards} readOnly={readOnly}
+              open={answerCardOpen} onClose={() => setAnswerCardOpen(false)} items={cards} readOnly={readOnly} expired={expired}
               onSelectQuestion={(id) => selectAndFocusNode(id as NodeId)} onJumpNextUnanswered={jumpNextUnanswered}
               onRequestSubmit={!readOnly && canWholeSubmit ? () => setExternalSubmitSeq((s) => s + 1) : undefined}
               autoNextOnChoice={extendedPref.autoNextOnChoice} onToggleAutoNextOnChoice={(next) => updateWorkspacePracticePreference({ autoNextOnChoice: next })}
               keyboardShortcuts={extendedPref.keyboardShortcuts} onToggleKeyboardShortcuts={(next) => updateWorkspacePracticePreference({ keyboardShortcuts: next })}
             />
             <KernelAttemptBottomBar
-              layoutMode={layoutMode} readOnly={readOnly} totalCount={p.spec.nodes.length}
+              layoutMode={layoutMode} readOnly={readOnly} expired={expired} totalCount={p.spec.nodes.length}
               answeredCount={answeredCount} submittedCount={submittedCount} unansweredCount={unansweredCount} flaggedCount={flags.flagged.size}
               showSubmittedProgress={isPerQuestionMode || submittedCount > 0} activeIndex={Math.max(0, focusedIdx)}
               answerCardOpen={answerCardOpen} wideRailExpanded={false}
@@ -840,7 +847,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
               onSealBlankNodesAndSubmit={p.onSubmitAttempt ? flushBridge.sealBlankNodesAndSubmit : undefined}
               onHostRequestSubmit={p.onHostRequestSubmit}
               hostSubmitting={p.hostSubmitting}
-              onRedoAttempt={p.onRedoAttempt} extraBottomActions={p.extraBottomActions}
+              onRedoAttempt={onRedoAttempt} extraBottomActions={p.extraBottomActions}
               noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq} toolController={toolController} nodeIds={nodeIds} runId={p.runId} localScope={p.localScope}
             />
           </>

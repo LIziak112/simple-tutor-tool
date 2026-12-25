@@ -137,6 +137,7 @@ export function AttemptSubmitConfirmDialog({
 export interface KernelAttemptBottomBarProps {
   readonly layoutMode: 'single' | 'list';
   readonly readOnly: boolean;
+  readonly expired?: boolean | undefined;
   readonly totalCount: number;
   readonly answeredCount: number;
   readonly submittedCount: number;
@@ -211,6 +212,7 @@ function isNonDraftQueueIssue(issue: UnsyncedEvidenceIssue): boolean {
 export function KernelAttemptBottomBar({
   layoutMode,
   readOnly,
+  expired,
   totalCount,
   answeredCount,
   submittedCount,
@@ -538,7 +540,7 @@ export function KernelAttemptBottomBar({
         progressText={
           readOnly ? (
             <span className="font-medium text-foreground tabular-nums">
-              已交卷 · 已填写 {answeredCount} / {totalCount} 题
+              {expired ? '作答已截止' : '已交卷'} · 已填写 {answeredCount} / {totalCount} 题
             </span>
           ) : (
             <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">

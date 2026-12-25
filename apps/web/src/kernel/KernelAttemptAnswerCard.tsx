@@ -22,6 +22,7 @@ export interface KernelAttemptAnswerCardProps {
   readonly onClose: () => void;
   readonly items: readonly AnswerCardQuestionItem[];
   readonly readOnly: boolean;
+  readonly expired?: boolean | undefined;
   readonly onSelectQuestion: (nodeId: string) => void;
   readonly onJumpNextUnanswered: () => void;
   readonly onRequestSubmit?: (() => void) | undefined;
@@ -94,6 +95,7 @@ export function KernelAttemptAnswerCard({
   onClose,
   items,
   readOnly,
+  expired,
   onSelectQuestion,
   onJumpNextUnanswered,
   onRequestSubmit,
@@ -224,7 +226,9 @@ export function KernelAttemptAnswerCard({
               </span>
               <span>· 未答 {counts.unanswered}</span>
               {counts.partial > 0 ? <span>· 部分作答 {counts.partial}</span> : null}
-              {readOnly ? (
+              {readOnly && expired ? (
+                <span>· 作答已截止 · 已提交 {counts.submitted}/{items.length} 题</span>
+              ) : readOnly ? (
                 <span>· 已交卷 {counts.submitted}/{items.length}</span>
               ) : (
                 <span>

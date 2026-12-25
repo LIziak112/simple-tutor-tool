@@ -48,7 +48,7 @@ export interface PartitionedNodeMaterialRefs {
   readonly afterLectures: PublicRunSpec['nodes'][number]['materialRefs'];
 }
 export type WorkspaceSaveIndicator =
-  | { readonly tone: 'readonly'; readonly label: '已交卷 · 只读' }
+  | { readonly tone: 'readonly'; readonly label: '已交卷 · 只读' | '作答已截止 · 只读' }
   | { readonly tone: 'saving'; readonly label: '正在保存…' }
   | { readonly tone: 'error'; readonly label: '本机草稿保存失败' }
   | { readonly tone: 'saved'; readonly label: '草稿已存到本机' | '全部已保存' };
@@ -490,8 +490,9 @@ export function resolveWorkspaceSaveIndicator(
   readOnly: boolean,
   hasPending: boolean,
   draftReceipt: string,
+  expired = false,
 ): WorkspaceSaveIndicator | undefined {
-  if (readOnly) return { tone: 'readonly', label: '已交卷 · 只读' };
+  if (readOnly) return { tone: 'readonly', label: expired ? '作答已截止 · 只读' : '已交卷 · 只读' };
   if (hasPending) return { tone: 'saving', label: '正在保存…' };
   if (draftReceipt === 'write_error') return { tone: 'error', label: '本机草稿保存失败' };
   if (draftReceipt === 'saved') return { tone: 'saved', label: '草稿已存到本机' };

@@ -555,7 +555,8 @@ function RunContent({
       if (state.data.runId !== rawRunId || state.data.initialView.runId !== state.data.runId) {
         return <p role="alert">打开的答卷与当前作答记录不符，请返回重试。</p>;
       }
-      const readOnlyWorkspace = Boolean(readOnly || expired || effectiveView.runCompleted || effectiveView.deadlinePassed);
+      const expiredBeforeSubmit = !readOnly && !effectiveView.runCompleted && Boolean(expired || effectiveView.deadlinePassed);
+      const readOnlyWorkspace = Boolean(readOnly || effectiveView.runCompleted || expiredBeforeSubmit);
       const hasReadOnlyBottomActions = Boolean(onRedoAttempt || extraBottomActions || bottomNoticesSlot);
       const showBottomClearance = isLesson
         ? false
@@ -623,6 +624,7 @@ function RunContent({
               releasedReviews={state.data.historicalReview}
               onCommandComplete={onCommandComplete}
               readOnly={readOnlyWorkspace}
+              expired={expiredBeforeSubmit}
               headerTitle={headerTitle}
               headerSubtitle={headerSubtitle}
               backHref={resolvedBackHref}
