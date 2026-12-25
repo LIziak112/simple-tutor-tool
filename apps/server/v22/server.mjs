@@ -144,6 +144,50 @@ export function restoreWithAuthority(dir, opts = {}) {
   recover(dir, opts).stores.close();
 }
 
+// 同一次提交会为多名学生发出通知。首条通知确定批次上限，后续通知不推迟处理。
+function scheduleRegrades(core) {
+  const batchWindowMs = 250;
+  let timer = null;
+  let paused = false;
+  let closed = false;
+  function cancelBatch() {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  }
+  function onError() {
+    process.emitWarning('勘误重判失败，任务已保留，请复核后重新处理。', { code: 'OWNCLASS_REGRADE_FAILED' });
+  }
+  function consume() {
+    timer = null;
+    if (closed || paused) return;
+    try {
+      if (core.hasPendingRegrade()) core.drainErrata({ onError });
+    } catch {
+      onError();
+    }
+  }
+  const unsubscribe = core.onPendingRegrade(() => {
+    if (!closed && !paused && timer === null) timer = setTimeout(consume, batchWindowMs).unref();
+  });
+  return {
+    pause() {
+      paused = true;
+      cancelBatch();
+    },
+    resume() {
+      if (paused && !closed) {
+        paused = false;
+        consume();
+      }
+    },
+    close() {
+      closed = true;
+      unsubscribe();
+      cancelBatch();
+    },
+  };
+}
+
 export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = process.env.TRUST_PROXY === 'true', allowLegacyReadOnly = false, enableInkBench = false, webRoot } = {}) {
   const { stores, db, core, projections } = recover(dir, { allowLegacyReadOnly });
   const sessions = createPersistentSessionStore(db);
@@ -500,11 +544,14 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
 
   server.listen(port, host);
   await once(server, 'listening');
+  const regrades = scheduleRegrades(core);
   const addr = server.address();
   const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : addr.address;
   return {
     url: `http://${displayHost}:${addr.port}`,
     aiTasks: portal.aiWriter.queue,
+    pauseRegrades: regrades.pause,
+    resumeRegrades: regrades.resume,
     legacyReadOnly: stores.legacyReadOnly,
     db,
     core,
@@ -531,6 +578,7 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
       return ready;
     },
     async close() {
+      regrades.close();
       portal.aiWriter.close();
       await new Promise((done) => server.close(done));
       sessions.clear();
