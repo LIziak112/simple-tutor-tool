@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { listen } from '../../apps/server/v22/server.mjs';
+import { differences, saved } from './fixtures/p09-ai.mjs';
 
 function cookieOf(res) {
   const raw = res.headers.get('set-cookie') || '';
@@ -406,6 +407,31 @@ test('Slice 3: learner answering kernel, 4-layer ink + eraser tombstones, teache
     assert.equal(outboxCross.status, 403);
 
     // 8. AI Companion & staging_proposals_v22 strict isolation (INV-AI-8)
+    // 同一学生的另一场开放练习，题号沿用原题。先明确开场，再记录业务表基线。
+    const practice = { cohortId: randomUUID(), lockId: 'lock_s3_open', entityId: 'entity_s3_open' };
+    const practiceRun = 'run_s3_open';
+    const opened = await postJson(`${app.url}/teacher/author`, {
+      entities: [{ id: practice.entityId, descriptor: {
+        type: 'lecture', title: '单调性练习', stemMd: '导数练习',
+        questions: [{ id: 's3-q2', type: 'response', stemMd: '证明函数 g 在指定区间上单调递增。' }],
+      } }],
+      locks: [{ lockId: practice.lockId, entityId: practice.entityId, weights: [10000] }],
+      cohorts: [{ ...practice, policy: { disclosure: 'on_cohort_release', aiAssistance: 'open' } }],
+      runs: [{ ...practice, studentId: studentUuid, runId: practiceRun, kinds: ['manual'] }],
+    }, tHeaders);
+    assert.equal(opened.status, 200);
+    assert.deepEqual(opened.json.createdRuns, [practiceRun]);
+    const started = await postJson(`${app.url}/api/student/assignments/${practice.cohortId}/attempt`,
+      { feedbackMode: 'after_attempt' }, sHeaders);
+    assert.equal(started.status, 200);
+    assert.equal(started.json.data.runId, practiceRun);
+    const practiceAttempt = started.json.data.attemptId;
+    assert.ok(practiceAttempt);
+    assert.notEqual(practiceAttempt, attemptUuid);
+    const practiceBoot = await fetch(`${app.url}/api/kernel/runs/${practiceRun}/bootstrap`, { headers: sHeaders });
+    assert.equal(practiceBoot.status, 200);
+    const questionId = (await practiceBoot.json()).value.publicItems[0].publicPayload.id;
+    assert.equal(questionId, 's3-q2');
     const countTable = (tbl) => app.db.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).get().c;
     const beforeCounts = {
       proposals: countTable('staging_proposals_v22'),
@@ -423,13 +449,13 @@ test('Slice 3: learner answering kernel, 4-layer ink + eraser tombstones, teache
     assert.equal(connRes.status, 200);
     assert.ok(connRes.json.data.credential.token.startsWith('oc_stu_mcp_'));
 
-    const aiTaskRes = await postJson(
+    const ask = attemptId => postJson(
       `${app.url}/portal/mutate`,
       {
         op: 'student.createAiTask',
         params: {
-          attemptId: attemptUuid,
-          questionId: 's3-q2',
+          attemptId,
+          questionId,
           question: '为什么 g\'(x) >= 0 还需要说明不恒等于 0？',
           channel: 'mcp',
           materials: { annotation: true, draft: true, formalInk: true },
@@ -438,8 +464,18 @@ test('Slice 3: learner answering kernel, 4-layer ink + eraser tombstones, teache
       },
       sHeaders,
     );
+    // 已交卷且未授权伴学，拒绝后连同任务、提案和作答事实均保持不变。
+    const beforeDenied = saved(app);
+    assert.equal((await ask(attemptUuid)).status, 403);
+    assert.deepEqual(differences(app, beforeDenied), []);
+    const aiTaskRes = await ask(practiceAttempt);
     assert.equal(aiTaskRes.status, 200);
     assert.equal(aiTaskRes.json.data.status, 'created');
+    assert.equal(aiTaskRes.json.data.attemptId, practiceAttempt);
+    assert.equal(aiTaskRes.json.data.questionId, questionId);
+    assert.equal(aiTaskRes.json.data.beforeSubmit, true);
+    assert.equal(aiTaskRes.json.data.modeAtSend, 'open_study');
+    assert.equal(countTable('staging_proposals_v22'), beforeCounts.proposals + 1);
 
     const prevRev = await postJson(
       `${app.url}/portal/query`,
@@ -463,6 +499,7 @@ test('Slice 3: learner answering kernel, 4-layer ink + eraser tombstones, teache
     );
     assert.equal(revCreate.status, 200);
     assert.equal(revCreate.json.data.created, true);
+    assert.equal(revCreate.json.data.task.attemptId, attemptUuid);
 
     assert.equal(countTable('staging_proposals_v22'), beforeCounts.proposals + 2);
     assert.equal(countTable('causal_events'), beforeCounts.events);
