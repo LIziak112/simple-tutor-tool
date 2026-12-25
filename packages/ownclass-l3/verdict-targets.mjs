@@ -92,6 +92,15 @@ function priorIdentity(get, id, i, manual, prior) {
   return { factId: fact.factId, operationId: saved.token, source: 'write', ...(initial ? { initial } : {}) };
 }
 
+// 红层只有这三项跟随当前评语。独立笔迹和批注的版本、时间保持原样。
+export function writeVerdictComment(get, run, id, i, verdict) {
+  const red = readPage(get, id, i, 'red');
+  if (!verdict?.rationale && !['teacherComment', 'teacherBp', 'updatedAt'].some(key => Object.hasOwn(red.data, key))) return;
+  writePage(run, id, i, 'red', red, verdict?.rationale
+    ? { teacherComment: verdict.rationale, teacherBp: verdict.bp, updatedAt: verdict.gradedAt }
+    : { teacherComment: undefined, teacherBp: undefined, updatedAt: undefined });
+}
+
 function refreshManual(get, run, id, i, page, manual, casRevision, winner, prior) {
   const next = prior ? {
     ...priorIdentity(get, id, i, manual, prior), casRevision, evaluationSeq: winner.seq, deliveryId: manual.deliveryId,
@@ -100,16 +109,11 @@ function refreshManual(get, run, id, i, page, manual, casRevision, winner, prior
     ...(prior.payload === null ? {} : {
       rationale: prior.payload.rationale ?? null,
       gradedBy: get('SELECT actor FROM event_links WHERE seq=?', winner.seq)?.actor,
-      gradedAt: new Date(prior.skeleton.recordedAt).toISOString(),
+      gradedAt: new Date(prior.skeleton.occurredAt).toISOString(),
     }),
   } : { factId: manual.factId, casRevision, revoked: true, revokedAt: new Date().toISOString() };
   writePage(run, id, i, 'exam', page, { manualVerdict: next });
-  const red = readPage(get, id, i, 'red');
-  if (red.data.teacherComment || red.data.teacherBp !== undefined || next.rationale) {
-    writePage(run, id, i, 'red', red, {
-      teacherComment: next.rationale ?? undefined, teacherBp: next.rationale ? next.bp : undefined,
-    });
-  }
+  writeVerdictComment(get, run, id, i, next);
 }
 
 export function createRevoker(db, {

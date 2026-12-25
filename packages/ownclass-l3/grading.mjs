@@ -1,6 +1,6 @@
 import { readPage, writePage } from './delivery.mjs';
 import { conflict } from './receipts.mjs';
-import { checkRevision, verdictId } from './verdict-targets.mjs';
+import { checkRevision, verdictId, writeVerdictComment } from './verdict-targets.mjs';
 
 function prepareGrades(state, grades, origin) {
   const seen = new Set();
@@ -39,19 +39,22 @@ function sameVerdict(input, basis) {
     (detail?.score === undefined || detail.score === bp / 10000);
 }
 
-// 首次手批和此后的原生确认共用当前作答的展示。旧原生页面只记了来源。
-export function followsManualGrade(verdict) {
-  return Boolean(verdict && !verdict.revoked && (verdict.initial || verdict.source === 'write'));
+// 只要上一笔手批属于这次交付，原生确认也要更新展示。旧原生页面只记了来源。
+export function followsManualGrade(verdict, delivery, id, i) {
+  if (!verdict || verdict.revoked) return false;
+  if (verdict.deliveryId === undefined || id === undefined) return Boolean(verdict.initial || verdict.source === 'write');
+  return delivery?.runId === id && delivery.nodeId === 'node_' + i &&
+    delivery.entries?.length === 1 && delivery.factId === verdict.deliveryId;
 }
 
 export function createVerdictWriter(get, run) {
-  return function writeVerdict(actor, row, token, input, origin) {
+  return function writeVerdict(actor, row, token, input, origin, occurred) {
     const { id, state } = row;
     const { slot: i, target, bp, epoch, rationale = null } = input;
     const slot = state.slots[i];
     const page = readPage(get, id, i);
-    if (origin === 'confirm' && !followsManualGrade(page.data.manualVerdict)) return null;
     const delivery = page.data.deliveries?.at(-1);
+    if (origin === 'confirm' && !followsManualGrade(page.data.manualVerdict, delivery, id, i)) return null;
     const previous = page.data.manualVerdict?.casRevision ?? 0;
     const basis = delivery?.entries?.length === 1
       ? { deliveryId: delivery.factId, nodeId: delivery.nodeId, slotId: delivery.entries[0].slotId, previous } : null;
@@ -68,20 +71,16 @@ export function createVerdictWriter(get, run) {
     const factId = verdictId(id, i, casRevision);
     const fact = { factId, casRevision, runSeq: casRevision };
     const evaluationSeq = ['write', 'confirm'].includes(origin) ? input.evaluationSeq : undefined;
-    const gradedAt = new Date().toISOString();
+    const gradedAt = new Date(occurred).toISOString();
     const outcome = bp === 10000 ? 'correct' : bp ? 'partial' : 'incorrect';
-    writePage(run, id, i, 'exam', page, {
-      lastManualRevision: undefined,
-      manualVerdict: {
-        factId, operationId: token, casRevision, bp, outcome, rationale, revoked: false, gradedBy: actor.id, gradedAt,
-        deliveryId: delivery?.factId,
-        ...(initial ? { initial } : {}),
-        ...(evaluationSeq === undefined ? {} : { source: 'write', evaluationSeq }),
-      },
-    });
-    if (rationale) {
-      writePage(run, id, i, 'red', readPage(get, id, i, 'red'), { teacherComment: rationale, teacherBp: bp, updatedAt: gradedAt });
-    }
+    const manualVerdict = {
+      factId, operationId: token, casRevision, bp, outcome, rationale, revoked: false, gradedBy: actor.id, gradedAt,
+      deliveryId: delivery?.factId,
+      ...(initial ? { initial } : {}),
+      ...(evaluationSeq === undefined ? {} : { source: 'write', evaluationSeq }),
+    };
+    writePage(run, id, i, 'exam', page, { lastManualRevision: undefined, manualVerdict });
+    writeVerdictComment(get, run, id, i, manualVerdict);
     return { payload: { factId, rationale, bp }, receipt: { fact, basis, initial, evaluationSeq } };
   };
 }

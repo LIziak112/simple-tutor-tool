@@ -14,7 +14,7 @@ import { releaseIfReady, start, step } from './run.mjs';
 import { createSettlementReader } from './settlement.mjs';
 import { createReviews } from './reviews.mjs';
 import { createAccessReader, canExtend, publicationAllowed } from './access.mjs';
-import { checkDelivery, createRevoker, targetSlot } from './verdict-targets.mjs';
+import { checkDelivery, createRevoker, targetSlot, writeVerdictComment } from './verdict-targets.mjs';
 
 const ok = (x) => {
   if (!x) throw new Error('INVALID_OR_DENIED');
@@ -507,13 +507,13 @@ export function connect(db, { deferDrain = false } = {}) {
     }
   }
 
-  function addMark(actor, row, state, cmd, human, payload) {
+  function addMark(actor, row, state, cmd, human, { payload, occurred } = {}) {
     const { i, bp } = cmd;
     const epoch = state.slots[i].errataEpoch ?? Math.max(1, cmd.epoch);
     const parent = latestAttempt(db, row, i);
     const mark = record(actor, row, state, 'Evaluate', {
       authority: human ? 'teacher' : 'deterministic',
-      slot: i, epoch, bp, parent, payload,
+      slot: i, epoch, bp, parent, payload, occurred,
       body: { type: 'Evaluate', attempt: parent.seq, epoch, i },
     });
     run('INSERT INTO oc_marks VALUES(?,?,?,?,?,?)', row.id, mark, i, parent.seq, epoch, Number(human));
@@ -573,8 +573,9 @@ export function connect(db, { deferDrain = false } = {}) {
     }
     const evaluated = type === 'confirm' || (type === 'grade' && prev.slots[i].bp === null && state.slots[i].bp !== null);
     if (evaluated) {
-      const evaluationSeq = addMark(actor, row, state, cmd, human);
-      options.onEvaluated?.(evaluationSeq);
+      const occurred = human ? Date.now() : undefined;
+      const evaluationSeq = addMark(actor, row, state, cmd, human, { occurred });
+      options.onEvaluated?.(evaluationSeq, occurred);
     }
     const evaluations = readRunMarks(db, id);
     if (evaluated) {
@@ -673,6 +674,7 @@ export function connect(db, { deferDrain = false } = {}) {
           if (source === 'portal') checkDelivery(item, previous, detail?.attemptIntent);
           const fact = deliveryFact(active, item, token, previous.length + 1, exposureFor(active.state, slot));
           const verdict = current.data.manualVerdict;
+          if (verdict) writeVerdictComment(get, run, id, slot, null);
           writePage(run, id, slot, 'exam', current, {
             deliveries: [...previous, fact], submittedAt: fact.recordedAt,
             // 重答后不再展示上次手批，保留版本号以免下一笔复用旧事实号。
@@ -799,10 +801,10 @@ export function connect(db, { deferDrain = false } = {}) {
   function commitNativeVerdict(actor, row, token, cmd) {
     let receipt;
     const ack = apply(actor, row, cmd, {
-      onEvaluated(evaluationSeq) {
+      onEvaluated(evaluationSeq, occurred) {
         const input = { slot: cmd.i, bp: cmd.bp, epoch: cmd.epoch, evaluationSeq };
         const origin = cmd.type === 'confirm' ? 'confirm' : 'write';
-        receipt = writeVerdict(actor, row, token, input, origin)?.receipt;
+        receipt = writeVerdict(actor, row, token, input, origin, occurred)?.receipt;
       },
     });
     return { ack, epoch: cmd.epoch, ...receipt };
@@ -815,10 +817,11 @@ export function connect(db, { deferDrain = false } = {}) {
     if (origin === 'write') return commitNativeVerdict(actor, row, token, cmd);
     ok(row.state.slots[i].submitted);
     bindRuleEpochs(db, row);
-    const verdict = writeVerdict(actor, row, token, input, origin);
+    const occurred = Date.now();
+    const verdict = writeVerdict(actor, row, token, input, origin, occurred);
     const state = structuredClone(row.state);
     const slot = state.slots[i];
-    const seq = addMark(actor, row, state, cmd, true, verdict.payload);
+    const seq = addMark(actor, row, state, cmd, true, { payload: verdict.payload, occurred });
     delete slot.pendingRegrade;
     Object.assign(slot, { bp, needs_human_recheck: false });
     if (state.phase === 'SUBMITTED_FROZEN' && publicationAllowed(row)) state.published = true;
