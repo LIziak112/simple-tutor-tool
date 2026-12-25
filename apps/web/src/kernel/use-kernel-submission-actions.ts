@@ -573,7 +573,7 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     Object.keys(p.drafts.cloudDrafts.bannerDigestByNode ?? {}).length > 0 ||
     p.drafts.cloudDrafts.rows.some((r) => r.conflict !== undefined);
   useEffect(() => {
-    if (!p.readOnly || !isDraftHydrated || hasActiveConflict || !p.localScope || !currentView) return;
+    if (!p.readOnly || !currentView?.runCompleted || !isDraftHydrated || hasActiveConflict || !p.localScope) return;
     void pruneSettledRunVaultEntries({
       runId: p.runId,
       localScope: p.localScope,

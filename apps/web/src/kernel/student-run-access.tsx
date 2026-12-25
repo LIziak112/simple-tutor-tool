@@ -2,6 +2,7 @@ import { RunIdSchema } from '@ownclass/workspace-shell/core';
 import { createContext, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { Link } from 'react-router';
+import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { Button } from '@/components/ui/button';
 import type { PortalRuntime } from '@/features/runtime/portal-runtime';
 import { randomUuid } from '@/lib/uuid';
@@ -68,10 +69,13 @@ type Interaction = z.infer<typeof interactionSchema>;
 interface DirectRunProps {
   readonly runId: string;
   readonly baseUrl: string;
+  readonly headerTitle: string;
+  readonly backHref: string;
+  readonly backLabel: string;
   readonly children: (access: Interaction) => ReactNode;
 }
 
-export function DirectStudentRun({ runId, baseUrl, children }: DirectRunProps) {
+export function DirectStudentRun({ runId, baseUrl, headerTitle, backHref, backLabel, children }: DirectRunProps) {
   const [access, setAccess] = useState<Interaction | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -128,11 +132,13 @@ export function DirectStudentRun({ runId, baseUrl, children }: DirectRunProps) {
     };
   }, [load]);
 
-  if (!access && !error) return <p role="status">正在读取作答状态…</p>;
   const beforeStart = access?.phase === 'NOT_STARTED';
   const expired = access?.phase === 'LOCKED_EXPIRED';
+  const showWorkspace = access && !beforeStart && !(expired && access.question === null);
   return (
     <>
+      {!showWorkspace && <FocusCabinHeader title={headerTitle} backHref={backHref} backLabel={backLabel} />}
+      {!access && !error && <p role="status">正在读取作答状态…</p>}
       {(beforeStart || expired || error) && (
         <div className="mx-auto my-6 flex max-w-2xl flex-wrap items-center gap-3 rounded-xl border bg-card p-5">
           {error ? <p role="alert">{error}</p> : (
@@ -143,7 +149,7 @@ export function DirectStudentRun({ runId, baseUrl, children }: DirectRunProps) {
           </Button>
         </div>
       )}
-      {access && !beforeStart && !(expired && access.question === null) && children(access)}
+      {showWorkspace && children(access)}
     </>
   );
 }

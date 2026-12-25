@@ -523,7 +523,8 @@ export async function pruneSettledRunVaultEntries(
   onPruned?: () => void,
 ): Promise<number> {
   if (!input.readOnly || input.hasActiveConflict || !input.localScope) return 0;
-  if (input.view && !input.view.runCompleted && !input.view.deadlinePassed) return 0;
+  // 截止后老师仍可延期，只有服务端确认本卷已经交卷才能清理暂存。
+  if (!input.view?.runCompleted || input.view.runId !== input.runId) return 0;
   try {
     const parsedScope: unknown = JSON.parse(input.localScope);
     if (!Array.isArray(parsedScope) || parsedScope[3] !== input.runId) {

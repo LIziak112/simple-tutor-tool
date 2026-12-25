@@ -169,11 +169,16 @@ export function KernelRunPage(props: KernelRunPageProps) {
       return <p role="alert">请在学习空间登录后查看这份答卷。</p>;
     }
     if (isValidRunId(runId) && !props.readOnly && !props.reviewAttemptId && !props.onHostRequestSubmit && !props.isLesson) {
+      const header = {
+        headerTitle: props.headerTitle ?? '专注练习',
+        backHref: props.backHref ?? runtime?.routes.learning('home') ?? '/s/home',
+        backLabel: props.backLabel ?? '返回首页',
+      };
       return (
-        <DirectStudentRun key={key} runId={runId} baseUrl={props.baseUrl ?? ''}>
+        <DirectStudentRun key={key} runId={runId} baseUrl={props.baseUrl ?? ''} {...header}>
           {access => (
             <RunContent
-              key={access.phase} {...props} runIdOverride={runId}
+              key={access.phase} {...props} {...header} runIdOverride={runId}
               readOnly={access.phase === 'SUBMITTED_FROZEN' || access.phase === 'RELEASED'}
               expired={access.phase === 'LOCKED_EXPIRED'}
             />
