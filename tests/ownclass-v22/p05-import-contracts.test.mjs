@@ -725,3 +725,141 @@ test('P05 明确判零的槽裁定引用别场交付须拒绝，恢复后仍是�
       WHERE source_db=? AND source_table='facts' AND source_pk=?`, main, verdict.fact_id).transform_kind, 'FACT_VERDICT');
   }
 });
+
+// 旧写端在同一次保存中用同一份交付事实生成原文和索引列。
+for (const [name, expected, corrupt] of [
+  ['未知载荷版本', 'SCHEMA_VERSION', body => JSON.stringify({ ...body, payloadVersion: 9001 })],
+  ['记录时间与列冲突', 'EVENT_CONFLICT', body => JSON.stringify({ ...body, recordedAt: '1970-01-01T00:00:00.000Z' })],
+  ['事实号换成首条交付', 'EVENT_CONFLICT', (body, first) => JSON.stringify({ ...body, factId: first.fact_id })],
+  ['节点号换成第一槽', 'EVENT_CONFLICT', (body, first) => JSON.stringify({ ...body, nodeId: first.node_id })],
+  ['标量字段同名同值重复出现', 'EVENT_SHAPE', (body, first, raw) => {
+    assert.deepEqual(body.entries[0].payload, { kind: 'scalar', value: 'A' });
+    const duplicate = raw.replace('"value":"A"', '"value":"A","value":"A"');
+    assert.deepEqual(JSON.parse(duplicate), body);
+    return duplicate;
+  }],
+]) {
+  test('P05 旧交付原文' + name + '须拒绝，恢复后仍指向第二槽', t => {
+    const s = fixture(t);
+    const run = s.fx.runs.prac;
+    const [first, second] = rows(s.source, `SELECT * FROM facts
+      WHERE run_id=? AND kind='delivery' AND run_seq IN (1,2) ORDER BY run_seq`, run);
+    assert.deepEqual([first.fact_id, second.fact_id], ['del_110', 'del_112']);
+    assert.notEqual(first.node_id, second.node_id);
+    const body = JSON.parse(second.fact_json);
+    assert.deepEqual([body.envelopeVersion, body.payloadVersion], [1, 1]);
+    assert.deepEqual([body.factId, body.nodeId, body.recordedAt], [second.fact_id, second.node_id, second.recorded_at]);
+    const changed = corrupt(body, first, second.fact_json);
+    assert.notEqual(changed, second.fact_json);
+    const write = raw => edit(s.source, db => {
+      assert.equal(db.prepare('UPDATE facts SET fact_json=? WHERE fact_id=?').run(raw, second.fact_id).changes, 1);
+    });
+    write(changed);
+    rejectThenRestore(s, () => write(second.fact_json), db => {
+      const attempt = runFact(s, db, run, 2);
+      const grade = runFact(s, db, run, 3);
+      assert.equal(attempt.event.event_id, 'mig_att:' + second.fact_id);
+      assert.equal(attempt.skeleton.slot, 1);
+      assert.deepEqual(JSON.parse(attempt.event.payload).entries, body.entries);
+      assert.equal(attempt.event.occurred_at, Date.parse(body.recordedAt));
+      assert.equal(attempt.event.recorded_at, Date.parse(body.recordedAt));
+      assert.deepEqual(grade.skeleton.parentSeqs, [attempt.event.seq]);
+      assert.equal(grade.skeleton.slot, 1);
+      assert.equal(grade.event.bp, 0);
+    }, expected);
+  });
+}
+
+test('P05 旧讲义原文错指同班另一份讲义须拒绝，恢复后仍指向原讲义', t => {
+  const s = fixture(t);
+  const [key] = addLectures(s);
+  const { payload_json: raw } = one(s.source, 'SELECT payload_json FROM host_lecture_events');
+  const { id: other } = one(s.source, 'SELECT id FROM host_library_lectures WHERE namespace_id=? AND id<>?', key[0], key[2]);
+  assert.equal(JSON.parse(raw).lectureId, key[2]);
+  const write = value => edit(s.source, db => {
+    assert.equal(db.prepare('UPDATE host_lecture_events SET payload_json=?').run(value).changes, 1);
+  });
+  write(JSON.stringify({ ...JSON.parse(raw), lectureId: other }));
+  rejectThenRestore(s, () => write(raw), db => {
+    const row = lecture(s, db, key);
+    assert.equal(row.payload, raw);
+    assert.equal(row.event_id, eventId('mig_lec', main, 'host_lecture_events', key));
+  }, 'EVENT_CONFLICT');
+});
+
+test('P05 旧讲义的联网事件只在投递范围内记录讲义号，原文仍可读回', t => {
+  const s = fixture(t);
+  const [key] = addLectures(s);
+  const raw = JSON.stringify({ type: 'net_online', clientTs: 1770069600000 });
+  edit(s.source, db => {
+    assert.equal(db.prepare('UPDATE host_lecture_events SET payload_json=?').run(raw).changes, 1);
+  });
+  const row = lecture(s, migrate(s), key);
+  assert.equal(row.payload, raw);
+  assert.equal(row.event_id, eventId('mig_lec', main, 'host_lecture_events', key));
+});
+
+// host-question-learning.ts 的完整反思保留六个原字段，未封存的记录没有历史时间。
+function legacyReflection(s) {
+  const row = one(s.source, 'SELECT * FROM host_legacy_response_metadata WHERE run_id=?', s.fx.runs.prac);
+  const key = [row.namespace_id, row.run_id, row.node_id];
+  const write = raw => edit(s.source, db => {
+    assert.equal(db.prepare(`UPDATE host_legacy_response_metadata SET metadata_json=?
+      WHERE namespace_id=? AND run_id=? AND node_id=?`).run(raw, ...key).changes, 1);
+  });
+  return { key, write, raw: row.metadata_json, eventId: 'mig_ref:' + row.run_id + ':0:0' };
+}
+
+const reflection = { noteId: 'test-r44', phase: 'correction', revision: 1, sealedAt: at, stuckAt: null, errorCause: null };
+for (const [name, entry] of [
+  ['正常封存', reflection],
+  ['纪元零时封存', { ...reflection, sealedAt: '1970-01-01T00:00:00.000Z', stuckAt: '第三步' }],
+  ['尚未封存', { ...reflection, sealedAt: null, errorCause: '漏写符号' }],
+]) {
+  test('P05 完整旧反思' + name + '保留正文和双时间，重开后可读', async t => {
+    const s = fixture(t);
+    const src = legacyReflection(s);
+    src.write(JSON.stringify({ fields: {}, reflections: [entry] }));
+    const start = Date.now();
+    const file = migrate(s);
+    const end = Date.now();
+    const row = one(file, 'SELECT * FROM causal_events WHERE event_id=?', src.eventId);
+    assert.equal(row.payload, JSON.stringify(entry));
+    assert.equal(row.recorded_at, row.occurred_at);
+    if (entry.sealedAt === null) assert.ok(row.occurred_at >= start && row.occurred_at <= end);
+    else assert.equal(row.occurred_at, Date.parse(entry.sealedAt));
+    assert.deepEqual(mapping(file, main, 'host_legacy_response_metadata', src.key),
+      { target_table: 'causal_events', target_pk: s.fx.runs.prac + ':slot:0' });
+    assert.deepEqual(one(file, 'SELECT run_id,slot,stuck_at,error_cause,note_text FROM slot_reflections WHERE event_seq=?', row.seq),
+      { run_id: s.fx.runs.prac, slot: 0, stuck_at: entry.stuckAt ?? '', error_cause: entry.errorCause ?? '', note_text: '' });
+    const { readEvent } = await import('../../packages/ownclass-l2/kernel.mjs');
+    const db = new DatabaseSync(pathToFileURL(file).href + '?mode=ro&immutable=1', { readOnly: true });
+    try {
+      const view = readEvent(db, row.seq);
+      assert.equal(view.sourceVersion, 2);
+      assert.deepEqual(view.payload, entry);
+      assert.equal(view.skeleton.kind, 'Synthesize');
+      assert.equal(view.skeleton.slot, 0);
+      assert.equal(view.skeleton.envelope.container, 'reflection');
+      assert.equal(view.skeleton.occurredAt, row.occurred_at);
+      assert.equal(view.skeleton.recordedAt, row.recorded_at);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+for (const [name, bad] of [
+  ['非法封存时间', { ...reflection, sealedAt: 'not-a-date' }],
+  ['未登记字段', { ...reflection, unknown: 'P05-W-PRIVATE' }],
+]) {
+  test('P05 完整旧反思含' + name + '须拒绝，恢复原始样本后可迁入', t => {
+    const s = fixture(t);
+    const src = legacyReflection(s);
+    src.write(JSON.stringify({ fields: {}, reflections: [bad] }));
+    rejectThenRestore(s, () => src.write(src.raw), file => {
+      const row = one(file, 'SELECT payload FROM causal_events WHERE event_id=?', src.eventId);
+      assert.deepEqual(JSON.parse(row.payload), JSON.parse(src.raw).reflections[0]);
+    });
+  });
+}

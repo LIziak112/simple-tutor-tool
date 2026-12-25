@@ -378,3 +378,173 @@ test('P05 新版正式写入持久化判分前驱，L2 与 L3 在重启和移除
   await room.restart();
   verify(true);
 });
+
+function portalState(db) {
+  const tables = ['causal_events', 'event_links', 'oc_marks', 'oc_pages', 'oc_commands', 'oc_runs',
+    'snapshot_locks', 'lock_concepts', 'cohort_sessions'];
+  return Object.fromEntries(tables.map(table => [table, db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all()]));
+}
+
+async function rejectPortal(t, room, db, path, body) {
+  const before = portalState(db);
+  let after;
+  try {
+    const { data } = await room.request(student, path, body, 400);
+    assert.equal(data.ok, false);
+    assert.equal(Object.hasOwn(data, 'value'), false);
+  } finally {
+    after = portalState(db);
+    for (const table of Object.keys(before)) {
+      const delta = after[table].length - before[table].length;
+      if (delta) t.diagnostic(table + ' 行数变化 ' + delta);
+    }
+    for (const row of after.causal_events.slice(before.causal_events.length)) {
+      if (row.bp !== null) t.diagnostic('新增裁定分值 ' + row.bp);
+    }
+  }
+  assert.deepEqual(after, before, '拒绝前后原始事实、关联、页面、收据、场次和锁均不得改变');
+}
+
+async function freezeCompanion(room, { runId, nodeId }) {
+  const rawContent = {
+    engine: 'atrament', logicalWidth: 1000, deleted: [],
+    strokes: [{
+      id: 'p05_note', tool: 'pen', color: '#0f4c81', weight: 3,
+      points: [{ x: 100, y: 90, p: 0.5, t: 0 }, { x: 260, y: 210, p: 0.6, t: 30 }],
+    }],
+  };
+  const { data } = await room.request(student, '/api/kernel/artifacts/freeze', {
+    driverKey: 'ownclass.ink@1.0.0', runId, nodeId, rawContent,
+  });
+  assert.equal(data.ok, true);
+  assert.match(data.value.artifactId, /^ink_[a-f0-9]{24}$/);
+  assert.equal(data.value.driverId, 'ownclass.ink');
+  return data.value;
+}
+
+for (const [label, change] of [
+  ['合法随答附笔随原答读回', null],
+  ['随答附笔多出未声明字段时拒绝，纠正后同号可交', { unexpected: '未声明' }],
+  ['随答附笔标识传入私池路径时拒绝，纠正后同号可交', { artifactId: 'artifacts_principal/student_a/p05_note' }],
+]) {
+  test('P05 U ' + label + '，重试不改快照和收据', async t => {
+    const room = await setup(t);
+    const run = 'run_ink';
+    room.create(run);
+    const target = await bootstrap(room, run);
+    const [hint, submit] = portalCommands(target);
+    await measureCommand(room, hint);
+    const ref = await freezeCompanion(room, target);
+    const path = '/api/kernel/runs/' + run + '/commands';
+    if (change) {
+      const before = await readView(room, run);
+      await rejectPortal(t, room, room.db, path, { ...submit, companionInk: { ...ref, ...change } });
+      assert.deepEqual(await readView(room, run), before);
+    }
+
+    const input = { ...submit, companionInk: ref };
+    const delivered = await measureCommand(room, input);
+    const page = room.db.prepare("SELECT rev, content FROM oc_pages WHERE run=? AND slot=0 AND layer='exam'").get(run);
+    const attempt = events(room.db, run).at(-1);
+    assert.equal(attempt.seq, delivered.seq);
+    assert.deepEqual(JSON.parse(attempt.payload).body.snapshot, { rev: page.rev, text: page.content });
+    assert.deepEqual(JSON.parse(page.content).companionInk, ref);
+    assert.deepEqual(JSON.parse(page.content).deliveries, [delivered.fact]);
+    assert.equal(attempt.skeleton_json.includes(ref.artifactId), false);
+    const committed = portalState(room.db);
+    const retry = await room.request(student, path, input);
+    assert.deepEqual(retry.data.value, { fact: delivered.fact, view: delivered.view });
+    assert.deepEqual(portalState(room.db), committed);
+  });
+}
+
+// 只临时新增锁，原锁和全部触发器保持不变。事务内从服务连接查写入，回滚后另用只读连接核原值。
+async function withPortalLock(room, run, changeStem, check) {
+  const db = room.svc.db;
+  const original = portalState(room.db);
+  const lockId = 'lock_copy';
+  const { public: raw } = db.prepare("SELECT public FROM snapshot_locks WHERE lock_id='lock_auto'").get();
+  const question = JSON.parse(raw);
+  assert.equal(question.stemMd, '一加一等于几？');
+  if (changeStem) question.stemMd = '三减二等于几？';
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`INSERT INTO snapshot_locks(lock_id,space_id,rev,errata_epoch,weights,public,restricted)
+      SELECT ?,space_id,rev,errata_epoch,weights,?,restricted FROM snapshot_locks WHERE lock_id='lock_auto'`)
+      .run(lockId, JSON.stringify(question));
+    db.prepare("INSERT INTO lock_concepts SELECT ?,concept FROM lock_concepts WHERE lock_id='lock_auto'").run(lockId);
+    assert.equal(db.prepare('UPDATE oc_runs SET lock=? WHERE id=?').run(lockId, run).changes, 1);
+    assert.equal(db.prepare("UPDATE cohort_sessions SET lock_id=? WHERE cohort_id='cohort_auto'").run(lockId).changes, 1);
+    return await check(db);
+  } finally {
+    db.exec('ROLLBACK');
+    assert.deepEqual(portalState(room.db), original);
+  }
+}
+
+for (const [action, started] of [
+  ['bootstrap', false], ['submit_delivery', false], ['bootstrap', true], ['submit_delivery', true],
+]) {
+  const phase = started ? '已开场' : '未开场';
+  test('P05 U 锁题公开与受限题干不同时门户拒绝 ' + phase + '的 ' + action + '，恢复原题后可交', async t => {
+    const room = await setup(t);
+    const run = 'run_stem';
+    room.create(run, student, 'auto');
+    const base = '/api/kernel/runs/' + run;
+    if (started) await bootstrap(room, run);
+    // 同一换锁过程先用一致的副本取真实节点和槽，并确认按原题可得满分。
+    const submit = await withPortalLock(room, run, false, async db => {
+      const { data } = await room.request(student, base + '/bootstrap');
+      assert.equal(data.value.publicItems[0].publicPayload.stemMd, '一加一等于几？');
+      const [{ nodeId, slots }] = data.value.spec.nodes;
+      const [, input] = portalCommands({ runId: run, nodeId, slotId: slots[0].slotId }, '1');
+      await room.request(student, base + '/commands', input);
+      assert.equal(events(db, run).at(-1).bp, 10000);
+      return input;
+    });
+    try {
+      await withPortalLock(room, run, true, async db => {
+        // 开场前学生原生接口仅返回空题面。教师此时可以读题，开场后再对照学生本人。
+        await room.request(started ? student : teacher, '/view/interaction', { run }, 403);
+        if (action === 'bootstrap') await rejectPortal(t, room, db, base + '/bootstrap');
+        else await rejectPortal(t, room, db, base + '/commands', submit);
+      });
+    } finally {
+      const restored = await room.request(student, base + '/bootstrap');
+      assert.equal(restored.data.value.publicItems[0].publicPayload.stemMd, '一加一等于几？');
+      const native = await room.request(student, '/view/interaction', { run });
+      assert.equal(native.data.question.stemMd, '一加一等于几？');
+      const result = await room.request(student, base + '/commands', submit);
+      assertDelivery(await readView(room, run), submit, result.data.value.fact.factId);
+      assert.deepEqual(kinds(events(room.db, run)), ['Govern', 'Attempt', 'Govern', 'Evaluate']);
+      assert.equal((await rollup(room, run)).scoreAuto, 10000);
+    }
+  });
+}
+
+test('P05 U 未开场的非法附笔不得触发自动开场，同号纠正后才写入开场与作答', async t => {
+  const room = await setup(t);
+  const run = 'run_ink_open';
+  room.create(run);
+  const base = '/api/kernel/runs/' + run;
+  // 从正式门户取得本题的节点和槽，再撤销这一轮开场。
+  let target;
+  room.svc.db.exec('BEGIN IMMEDIATE');
+  try {
+    const { data } = await room.request(student, base + '/bootstrap');
+    const [{ nodeId, slots }] = data.value.spec.nodes;
+    target = { runId: run, nodeId, slotId: slots[0].slotId };
+  } finally {
+    room.svc.db.exec('ROLLBACK');
+  }
+  const [, submit] = portalCommands(target);
+  const ref = await freezeCompanion(room, target);
+  assert.deepEqual(events(room.db, run), []);
+  await rejectPortal(t, room, room.db, base + '/commands', { ...submit, companionInk: { ...ref, unexpected: true } });
+  const accepted = await room.request(student, base + '/commands', { ...submit, companionInk: ref });
+  const rows = events(room.db, run);
+  assert.deepEqual(kinds(rows), ['Govern', 'Attempt']);
+  assert.equal(command(room.db, run, 'sub:' + submit.operationId).ack.seq, rows[1].seq);
+  assert.deepEqual(JSON.parse(JSON.parse(rows[1].payload).body.snapshot.text).companionInk, ref);
+  assertDelivery(await readView(room, run), submit, accepted.data.value.fact.factId);
+});

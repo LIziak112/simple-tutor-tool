@@ -732,3 +732,382 @@ for (const [label, Driver] of [['原生 DatabaseSync', DatabaseSync], ['项目�
     verifyQuestionLock(db);
   });
 }
+
+import { loadSpaceEntities } from '../../apps/server/v22/portal-readonly-util.mjs';
+
+function classDirectory(t) {
+  const { db } = workspace(t);
+  db.exec(`
+    INSERT INTO principals(id) VALUES('teacher1'),('student1'),('student2');
+    INSERT INTO spaces_v22(space_id,kind,owner_principal_id,title)
+      VALUES('space1','class','teacher1','甲班'),('space2','class','teacher1','乙班');
+    INSERT INTO memberships(id,space,role) VALUES('teacher1','space1','teacher'),('teacher1','space2','teacher'),
+      ('student1','space1','student'),('student2','space2','student');
+  `);
+  assets.save(db, 'space1', 'course', structuredClone(course));
+  assets.save(db, 'space2', 'course', { ...course, title: '乙班课程' });
+  assets.save(db, 'space1', 'old', structuredClone(question));
+  assets.deprecateEntity(db, 'space1', 'old');
+  const entities = [{
+    id: 'course', type: 'course', title: course.title, lifecycle: 'active', supersededBy: null,
+    rev: sha(JSON.stringify(course)), publicSlot: expectedCourse.public,
+    restrictedSlot: course, manifestSlot: course.manifest,
+  }];
+  function grow(size) {
+    while (entities.length < size) {
+      const id = 'q' + entities.length;
+      const body = { ...question, stemMd: '第 ' + entities.length + ' 题' };
+      assets.save(db, 'space1', id, structuredClone(body));
+      entities.push({
+        id, type: 'fill', title: id, lifecycle: 'active', supersededBy: null, rev: sha(JSON.stringify(body)),
+        publicSlot: { ...publicQuestion, stemMd: body.stemMd }, restrictedSlot: body, manifestSlot: null,
+      });
+    }
+    return [...entities].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  }
+  return { db, grow };
+}
+
+// 在这一个临时库上计实际执行，不计 prepare。复用已编译语句也要按每次读取计数。
+function directoryReads(db) {
+  let calls = 0;
+  const observed = new Proxy(db, {
+    get(target, name) {
+      if (name === 'prepare') return (...args) => {
+        const stmt = target.prepare(...args);
+        for (const method of ['get', 'all', 'iterate', 'run']) {
+          const original = stmt[method];
+          if (typeof original !== 'function') continue;
+          stmt[method] = (...params) => {
+            calls++;
+            return original.apply(stmt, params);
+          };
+        }
+        return stmt;
+      };
+      const member = Reflect.get(target, name, target);
+      if (typeof member !== 'function') return member;
+      return (...params) => {
+        if (name === 'exec' || name === 'pragma') calls++;
+        return member.apply(target, params);
+      };
+    },
+  });
+  return (expected) => {
+    db.exec('PRAGMA query_only=ON');
+    try {
+      calls = 0;
+      const actual = loadSpaceEntities(observed, 'space1');
+      assert.deepEqual(actual, expected);
+      assert.ok(calls > 0, '没有观测到数据库读取');
+      return calls;
+    } finally {
+      db.exec('PRAGMA query_only=OFF');
+    }
+  };
+}
+
+test('K01 班级目录 逐项核对三槽正文，读库次数不随实体数成比例增长', (t) => {
+  const { db, grow } = classDirectory(t);
+  const measure = directoryReads(db);
+  const small = grow(4);
+  const few = measure(small);
+  const large = grow(64);
+  const many = measure(large);
+  t.diagnostic('4 个实体执行 ' + few + ' 次，64 个实体执行 ' + many + ' 次，两组完整正文一致');
+  // 给分批查询留出余量。实体量放大十六倍，执行次数容许增长到其平方根倍数。
+  assert.ok(many <= few * Math.sqrt(large.length / small.length), '班级目录的读取仍随实体数逐个放大');
+});
+
+test('K01 班级目录 同号跨班隔离，默认排除已弃用项，公开读取不返回受限正文或清单', (t) => {
+  const { db, grow } = classDirectory(t);
+  const expected = grow(4);
+  const visible = expected.map(({ id, rev, lifecycle, supersededBy, type, publicSlot }) =>
+    ({ id, rev, lifecycle, supersededBy, type, publicSlot, title: publicSlot.title ?? null }));
+  assert.deepEqual(loadSpaceEntities(db, 'space1', { publicOnly: true }), visible);
+  const all = loadSpaceEntities(db, 'space1', { includeDeprecated: true });
+  assert.deepEqual(all.map((r) => r.id), ['course', 'old', 'q1', 'q2', 'q3']);
+  assert.equal(all[1].lifecycle, 'deprecated');
+  assert.deepEqual(all[1].restrictedSlot, question);
+  assert.deepEqual(loadSpaceEntities(db, 'space2').map((r) => [r.id, r.title]), [['course', '乙班课程']]);
+  assert.deepEqual(loadSpaceEntities(db, 'space1'), expected);
+});
+
+test('K01 班级目录 事务内换版和回滚立即可见，不能用旧快照代替当前正文', (t) => {
+  const { db, grow } = classDirectory(t);
+  const expected = grow(4);
+  assets.lock(db, 'space1', 'q1', 'space1', 'frozen', [10000]);
+  assert.deepEqual(loadSpaceEntities(db, 'space1'), expected);
+  const changed = { ...question, stemMd: '课堂修订' };
+  db.exec('SAVEPOINT edit');
+  try {
+    assets.save(db, 'space1', 'q1', changed);
+    const during = loadSpaceEntities(db, 'space1').find((r) => r.id === 'q1');
+    assert.deepEqual([during.rev, during.publicSlot.stemMd, during.restrictedSlot],
+      [sha(JSON.stringify(changed)), changed.stemMd, changed]);
+    assert.deepEqual(assets.readLockedComponent(db, 'frozen').restricted, expected[1].restrictedSlot);
+  } finally {
+    db.exec('ROLLBACK TO edit; RELEASE edit');
+  }
+  assert.deepEqual(loadSpaceEntities(db, 'space1'), expected);
+});
+
+test('K01 班级目录 首次读取成功后仍核修订和槽，拒绝损坏项，回滚后恢复', (t) => {
+  const { db, grow } = classDirectory(t);
+  const expected = grow(4);
+  assets.lock(db, 'space1', 'q1', 'space1', 'frozen', [10000]);
+  const original = locks(db);
+  for (const [id, slot, body, reason] of [
+    ['q1', 'restricted', restrictedText, wrongRevision],
+    ['course', 'manifest', '{"items":[]}', invalidComponent],
+    ['q3', 'restricted', '{"type":"fill","type":"fill"}', invalidComponent],
+  ]) {
+    assert.deepEqual(loadSpaceEntities(db, 'space1'), expected);
+    db.exec('SAVEPOINT damaged');
+    try {
+      const update = db.prepare("UPDATE entity_components SET body=? WHERE space_id='space1' AND id=? AND slot=?");
+      assert.equal(update.run(body, id, slot).changes, 1);
+      for (const publicOnly of [false, true]) {
+        assert.throws(() => loadSpaceEntities(db, 'space1', { publicOnly }), { message: reason });
+      }
+      assert.deepEqual(locks(db), original);
+      assert.equal(loadSpaceEntities(db, 'space2')[0].title, '乙班课程');
+    } finally {
+      db.exec('ROLLBACK TO damaged; RELEASE damaged');
+    }
+    assert.deepEqual(loadSpaceEntities(db, 'space1'), expected);
+  }
+});
+
+// 24ffa5c1 建双槽库。95461de0 只扩实体、修订及事件列，保留原组件 CHECK，
+// 此后保存的 q2 已经投影 title 和 blankCount。两次写入的公开原文均需按来源保留。
+const middle = { type: 'fill', stemMd: '2+3=?', blankCount: 1, answers: { kind: 'fill', blanks: [['5']] }, title: 'Q2' };
+const middlePub = { type: 'fill', stemMd: '2+3=?', title: 'Q2', blankCount: 1 };
+const middleRevision = '39d936f6a5e70b507f47db02d15c196814548cb868b76fe50da4cc077b70a87e';
+
+function mixedDualDB(t) {
+  const db = memoryDB(t, ProjectDatabase);
+  createHistory(db, 0);
+  db.exec(`
+    ALTER TABLE entities ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('incubating','active','deprecated'));
+    ALTER TABLE entities ADD COLUMN superseded_by TEXT;
+    ALTER TABLE entity_revisions ADD COLUMN parent_rev TEXT;
+    ALTER TABLE causal_events ADD COLUMN event_space TEXT NOT NULL DEFAULT '';
+    ALTER TABLE causal_events ADD COLUMN actor_role TEXT NOT NULL DEFAULT 'system';
+    ALTER TABLE causal_events ADD COLUMN errata_epoch INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE causal_events ADD COLUMN grader_id TEXT;
+    ALTER TABLE causal_events ADD COLUMN rule_version TEXT;
+    ALTER TABLE causal_events ADD COLUMN skeleton_json TEXT NOT NULL DEFAULT '{}';
+  `);
+  const raw = JSON.stringify(middle);
+  const pub = JSON.stringify(middlePub);
+  assert.equal(sha(raw), middleRevision);
+  db.prepare("INSERT INTO entities(space_id,id,rev) VALUES('space1','q2',?)").run(middleRevision);
+  db.prepare("INSERT INTO entity_revisions VALUES('space1','q2',?,?,NULL)").run(middleRevision, raw);
+  db.prepare("INSERT INTO entity_components VALUES('space1','q2','public',?),('space1','q2','restricted',?)").run(pub, raw);
+  db.prepare("INSERT INTO snapshot_locks VALUES('l2','space1',?,0,'[10000]',?,?)").run(middleRevision, pub, raw);
+  const before = locks(db);
+  kernel.install(db);
+  assert.deepEqual(locks(db), before);
+  assert.deepEqual(assets.readLockedComponent(db, 'l2'), { revision: middleRevision, public: middlePub, restricted: middle });
+  assert.deepEqual(assets.readComponent(db, 'space1', 'q1', 'public').body, earlyPublicQuestion);
+  return db;
+}
+
+test('K01 跨代双槽 同库先后保存的精简与完整投影均须可读，不能更新原文', (t) => {
+  const db = mixedDualDB(t);
+  const before = entityState(db);
+  db.exec('PRAGMA query_only=ON');
+  assert.deepEqual(assets.readComponent(db, 'space1', 'q2', 'public'),
+    { sourceVersion: 0, schemaVersion: 2, slot: 'public', revision: middleRevision, body: middlePub });
+  assert.deepEqual(loadSpaceEntities(db, 'space1').map((row) => row.publicSlot), [earlyPublicQuestion, middlePub]);
+  assert.deepEqual(entityState(db), before);
+});
+
+test('K01 跨代双槽 中期完整投影升级后可再锁，旧锁及新锁的原始字节同源', (t) => {
+  const db = mixedDualDB(t);
+  const before = locks(db);
+  assets.lock(db, 'space1', 'q2', 'space1', 'repeat', [10000]);
+  assert.deepEqual(locks(db), [...before, { ...before.find((r) => r.lock_id === 'l2'), lock_id: 'repeat' }]);
+});
+
+test('K01 跨代双槽 拒绝介于两种原公开格式之间的缺项，新写和三槽不得借用精简投影', (t) => {
+  const dual = mixedDualDB(t);
+  const triple = memoryDB(t, ProjectDatabase);
+  createHistory(triple, 1);
+  kernel.install(triple);
+  assets.save(dual, 'space1', 'q3', structuredClone(middle));
+  for (const [db, id, pub] of [
+    [dual, 'q2', { type: 'fill', stemMd: '2+3=?', title: 'Q2' }],
+    [dual, 'q3', { type: 'fill', stemMd: '2+3=?' }],
+    [triple, 'q1', earlyPublicQuestion],
+  ]) {
+    const before = locks(db);
+    db.exec('SAVEPOINT projected');
+    try {
+      const change = db.prepare("UPDATE entity_components SET body=? WHERE id=? AND slot='public'");
+      assert.equal(change.run(JSON.stringify(pub), id).changes, 1);
+      assert.throws(() => assets.readComponent(db, 'space1', id, 'public'), { message: wrongRevision });
+      assert.throws(() => assets.lock(db, 'space1', id, 'space1', 'bad', [10000]), { message: wrongRevision });
+      assert.deepEqual(locks(db), before);
+    } finally {
+      db.exec('ROLLBACK TO projected; RELEASE projected');
+    }
+  }
+});
+
+// 95461de0 的 L3 写两条通用 Event，尝试只在原正文和同序号的 oc_marks 中分类。
+function originalRun(db) {
+  createHistory(db, 1);
+  db.exec(`
+    CREATE TABLE run_order(seq INTEGER PRIMARY KEY AUTOINCREMENT,rid TEXT UNIQUE) STRICT;
+    CREATE TABLE event_links(seq INTEGER PRIMARY KEY,run TEXT,actor TEXT) STRICT;
+    CREATE TABLE oc_runs(id TEXT PRIMARY KEY,space TEXT,student TEXT,lock TEXT,target TEXT,state TEXT,score INTEGER) STRICT;
+    CREATE TABLE oc_marks(run TEXT,seq INTEGER PRIMARY KEY REFERENCES causal_events(seq),
+      slot INTEGER,attempt INTEGER REFERENCES causal_events(seq),epoch INTEGER,human INTEGER) STRICT;
+    CREATE TABLE oc_commands(k TEXT PRIMARY KEY,body TEXT,ack TEXT) STRICT;
+    INSERT INTO run_order(rid) VALUES('r');
+  `);
+  const state = { phase: 'IN_PROGRESS', published: false, slots: [
+    { kind: 'manual', epoch: 0, bp: null, unlocked: false, needs_human_recheck: false, submitted: true },
+  ] };
+  db.prepare("INSERT INTO oc_runs VALUES('r','space1','student1','lock1',?,?,NULL)")
+    .run(JSON.stringify(['space1', 'student1', 'q1']), JSON.stringify(state));
+  const envelope = { authority: 'student', exposure: 0, ai: 0, container: 'assignment' };
+  const begin = { cmd: { type: 'begin' }, dispatch: [] };
+  const attempt = {
+    cmd: { type: 'attempt', i: 0, answer: '4' }, dispatch: [],
+    snapshot: { rev: 0, text: '' }, round: { rev: 0, text: '' },
+  };
+  for (const [token, body] of [['start', begin], ['ans', attempt]]) {
+    const id = 'evt:10000000-0000-4000-8000-00000000000' + (token === 'start' ? '1' : '2');
+    const seq = insertOldEvent(db, id, { body, envelope }, { skeleton: oldSkeleton() });
+    db.prepare("INSERT INTO event_links VALUES(?,'r','student1')").run(seq);
+    db.prepare('INSERT INTO oc_commands VALUES(?,?,?)').run(
+      JSON.stringify(['space1', 'student', 'student1', 'r', token]),
+      JSON.stringify(body.cmd), JSON.stringify({ seq, phase: 'IN_PROGRESS' }),
+    );
+  }
+  db.exec("INSERT INTO oc_marks VALUES('r',2,0,NULL,0,0)");
+}
+
+function upgradedRun(t) {
+  const active = workspace(t, originalRun);
+  const { db, core } = active;
+  assert.equal(flow.readLinkedEvent(db, 2).sourceVersion, 1);
+  assert.equal(flow.readLinkedEvent(db, 2).skeleton.kind, 'Attempt');
+  assert.deepEqual(core.write(teacher, 'r', 'grade', { type: 'grade', i: 0, epoch: 0, bp: 7500 }),
+    { seq: 3, phase: 'IN_PROGRESS' });
+  const mark = flow.readLinkedEvent(db, 4);
+  assert.deepEqual([mark.sourceVersion, mark.skeleton.parentSeqs, mark.skeleton.bp], [2, [2], 7500]);
+  const original = db.prepare('SELECT * FROM causal_events ORDER BY seq').all();
+  for (const seq of [2, 4]) kernel.redact(db, original[seq - 1].event_id);
+  const opened = active.reopen();
+  assert.deepEqual(opened.db.prepare('SELECT * FROM causal_events ORDER BY seq').all(),
+    original.map((row) => [2, 4].includes(row.seq) ? { ...row, payload: null } : row));
+  assert.equal(opened.core.inspect(teacher, 'r').slots[0].bp, 7500);
+  return { ...opened, mark };
+}
+
+test('K01 跨代场次 v1 尝试经 v2 手批，双擦重启后仍能核前驱、读评分并封卷', (t) => {
+  const { db, core, mark } = upgradedRun(t);
+  const evidence = attemptRows(db, 'r');
+  assert.deepEqual(evidence.map((m) => [m.seq, m.slot, m.attempt, m.epoch, m.human, m.bp]),
+    [[2, 0, null, 0, 0, null], [4, 0, 2, 0, 1, 7500]]);
+  const values = [];
+  for (const read of [
+    () => flow.readLinkedEvent(db, 4),
+    () => flow.readRunMarks(db, 'r').map((m) => [m.i, m.seq, m.epoch, m.attempt, m.human, m.bp]),
+    () => core.write(student, 'r', 'seal', { type: 'seal' }),
+  ]) {
+    try { values.push(read()); } catch (error) { values.push(error.message); }
+  }
+  assert.deepEqual(values, [
+    { ...mark, payload: null },
+    [[0, 2, 0, undefined, undefined, undefined], [0, 4, 0, 2, true, 7500]],
+    { seq: 5, phase: 'SUBMITTED_FROZEN' },
+  ]);
+  assert.deepEqual(attemptRows(db, 'r'), evidence);
+  assert.equal(core.inspect(teacher, 'r').slots[0].bp, 7500);
+});
+
+test('K01 跨代场次 双擦后缺前驱、错槽、错场次或错锁均不得按旧版豁免', (t) => {
+  const { db } = upgradedRun(t);
+  assets.lock(db, 'space1', 'q1', 'space1', 'other', [10000]);
+  const before = attemptRows(db, 'r');
+  for (const change of [
+    'DELETE FROM oc_marks WHERE seq=2',
+    'UPDATE oc_marks SET slot=1 WHERE seq=2',
+    "UPDATE oc_marks SET run='elsewhere' WHERE seq=2",
+    "UPDATE event_links SET run='elsewhere' WHERE seq=2",
+    "UPDATE oc_runs SET lock='other' WHERE id='r'",
+  ]) {
+    db.exec('SAVEPOINT wrong_mark');
+    try {
+      assert.equal(db.prepare(change).run().changes, 1);
+      assert.throws(() => flow.readLinkedEvent(db, 4), { message: /^EVENT_CONFLICT\b/ }, change);
+      assert.throws(() => flow.readRunMarks(db, 'r'), { message: /^EVENT_CONFLICT\b/ }, change);
+    } finally {
+      db.exec('ROLLBACK TO wrong_mark; RELEASE wrong_mark');
+    }
+    assert.deepEqual(attemptRows(db, 'r'), before);
+  }
+});
+
+for (const missing of [[4], [2, 4]]) {
+  test(`K01 缺失评分边 原生裁定仍有关联，缺第 ${missing.join('、')} 行时读和封卷均须拒绝并回滚`, (t) => {
+    const { db, core, mark } = upgradedRun(t);
+    const seal = () => core.write(student, 'r', 'seal', { type: 'seal' });
+    const snapshot = () => [
+      'causal_events', 'event_links', 'oc_marks', 'erased_mark_edges', 'oc_runs', 'oc_commands',
+      'oc_deps', 'oc_views', 'oc_outbox', 'sqlite_sequence',
+    ].map((table) => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    const original = snapshot();
+    let results;
+    let before;
+    let after;
+    db.exec('SAVEPOINT missing_grade');
+    try {
+      for (const seq of missing) assert.equal(db.prepare('DELETE FROM oc_marks WHERE seq=?').run(seq).changes, 1);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM event_links WHERE run='r' AND seq IN (2,4)").get().n, 2);
+      assert.deepEqual(db.prepare('SELECT * FROM erased_mark_edges').all(), []);
+      // 原尝试擦除后，单看旧事件不能认定动作或题槽。
+      const old = kernel.readEvent(db, 2);
+      assert.deepEqual([old.sourceVersion, old.skeleton.kind, old.skeleton.slot, old.payload], [1, 'Event', null, null]);
+      before = snapshot();
+      results = [
+        () => flow.readLinkedEvent(db, 4).skeleton.kind,
+        () => flow.readRunMarks(db, 'r').map((row) => row.seq),
+        () => flow.readRunMarks(db, 'r', 0).map((row) => row.seq),
+        seal,
+      ].map((action) => {
+        try { return action(); } catch (error) { return error.message; }
+      });
+      after = snapshot();
+    } finally {
+      db.exec('ROLLBACK TO missing_grade; RELEASE missing_grade');
+    }
+    assert.deepEqual(snapshot(), original);
+    assert.deepEqual(flow.readLinkedEvent(db, 4), { ...mark, payload: null });
+    assert.deepEqual(flow.readRunMarks(db, 'r').map((row) => row.seq), [2, 4]);
+    assert.deepEqual(seal(), { seq: 5, phase: 'SUBMITTED_FROZEN' });
+    assert.equal(core.inspect(teacher, 'r').slots[0].bp, 7500);
+    assert.deepEqual(results, Array(4).fill('EVENT_CONFLICT'));
+    assert.deepEqual(after, before);
+  });
+}
+
+test('K01 缺失评分边的对照 允许无评分边的命令和正式擦除后保留的匿名评分边', (t) => {
+  const { db, stores, reopen, mark } = upgradedRun(t);
+  assert.deepEqual(db.prepare('SELECT seq FROM oc_marks WHERE seq IN (1,3)').all(), []);
+  for (const seq of [1, 3]) assert.deepEqual(flow.readLinkedEvent(db, seq), kernel.readEvent(db, seq));
+  assert.equal(flow.readLinkedEvent(db, 3).skeleton.kind, 'Govern');
+  stores.store.append({ namespaceId: 'space1', eraseOpId: 'erase-run-r', scope: { kind: 'run', runId: 'r' } });
+  const { db: erased } = reopen();
+  assert.deepEqual(erased.prepare('SELECT * FROM event_links').all(), []);
+  assert.deepEqual(erased.prepare('SELECT * FROM oc_marks').all(), []);
+  const edges = erased.prepare('SELECT * FROM erased_mark_edges ORDER BY seq').all();
+  assert.deepEqual(edges.map((e) => [e.seq, e.attempt, e.slot, e.epoch, e.human]), [[2, null, 0, 0, 0], [4, 2, 0, 0, 1]]);
+  assert.deepEqual(flow.readLinkedEvent(erased, 4), { ...mark, payload: null });
+  assert.deepEqual(flow.readRunMarks(erased, 'r'), []);
+});

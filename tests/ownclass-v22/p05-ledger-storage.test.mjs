@@ -789,3 +789,70 @@ test('K01 原始行被篡改时 readEvent 停读该行，不吞错误、不更�
     assert.deepEqual(kernel.readEvent(db, seq), good);
   }
 });
+
+test('K01 跨代手批 原八列作答升级后批 7500，依次擦除两份正文并重开仍有确证前驱', (t) => {
+  const peer = { ...student, id: 'stu2' };
+  const { db, reopen } = openLedger(t, (old) => {
+    createHistory(old, 0);
+    insertOldEvent(old, 'submit:mine', { answer: { kind: 'fill', values: ['4'] } });
+    insertOldEvent(old, 'submit:peer', { answer: { kind: 'fill', values: ['5'] } });
+    old.exec("INSERT INTO submission_owner VALUES('submit:mine','stu1'),('submit:peer','stu2')");
+  });
+  assert.deepEqual(pending(db, teacher).map((r) => r.id), ['mine', 'peer']);
+  assert.equal(review(db, teacher, 'mine', [7500]), 7500);
+  const mark = kernel.readEvent(db, 3);
+  assert.deepEqual([mark.sourceVersion, mark.skeleton.kind, mark.skeleton.parentSeqs, mark.skeleton.bp],
+    [2, 'Evaluate', [1], 7500]);
+  assert.equal(result(db, student, 'mine'), 7500);
+  const original = rows(db);
+  const digest = permanentDigest(db);
+  const checks = [];
+  function verify(active, stage, erasedReview) {
+    assertGateClosed(active);
+    assert.equal(permanentDigest(active), digest);
+    assert.deepEqual(rows(active), [
+      { ...original[0], payload: null }, original[1], erasedReview ? { ...original[2], payload: null } : original[2],
+    ]);
+    assert.equal(result(active, peer, 'peer'), null);
+    assert.throws(() => result(active, peer, 'mine'), /DENIED/);
+    assert.deepEqual(pending(active, teacher).map((r) => [r.id, r.answer]), [['peer', { kind: 'fill', values: ['5'] }]]);
+    // 分别留取两条读路径的结果，保证前一步失败时仍能检验双擦与真正的重新打开。
+    for (const [name, read] of [
+      ['readEvent', () => kernel.readEvent(active, 3)],
+      ['result', () => result(active, student, 'mine')],
+    ]) {
+      let value;
+      try { value = read(); } catch (error) { value = error.message; }
+      checks.push([stage, name, value]);
+    }
+  }
+  redact(db, 'submit:mine');
+  verify(db, '擦作答', false);
+  redact(db, 'review:submit:mine');
+  verify(db, '擦评分', true);
+  const after = reopen();
+  verify(after, '重开', true);
+  // 对照行只把评分标识换成他人提交，骨架仍指向序号 1。不能只凭 review:submit: 前缀准入。
+  after.exec('SAVEPOINT wrong_pair');
+  try {
+    after.exec(`
+      INSERT INTO causal_events(event_id,lock_id,event_space,actor_role,errata_epoch,grader_id,rule_version,
+        concept_ids,occurred_at,recorded_at,bp,skeleton_json,payload)
+      SELECT 'review:submit:peer',lock_id,event_space,actor_role,errata_epoch,grader_id,rule_version,
+        concept_ids,occurred_at,recorded_at,bp,skeleton_json,payload FROM causal_events WHERE seq=3
+    `);
+    assert.throws(() => kernel.readEvent(after, 4), { message: /^EVENT_CONFLICT\b/ });
+    assert.throws(() => result(after, peer, 'peer'), { message: /^EVENT_CONFLICT\b/ });
+  } finally {
+    after.exec('ROLLBACK TO wrong_pair; RELEASE wrong_pair');
+  }
+  assert.equal(permanentDigest(after), digest);
+  assert.equal(result(after, peer, 'peer'), null);
+  assertGateClosed(after);
+  const erased = { ...mark, payload: null };
+  assert.deepEqual(checks, [
+    ['擦作答', 'readEvent', mark], ['擦作答', 'result', 7500],
+    ['擦评分', 'readEvent', erased], ['擦评分', 'result', 7500],
+    ['重开', 'readEvent', erased], ['重开', 'result', 7500],
+  ]);
+});
