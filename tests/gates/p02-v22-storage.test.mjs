@@ -7,6 +7,7 @@ import Database from 'better-sqlite3';
 import { listen } from '../../apps/server/v22/server.mjs';
 import { append, buildSkeleton, lock, save } from '../../packages/ownclass-l2/kernel.mjs';
 import { auditErasure, V22_ERASURE_POLICY } from '../../scripts/audit-v22-erasure.mjs';
+import { sample, writeInput } from '../ownclass-v22/fixtures/p05-contracts.mjs';
 
 async function openService(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'oc-p02-disposition-')));
@@ -170,31 +171,39 @@ test('Q02 从真实因果账本识别事件种类，漏登单类和新增种类�
   try {
     save(db, 'space1', 'q1', { type: 'fill', stemMd: '2+2=?', blankCount: 1, answers: { kind: 'fill', blanks: [['4']] } });
     lock(db, 'space1', 'q1', 'space1', 'lock1', [10000], stores);
-    const writeEvent = (kind) => append(db, {
-      eventId: 'probe-' + kind, lockId: 'lock1', spaceId: 'space1', conceptIds: [], occurred: 123,
-      bp: null, skeleton: buildSkeleton({ kind, spaceId: 'space1' }), payload: JSON.stringify({ body: 'draft' }),
-    });
     const kinds = ['Event', 'Attempt', 'ObserveAid', 'Govern', 'Evaluate', 'EvaluateSelf', 'Synthesize', 'Calibrate', 'Consume'];
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM causal_events').get().n, 0);
     for (const kind of [...kinds, 'Govern.RunReleased', 'Govern.RunUnpublished']) {
       checkRule(audit, 'events', kind, ['REDACT_PAYLOAD_AND_PSEUDONYMIZE'], 'UNREGISTERED_ERASURE_EVENT');
     }
-    for (const kind of kinds) writeEvent(kind);
+    let attemptSeq;
+    for (const kind of kinds) {
+      const seq = append(db, writeInput(buildSkeleton, kind, sample(kind, attemptSeq)));
+      if (kind === 'Attempt') attemptSeq = seq;
+    }
     const records = db.prepare("SELECT json_extract(skeleton_json,'$.kind') AS kind, payload FROM causal_events ORDER BY seq").all();
     assert.deepEqual(records.map((r) => r.kind), kinds);
     assert.deepEqual(audit(), []);
     for (const kind of kinds) {
       checkRule(audit, 'events', kind, ['REDACT_PAYLOAD_AND_PSEUDONYMIZE'], 'UNREGISTERED_ERASURE_EVENT');
     }
+    const before = db.prepare('SELECT * FROM causal_events ORDER BY seq').all();
     db.exec('SAVEPOINT new_event');
     try {
-      writeEvent('NewObservation');
+      // p05-ledger-storage.test.mjs 单测 append 拒绝未知种类。此处注入原 v1 可写的坏行，独立核对擦除审计。
+      db.prepare("INSERT INTO causal_events(event_id,lock_id,event_space,concept_ids,occurred_at,recorded_at,skeleton_json,payload) " +
+        "VALUES('probe-NewObservation','lock1','space1','[]',123,1700000000000,?,?)").run(JSON.stringify({
+        schemaVersion: 1, kind: 'NewObservation', spaceId: 'space1', slot: null, errataEpoch: 0,
+        graderId: null, ruleVersion: null, parentSeqs: [],
+      }), JSON.stringify({ body: 'draft' }));
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM causal_events').get().n, before.length + 1);
       assert.deepEqual(audit(), [['UNREGISTERED_ERASURE_EVENT', 'NewObservation']]);
     } finally {
       db.exec('ROLLBACK TO new_event; RELEASE new_event');
     }
     assert.deepEqual(audit(), []);
     assert.deepEqual(db.prepare("SELECT json_extract(skeleton_json,'$.kind') AS kind, payload FROM causal_events ORDER BY seq").all(), records);
+    assert.deepEqual(db.prepare('SELECT * FROM causal_events ORDER BY seq').all(), before);
   } finally {
     await close();
   }

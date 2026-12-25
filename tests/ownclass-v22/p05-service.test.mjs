@@ -1,0 +1,380 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import {
+  answer, assertDelivery, assertTime, bootstrap, command, concepts, events, kinds, measureCommand,
+  openClass, portalCommands, question, readView, space, student, teacher, worksheet,
+} from './fixtures/p05-service-bench.mjs';
+
+async function setup(t, students) {
+  const room = await openClass({ students });
+  t.after(() => room.close());
+  return room;
+}
+
+async function write(room, run, nonce, cmd, actor = student, status = 200) {
+  const result = await room.request(actor, '/write', { run, nonce, command: cmd }, status);
+  if (status === 200) {
+    assert.deepEqual(command(room.db, run, nonce, actor), { body: cmd, ack: result.data });
+    const row = events(room.db, run).find(e => e.seq === result.data.seq);
+    assert.ok(row, '收据指向本场次已提交的事实');
+    assertTime(row, result);
+  }
+  return result.data;
+}
+
+async function rollup(room, run, status = 200) {
+  const out = await room.request(teacher, '/exam/rollup', { run, slot: 0, policy: 'latest_attempt' }, status);
+  return out.data;
+}
+
+test('P05 原生命令有独立收据，首次有效手批另增一条有作答前驱的裁定', async t => {
+  const room = await setup(t);
+  const run = 'run_native';
+  room.create(run);
+  await write(room, run, 'start', { type: 'begin' });
+  await write(room, run, 'hint', { type: 'hint' });
+  const attempt = await write(room, run, 'answer', { type: 'attempt', i: 0, answer });
+  const pending = await rollup(room, run);
+  assert.equal(pending.attemptCount, 1);
+  assert.equal(pending.winningAttemptSeq, attempt.seq);
+  assert.equal(pending.hadPostRevealOnly, true);
+  assert.equal(pending.effectiveBp, null);
+  const grade = await write(room, run, 'grade', { type: 'grade', i: 0, epoch: 0, bp: 7300 }, teacher);
+  const rows = events(room.db, run);
+  assert.deepEqual(kinds(rows), ['Govern', 'ObserveAid', 'Attempt', 'Govern', 'Evaluate']);
+  assert.equal(rows[2].seq, attempt.seq);
+  assert.equal(JSON.parse(rows[2].payload).body.cmd.answer, answer);
+  assert.equal(rows[3].seq, grade.seq);
+  assert.equal(rows[4].bp, 7300);
+  assert.equal(room.db.prepare('SELECT attempt FROM oc_marks WHERE seq=?').get(rows[4].seq).attempt, attempt.seq);
+  assert.equal((await rollup(room, run)).scoreManual, 7300);
+  assert.deepEqual((await room.request(teacher, '/view/interaction', { run })).data.concepts, concepts);
+  assert.equal((await room.request(student, '/view/interaction', { run })).data.slots[0].submitted, true);
+});
+
+test('P05 K01 作答拒绝未登记的嵌套正文，原操作号可改回合法输入', async t => {
+  const room = await setup(t);
+  const run = 'run_bad_body';
+  room.create(run);
+  await write(room, run, 'start', { type: 'begin' });
+  const before = events(room.db, run);
+  const cmd = { type: 'attempt', i: 0, answer: { unexpectedPrivateText: '未登记的私密字段' } };
+  await write(room, run, 'retry', cmd, student, 403);
+  assert.deepEqual(events(room.db, run), before);
+  assert.equal(room.db.prepare('SELECT count(*) AS n FROM causal_events').get().n, before.length);
+  assert.equal(room.db.prepare('SELECT count(*) AS n FROM oc_commands').get().n, 1);
+  assert.equal((await rollup(room, run)).attemptCount, 0);
+  await write(room, run, 'retry', { ...cmd, answer });
+  assert.deepEqual(kinds(events(room.db, run)), ['Govern', 'Attempt']);
+  assert.equal((await rollup(room, run)).attemptCount, 1);
+});
+
+// 在可抛库中临时追加受损副本。保留原行及全部触发器，回滚后再从接口核原值。
+async function withAttemptCopy(room, original, mutate, verify) {
+  const db = room.svc.db;
+  const skeleton = JSON.parse(original.skeleton_json);
+  mutate(skeleton);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const { lastInsertRowid: seq } = db.prepare(`
+      INSERT INTO causal_events(event_id, lock_id, event_space, actor_role, errata_epoch, grader_id, rule_version,
+        concept_ids, occurred_at, recorded_at, bp, skeleton_json, payload)
+      SELECT ?, lock_id, event_space, actor_role, errata_epoch, grader_id, rule_version,
+        concept_ids, occurred_at, recorded_at, bp, ?, payload FROM causal_events WHERE seq=?`)
+      .run('evt:' + randomUUID(), JSON.stringify(skeleton), original.seq);
+    assert.equal(db.prepare('INSERT INTO event_links SELECT ?, run, actor FROM event_links WHERE seq=?')
+      .run(seq, original.seq).changes, 1);
+    assert.equal(db.prepare('UPDATE oc_marks SET seq=? WHERE seq=?').run(seq, original.seq).changes, 1);
+    await verify(seq);
+  } finally {
+    db.exec('ROLLBACK');
+  }
+}
+
+test('P05 K01 教师汇总必须拒读受损作答，逐一恢复后读回原值', async t => {
+  const room = await setup(t);
+  const run = 'run_bad_skeleton';
+  room.create(run);
+  await write(room, run, 'start', { type: 'begin' });
+  await write(room, run, 'help', { type: 'hint' });
+  const attempt = await write(room, run, 'answer', { type: 'attempt', i: 0, answer });
+  const original = events(room.db, run);
+  const expected = await rollup(room, run);
+  assert.equal(expected.winningAttemptSeq, attempt.seq);
+  assert.equal(expected.hadPostRevealOnly, true);
+  await withAttemptCopy(room, original.at(-1), () => {}, async seq => {
+    assert.deepEqual(await rollup(room, run), { ...expected, winningAttemptSeq: seq });
+  });
+  for (const [name, mutate] of [
+    ['未知版本', s => { s.schemaVersion = 9001; }],
+    ['未知种类', s => { s.kind = 'UnknownAttempt'; }],
+    ['信封夹带私密正文', s => { s.envelope.answer = '私密文字'; }],
+    ['缺少必需版本', s => { delete s.schemaVersion; }],
+  ]) {
+    await t.test(name, async () => {
+      try {
+        await withAttemptCopy(room, original.at(-1), mutate, async () => {
+          assert.equal(await rollup(room, run, 403), null);
+        });
+      } finally {
+        assert.deepEqual(events(room.db, run), original);
+        assert.deepEqual(await rollup(room, run), expected);
+      }
+    });
+  }
+});
+
+test('P05 门户开场、展开提示和交付分别新增一条事实，同操作号重试不多写', async t => {
+  const room = await setup(t);
+  const run = 'run_portal';
+  room.create(run);
+  const target = await bootstrap(room, run);
+  const [hint, submit] = portalCommands(target);
+  const before = (await room.request(student, '/portal/snapshot', {})).data;
+  assert.equal(before.runs.find(item => item.runId === run).exposureWatermark, 0);
+  const observed = await measureCommand(room, hint);
+  const delivered = await measureCommand(room, submit);
+  const rows = events(room.db, run);
+  assert.deepEqual(kinds(rows), ['Govern', 'ObserveAid', 'Attempt']);
+  assert.deepEqual(rows.slice(1).map(row => row.seq), [observed.seq, delivered.seq]);
+  assert.equal(new Set(rows.map(row => row.event_id)).size, 3);
+  assert.equal(rows[2].bp, null);
+  assert.equal(rows[2].skeleton_json.includes(answer), false);
+  const reply = await room.request(student, `/api/kernel/runs/${run}/commands`, submit);
+  assert.deepEqual(reply.data.value.fact, delivered.fact);
+  assertDelivery(await readView(room, run), submit, delivered.fact.factId);
+  assert.deepEqual(events(room.db, run), rows);
+  assert.equal(room.db.prepare('SELECT count(*) n FROM oc_commands').get().n, 3);
+});
+
+test('P05 客观题交付同步产生尝试、判分命令与裁定，原始分和教师读数均为满分', async t => {
+  const room = await setup(t);
+  const run = 'run_choice';
+  room.create(run, student, 'auto');
+  const [hint, submit] = portalCommands(await bootstrap(room, run), '1');
+  await measureCommand(room, hint);
+  await measureCommand(room, submit, { auto: true });
+  const rows = events(room.db, run);
+  assert.deepEqual(kinds(rows), ['Govern', 'ObserveAid', 'Attempt', 'Govern', 'Evaluate']);
+  assert.equal(command(room.db, run, 'autograde:' + submit.operationId, 'system_auto_grader').ack.seq, rows[3].seq);
+  assert.equal(rows[4].bp, 10000);
+  assert.equal((await rollup(room, run)).scoreAuto, 10000);
+});
+
+test('P05 教师发题，学生提示后交卷，教师手批，重启后原答、前驱、时间和成绩不变', async t => {
+  const room = await setup(t);
+  const mutate = async (op, params) => (await room.request(teacher, '/portal/mutate', { op, params })).data.data;
+  const { units } = await mutate('teacher.commitImport', { markdown: worksheet, filename: 'equation.md' });
+  assert.equal(units.length, 1);
+  const { assignments } = await mutate('teacher.createAssignment', {
+    title: '等式性质', studentIds: [student], unitIds: [units[0].id], answerRelease: 'on_submit',
+    allowPerQuestionFeedback: false, allowRedo: false,
+  });
+  const path = '/api/student/assignments/' + assignments[0].id;
+  const opened = await room.request(student, path + '/attempt', { feedbackMode: 'after_attempt', redo: false });
+  const run = opened.data.data.runId;
+  const [hint, submit] = portalCommands(await bootstrap(room, run));
+  // 正式发布从试卷实体锁卷。当前未把题目知识标签转换为试卷的 Assesses 边。
+  await measureCommand(room, hint, { expectedConcepts: [] });
+  const delivered = await measureCommand(room, submit, { expectedConcepts: [] });
+  const sealed = await room.request(student, path + '/submit', { runId: run });
+  assert.ok(sealed.data.data.submittedAt);
+  const pending = await room.request(teacher, '/portal/query', { op: 'teacher.pendingMarks', params: {} });
+  const cards = pending.data.data.marks;
+  assert.equal(cards.length, 1);
+  const [card] = cards;
+  assert.equal(card.questionId, 'eq-p05');
+  assert.equal(card.deliveryId, delivered.fact.factId);
+  const rationale = '说明了移项依据。';
+  const graded = await room.request(teacher, `/api/kernel/runs/${run}/commands`, {
+    kind: 'record_verdict', action: 'assert', runId: run, operationId: randomUUID(),
+    target: { scope: 'slot', deliveryId: card.deliveryId, slotId: card.slotId, unitId: card.targetUnitId },
+    lane: 'manual', expectedRevision: 'append_only', outcome: 'correct', score: 1, rationale,
+  });
+  assert.ok(graded.data.value.fact.factId);
+  const original = events(room.db, run);
+  const evaluation = original.at(-1);
+  assertTime(evaluation, graded);
+  assert.equal(evaluation.bp, 10000);
+  assert.deepEqual(JSON.parse(evaluation.skeleton_json).parentSeqs, [delivered.seq]);
+  assert.equal(evaluation.skeleton_json.includes(rationale), false);
+  assert.equal(JSON.parse(evaluation.payload).factId, graded.data.value.fact.factId);
+  assert.equal(JSON.parse(evaluation.payload).rationale, rationale);
+  async function verify() {
+    assert.deepEqual(events(room.db, run), original);
+    assert.equal(room.db.prepare('SELECT attempt FROM oc_marks WHERE seq=?').get(evaluation.seq).attempt, delivered.seq);
+    const detail = await rollup(room, run);
+    assert.equal(detail.winningAttemptSeq, delivered.seq);
+    assert.equal(detail.scoreManual, 10000);
+    assert.equal(detail.scoreAuto, null);
+    const view = await readView(room, run);
+    assert.equal(view.runCompleted, true);
+    assertDelivery(view, submit, delivered.fact.factId);
+    assert.equal((await room.request(student, '/view/interaction', { run })).data.score, 10000);
+  }
+  await verify();
+  await room.restart();
+  await verify();
+});
+
+const immutable = [
+  'seq', 'event_id', 'lock_id', 'event_space', 'actor_role', 'errata_epoch', 'grader_id',
+  'rule_version', 'concept_ids', 'occurred_at', 'recorded_at', 'bp', 'skeleton_json',
+];
+
+function fingerprint(rows) {
+  const values = rows.map(row => {
+    assert.deepEqual(Object.keys(row), [...immutable, 'payload']);
+    return immutable.map(name => [name, typeof row[name], row[name]]);
+  });
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
+
+async function reviewedRun(room, run) {
+  room.create(run);
+  const [hint, submit] = portalCommands(await bootstrap(room, run));
+  await measureCommand(room, hint);
+  const attempt = await measureCommand(room, submit);
+  await write(room, run, 'seal', { type: 'seal' });
+  const self = await room.request(student, '/exam/self-review', { run, slot: 0, bp: 7500 });
+  assert.equal(self.data.attemptSeq, attempt.seq);
+  assert.equal(self.data.scoreSelf, 7500);
+  assert.equal(self.data.scoreAuto, null);
+  await write(room, run, 'grade', { type: 'grade', i: 0, epoch: 0, bp: 7300 }, teacher);
+  const rows = events(room.db, run);
+  assert.deepEqual(kinds(rows), ['Govern', 'ObserveAid', 'Attempt', 'Govern', 'EvaluateSelf', 'Govern', 'Evaluate']);
+  assert.equal(self.data.eventSeq, rows[4].seq);
+  assertTime(rows[4], self);
+  assert.deepEqual(JSON.parse(rows[4].skeleton_json).parentSeqs, [attempt.seq]);
+  assert.equal(JSON.parse(rows[6].payload).body.attempt, attempt.seq);
+  assert.deepEqual(JSON.parse(rows[2].concept_ids), concepts);
+  const view = await rollup(room, run);
+  assert.equal(view.winningAttemptSeq, attempt.seq);
+  assert.equal(view.scoreSelf, 7500);
+  assert.equal(view.scoreManual, 7300);
+  assert.equal(view.scoreAuto, null);
+  return { rows, view, submit, attempt };
+}
+
+function removeRun(room, run) {
+  const eraseOpId = randomUUID();
+  room.svc.stores.store.append({
+    namespaceId: space, eraseOpId, scope: { kind: 'run', runId: run }, participants: ['workspace'],
+  });
+  const authority = new DatabaseSync(join(room.dir, 'authority.db'), { readOnly: true });
+  try {
+    const entry = authority.prepare('SELECT * FROM erasure_ledger WHERE erase_op_id=?').get(eraseOpId);
+    assert.deepEqual([entry.namespace_id, entry.scope_kind, entry.run_id], [space, 'run', run]);
+  } finally {
+    authority.close();
+  }
+  return eraseOpId;
+}
+
+test('P05 重启保留双时间和自评前驱，按场次移除后重放两次，另一名学生的原答不变', async t => {
+  const other = 'student_b';
+  const room = await setup(t, [student, other]);
+  const run = 'run_retire';
+  const { rows, view, submit, attempt } = await reviewedRun(room, run);
+  const originalDigest = fingerprint(rows);
+  const edges = room.db.prepare('SELECT seq, attempt, slot, epoch, human FROM oc_marks WHERE run=? ORDER BY seq').all(run);
+  assert.equal(edges.length, 2);
+  assert.equal(edges[1].attempt, attempt.seq);
+  const kept = 'run_keep';
+  room.create(kept, other);
+  const [hint, keepAnswer] = portalCommands(await bootstrap(room, kept, other), '移项就是两边同加或同减。');
+  await measureCommand(room, hint, { id: other });
+  const keptDelivery = await measureCommand(room, keepAnswer, { id: other });
+  const keptRows = events(room.db, kept);
+  await room.restart();
+  assert.deepEqual(events(room.db, run), rows);
+  assert.deepEqual(await rollup(room, run), view);
+  assertDelivery(await readView(room, run), submit, attempt.fact.factId);
+  assert.equal(command(room.db, run, 'sub:' + submit.operationId).ack.seq, attempt.seq);
+  const op = removeRun(room, run);
+  for (let pass = 1; pass <= 2; pass++) {
+    await room.restart();
+    const { db } = room;
+    assert.equal(db.prepare('SELECT count(*) n FROM replayed WHERE op=?').get(op).n, 1);
+    assert.equal(room.svc.stores.gateOpen(), false);
+    const removed = rows.map(row => db.prepare('SELECT * FROM causal_events WHERE seq=?').get(row.seq));
+    assert.equal(fingerprint(removed), originalDigest);
+    assert.ok(removed.every(row => row.payload === null));
+    assert.deepEqual(db.prepare('SELECT * FROM erased_mark_edges ORDER BY seq').all(), edges);
+    for (const table of ['event_links', 'oc_marks', 'oc_pages']) {
+      assert.equal(db.prepare(`SELECT count(*) n FROM ${table} WHERE run=?`).get(run).n, 0);
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM oc_commands WHERE json_extract(k, '$[3]')=?").get(run).n, 0);
+    assert.equal(db.prepare('SELECT count(*) n FROM slot_self_reviews WHERE run_id=?').get(run).n, 0);
+    const result = await room.request(student, `/api/kernel/runs/${run}/view`, undefined, 404);
+    assert.equal(result.data.error.code, 'STATE_NOT_ALLOWED');
+    assert.equal(result.data.tombstone.kind, 'run_erased');
+    assert.deepEqual(events(db, kept), keptRows);
+    assertDelivery(await readView(room, kept, other), keepAnswer, keptDelivery.fact.factId);
+  }
+});
+
+test('P05 计时排除正常重试命中的旧交付收据，下一场新交付仍可采样', async t => {
+  const room = await setup(t);
+  for (const run of ['run_first', 'run_next']) {
+    room.create(run);
+    const [hint, submit] = portalCommands(await bootstrap(room, run));
+    await measureCommand(room, hint);
+    const receipt = await measureCommand(room, submit);
+    const original = events(room.db, run);
+    await assert.rejects(measureCommand(room, submit), {
+      code: 'ERR_ASSERTION', message: /每条命令都须新增相应事实/,
+    });
+    assert.deepEqual(events(room.db, run), original);
+    assertDelivery(await readView(room, run), submit, receipt.fact.factId);
+  }
+});
+
+test('P05 新版正式写入持久化判分前驱，L2 与 L3 在重启和移除后按同一修订读回', async t => {
+  const room = await setup(t);
+  const run = 'run_read';
+  const { rows, attempt } = await reviewedRun(room, run);
+  assert.deepEqual(JSON.parse(rows[6].skeleton_json).parentSeqs, [attempt.seq], '教师判分应在不可擦骨架保存本次作答前驱');
+  const { readEvent } = await import('../../packages/ownclass-l2/kernel.mjs');
+  const { readLinkedEvent } = await import('../../packages/ownclass-l3/flow.mjs');
+  const revision = createHash('sha256').update(JSON.stringify(question)).digest('hex');
+  const rules = [
+    ['Govern', 'student', null, null],
+    ['ObserveAid', 'student', null, null],
+    ['Attempt', 'student', 0, null],
+    ['Govern', 'student', null, null],
+    ['EvaluateSelf', 'student', 0, 7500, 'ownclass.student-self-review', 'v2.2.0'],
+    ['Govern', 'teacher', 0, null],
+    ['Evaluate', 'teacher', 0, 7300, 'ownclass.teacher-rubric', '2.2.0'],
+  ];
+  function verify(erased) {
+    for (const [i, row] of rows.entries()) {
+      const [kind, actorRole, slot, bp, graderId = null, ruleVersion = null] = rules[i];
+      const skeleton = {
+        schemaVersion: 2, kind, spaceId: space, revision, errataEpoch: 0, slot, graderId, ruleVersion,
+        parentSeqs: bp === null ? [] : [attempt.seq],
+        envelope: { authority: actorRole, authorityWeight: actorRole === 'teacher' ? 9 : 1,
+          exposure: i === 0 ? 0 : 2, ai: 0, container: 'assignment', outputForm: 'constructed', studentFlag: null },
+      };
+      assert.deepEqual(JSON.parse(row.skeleton_json), skeleton);
+      const expected = {
+        sourceVersion: 2, payload: erased ? null : JSON.parse(row.payload),
+        skeleton: { ...skeleton, seq: row.seq, eventId: row.event_id, lockId: 'lock_manual', actorRole,
+          conceptIds: kind === 'EvaluateSelf' ? [] : concepts, occurredAt: row.occurred_at, recordedAt: row.recorded_at, bp },
+      };
+      assert.deepEqual(readEvent(room.svc.db, row.seq), expected);
+      assert.deepEqual(readLinkedEvent(room.svc.db, row.seq), expected);
+    }
+  }
+  verify(false);
+  await room.restart();
+  verify(false);
+  removeRun(room, run);
+  await room.restart();
+  verify(true);
+  await room.restart();
+  verify(true);
+});

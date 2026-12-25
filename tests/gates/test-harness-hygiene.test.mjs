@@ -921,6 +921,10 @@ test('Check 7: MINI_TARGETS temp Git fixture validates prepare-worktree symlinks
   cleanupWorktree({ sourceRoot: srcRepo, targetPath: wtDir2, quiet: true });
 });
 
+// 这些入口在下方的隔离副本中逐项改写，必须同时改变加载结果和迁移缓存键。
+const migrationL0Inputs = ['package.json', 'registry.js', 'contracts-ledger.ts', 'contracts-components.ts']
+  .map(file => 'packages/ownclass-l0/' + file);
+
 test('Check 8: migration golden cache digest covers every relative import of scripts/migrate-*.mjs and invalidates on sub-module or server dist edits', (t) => {
   assert.deepEqual(MIGRATION_CACHE_DEP_DIRS, SERVER_RUNTIME_DEP_DIRS);
   assert.ok(MIGRATION_CACHE_DEP_DIRS.includes('apps/server/dist'), 'MIGRATION_CACHE_DEP_DIRS must cover apps/server/dist');
@@ -942,7 +946,7 @@ test('Check 8: migration golden cache digest covers every relative import of scr
       const targetRel = path.posix.normalize(path.posix.join(scriptDir, spec));
       assert.ok(fs.existsSync(path.join(REPO_ROOT, targetRel)), `${scriptRel} imports missing relative path ${targetRel}`);
       const covered =
-        migrateSet.has(targetRel) ||
+        migrateSet.has(targetRel) || migrationL0Inputs.includes(targetRel) ||
         MIGRATION_CACHE_DEP_DIRS.some((dir) => targetRel.startsWith(`${dir}/`) && targetRel.endsWith('.js')) ||
         V22_MIGRATION_DEP_DIRS.some((dir) => targetRel.startsWith(`${dir}/`) && targetRel.endsWith('.mjs'));
       assert.ok(covered, `${scriptRel} relative import ${targetRel} is not covered by computeMigrationCodeDigest`);
@@ -970,4 +974,72 @@ test('Check 8: migration golden cache digest covers every relative import of scr
   fs.appendFileSync(path.join(tmpRoot, 'apps/server/dist/v3-app.js'), '// server dist edit\n');
   const afterServerDistDir = resolveGoldenMigrationCacheDir('inproc', 'digest-probe', seedWave2LegacySource, tmpRoot);
   assert.notEqual(afterServerDistDir, afterSubmoduleDir, 'Editing apps/server/dist/*.js must invalidate golden cache');
+});
+
+test('P05 迁移副本的缓存键随实际加载的运行契约变化，恢复后复用，纯声明不影响', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-p05-migration-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const [manifest, registry, ledger, components] = migrationL0Inputs;
+  const kernel = 'packages/ownclass-l2/kernel.mjs';
+  const events = 'packages/ownclass-l2/event-contracts.mjs';
+  const assets = 'packages/ownclass-l1/assets.mjs';
+  const script = 'scripts/v22-migrator-runs-cognitive.mjs';
+  const entry = file => JSON.stringify({ name: '@ownclass/l0', type: 'module', exports: { '.': './' + file } });
+  const sources = {
+    [script]: "import { value } from '../packages/ownclass-l2/kernel.mjs'; process.stdout.write(value);",
+    [kernel]: [
+      "import { event } from './event-contracts.mjs';",
+      "import { slot } from '../ownclass-l1/assets.mjs';",
+      'export const value = event + slot;',
+    ].join('\n'),
+    [events]: "export { event } from '@ownclass/l0';",
+    [assets]: "export { slot } from '@ownclass/l0';",
+    [manifest]: entry('registry.js'),
+    [registry]: "export { event } from './contracts-ledger.ts'; export { slot } from './contracts-components.ts';",
+    [ledger]: "export const event: string = 'E';",
+    [components]: "export const slot: string = 'S';",
+    'packages/ownclass-l0/alternate.js': "export const event = 'A', slot = 'S';",
+    'packages/ownclass-l0/index.d.ts': 'export type Slot = string;',
+    'packages/ownclass-l0/contracts-primitives.ts': 'export type Identifier = string;',
+  };
+  for (const [file, text] of Object.entries(sources)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+  fs.mkdirSync(path.join(root, 'node_modules/@ownclass'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'packages/ownclass-l0'), path.join(root, 'node_modules/@ownclass/l0'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+  const run = () => execFileSync(process.execPath, [script], { cwd: root, encoding: 'utf8' });
+  const key = () => resolveGoldenMigrationCacheDir('inproc', 'p05-probe', seedWave2LegacySource, root);
+  assert.equal(run(), 'ES');
+  const initial = key();
+  assert.equal(key(), initial);
+  const cases = [
+    [manifest, entry('alternate.js'), 'AS'],
+    [registry, "export const event = 'B', slot = 'S';", 'BS'],
+    [ledger, "export const event: string = 'X';", 'XS'],
+    [components, "export const slot: string = 'Y';", 'EY'],
+    [events, "export const event = 'Z';", 'ZS'],
+    [assets, "export const slot = 'Q';", 'EQ'],
+    ['packages/ownclass-l0/index.d.ts', 'export type Slot = number;', 'ES'],
+    ['packages/ownclass-l0/contracts-primitives.ts', 'export type Identifier = number;', 'ES'],
+  ];
+  for (const [file, text, output] of cases) {
+    await t.test(file, () => {
+      const absolute = path.join(root, file);
+      let changed;
+      fs.writeFileSync(absolute, text);
+      try {
+        assert.equal(run(), output);
+        changed = key();
+        assert.equal(key(), changed);
+      } finally {
+        fs.writeFileSync(absolute, sources[file]);
+      }
+      assert.equal(run(), 'ES');
+      assert.equal(key(), initial);
+      if (output === 'ES') assert.equal(changed, initial);
+      else assert.notEqual(changed, initial);
+    });
+  }
 });
