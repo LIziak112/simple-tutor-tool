@@ -5,12 +5,36 @@ export function assertEventMatch(condition) {
   if (!condition) throw new Error('EVENT_CONFLICT');
 }
 
+export function bindRuleEpochs(db, row) {
+  if (row.state.slots.every(s => s.errataEpoch !== undefined)) return;
+  const source = db.prepare('SELECT errata_epoch FROM snapshot_locks WHERE lock_id=? AND space_id=?').get(row.lock, row.space);
+  assertEventMatch(Number.isSafeInteger(source?.errata_epoch) && source.errata_epoch >= 0);
+  const firstEpoch = Math.max(1, source.errata_epoch);
+  const { boundary } = db.prepare('SELECT coalesce(max(seq),0) AS boundary FROM event_links WHERE run=?').get(row.id);
+  const attempts = db.prepare('SELECT slot,count(*) AS n FROM oc_marks WHERE run=? AND attempt IS NULL GROUP BY slot').all(row.id);
+  for (const [i, s] of row.state.slots.entries()) {
+    if (s.errataEpoch !== undefined) continue;
+    const prior = attempts.find(a => a.slot === i)?.n ?? 0;
+    const count = s.submitted ? prior : 0;
+    const offset = s.epoch - Math.max(0, count - 1);
+    assertEventMatch(!s.submitted || count > 0);
+    assertEventMatch(Number.isSafeInteger(offset) && offset >= 0);
+    Object.assign(s, {
+      errataEpoch: firstEpoch, attemptCount: count, legacyThroughSeq: boundary, legacyFirstEpoch: firstEpoch,
+      protocolOffset: offset - (prior - count),
+    });
+  }
+  db.prepare('UPDATE oc_runs SET state=? WHERE id=? AND space=?').run(JSON.stringify(row.state), row.id, row.space);
+}
+
 export function reviewProtocolEpoch(parent, event, slotState) {
   assertEventMatch(parent && event?.kind === 'EvaluateSelf' && event.parentSeqs?.length === 1 &&
     event.parentSeqs[0] === parent.seq && Number.isSafeInteger(parent.epoch) && Number.isSafeInteger(parent.errataEpoch) &&
-    Number.isSafeInteger(event.errataEpoch) && event.errataEpoch >= parent.errataEpoch);
+    Number.isSafeInteger(event.errataEpoch));
   const legacy = slotState.errataEpoch === undefined || event.seq <= (slotState.legacyThroughSeq ?? 0);
-  const protocol = legacy ? event.errataEpoch : parent.epoch + Math.max(1, event.errataEpoch) - Math.max(1, parent.errataEpoch);
+  const first = !legacy && parent.seq <= slotState.legacyThroughSeq ? slotState.legacyFirstEpoch : parent.errataEpoch;
+  assertEventMatch(event.errataEpoch >= first);
+  const protocol = legacy ? event.errataEpoch : parent.epoch + event.errataEpoch - first;
   assertEventMatch(protocol >= parent.epoch && protocol <= slotState.epoch);
   return protocol;
 }
@@ -46,7 +70,10 @@ function resolveMark(event, mark, run, parent) {
       assertEventMatch(skeleton.graderId === (human ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID));
     }
     assertEventMatch(parent && parent.kind === 'Attempt' && parent.seq === attempt && attempt < mark.seq);
-    assertEventMatch(parent.lockId === skeleton.lockId && parent.slot === slot && parent.errataEpoch <= epoch);
+    assertEventMatch(parent.lockId === skeleton.lockId && parent.slot === slot);
+    const binding = run?.state && parent.errataEpoch > epoch ? JSON.parse(run.state).slots?.[slot] : null;
+    const crosses = parent.seq <= binding?.legacyThroughSeq && mark.seq > binding.legacyThroughSeq;
+    assertEventMatch((crosses ? binding.legacyFirstEpoch : parent.errataEpoch) <= epoch);
     if (parentSeqs === null || (unknownKind && parentSeqs.length === 0)) {
       assertEventMatch(sourceVersion < 2);
       parentSeqs = [attempt];
@@ -140,7 +167,7 @@ export function createMarkReader(prepare) {
       const binding = slots?.[i];
       if (attempt === null) counts.set(i, (counts.get(i) ?? 0) + 1);
       const protocol = binding?.errataEpoch !== undefined && seq > (binding.legacyThroughSeq ?? 0) && errataEpoch > 0;
-      const epoch = protocol ? counts.get(i) - 1 + errataEpoch - Math.max(1, run.firstEpoch) : errataEpoch;
+      const epoch = protocol ? counts.get(i) - 1 + errataEpoch - Math.max(1, run.firstEpoch) + (binding.protocolOffset ?? 0) : errataEpoch;
       assertEventMatch(Number.isSafeInteger(epoch) && epoch >= 0);
       if (attempt === null) {
         attempts.set(seq, skeleton);

@@ -1,5 +1,6 @@
 import { readPage, writePage } from './delivery.mjs';
 import { conflict } from './receipts.mjs';
+import { bindRuleEpochs } from './marks.mjs';
 
 const missing = () => { throw new Error('MISSING_VERDICT'); };
 const invalid = () => { throw new Error('INVALID_OR_DENIED'); };
@@ -90,6 +91,7 @@ export function createRevoker(db, {
       const request = { type: 'revoke', revokedFactId, expectedRevision, target };
       return once(actor, id, request.type, token, request, () => {
         const { i, page, manual } = resolveRevocation(get, row, revokedFactId, expectedRevision, target);
+        bindRuleEpochs(db, row);
         const state = structuredClone(row.state);
         const slot = state.slots[i];
         const attempt = latestAttempt(db, row, i);

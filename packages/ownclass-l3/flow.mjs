@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readComponent, transaction } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
 import { afterCommit } from '../ownclass-l1/transaction.mjs';
-import { assertEventMatch, createMarkReader } from './marks.mjs';
+import { assertEventMatch, bindRuleEpochs, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
 import { evidenceWriter, exposureFor, lockedQuestions, questionKeys, recordObservation, runPaper } from './evidence.mjs';
 import { createErrata } from './errata.mjs';
@@ -521,6 +521,7 @@ export function connect(db, { deferDrain = false } = {}) {
 
   function apply(actor, row, cmd, options = {}) {
     const { type, i, epoch, bp } = cmd;
+    if (['attempt', 'confirm', 'grade', 'errata'].includes(type)) bindRuleEpochs(db, row);
     const { id, state: prev } = row;
     if (i !== undefined) ok(Number.isInteger(i) && prev.slots[i]);
     if (type === 'begin' && prev.phase === 'LOCKED_EXPIRED') throw new Error('NOT_OPEN');
@@ -812,6 +813,7 @@ export function connect(db, { deferDrain = false } = {}) {
     const cmd = { type: 'grade', i, epoch, bp };
     if (origin === 'write') return commitNativeVerdict(actor, row, token, cmd);
     ok(row.state.slots[i].submitted);
+    bindRuleEpochs(db, row);
     const verdict = writeVerdict(actor, row, token, input, origin);
     const state = structuredClone(row.state);
     const slot = state.slots[i];
@@ -849,7 +851,7 @@ export function connect(db, { deferDrain = false } = {}) {
     atomically, get, run, runFor, once, record, readLinkedEvent, readRunMarks, latestAttempt, reduce, saveState, notify,
   });
 
-  const { errata, drainErrata } = createErrata(db, {
+  const { errata, drainErrata, onPendingRegrade } = createErrata(db, {
     all, get, atomically, once, runFor, record, readLinkedEvent, latestAttempt, readRunMarks, addMark, saveState, notify, ok,
   });
 
@@ -969,6 +971,7 @@ export function connect(db, { deferDrain = false } = {}) {
     revoke,
     errata,
     drainErrata,
+    onPendingRegrade,
     prepare,
     read: (a, e) => prepare(a, e)(),
     drain,

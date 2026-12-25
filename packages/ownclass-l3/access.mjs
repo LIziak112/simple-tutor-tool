@@ -1,3 +1,5 @@
+import { digest } from './receipts.mjs';
+
 const deny = () => { throw new Error('INVALID_OR_DENIED'); };
 
 export function publicationAllowed(row) {
@@ -37,26 +39,54 @@ function validMode(mode) {
   return ['open_study', 'guided_only', 'post_submit_only'].includes(mode);
 }
 
-function resolveCompanion(row, get) {
-  const { policy, state, space, student } = row;
+function policyValue(raw) {
+  if (raw == null || raw === 'inherit' || validMode(raw)) return raw;
+  try { return JSON.parse(raw); } catch { return false; }
+}
+
+function companionDecision(row, settings, preference) {
+  const { policy, state } = row;
   if (state.phase !== 'IN_PROGRESS' || !['open', 'guided_only', 'socratic_only'].includes(policy.aiAssistance)) {
     return { usable: false, reason: 'assignment_closed' };
   }
+  const choices = [
+    [policy.aiPolicyMode, 'assignment_override', 'assignment_closed'],
+    [typeof preference === 'object' && preference !== null ? preference.mode ?? false : preference,
+      'student_override', 'student_closed'],
+    [settings == null ? 'open_study' : settings.defaultMode, 'teacher_default', 'teacher_default_closed'],
+  ];
+  for (const [mode, reason, closed] of choices) {
+    if (reason !== 'teacher_default' && (mode === undefined || mode === null || mode === 'inherit')) continue;
+    if (!validMode(mode) || mode === 'post_submit_only') return { usable: false, reason: closed };
+    return { usable: true, mode: policy.aiAssistance === 'open' ? mode : 'guided_only', reason };
+  }
+  return { usable: false, reason: 'teacher_default_closed' };
+}
+
+function resolveAi(row, get, role) {
+  const { space, student, policy, state, deadlineMs, deadlinePassed } = row;
   const has = table => get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", table);
   const preference = has('space_member_profiles') &&
     get('SELECT ai_policy_override FROM space_member_profiles WHERE space_id=? AND principal_id=?', space, student);
   const defaults = has('space_settings_v22') &&
     get('SELECT ai_settings_json FROM space_settings_v22 WHERE space_id=?', space);
-  const raw = preference?.ai_policy_override ?? null;
-  const parsed = validMode(raw) || raw === 'inherit' ? raw : JSON.parse(raw);
-  const individual = typeof parsed === 'string' ? parsed : parsed?.mode;
-  const teacher = JSON.parse(defaults?.ai_settings_json ?? '{}')?.defaultMode ?? 'open_study';
-  const [mode, reason] = validMode(policy.aiPolicyMode) ? [policy.aiPolicyMode, 'assignment_override']
-    : validMode(individual) ? [individual, 'student_override'] : [teacher, 'teacher_default'];
-  if (!validMode(mode) || mode === 'post_submit_only') {
-    return { usable: false, reason: reason === 'teacher_default' ? 'teacher_default_closed' : reason.replace('_override', '_closed') };
-  }
-  return { usable: true, mode: policy.aiAssistance === 'open' ? mode : 'guided_only', reason };
+  const individual = policyValue(preference?.ai_policy_override);
+  const settings = policyValue(defaults?.ai_settings_json);
+  const companion = companionDecision(row, settings, individual);
+  const policyVersion = digest([
+    space, student, row.id, row.cohort_id, policy.aiAssistance, policy.aiPolicyMode, policy.aiPolicyRevision,
+    individual, settings?.defaultMode, settings?.aiPolicyRevision, companion, state.phase, state.policyRevision,
+    deadlineMs, deadlinePassed, state.deadlineRevision,
+  ]);
+  const { seq } = get(`SELECT coalesce(max(l.seq),0) AS seq FROM event_links l JOIN causal_events e ON e.seq=l.seq
+    WHERE l.run=? AND json_extract(e.skeleton_json,'$.kind') IN ('Attempt','Evaluate','EvaluateSelf',
+      'Govern.RunReleased','Govern.RunUnpublished','Govern.Errata','Govern.VerdictRevoked')`, row.id);
+  const resultVersion = digest([space, student, row.id, seq, state.slots.map(s => [s.epoch, s.errataEpoch, s.versionId])]);
+  return {
+    companion, policyVersion, resultVersion,
+    canGrade: role === 'teacher' && ['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots.some(s => s.submitted),
+    canReview: state.phase === 'RELEASED',
+  };
 }
 
 export function createAccessReader(prepare) {
@@ -90,11 +120,7 @@ export function createAccessReader(prepare) {
       canWriteExam: active && !s.submitted,
       canReadFeedback: canReadFeedback(row, actor.role, Boolean(s.submitted)),
     }));
-    const ai = {
-      companion: resolveCompanion(row, (sql, ...args) => prepare(db, sql).get(...args)),
-      canGrade: actor.role === 'teacher' && (phase === 'SUBMITTED_FROZEN' || effectiveReleased),
-      canReview: effectiveReleased,
-    };
+    const ai = resolveAi(row, (sql, ...args) => prepare(db, sql).get(...args), actor.role);
     return {
       phase, effectiveReleased, deadlineMs, deadlinePassed, deadlineRevision: state.deadlineRevision ?? 1,
       policyRevision: state.policyRevision ?? 1, allowedCommands: commands(row, actor.role), slots, ai,

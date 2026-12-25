@@ -1,5 +1,6 @@
 import { afterCommit } from '../ownclass-l1/transaction.mjs';
 import { conflict } from './receipts.mjs';
+import { bindRuleEpochs } from './marks.mjs';
 
 export function createReviews(db, {
   get, run, ok, atomically, runFor, once, latestAttempt, record, afterWrite, readRunSettlement, page, write,
@@ -11,6 +12,7 @@ export function createReviews(db, {
       return once(actor, id, request.type, token, request, () => {
         const state = row.state;
         ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
+        bindRuleEpochs(db, row);
         const parent = latestAttempt(db, row, slot);
         const eventSeq = record(actor, row, state, 'EvaluateSelf', {
           slot, epoch: state.slots[slot].errataEpoch ?? Math.max(1, parent.errataEpoch), bp, parent, payload: { selfReviewBp: bp, slot },
@@ -31,6 +33,7 @@ export function createReviews(db, {
       return once(actor, id, request.type, token, request, () => {
         const state = row.state;
         ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
+        bindRuleEpochs(db, row);
         const parent = latestAttempt(db, row, slot);
         const { revision } = get('SELECT count(*) AS revision FROM slot_reflections WHERE run_id=? AND slot=?', id, slot);
         if (expectedRevision === undefined) ok(revision === 0);

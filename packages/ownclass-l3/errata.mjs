@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import * as assets from '../ownclass-l1/assets.mjs';
+import { appendLockedRevision } from '../ownclass-l1/assets.mjs';
+import { afterCommit } from '../ownclass-l1/transaction.mjs';
 import { gradeDelivery, prepareDelivery } from './delivery.mjs';
 import { runPaper } from './evidence.mjs';
+import { bindRuleEpochs } from './marks.mjs';
 import { releaseIfReady, step } from './run.mjs';
 
 function match(condition) {
@@ -29,6 +31,21 @@ function replayGrade(question, slot, event) {
 export function createErrata(db, {
   all, get, atomically, once, runFor, record, readLinkedEvent, latestAttempt, readRunMarks, addMark, saveState, notify, ok,
 }) {
+  const pending = new Set();
+  const queued = `SELECT id,space FROM oc_runs WHERE instr(state,'"pendingRegrade":')>0`;
+
+  function onPendingRegrade(fn) {
+    ok(typeof fn === 'function');
+    pending.add(fn);
+    return () => pending.delete(fn);
+  }
+
+  function signal() {
+    if (pending.size && get(queued + ' LIMIT 1')) {
+      for (const handler of pending) handler();
+    }
+  }
+
   function complete(row, i) {
     const state = structuredClone(row.state);
     const slot = state.slots[i];
@@ -61,6 +78,7 @@ export function createErrata(db, {
   }
 
   function correct(actor, row, i, revision) {
+    bindRuleEpochs(db, row);
     const previous = row.state.slots[i];
     const attempt = previous.submitted ? latestAttempt(db, row, i) : null;
     const prior = readRunMarks(db, row.id);
@@ -81,7 +99,10 @@ export function createErrata(db, {
     }
     saveState(actor, row, { state, events }, prior);
     notify(row, state.phase === 'RELEASED' ? 'confirm' : 'errata', state, events);
-    if (slot.pendingRegrade && restricted.type !== 'practice') complete(runFor(actor, row.id, 'teacher'), i);
+    if (slot.pendingRegrade) {
+      if (restricted.questions?.[i] && !restricted.manifest?.items?.length) afterCommit(db, signal);
+      else complete(runFor(actor, row.id, 'teacher'), i);
+    }
     return { runId: row.id, phaseAfterErrata: runFor(actor, row.id, 'teacher').state.phase, immediateAckPhase: state.phase };
   }
 
@@ -102,7 +123,7 @@ export function createErrata(db, {
         const previousVersionId = row.state.slots[slot].versionId ?? null;
         const key = JSON.stringify([row.lock, previousVersionId]);
         if (!branches.has(key)) {
-          branches.set(key, assets.appendLockedRevision(db, {
+          branches.set(key, appendLockedRevision(db, {
             spaceId: actor.space, lockId: row.lock, slot, entityId, previousVersionId, descriptor,
           }));
         }
@@ -115,7 +136,7 @@ export function createErrata(db, {
   function drainErrata() {
     if (db.inTransaction ?? db.isTransaction) return 0;
     let processed = 0;
-    for (const { id, space } of all(`SELECT id,space FROM oc_runs WHERE instr(state,'"pendingRegrade":')>0 ORDER BY id`)) {
+    for (const { id, space } of all(queued + ' ORDER BY id')) {
       const grader = { id: 'system_auto_grader', space, role: 'teacher' };
       atomically(() => {
         const row = runFor(grader, id, 'teacher');
@@ -127,5 +148,5 @@ export function createErrata(db, {
     return processed;
   }
 
-  return { errata, drainErrata };
+  return { errata, drainErrata, onPendingRegrade };
 }
