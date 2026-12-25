@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { extname, join } from 'node:path';
 import zlib from 'node:zlib';
 import { createDeterministicZipAsync } from '../../../packages/ownclass-l1/zip.mjs';
+import { readableMedia } from '../../../packages/ownclass-l1/lock-media.mjs';
 import { loadOrCreateInstanceSecret, sendAuthJsonError, sendMediaWithRange } from './auth-security.mjs';
 import {
   isRealCourseEntity,
@@ -175,14 +176,9 @@ export function createBinaryWriteHandler({ dir, db, stores, projections, verify,
         sendAuthJsonError(res, 401, 'UNAUTHORIZED', '请先登录');
         return true;
       }
-      const side = attMatch[1];
       const rawId = fromContractUuid(decodeURIComponent(attMatch[2]));
       const row = get('SELECT * FROM media_public_assets WHERE space_id=? AND asset_id=?', actor.space, rawId);
-      if (!row) {
-        sendAuthJsonError(res, 404, 'ATTACHMENT_NOT_FOUND', '资料不存在');
-        return true;
-      }
-      if (side === 'student' && actor.role === 'student' && row.visibility_slot !== 'public') {
+      if (!row || !readableMedia(db, actor, [row]).length) {
         sendAuthJsonError(res, 404, 'ATTACHMENT_NOT_FOUND', '资料不存在');
         return true;
       }

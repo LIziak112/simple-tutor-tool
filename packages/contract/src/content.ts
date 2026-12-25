@@ -7,7 +7,7 @@ import {
   unitGroupSchema,
 } from "./material.ts";
 import { practiceRecommendationSchema } from "./practice-workflow.ts";
-import { rubricSchema } from "./rubric.ts";
+import { RUBRIC_ITEMS_MAX, rubricSchema } from "./rubric.ts";
 
 export const teachingPackSchema = z.strictObject({
   formatVersion: z.literal(1).default(1),
@@ -359,6 +359,12 @@ export const questionAnswersSchema = z.discriminatedUnion("kind", [
   orderingAnswersSchema,
 ]);
 
+const questionRubricSchema = rubricSchema.extend({
+  items: rubricSchema.shape.items.unwrap().extend({
+    weightBp: z.number().int().min(1).max(10000).optional(),
+  }).array().min(1).max(RUBRIC_ITEMS_MAX),
+});
+
 /**
  * 题目（教师侧完整形态）。字段参考 §5.2 questions 表：
  * - id：来自 DSL；缺省由解析器按 `单元slug-序号` 生成。编辑内容时保持 id 不变，学情统计才能跨版本延续；
@@ -408,8 +414,8 @@ export const questionSchema = z.object({
    * 内容、无泄露面；导出闭包组∪题级同源所需，见 questionPublicSchema）。
    */
   materialRefs: z.array(materialRefSchema).optional(),
-  /** 量表（模块 3，`:::rubric`）：评价项 + 固定 4 档；公开内容，学生面同样下发 */
-  rubric: rubricSchema.optional(),
+  /** 题内细则允许草稿缺少权重。正式锁卷时再检查各项合计。 */
+  rubric: questionRubricSchema.optional(),
 });
 
 /**

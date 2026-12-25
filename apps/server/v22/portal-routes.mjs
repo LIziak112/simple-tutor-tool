@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
+import { readableMedia } from '../../../packages/ownclass-l1/lock-media.mjs';
 import { readLinkedEvent, readRunMarks } from '../../../packages/ownclass-l3/flow.mjs';
 import { evaluateSlotRollupPolicy, SUPPORTED_ROLLUP_POLICIES } from '../../../packages/ownclass-l3/rollup.mjs';
 import { renderInkBenchHtml } from './ink-bench-page.mjs';
@@ -96,26 +97,30 @@ export function mountPortalV22Routes({
     run('INSERT OR IGNORE INTO admin_principals VALUES(?)', id);
   }
 
-  function servePublicPoolAsset(req, res, row) {
-    if (!row) {
-      res.writeHead(404);
+  function servePublicPoolAsset(req, res, field, value) {
+    const actor = typeof resolveRequestActor === 'function' ? resolveRequestActor(req) : null;
+    const filter = field === 'media_key' ? 'media_key=?' : 'filename=?';
+    const rows = actor
+      ? all(`SELECT * FROM media_public_assets WHERE space_id=? AND ${filter}`, actor.space, value)
+      : all(`SELECT * FROM media_public_assets WHERE ${filter}`, value);
+    const allowed = readableMedia(db, actor, rows);
+    if (!allowed.length) {
+      res.writeHead(rows.length ? 403 : 404);
       res.end();
       return true;
     }
-    const actor = typeof resolveRequestActor === 'function' ? resolveRequestActor(req) : null;
-    if (row.visibility_slot === 'restricted') {
-      if (!actor || (actor.role !== 'teacher' && actor.role !== 'personal') || actor.space !== row.space_id) {
-        res.writeHead(403);
-        res.end();
-        return true;
-      }
+    const [row] = allowed;
+    if (allowed.some((asset) => asset.media_key !== row.media_key)) {
+      res.writeHead(404);
+      res.end();
+      return true;
     }
     try {
       const bytes = stores.get(null, { actor: null, key: row.media_key });
       return sendMediaWithRange(req, res, bytes, {
         contentType: row.mime_type || '',
         filename: row.filename || '',
-        cacheControl: row.visibility_slot === 'restricted' ? 'private, no-store' : 'public, max-age=3600',
+        cacheControl: actor ? 'private, no-store' : 'public, max-age=3600',
       });
     } catch {
       res.writeHead(404);
@@ -163,8 +168,7 @@ export function mountPortalV22Routes({
         res.end();
         return true;
       }
-      const row = get('SELECT * FROM media_public_assets WHERE media_key=? ORDER BY visibility_slot ASC LIMIT 1', key);
-      return servePublicPoolAsset(req, res, row);
+      return servePublicPoolAsset(req, res, 'media_key', key);
     }
     if (pathname.startsWith('/blobs/media/')) {
       let fname;
@@ -175,8 +179,7 @@ export function mountPortalV22Routes({
         res.end();
         return true;
       }
-      const row = get('SELECT * FROM media_public_assets WHERE filename=? ORDER BY asset_id ASC LIMIT 1', fname);
-      return servePublicPoolAsset(req, res, row);
+      return servePublicPoolAsset(req, res, 'filename', fname);
     }
     if (pathname.startsWith('/artifacts_principal/')) {
       const actor = resolveRequestActor(req);
@@ -573,14 +576,11 @@ export function mountPortalV22Routes({
       ? []
       : all('SELECT src, dst, kind FROM knowledge_edges WHERE space_id=? ORDER BY src, dst, kind', actor.space);
 
-    const attachments = all(
-      `SELECT asset_id AS id, media_key AS mediaKey, filename, mime_type AS mimeType,
-              size_bytes AS sizeBytes, sha256, visibility_slot AS visibilitySlot, entity_id AS entityId
-       FROM media_public_assets
-       WHERE space_id=? ${isPrivileged ? '' : "AND visibility_slot='public'"}
-       ORDER BY asset_id`,
-      actor.space,
-    );
+    const assets = all('SELECT * FROM media_public_assets WHERE space_id=? ORDER BY asset_id', actor.space);
+    const attachments = readableMedia(db, actor, assets).map((row) => ({
+      id: row.asset_id, mediaKey: row.media_key, filename: row.filename, mimeType: row.mime_type,
+      sizeBytes: row.size_bytes, sha256: row.sha256, visibilitySlot: row.visibility_slot, entityId: row.entity_id,
+    }));
 
     const sharedLibrary = isPrivileged
       ? loadSpaceEntities(db, 'shared_library', { includeDeprecated: true, publicOnly: true })
