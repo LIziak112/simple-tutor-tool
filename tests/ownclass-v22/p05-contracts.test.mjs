@@ -440,3 +440,122 @@ test('K01 组件损坏时拒绝读取与降级，逐项回滚后可还原', (t) 
     assert.deepEqual(componentState(db), before);
   }
 });
+
+// G8 教师出题原稿和迁入样本 m_voice_1。公开投影不能带出子题、判分参数或私有文件引用。
+const g8Practice = {
+  type: 'practice', title: '测验', stemMd: '题干',
+  questions: [
+    { kind: 'choice', stemMd: 'Q1', answer: 'B' },
+    { kind: 'numeric', stemMd: 'Q2', answer: 5, tolerance: 0 },
+  ],
+};
+const g8Media = {
+  kind: 'voice', sha256: '373614f7670c65f855d9aa9c7842262994565f8916724fa9c6ff4a534c57aed8', format: 'mp4',
+};
+const g8Memo = {
+  type: 'memo', title: '随手记 m_voice_1', stemMd: '语音随手记笔记', tags: ['复习'],
+  memoMeta: { tags: ['复习'], memoMedia: { ...g8Media, durationMs: 4200 } },
+  memoArtifactKeys: ['6bc5f3752eae527e971ebbd430f30a8421719b6120c9ed76d7934f75a5e51ed9'],
+  anchoredRunId: 'run_103', anchoredNodeId: 'an_a0c94c349b9349df8cf528840bf968733ac7577fce5054bb429b05165e156a35',
+};
+
+for (const [label, original, mutations] of [
+  ['字母单选与零容差数值题', g8Practice, [
+    (q) => { q.questions = q.questions[0]; },
+    (q) => { q.questions[0].answer = ['B']; },
+    (q) => { q.questions[0].extra = true; },
+    (q) => { q.questions[0].kind = 'unknown'; },
+    (q) => { q.questions[1].answer = false; },
+    (q) => { q.questions[1].tolerance = '0'; },
+  ]],
+  // teacher-admin-routes.mjs 的简写判分还接受选项索引、多选、判断和非零容差。
+  ['索引单选、多选、判断与小数容差', { ...g8Practice, questions: [
+    { kind: 'choice', stemMd: 'Q1', answer: 0 },
+    { kind: 'multi', stemMd: 'Q2', answer: ['A', 'C'] },
+    { kind: 'judge', stemMd: 'Q3', answer: false },
+    { kind: 'numeric', stemMd: 'Q4', answer: -1.5, tolerance: 0.125 },
+  ] }, [
+    (q) => { q.questions[0].answer = { index: 0 }; },
+    (q) => { q.questions[1].answer = 'A'; },
+    (q) => { q.questions[1].answer.push(false); },
+    (q) => { q.questions[2].answer = 'false'; },
+    (q) => { q.questions[3].answer = [5]; },
+  ]],
+  ['旧语音毫秒元数据', g8Memo, [
+    (q) => { q.memoMeta.memoMedia.durationMs = '4200'; },
+    (q) => { q.memoMeta.memoMedia.sha256 = 'invalid'; },
+    (q) => { q.memoMeta.memoMedia.extra = true; },
+    (q) => { q.memoMeta.memoMedia.durationSec = 4; },
+    (q) => { q.memoMeta.extra = true; },
+  ]],
+  ['语音字节数和秒数', {
+    ...g8Memo, memoMeta: { tags: ['复习'], memoMedia: { ...g8Media, bytes: 32, durationSec: 4 } },
+  }, [
+    (q) => { q.memoMeta.memoMedia.bytes = '32'; },
+    (q) => { q.memoMeta.memoMedia.durationMs = 4200; },
+  ]],
+]) {
+  const { type, stemMd, title } = original;
+  const pub = { type, stemMd, title };
+  const rev = revision(original);
+  const raw = JSON.stringify(original);
+  const visible = JSON.stringify(pub);
+  const id = 'g8';
+  function verify(db, version) {
+    expectComponent(db, id, 'public', version, original, pub);
+    expectComponent(db, id, 'restricted', version, original, original);
+    assert.deepEqual(assets.readLockSource(db, 'space1', id), { revision: rev, public: visible, restricted: raw });
+    assert.deepEqual(db.prepare('SELECT rev,body FROM entity_revisions WHERE id=?').all(id), [{ rev, body: raw }]);
+  }
+
+  test('K01 G8 ' + label + ' 旧库读回保持原文和版本，重存后只升级来源版本', (t) => {
+    const db = new Database(':memory:');
+    t.after(() => db.close());
+    createHistory(db, 1);
+    db.prepare("INSERT INTO entities(space_id,id,rev) VALUES('space1',?,?)").run(id, rev);
+    db.prepare("INSERT INTO entity_revisions(space_id,id,rev,body) VALUES('space1',?,?,?)").run(id, rev, raw);
+    db.prepare("INSERT INTO entity_components VALUES('space1',?,'public',?),('space1',?,'restricted',?)")
+      .run(id, visible, id, raw);
+    install(db);
+    verify(db, 0);
+    assert.equal(save(db, 'space1', id, structuredClone(original)), rev);
+    verify(db, 2);
+  });
+
+  test('K01 G8 ' + label + ' 非法原稿整单回滚，修复可写，损坏后拒读且不污染公开槽', (t) => {
+    const db = componentDB(t);
+    const invalid = mutations.map((alter) => {
+      const copy = structuredClone(original);
+      alter(copy);
+      return copy;
+    });
+    const before = componentState(db);
+    for (const bad of invalid) {
+      assert.throws(() => assets.transaction(db, () => {
+        save(db, 'space1', 'concept', lesson);
+        save(db, 'space1', id, bad);
+      }), { message: 'COMPONENT_SHAPE' });
+      assert.deepEqual(componentState(db), before);
+    }
+    assert.equal(save(db, 'space1', id, structuredClone(original)), rev);
+    verify(db, 2);
+    if (type === 'practice') {
+      const weights = original.questions.map(() => 10000 / original.questions.length);
+      lock(db, 'space1', id, 'space1', 'paper', weights);
+      assert.deepEqual(db.prepare("SELECT rev,public,restricted FROM snapshot_locks WHERE lock_id='paper'").get(),
+        { rev, public: visible, restricted: raw });
+    }
+    const saved = componentState(db);
+    for (const bad of invalid) {
+      assert.throws(() => assets.transaction(db, () => {
+        const digest = revision(bad);
+        db.prepare('UPDATE entities SET rev=? WHERE id=?').run(digest, id);
+        db.prepare('UPDATE entity_revisions SET rev=?,body=? WHERE id=?').run(digest, JSON.stringify(bad), id);
+        db.prepare("UPDATE entity_components SET body=? WHERE id=? AND slot='restricted'").run(JSON.stringify(bad), id);
+        assets.readComponent(db, 'space1', id, 'public');
+      }), { message: 'COMPONENT_SHAPE' });
+      assert.deepEqual(componentState(db), saved);
+      verify(db, 2);
+    }
+  });
+}
