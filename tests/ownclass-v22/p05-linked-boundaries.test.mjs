@@ -1111,3 +1111,151 @@ test('K01 缺失评分边的对照 允许无评分边的命令和正式擦除后
   assert.deepEqual(flow.readLinkedEvent(erased, 4), { ...mark, payload: null });
   assert.deepEqual(flow.readRunMarks(erased, 'r'), []);
 });
+
+// 目录计数器固定调用全班入口。这里直接观察两个驱动上按清单读取时的语句执行。
+function countListReads(db, ids, expected) {
+  let calls = 0;
+  const observed = new Proxy(db, {
+    get(target, name) {
+      const value = Reflect.get(target, name, target);
+      if (typeof value !== 'function') return value;
+      return (...args) => {
+        if (name === 'exec' || name === 'pragma') calls++;
+        const result = value.apply(target, args);
+        if (name === 'prepare') {
+          for (const method of ['get', 'all', 'iterate', 'run']) {
+            const execute = result[method];
+            if (typeof execute === 'function') result[method] = (...params) => {
+              calls++;
+              return execute.apply(result, params);
+            };
+          }
+        }
+        return result;
+      };
+    },
+  });
+  db.exec('PRAGMA query_only=ON');
+  try {
+    assert.deepEqual(assets.readSpaceComponents(observed, 'space1', { ids }), expected);
+    assert.ok(calls > 0, '未观测到清单读取');
+    return calls;
+  } finally {
+    db.exec('PRAGMA query_only=OFF');
+  }
+}
+
+for (const [label, Driver] of [['原生 DatabaseSync', DatabaseSync], ['项目驱动', ProjectDatabase]]) {
+  function listDB(t) {
+    const db = memoryDB(t, Driver);
+    kernel.install(db);
+    return db;
+  }
+
+  test(`K01 清单批读 ${label} 省略为全班，空表无结果，指定项按班级和弃用状态过滤后排序去重`, (t) => {
+    const db = listDB(t);
+    assets.save(db, 'space1', 'course', structuredClone(course));
+    assets.save(db, 'space1', 'q1', structuredClone(question));
+    assets.save(db, 'space1', 'q2', { ...question, stemMd: '不在清单中' });
+    assets.save(db, 'space1', 'old', structuredClone(question));
+    assets.deprecateEntity(db, 'space1', 'old');
+    for (const id of ['q1', 'other']) assets.save(db, 'space2', id, { ...question, stemMd: '别班' });
+    const read = (options) => assets.readSpaceComponents(db, 'space1', options);
+    const all = read();
+    assert.deepEqual(all.map((row) => row.id), ['course', 'q1', 'q2']);
+    assert.deepEqual(all[0].components, expectedCourse);
+    assert.deepEqual(all[1].components, { public: publicQuestion, restricted: question, manifest: null });
+    const ids = ['q1', 'other', 'course', 'old', 'missing', 'q1'];
+    const rows = read({ ids });
+    const withOld = read({ ids, includeDeprecated: true });
+    assert.deepEqual([read({ ids: [] }), rows.map((r) => r.id), withOld.map((r) => r.id)],
+      [[], ['course', 'q1'], ['course', 'old', 'q1']]);
+    assert.deepEqual(rows, all.slice(0, 2));
+    assert.equal(withOld[1].lifecycle, 'deprecated');
+  });
+
+  test(`K01 清单批读 ${label} 事务内坏槽只阻断点名该项的读取，回滚恢复`, (t) => {
+    const db = listDB(t);
+    for (const id of ['q1', 'q2']) assets.save(db, 'space1', id, structuredClone(question));
+    const read = (ids) => assets.readSpaceComponents(db, 'space1', { ids });
+    const before = read(['q1', 'q2']);
+    assert.deepEqual(before.map((row) => row.id), ['q1', 'q2']);
+    db.exec('SAVEPOINT list_damage');
+    try {
+      assert.equal(db.prepare("UPDATE entity_components SET body='{}' WHERE id='q2' AND slot='restricted'").run().changes, 1);
+      assert.throws(() => read(['q1', 'q2']), { message: invalidComponent });
+      assert.deepEqual(read(['q1']), [before[0]]);
+      assert.deepEqual(read([]), []);
+    } finally {
+      db.exec('ROLLBACK TO list_damage; RELEASE list_damage');
+    }
+    assert.deepEqual(read(['q1', 'q2']), before);
+  });
+
+  test(`K01 清单批读 ${label} 拒绝非数组或混有非字符串的清单`, (t) => {
+    const db = listDB(t);
+    assets.save(db, 'space1', 'q1', structuredClone(question));
+    for (const ids of [null, 'q1', { id: 'q1' }, ['q1', 1], [null], [{ id: 'q1' }]]) {
+      assert.throws(() => assets.readSpaceComponents(db, 'space1', { ids }), JSON.stringify(ids));
+    }
+  });
+
+  test(`K01 清单批读 ${label} 增加清单长度仍成批核对正文`, (t) => {
+    const db = listDB(t);
+    const rows = [];
+    function measure(size) {
+      while (rows.length < size) {
+        const id = 'q' + String(rows.length + 1).padStart(2, '0');
+        const body = { ...question, stemMd: '试题 ' + id };
+        assets.save(db, 'space1', id, structuredClone(body));
+        rows.push({
+          id, rev: sha(JSON.stringify(body)), lifecycle: 'active', supersededBy: null,
+          components: { public: { ...publicQuestion, stemMd: body.stemMd }, restricted: body, manifest: null },
+        });
+      }
+      return countListReads(db, rows.map((r) => r.id).reverse(), rows);
+    }
+    const few = measure(4);
+    const many = measure(64);
+    t.diagnostic(`${label} 4 项执行 ${few} 次，64 项执行 ${many} 次`);
+    assert.ok(many <= few * Math.sqrt(64 / 4), '清单读取仍随题数逐个放大');
+  });
+}
+
+import { createKernelProjectionEngine } from '../../apps/server/v22/portal-kernel-projection.mjs';
+
+function lockedChapter(t, item) {
+  const db = memoryDB(t, DatabaseSync);
+  kernel.install(db);
+  const core = flow.connect(db);
+  const engine = createKernelProjectionEngine({ db, core, uuidMapper: createContractUuidMapper(db) });
+  assets.save(db, 'space1', 'course', { ...course, manifest: { items: [item] } });
+  function createRun(space) {
+    const id = 'run_' + space;
+    const lock = 'lock_' + space;
+    assets.lock(db, 'space1', 'course', space, lock, [10000]);
+    core.create({ ...teacher, space }, id, student.id, lock, 'course', ['manual']);
+    return () => engine.extractRunQuestions(engine.resolveRunRow(space, id))
+      .map((q) => [q.id, q.publicStemMd, q.answers]);
+  }
+  return { db, createRun };
+}
+
+test('K01 清单锁卷 没有 entityId 的章节保留原槽位和默认题干', (t) => {
+  const { createRun } = lockedChapter(t, { id: 'chapter', parentId: null, order: 1 });
+  assert.deepEqual(createRun('space1')(), [['q_1', '第 1 题', null]]);
+});
+
+test('K01 清单锁卷 目标班无母实体时同名子题不能改变异源锁的题干和答案', (t) => {
+  const { db, createRun } = lockedChapter(t, { id: 'chapter', parentId: null, order: 1, entityId: 'q1' });
+  const other = createRun('space2');
+  const before = other();
+  assets.save(db, 'space2', 'q1', {
+    ...question, stemMd: '另一个班级的题干', answers: { kind: 'fill', blanks: [['仅属于乙班']] },
+  });
+  const after = other();
+  assets.save(db, 'space1', 'q1', structuredClone(question));
+  assert.deepEqual(createRun('space1')(), [['q1', question.stemMd, question.answers]]);
+  const fallback = [['course', course.stemMd, null]];
+  assert.deepEqual([before, after], [fallback, fallback]);
+});
