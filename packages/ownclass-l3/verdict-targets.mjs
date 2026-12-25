@@ -1,4 +1,4 @@
-import { readPage } from './delivery.mjs';
+import { readPage, writePage } from './delivery.mjs';
 import { conflict } from './receipts.mjs';
 
 const missing = () => { throw new Error('MISSING_VERDICT'); };
@@ -62,4 +62,64 @@ export function resolveRevocation(get, row, revokedFactId, expectedRevision, tar
         verdictId(row.id, i, manual.casRevision) !== revokedFactId) missing();
   } else checkRevision(expectedRevision, manual.casRevision, false);
   return { i, page, manual };
+}
+
+function refreshManual(get, run, id, i, page, manual, casRevision, winner, prior) {
+  const next = prior ? {
+    factId: prior.payload?.factId, casRevision, evaluationSeq: winner.seq, deliveryId: manual.deliveryId,
+    bp: winner.bp, outcome: winner.bp === 10000 ? 'correct' : winner.bp ? 'partial' : 'incorrect',
+    rationale: prior.payload?.rationale ?? null, revoked: false,
+    gradedBy: get('SELECT actor FROM event_links WHERE seq=?', winner.seq)?.actor,
+    gradedAt: new Date(prior.skeleton.recordedAt).toISOString(),
+  } : { factId: manual.factId, casRevision, revoked: true, revokedAt: new Date().toISOString() };
+  writePage(run, id, i, 'exam', page, { manualVerdict: next });
+  const red = readPage(get, id, i, 'red');
+  if (red.data.teacherComment || red.data.teacherBp !== undefined || next.rationale) {
+    writePage(run, id, i, 'red', red, {
+      teacherComment: next.rationale ?? undefined, teacherBp: next.rationale ? next.bp : undefined,
+    });
+  }
+}
+
+export function createRevoker(db, {
+  atomically, get, run, runFor, once, record, readLinkedEvent, readRunMarks, latestAttempt, reduce, saveState, notify,
+}) {
+  return function revoke(actor, id, token, revokedFactId, expectedRevision, target) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'teacher');
+      const request = { type: 'revoke', revokedFactId, expectedRevision, target };
+      return once(actor, id, request.type, token, request, () => {
+        const { i, page, manual } = resolveRevocation(get, row, revokedFactId, expectedRevision, target);
+        const state = structuredClone(row.state);
+        const slot = state.slots[i];
+        const attempt = latestAttempt(db, row, i);
+        const active = readRunMarks(db, id, i).findLast(m => m.human && m.attempt === attempt.seq);
+        if (!active || active.bp !== manual.bp) missing();
+        const { skeleton: parent, payload } = readLinkedEvent(db, active.seq);
+        if (parent.actorRole !== 'teacher' || parent.graderId !== 'ownclass.teacher-rubric' ||
+            (manual.evaluationSeq !== undefined ? manual.evaluationSeq !== active.seq : payload?.factId !== revokedFactId)) missing();
+        const epoch = slot.errataEpoch ?? Math.max(1, slot.epoch);
+        const type = 'Govern.VerdictRevoked';
+        record(actor, row, state, type, { parent, slot: i, epoch, body: { type, i, epoch } });
+        const marks = readRunMarks(db, id);
+        const result = reduce(JSON.parse(row.weights), state.slots.map(s => s.epoch), marks, true, true);
+        const winner = result.decisions[i]?.win;
+        const casRevision = manual.casRevision + 1;
+        const prior = winner?.human ? readLinkedEvent(db, winner.seq) : null;
+        refreshManual(get, run, id, i, page, manual, casRevision, winner, prior);
+        slot.bp = winner?.bp ?? null;
+        slot.needs_human_recheck = Boolean(winner && winner.epoch < slot.epoch);
+        const events = [];
+        if (state.phase === 'RELEASED' && slot.bp === null) {
+          state.phase = 'SUBMITTED_FROZEN';
+          events.push('Govern.RunUnpublished');
+        }
+        saveState(actor, row, { state, events }, marks);
+        notify(row, 'confirm', state, events);
+        const factId = ('rev_' + id + '_' + i + '_' + casRevision).replace(/[^A-Za-z0-9_.:-]/g, '_');
+        const fact = { factId, casRevision, runSeq: casRevision };
+        return { ack: fact, fact };
+      });
+    });
+  };
 }

@@ -52,7 +52,7 @@ export function createSettlementReader(readRunRow, { readRunEvidence }, reduce) 
     const { decisions, ...summary } = reduce(weights, state.slots.map(s => s.epoch), marks, sealed, true);
     const slots = resolveSlots(state, weights, decisions, resolveSelfReviews(row, attempts, selfReviews));
     const attemptAnchor = marks.findLast(m => m.attempt === undefined);
-    return { state, summary, slots, attemptAnchor };
+    return { state, summary, slots, attemptAnchor, decisions, marks };
   }
 
   function readRunSettlement(db, actor, runId) {

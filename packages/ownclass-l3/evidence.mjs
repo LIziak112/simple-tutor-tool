@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { readLockedPaper } from '../ownclass-l1/assets.mjs';
 import { append, buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../ownclass-l2/kernel.mjs';
 
-export function lockedQuestions(db, row) {
+export function runPaper(db, row) {
   let paper;
   try {
-    paper = readLockedPaper(db, row.space, row.lock);
+    paper = readLockedPaper(db, row.space, row.lock, { versions: row.state.slots.map(s => s.versionId ?? null) });
   } catch (error) {
     if (['LOCK_SOURCE_MISSING', 'COMPONENT_SHAPE', 'SCHEMA_VERSION', 'REVISION_MISMATCH', 'MANIFEST_REVISION'].includes(error.message)) {
       error.code = 'LOCKED_PAPER_UNAVAILABLE';
@@ -15,8 +15,26 @@ export function lockedQuestions(db, row) {
   if (!paper || paper.items.length !== row.state.slots.length) {
     throw Object.assign(new Error('EVENT_CONFLICT'), { code: 'LOCKED_PAPER_UNAVAILABLE' });
   }
+  return paper;
+}
+
+export function lockedQuestions(db, row) {
   // 事件保留整卷修订和槽下标。每题正文只取该下标绑定的冻结子修订。
-  return paper.items.map(item => item.restricted);
+  return runPaper(db, row).items.map(item => item.restricted);
+}
+
+export function questionKeys(db, row) {
+  const parent = JSON.parse(row.target)[2];
+  const { restricted, items } = runPaper(db, row);
+  return items.map((item, i) => {
+    const { originEntityId } = row.state.slots[i];
+    if (originEntityId) return originEntityId;
+    if (restricted.manifest?.items?.length) return item.entityId ?? parent;
+    if (!restricted.questions?.[i]) return parent;
+    const local = item.entityId ?? item.slotId;
+    const duplicate = items.some((other, index) => index !== i && other.entityId === local);
+    return JSON.stringify(duplicate ? [parent, local, item.slotId] : [parent, local]);
+  });
 }
 
 export function exposureFor(state, slot) {

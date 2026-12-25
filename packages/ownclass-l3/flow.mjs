@@ -5,14 +5,14 @@ import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
 import { afterCommit } from '../ownclass-l1/transaction.mjs';
 import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
-import { evidenceWriter, exposureFor, lockedQuestions, recordObservation } from './evidence.mjs';
+import { evidenceWriter, exposureFor, lockedQuestions, questionKeys, recordObservation } from './evidence.mjs';
 import { deliveryFact, frozenDrafts, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
 import { createGradeBatch, createVerdictWriter } from './grading.mjs';
 import { releaseIfReady, start, step } from './run.mjs';
 import { createSettlementReader } from './settlement.mjs';
 import { createReviews } from './reviews.mjs';
 import { createAccessReader, canExtend, publicationAllowed } from './access.mjs';
-import { checkDelivery, targetSlot } from './verdict-targets.mjs';
+import { checkDelivery, createRevoker, targetSlot } from './verdict-targets.mjs';
 
 const ok = (x) => {
   if (!x) throw new Error('INVALID_OR_DENIED');
@@ -285,6 +285,19 @@ export function connect(db, { deferDrain = false } = {}) {
         const cohort = get('SELECT * FROM cohort_sessions WHERE cohort_id=? AND space_id=?', opts.cohortId, t.space);
         ok(cohort && cohort.lock_id === lockId && cohort.entity_id === entity);
       }
+      const state = start(kinds);
+      if (opts.originEntityIds !== undefined) {
+        ok(Array.isArray(opts.originEntityIds) && opts.originEntityIds.length === kinds.length);
+        const questions = lockedQuestions(db, { space: t.space, lock: lockId, state });
+        for (const [i, source] of opts.originEntityIds.entries()) {
+          if (source === null) continue;
+          ok(typeof source === 'string' && source.length);
+          const original = readComponent(db, t.space, source, 'restricted')?.body;
+          ok(original && !original.questions?.length && !original.manifest?.items?.length &&
+            Object.entries(original).every(([k, v]) => isDeepStrictEqual(questions[i][k], v)));
+          state.slots[i].originEntityId = source;
+        }
+      }
       run('INSERT INTO run_order(rid) VALUES(?)', id);
       run(
         'INSERT INTO oc_runs(id,space,student,lock,target,state,score,cohort_id,deadline_override_ms) VALUES(?,?,?,?,?,?,NULL,?,?)',
@@ -293,7 +306,7 @@ export function connect(db, { deferDrain = false } = {}) {
         student,
         lockId,
         target,
-        json(start(kinds)),
+        json(state),
         opts.cohortId ?? null,
         opts.deadlineOverrideMs ?? null,
       );
@@ -448,7 +461,7 @@ export function connect(db, { deferDrain = false } = {}) {
   const runFor = (actor, id, role) => readRunRow(db, actor, id, role);
 
   function notify(row, type, state, events, extraEntities = []) {
-    const previous = all('SELECT target FROM oc_deps WHERE run=?', row.id).map(x => x.target);
+    const previous = all('SELECT target FROM oc_deps WHERE run=? AND json_array_length(target)=3', row.id).map(x => x.target);
     const current = new Set([row.target]);
     const student = { space: row.space, id: row.student };
     for (const name of [...concepts(row.lock), ...extraEntities]) current.add(key(student, name));
@@ -460,10 +473,11 @@ export function connect(db, { deferDrain = false } = {}) {
         else run('DELETE FROM oc_deps WHERE run=? AND target=?', row.id, target);
       }
     }
+    const questions = state.slots.map(s => s.questionKey).filter(Boolean);
     for (const hook of txCommitHooks) {
       hook({
         runId: row.id, spaceId: row.space, studentId: row.student, cmdType: type,
-        prevPhase: row.state.phase, nextPhase: state.phase, events, affectedTargets,
+        prevPhase: row.state.phase, nextPhase: state.phase, events, affectedTargets, questions,
       });
     }
     afterCommit(db, afterWrite);
@@ -471,6 +485,15 @@ export function connect(db, { deferDrain = false } = {}) {
 
   function saveState(actor, row, { state, events, authority = actor.role }, evaluations) {
     const released = state.phase === 'RELEASED';
+    if (released && state.slots.some(s => !s.questionKey)) {
+      const keys = questionKeys(db, { ...row, state });
+      for (const [i, name] of keys.entries()) {
+        state.slots[i].questionKey = name;
+        if (name !== JSON.parse(row.target)[2]) {
+          run('INSERT OR IGNORE INTO oc_deps VALUES(?,?)', row.id, json([row.space, row.student, name, 'question']));
+        }
+      }
+    }
     if (state.phase !== row.state.phase || state.published !== row.state.published) {
       state.policyRevision = (row.state.policyRevision ?? 1) + 1;
     }
@@ -734,8 +757,9 @@ export function connect(db, { deferDrain = false } = {}) {
     ok(typeof targetKey === 'string' && targetKey.trim() && ['slip_exempt', 'shelved', 'reactivate'].includes(action));
     return atomically(() => {
       const target = key(actor, targetKey);
+      const question = json([actor.space, actor.id, targetKey, 'question']);
       const ref = targetEventSeq === null
-        ? get('SELECT run FROM oc_deps WHERE target=? ORDER BY run LIMIT 1', target)
+        ? get('SELECT run FROM oc_deps WHERE target IN (?,?) ORDER BY run LIMIT 1', target, question)
         : get('SELECT run FROM event_links WHERE seq=?', targetEventSeq);
       ok(ref);
       const row = runFor(actor, ref.run, 'student');
@@ -744,7 +768,8 @@ export function connect(db, { deferDrain = false } = {}) {
         const parent = targetEventSeq === null ? null : readLinkedEvent(db, targetEventSeq)?.skeleton;
         if (targetEventSeq !== null) {
           assertEventMatch(parent && parent.lockId === row.lock);
-          ok(get('SELECT 1 FROM oc_deps WHERE run=? AND target=?', row.id, target));
+          ok(get('SELECT 1 FROM oc_deps WHERE run=? AND target IN (?,?)', row.id, target, question));
+          if (row.state.slots.some(s => s.questionKey === targetKey)) ok(row.state.slots[parent.slot]?.questionKey === targetKey);
         }
         const occurred = occurredAtMs ?? Date.now();
         const effectiveOccurredAt = parent?.occurredAt ?? occurred;
@@ -817,41 +842,9 @@ export function connect(db, { deferDrain = false } = {}) {
     });
   }
 
-  function revoke(actor, id, token, revokedFactId) {
-    return atomically(() => {
-      const row = runFor(actor, id, 'teacher');
-      const request = { type: 'revoke', revokedFactId };
-      return once(actor, id, request.type, token, request, () => {
-        const state = structuredClone(row.state);
-        const i = state.slots.findIndex((slot, index) => {
-          const mark = readPage(get, id, index).data.manualVerdict;
-          return mark && !mark.revoked && mark.factId === revokedFactId;
-        });
-        if (i < 0) throw new Error('MISSING_VERDICT');
-        const page = readPage(get, id, i);
-        const casRevision = page.data.manualVerdict.casRevision + 1;
-        const factId = ('rev_' + id + '_' + i + '_' + casRevision).replace(/[^A-Za-z0-9_.:-]/g, '_');
-        writePage(run, id, i, 'exam', page, {
-          manualVerdict: { ...page.data.manualVerdict, casRevision, revoked: true, revokedAt: new Date().toISOString() },
-        });
-        const slot = state.slots[i];
-        const parent = latestAttempt(db, row, i);
-        const marks = readRunMarks(db, id).filter(m => m.attempt !== parent.seq || !m.human);
-        const automatic = marks.findLast(m => m.attempt === parent.seq && m.epoch === slot.epoch);
-        slot.bp = automatic?.bp ?? null;
-        slot.needs_human_recheck = false;
-        const events = [];
-        if (state.phase === 'RELEASED' && slot.bp === null) {
-          state.phase = 'SUBMITTED_FROZEN';
-          events.push('Govern.RunUnpublished');
-        }
-        saveState(actor, row, { state, events }, marks);
-        notify(row, 'confirm', state, events);
-        const fact = { factId, casRevision, runSeq: casRevision };
-        return { ack: fact, fact };
-      });
-    });
-  }
+  const revoke = createRevoker(db, {
+    atomically, get, run, runFor, once, record, readLinkedEvent, readRunMarks, latestAttempt, reduce, saveState, notify,
+  });
 
   function publishCohort(actor, cohortId, token, detail) {
     check(actor);

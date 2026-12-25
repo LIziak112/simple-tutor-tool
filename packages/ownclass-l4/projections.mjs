@@ -2,6 +2,8 @@ import { readEntityComponents, readLockedComponent } from '../ownclass-l1/assets
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
 import { computeRunArbitration, readLinkedEvent } from '../ownclass-l3/flow.mjs';
 import { classifyRetrievalContext } from './classifier.mjs';
+import { gapTimeline, readGapFacets } from './gaps.mjs';
+export { readQuestionGaps } from './gaps.mjs';
 
 const ok = (x, code = 'INVALID_OR_DENIED') => {
   if (!x) throw new Error(code);
@@ -80,38 +82,19 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
   function refoldSingleGapTarget(spaceId, principalId, targetKey, targetVersion) {
     const depTarget = JSON.stringify([spaceId, principalId, targetKey]);
     const releasedRuns = all(
-      `SELECT r.*, l.weights
+      `SELECT DISTINCT r.*, l.weights
        FROM oc_runs r
        JOIN oc_deps d ON d.run = r.id
        JOIN snapshot_locks l ON l.lock_id = r.lock
-       WHERE d.target = ? AND r.space = ? AND r.student = ?
+       WHERE d.target IN (?,?) AND r.space = ? AND r.student = ?
          AND json_extract(r.state, '$.phase') = 'RELEASED'`,
       depTarget,
+      JSON.stringify([spaceId, principalId, targetKey, 'question']),
       spaceId,
       principalId,
     );
 
-    const timeline = [];
-    for (const r of releasedRuns) {
-      const { summary, attemptAnchor } = computeRunArbitration(db, r);
-      if (summary.status !== 'EVALUATED' || summary.score === null || !attemptAnchor) continue;
-      const env = attemptAnchor.envelope;
-      ok(env?.exposure != null && env.ai != null && env.container != null, 'LEGACY_SOURCE');
-      const runEventSeqs = all('SELECT seq FROM event_links WHERE run=? ORDER BY seq', r.id).map((x) => x.seq);
-      timeline.push({
-        kind: 'verdict',
-        occurredAt: attemptAnchor.occurredAt,
-        seq: attemptAnchor.seq,
-        runEventSeqs,
-        runId: r.id,
-        bp: summary.score,
-        needsHumanRecheck: summary.needs_human_recheck,
-        exposureWatermark: env.exposure,
-        aiLevel: env.ai,
-        containerKind: env.container,
-        studentFlag: env.studentFlag,
-      });
-    }
+    const { timeline, question } = gapTimeline(db, releasedRuns, targetKey);
 
     const calibrations = all(
       `SELECT cal_seq, event_seq, action, target_event_seq, effective_occurred_at
@@ -140,7 +123,7 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
       });
     }
 
-    timeline.sort((a, b) => a.occurredAt - b.occurredAt || a.seq - b.seq);
+    timeline.sort((a, b) => a.seq - b.seq);
 
     let status = 'no_gap';
     let lastContactAtMs = null;
@@ -170,12 +153,11 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
         continue;
       }
 
-      if (exemptedSeqs.has(item.seq) || (item.runEventSeqs && item.runEventSeqs.some((s) => exemptedSeqs.has(s)))) {
+      const anchor = { seq: item.seq, runId: item.runId, slot: item.slot, attemptSeq: item.attemptSeq, evaluationSeq: item.evaluationSeq, bp: item.bp };
+      if (item.refs.some(s => exemptedSeqs.has(s))) {
         whyTrace.push({
-          seq: item.seq,
+          ...anchor,
           type: 'verdict_exempted',
-          runId: item.runId,
-          bp: item.bp,
           reason: 'exempted_by_learner_slip_calibration',
         });
         lastContactAtMs = item.occurredAt;
@@ -193,10 +175,8 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
       if (item.bp < 10000) {
         status = 'open_gap';
         whyTrace.push({
-          seq: item.seq,
+          ...anchor,
           type: 'gap_exposed',
-          runId: item.runId,
-          bp: item.bp,
           context: classified.context,
           reason: item.bp === 0 ? 'incorrect_verdict_exposed_gap' : 'partial_verdict_exposed_gap',
         });
@@ -204,30 +184,24 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
         if (classified.clearsGap) {
           status = 'cleared';
           whyTrace.push({
-            seq: item.seq,
+            ...anchor,
             type: 'gap_cleared',
-            runId: item.runId,
-            bp: item.bp,
             context: classified.context,
             reason: classified.reason,
           });
         } else {
           status = 'assisted_fragile';
           whyTrace.push({
-            seq: item.seq,
+            ...anchor,
             type: 'assisted_or_warm_pass',
-            runId: item.runId,
-            bp: item.bp,
             context: classified.context,
             reason: classified.reason,
           });
         }
       } else {
         whyTrace.push({
-          seq: item.seq,
+          ...anchor,
           type: 'mastery_confirmed',
-          runId: item.runId,
-          bp: item.bp,
           context: classified.context,
           reason: classified.reason,
         });
@@ -243,6 +217,7 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
       targetKey,
       version: targetVersion,
       status: finalStatus,
+      ...(question ? { question } : {}),
       releasedRunCount: releasedRuns.length,
       whyTrace,
     };
@@ -282,8 +257,8 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
     }
   }
 
-  core.onTxCommit(({ runId, spaceId, studentId, cmdType, nextPhase, events, affectedTargets }) => {
-    const targetKeys = affectedTargets.map((t) => parseEntityTarget(t).targetKey);
+  core.onTxCommit(({ runId, spaceId, studentId, cmdType, nextPhase, events, affectedTargets, questions = [] }) => {
+    const targetKeys = [...new Set([...affectedTargets.map(t => parseEntityTarget(t).targetKey), ...questions])];
     if (cmdType === 'calibrate') {
       bumpGapTargets(spaceId, studentId, targetKeys);
       return;
@@ -514,38 +489,8 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
     };
   }
 
-  function readMistakeGaps(actor, { includeCleared = true, targetKey = null } = {}) {
-    ok(actor && actor.role === 'student');
-    ok(targetKey === null || (typeof targetKey === 'string' && targetKey.length > 0));
-    const pending = targetKey
-      ? get(
-          "SELECT 1 FROM entity_facets WHERE space_id=? AND principal_id=? AND target_key=? AND projector='gap_v22' AND applied_version < target_version LIMIT 1",
-          actor.space,
-          actor.id,
-          targetKey,
-        )
-      : get(
-          "SELECT 1 FROM entity_facets WHERE space_id=? AND principal_id=? AND projector='gap_v22' AND applied_version < target_version LIMIT 1",
-          actor.space,
-          actor.id,
-        );
-    if (pending) throw new Error('PROJECTION_CATCHUP_PENDING');
-
-    const rows = targetKey
-      ? all(
-          "SELECT facet_json, status FROM entity_facets WHERE space_id=? AND principal_id=? AND target_key=? AND projector='gap_v22' ORDER BY target_key",
-          actor.space,
-          actor.id,
-          targetKey,
-        )
-      : all(
-          "SELECT facet_json, status FROM entity_facets WHERE space_id=? AND principal_id=? AND projector='gap_v22' ORDER BY target_key",
-          actor.space,
-          actor.id,
-        );
-    return rows
-      .filter((r) => r.status !== 'no_gap' && (includeCleared || !['cleared', 'shelved', 'slip_exempt'].includes(r.status)))
-      .map((r) => JSON.parse(r.facet_json));
+  function readMistakeGaps(actor, options) {
+    return readGapFacets(db, actor, options);
   }
 
   async function exportLearningPackZip(actor, { courseId = null, cohortId = null } = {}) {
