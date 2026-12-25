@@ -594,9 +594,9 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   const { nodes: skillNodes } = await buildChangedDagNodes(pSkillOnly, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
   const scChangedNode = skillNodes.find((n) => n.id === 'gate:statechart');
   assert.ok(scChangedNode && skillNodes.some((n) => n.id === 'test:unit:nobuild'));
-  assert.equal(scChangedNode.tier, 0);
+  assert.equal(scChangedNode.tier, 1);
   assert.equal(scChangedNode.slots, 1);
-  assert.deepEqual(scChangedNode.deps, []);
+  assert.deepEqual(scChangedNode.deps, ['fast-build']);
 
   // 验证收编后的 apps/server/** -> unitTestHit、非纳管 .test.mjs -> gatesHit、第三条响应式浏览器 E2E、DSL 外部触发器与 --slice 模式
   assert.deepEqual(DEFAULT_BROWSER_OWNED_E2E_FILES, BROWSER_OWNED_E2E_FILES);
@@ -670,9 +670,9 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   assert.deepEqual(fullNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, repoHasWebDist ? ['fast-build'] : ['fast-build', 'web-build']);
   const scFullNode = fullNodes.find((n) => n.id === 'gate:statechart');
   assert.ok(scFullNode, 'buildFullDagNodes must mount gate:statechart');
-  assert.equal(scFullNode.tier, 0);
+  assert.equal(scFullNode.tier, 1);
   assert.equal(scFullNode.slots, 1);
-  assert.deepEqual(scFullNode.deps, []);
+  assert.deepEqual(scFullNode.deps, ['fast-build']);
 
   const coldDagRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-cold-dag-'));
   t.after(() => fs.rmSync(coldDagRoot, { recursive: true, force: true }));

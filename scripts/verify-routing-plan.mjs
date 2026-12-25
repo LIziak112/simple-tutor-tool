@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { BUILD_TARGETS } from './fast-build.mjs';
+import { BUILD_TARGETS, L0_TYPE_INPUT_GLOBS } from './fast-build.mjs';
 
 export const DEFAULT_BROWSER_OWNED_E2E_FILES = [
   'tests/e2e/production-web-serving.test.mjs',
@@ -30,6 +30,12 @@ const FALLBACK_WEB_EXTERNAL_GLOBS = [
 ];
 const PURE_DOC_FILES = new Set(['AGENTS.md', 'README.md', '运维控制台使用说明.md']);
 const ROOT_INFRA_FILES = new Set(['package.json', 'package-lock.json', 'tsconfig.base.json']);
+const KERNEL_INK_E2E_INPUTS = [
+  'apps/web/src/App.tsx',
+  'packages/{kits/ink-kit,ownclass-plugins,kernel-core}/{package.json,tsconfig.json,src/index.ts}',
+  'packages/ownclass-plugins/src/{drivers/ink-artifact-driver,ink-png}.ts',
+  'packages/kernel-core/src/jcs.ts',
+];
 
 export const BROWSER_IMPACT_GLOBS = [
   'apps/web/src/features/ink/**',
@@ -62,7 +68,10 @@ const V22_SHARED_GLOBS = [
   'packages/md-dsl/src/{v2,lint,spec}/**/*.ts',
   'packages/{contract,grading,md-dsl}/{package,tsconfig}.json',
 ];
-const TEST_ROUTING_INPUTS = ['apps/web/vitest.config.ts', 'scripts/fast-build.mjs'];
+const FAST_BUILD = 'scripts/fast-build.mjs';
+const FAST_TYPECHECK = 'scripts/fast-typecheck.mjs';
+const TYPECHECK_SCRIPTS = [FAST_BUILD, FAST_TYPECHECK];
+const TEST_ROUTING_INPUTS = ['apps/web/vitest.config.ts', FAST_BUILD];
 const NODE_TEST_REPORTER = 'scripts/node-test-reporter.mjs';
 const SQLITE_RUNTIME_GLOB = 'packages/better-sqlite3/{lib/index.js,package.json}';
 const TARGETED_GATE_ROUTES = [
@@ -92,8 +101,10 @@ const TARGETED_GATE_ROUTES = [
   },
   { inputs: [SQLITE_RUNTIME_GLOB], gates: ['tests/gates/p02-v22-guard.test.mjs'] },
   { inputs: TEST_ROUTING_INPUTS, gates: ['tests/gates/p02-test-routing.test.mjs'] },
+  { inputs: [FAST_BUILD], gates: ['tests/gates/p02-consumer-routing.test.mjs'] },
+  { inputs: [...TYPECHECK_SCRIPTS, ...L0_TYPE_INPUT_GLOBS], gates: ['tests/gates/p02-l0-build-inputs.test.mjs'] },
   {
-    inputs: [...TEST_ROUTING_INPUTS, 'scripts/fast-typecheck.mjs', ...V22_MIGRATOR_GLOBS],
+    inputs: [...TEST_ROUTING_INPUTS, FAST_TYPECHECK, ...V22_MIGRATOR_GLOBS],
     gates: ['tests/gates/test-harness-hygiene.test.mjs'],
   },
 ];
@@ -110,7 +121,7 @@ const UNIT_IMPACT_GLOBS = [
   'samples/v2/{练习样例,讲义样例}.md',
   ...V22_MIGRATOR_GLOBS,
   'scripts/check-purity.mjs',
-  'scripts/fast-build.mjs',
+  FAST_BUILD,
   'scripts/v22-guard.mjs',
   'scripts/v22-source-lexer.mjs',
   'tools/oc-guard/**',
@@ -379,7 +390,7 @@ export function planChangedVerification(changedFiles, opts = {}) {
       (/\.[cm]?tsx?$/i.test(f) ||
         /(?:^|\/)tsconfig[^/]*\.json$/i.test(f) ||
         /(?:^|\/)package\.json$/i.test(f) ||
-        f === 'scripts/fast-typecheck.mjs'),
+        TYPECHECK_SCRIPTS.includes(f)),
   );
   const sharedVitestInfraHit = files.some(
     (f) => ROOT_INFRA_FILES.has(f) || f === 'scripts/run-vitest-all.mjs' || f.startsWith('tests/harness/workspace-vitest-aliases.'),
@@ -415,6 +426,11 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const rawTargetedE2e = files.filter((f) => /^tests\/e2e\/[^/]+\.test\.mjs$/.test(f) && !browserSet.has(f));
   if (files.some((f) => f.startsWith('ops/'))) {
     rawTargetedE2e.push('tests/e2e/teacher-backup.test.mjs', 'tests/e2e/ops-hot-backup.test.mjs');
+  }
+  // 这项检查递归读取内核和门户路由源码，也会读到路径匹配的测试文件。
+  if (files.some((f) =>
+    /^apps\/web\/src\/(?:kernel\/.*|portals\/.*routes.*)\.tsx?$/.test(f) || matchesAnyGlob(f, KERNEL_INK_E2E_INPUTS))) {
+    rawTargetedE2e.push('tests/e2e/kernel-ink-pad-and-frontend-decoupling.test.mjs');
   }
   const targetedE2eFiles = [...new Set(rawTargetedE2e)];
   const e2eMode = !sliceMode && broadE2eHit ? 'all' : targetedE2eFiles.length > 0 ? 'targeted' : 'none';

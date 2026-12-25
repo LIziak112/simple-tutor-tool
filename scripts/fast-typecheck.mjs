@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hashL0TypeInputs } from './fast-build.mjs';
 
 if (Number(process.versions.node.split('.')[0]) < 22 || typeof fs.globSync !== 'function') {
   throw new Error(`[fast-typecheck] Requires Node.js >= 22 (repo engine: 24.x), running ${process.version} at ${process.execPath}`);
@@ -268,7 +269,9 @@ function computeTargetInputDigest(cwd, target, ctx) {
   hashFileIfPresent(h, `${pkgDir}/package.json`, path.join(cwd, pkgDir, 'package.json'));
   hashTargetSources(cwd, target, h, ctx);
 
-  for (const ancId of collectAncestors(target, ctx.lookupTarget)) {
+  const ancestors = collectAncestors(target, ctx.lookupTarget);
+  hashL0TypeInputs(h, cwd, [target.id, ...ancestors], ctx.dtsDigestCache);
+  for (const ancId of ancestors) {
     const anc = ctx.lookupTarget(ancId);
     if (!anc) continue;
     const ancPkgDir = path.dirname(anc.tsconfig);
