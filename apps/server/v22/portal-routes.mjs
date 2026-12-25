@@ -548,7 +548,7 @@ export function mountPortalV22Routes({
     const entities = loadSpaceEntities(db, actor.space, { includeDeprecated: isPrivileged, publicOnly: !isPrivileged }).map((r) => {
       return {
         id: r.id,
-        rev: r.rev,
+        rev: isPrivileged ? r.rev : createHash('sha256').update(JSON.stringify(r.publicSlot)).digest('hex'),
         lifecycle: r.lifecycle,
         supersededBy: r.supersededBy,
         type: r.type,
