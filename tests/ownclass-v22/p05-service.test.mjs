@@ -73,7 +73,7 @@ test('P05 K01 作答拒绝未登记的嵌套正文，原操作号可改回合法
 });
 
 // 在可抛库中临时追加受损副本。保留原行及全部触发器，回滚后再从接口核原值。
-async function withAttemptCopy(room, original, mutate, verify) {
+async function withAttemptCopy(room, original, mutate, verify, orphan = false) {
   const db = room.svc.db;
   const skeleton = JSON.parse(original.skeleton_json);
   mutate(skeleton);
@@ -87,7 +87,12 @@ async function withAttemptCopy(room, original, mutate, verify) {
       .run('evt:' + randomUUID(), JSON.stringify(skeleton), original.seq);
     assert.equal(db.prepare('INSERT INTO event_links SELECT ?, run, actor FROM event_links WHERE seq=?')
       .run(seq, original.seq).changes, 1);
-    assert.equal(db.prepare('UPDATE oc_marks SET seq=? WHERE seq=?').run(seq, original.seq).changes, 1);
+    if (orphan) {
+      assert.equal(db.prepare('UPDATE oc_marks SET seq=? WHERE seq=?').run(seq, original.seq).changes, 1);
+    } else {
+      assert.equal(db.prepare('INSERT INTO oc_marks SELECT run,?,slot,attempt,epoch,human FROM oc_marks WHERE seq=?')
+        .run(seq, original.seq).changes, 1);
+    }
     await verify(seq);
   } finally {
     db.exec('ROLLBACK');
@@ -105,8 +110,19 @@ test('P05 K01 教师汇总必须拒读受损作答，逐一恢复后读回原值
   const expected = await rollup(room, run);
   assert.equal(expected.winningAttemptSeq, attempt.seq);
   assert.equal(expected.hadPostRevealOnly, true);
-  await withAttemptCopy(room, original.at(-1), () => {}, async seq => {
-    assert.deepEqual(await rollup(room, run), { ...expected, winningAttemptSeq: seq });
+  await t.test('原作答与副本各有一条完整关联，汇总选择最新一笔', async () => {
+    await withAttemptCopy(room, original.at(-1), () => {}, async seq => {
+      assert.deepEqual(await rollup(room, run), { ...expected, attemptCount: expected.attemptCount + 1, winningAttemptSeq: seq });
+    });
+    assert.deepEqual(events(room.db, run), original);
+    assert.deepEqual(await rollup(room, run), expected);
+  });
+  await t.test('把评分关联移到副本会使原尝试缺边，即使两条正文都合法也须拒绝', async () => {
+    await withAttemptCopy(room, original.at(-1), () => {}, async () => {
+      assert.equal(await rollup(room, run, 403), null);
+    }, true);
+    assert.deepEqual(events(room.db, run), original);
+    assert.deepEqual(await rollup(room, run), expected);
   });
   for (const [name, mutate] of [
     ['未知版本', s => { s.schemaVersion = 9001; }],
@@ -356,19 +372,20 @@ test('P05 新版正式写入持久化判分前驱，L2 与 L3 在重启和移除
   const { readLinkedEvent } = await import('../../packages/ownclass-l3/flow.mjs');
   const revision = createHash('sha256').update(JSON.stringify(question)).digest('hex');
   const rules = [
-    ['Govern', 'student', null, null],
-    ['ObserveAid', 'student', null, null],
-    ['Attempt', 'student', 0, null],
-    ['Govern', 'student', null, null],
-    ['EvaluateSelf', 'student', 0, 7500, 'ownclass.student-self-review', 'v2.2.0'],
-    ['Govern', 'teacher', 0, null],
-    ['Evaluate', 'teacher', 0, 7300, 'ownclass.teacher-rubric', '2.2.0'],
+    ['Govern', 'student', null, 0, null],
+    ['ObserveAid', 'student', null, 0, null],
+    ['Attempt', 'student', 0, 1, null],
+    ['Govern', 'student', null, 0, null],
+    ['EvaluateSelf', 'student', 0, 1, 7500, 'ownclass.student-self-review', 'v2.2.0'],
+    ['Govern', 'teacher', 0, 0, null],
+    ['Evaluate', 'teacher', 0, 1, 7300, 'ownclass.teacher-rubric', '2.2.0'],
   ];
   function verify(erased) {
     for (const [i, row] of rows.entries()) {
-      const [kind, actorRole, slot, bp, graderId = null, ruleVersion = null] = rules[i];
+      const [kind, actorRole, slot, errataEpoch, bp, graderId = null, ruleVersion = null] = rules[i];
+      assert.equal(row.errata_epoch, errataEpoch);
       const skeleton = {
-        schemaVersion: 2, kind, spaceId: space, revision, errataEpoch: 0, slot, graderId, ruleVersion,
+        schemaVersion: 2, kind, spaceId: space, revision, errataEpoch, slot, graderId, ruleVersion,
         parentSeqs: bp === null ? [] : [attempt.seq],
         envelope: { authority: actorRole, authorityWeight: actorRole === 'teacher' ? 9 : 1,
           exposure: i === 0 ? 0 : 2, ai: 0, container: 'assignment', outputForm: 'constructed', studentFlag: null },
@@ -508,9 +525,16 @@ for (const [action, started] of [
     if (started) await bootstrap(room, run);
     // 同一换锁过程先用一致的副本取真实节点和槽，并确认按原题可得满分。
     const submit = await withPortalLock(room, run, false, async db => {
+      const state = portalState(db);
       const { data } = await room.request(student, base + '/bootstrap');
+      assert.deepEqual(portalState(db), state);
       assert.equal(data.value.publicItems[0].publicPayload.stemMd, '一加一等于几？');
       const [{ nodeId, slots }] = data.value.spec.nodes;
+      assert.equal(data.value.initialView.nodes[nodeId].allowedCommands.includes('submit_delivery'), started);
+      if (!started) {
+        const start = await room.request(student, '/write', { run, nonce: 'open_copy', command: { type: 'begin' } });
+        assert.equal(start.data.phase, 'IN_PROGRESS');
+      }
       const [, input] = portalCommands({ runId: run, nodeId, slotId: slots[0].slotId }, '1');
       await room.request(student, base + '/commands', input);
       assert.equal(events(db, run).at(-1).bp, 10000);
@@ -524,8 +548,16 @@ for (const [action, started] of [
         else await rejectPortal(t, room, db, base + '/commands', submit);
       });
     } finally {
+      const before = portalState(room.db);
       const restored = await room.request(student, base + '/bootstrap');
+      assert.deepEqual(portalState(room.db), before);
       assert.equal(restored.data.value.publicItems[0].publicPayload.stemMd, '一加一等于几？');
+      if (!started) {
+        const unopened = await room.request(student, '/view/interaction', { run });
+        assert.equal(unopened.data.phase, 'NOT_STARTED');
+        assert.equal(unopened.data.question, null);
+        await bootstrap(room, run);
+      }
       const native = await room.request(student, '/view/interaction', { run });
       assert.equal(native.data.question.stemMd, '一加一等于几？');
       const result = await room.request(student, base + '/commands', submit);
@@ -541,11 +573,13 @@ test('P05 U 未开场的非法附笔不得触发自动开场，同号纠正后�
   const run = 'run_ink_open';
   room.create(run);
   const base = '/api/kernel/runs/' + run;
-  // 从正式门户取得本题的节点和槽，再撤销这一轮开场。
+  // 从正式门户读取本题的节点和槽，读取本身不应开场。
   let target;
   room.svc.db.exec('BEGIN IMMEDIATE');
   try {
+    const before = portalState(room.svc.db);
     const { data } = await room.request(student, base + '/bootstrap');
+    assert.deepEqual(portalState(room.svc.db), before);
     const [{ nodeId, slots }] = data.value.spec.nodes;
     target = { runId: run, nodeId, slotId: slots[0].slotId };
   } finally {

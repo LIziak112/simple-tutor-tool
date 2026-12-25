@@ -132,16 +132,47 @@ export function assertTime(row, { before, after }) {
 }
 
 export async function bootstrap(room, run, id = student) {
-  const { data } = await room.request(id, `/api/kernel/runs/${run}/bootstrap`);
-  assert.equal(data.ok, true);
-  assert.equal(data.value.runId, run);
-  const { spec, initialView } = data.value;
+  const changes = () => room.svc.db.prepare('SELECT total_changes() AS n').get().n;
+  async function read() {
+    const before = changes();
+    const { data } = await room.request(id, `/api/kernel/runs/${run}/bootstrap`);
+    assert.equal(changes(), before, '读取题面不能开场或写入');
+    assert.equal(data.ok, true);
+    assert.equal(data.value.runId, run);
+    return data.value;
+  }
+  const { phase, cohort } = room.db.prepare(
+    "SELECT json_extract(state,'$.phase') AS phase, cohort_id AS cohort FROM oc_runs WHERE id=?").get(run);
+  if (phase === 'NOT_STARTED') {
+    const { initialView, spec } = await read();
+    assert.deepEqual(events(room.db, run), []);
+    assert.equal(spec.nodes.length, 1);
+    const node = initialView.nodes[spec.nodes[0].nodeId];
+    assert.equal(node.canStartNewAttempt, false);
+    assert.deepEqual(node.attempts, []);
+    assert.equal(node.allowedCommands.includes('submit_delivery'), false);
+    if (cohort) {
+      const { data } = await room.request(id, '/api/student/assignments/' + cohort + '/attempt', {
+        runId: run, feedbackMode: 'after_attempt', redo: false,
+      });
+      assert.equal(data.data.runId, run);
+      assert.equal(data.data.allowedActions.submit, true);
+    } else {
+      const { data } = await room.request(id, '/write', { run, nonce: 'open_' + run, command: { type: 'begin' } });
+      assert.equal(data.phase, 'IN_PROGRESS');
+    }
+  } else {
+    assert.equal(phase, 'IN_PROGRESS');
+  }
+  const { spec, initialView } = await read();
   assert.equal(spec.nodes.length, 1);
   const [{ nodeId, slots }] = spec.nodes;
   assert.equal(slots.length, 1);
   assert.deepEqual(initialView.nodes[nodeId].attempts, []);
   assert.ok(initialView.nodes[nodeId].allowedCommands.includes('submit_delivery'));
-  assert.deepEqual(kinds(events(room.db, run)), ['Govern']);
+  const opening = events(room.db, run);
+  assert.deepEqual(kinds(opening), ['Govern']);
+  assert.deepEqual(JSON.parse(opening[0].payload).body.cmd, { type: 'begin' });
   return { runId: run, nodeId, slotId: slots[0].slotId };
 }
 
