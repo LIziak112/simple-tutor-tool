@@ -6,7 +6,7 @@ import { choice, explanation, markHalf, release, submit } from './fixtures/p08-s
 import { instant } from './fixtures/p09-exam.mjs';
 import {
   aiClass, call, channels, create, createReview, denial, differences, mustRefuse, ok,
-  paper, payload, policy, preview, publishAgain, refused, review, saved, secret, status, withdraw,
+  paper, payload, policy, preview, publishAgain, questions, refused, review, saved, secret, status, withdraw,
 } from './fixtures/p09-ai.mjs';
 
 const native = (room, run, who = room.student) => room.raw(who, '/ai', {
@@ -159,8 +159,47 @@ test('A02 硬截止、延期和交卷待判都不能将闭卷变成开放伴学'
   await t.test('交卷待批时原生学生提案也必须关闭', () => mustRefuse(room, () => native(room, run)));
   await markHalf(room, run);
   assert.equal(room.access(run).ai.canReview, true);
-  await withdraw(room, run);
-  await check('撤榜待重判', 'SUBMITTED_FROZEN');
-  await publishAgain(room, run);
+  room.service.pauseRegrades();
+  try {
+    await withdraw(room, run);
+    await check('撤榜待重判', 'SUBMITTED_FROZEN');
+    await publishAgain(room, run);
+    assert.equal(room.access(run).ai.canReview, true);
+  } finally {
+    room.service.resumeRegrades();
+  }
+});
+
+test('A02 闭卷自动重判再放榜后只允许新版复盘，普通伴学仍关闭', async t => {
+  const room = await aiClass(t);
+  const run = await paper(room, 'closed_regrade', { assistance: 'closed_book_disabled' });
+  await submit(room, run, [choice, explanation]);
+  await release(room, run);
+  await markHalf(room, run);
   assert.equal(room.access(run).ai.canReview, true);
+  const first = ok(await preview(room, 'portal', run));
+  assert.ok(first.opaquePreviewVersion);
+  // 请求回执记录撤榜瞬间。此后按实际放榜状态读，正常调度可能已完成。
+  const replacement = { ...questions[0], answers: { kind: 'choice', index: 0 } };
+  const { data } = await room.request(teacher, '/teacher/errata', {
+    entityId: run.entityId, runs: [run.runId], slot: 0, nonce: 'auto_withdraw',
+    newDescriptor: { type: 'lecture', title: '测验', stemMd: '题干', questions: [replacement, questions[1]] },
+  });
+  assert.equal(data.ok, true);
+  assert.deepEqual(data.results, [{
+    runId: run.runId, phaseAfterErrata: 'SUBMITTED_FROZEN', immediateAckPhase: 'SUBMITTED_FROZEN',
+  }]);
+  await t.waitFor(() => assert.equal(room.access(run).phase, 'RELEASED'), { interval: 25, timeout: 5000 });
+  assert.equal(room.access(run).ai.canReview, true);
+  for (const channel of channels) {
+    const reported = ok(await status(room, channel, run));
+    assert.deepEqual([reported.completed, reported.resolution.usable], [true, false]);
+    await mustRefuse(room, () => create(room, channel, payload(run)));
+    await mustRefuse(room, () => createReview(room, channel, review(run, first.opaquePreviewVersion)));
+    const latest = ok(await preview(room, channel, run));
+    assert.ok(latest.opaquePreviewVersion);
+    assert.notEqual(latest.opaquePreviewVersion, first.opaquePreviewVersion);
+    const task = ok(await createReview(room, channel, review(run, latest.opaquePreviewVersion))).task;
+    assert.equal(task.attemptId, run.attemptId);
+  }
 });
