@@ -43,6 +43,10 @@ export function createReceipts(db) {
     const saved = byOperation.get(operationKey);
     if (saved) {
       const receipt = JSON.parse(saved.receipt);
+      // 早期原生手批把纪元也计入摘要。只认原入口、原命令全文，不补造门户事实。
+      if (options.previousRequest && saved.request_digest === digest(options.previousRequest)) {
+        return { ack: JSON.parse(saved.ack), historical: true };
+      }
       if (saved.request_digest !== requestDigest || (detail && receipt.detail && detail !== receipt.detail)) conflict();
       return { ...receipt.data, ack: JSON.parse(saved.ack) };
     }

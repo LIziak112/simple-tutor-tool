@@ -1,3 +1,4 @@
+import { readPage, writePage } from './delivery.mjs';
 import { conflict } from './receipts.mjs';
 
 function prepareGrades(state, grades) {
@@ -24,15 +25,66 @@ function batchRequest(grades, release) {
   return { type: 'grade', grades: items, release };
 }
 
+// 没有目标字段的入口只能代替对当时唯一交付项的无批语裁定。重放时不再从现有页面猜目标。
+function sameVerdict(input, basis) {
+  const { target, expectedRevision, rationale, detail, bp } = input;
+  if (!basis || !target || rationale || target.scope !== 'slot') return false;
+  return target.deliveryId === basis.deliveryId && target.slotId === basis.slotId &&
+    (target.unitId === undefined || target.unitId === 'auto_' + basis.slotId) &&
+    Object.keys(target).every(k => ['scope', 'deliveryId', 'slotId', 'unitId'].includes(k)) &&
+    (expectedRevision === undefined || expectedRevision === 'append_only' || expectedRevision === basis.previous) &&
+    (detail?.score === undefined || detail.score === bp / 10000);
+}
+
+export function createVerdictWriter(get, run) {
+  return function writeVerdict(actor, row, token, input, origin) {
+    const { id, state } = row;
+    const { slot: i, target, bp, epoch, rationale = null } = input;
+    const slot = state.slots[i];
+    const page = readPage(get, id, i);
+    if (origin === 'confirm' && page.data.manualVerdict?.source !== 'write') return null;
+    const delivery = page.data.deliveries?.at(-1);
+    const previous = page.data.manualVerdict?.casRevision ?? 0;
+    const basis = delivery?.entries?.length === 1
+      ? { deliveryId: delivery.factId, slotId: delivery.entries[0].slotId, previous } : null;
+    const initial = Boolean(basis && previous === 0 && slot.kind === 'manual' && slot.submitted &&
+      slot.bp === null && slot.epoch === epoch && state.phase !== 'NOT_STARTED' && (!target || sameVerdict(input, basis)));
+    // 原生命令的迟到回包和重复批改仍交由状态机处理，不能生成手批事实。
+    if (origin === 'write' && !initial) return null;
+    if (slot.epoch !== epoch) throw new Error('INVALID_OR_DENIED');
+    if (target) {
+      if (delivery?.factId !== target.deliveryId) conflict();
+      if (target.slotId && !delivery.entries.some(entry => entry.slotId === target.slotId)) throw new Error('INVALID_OR_DENIED');
+    }
+    if (typeof input.expectedRevision === 'number' && input.expectedRevision !== previous) conflict();
+    const casRevision = (page.data.lastManualRevision ?? previous) + 1;
+    const factId = ('vrd_' + id + '_' + i + '_' + casRevision).replace(/[^A-Za-z0-9_.:-]/g, '_');
+    const fact = { factId, casRevision, runSeq: casRevision };
+    const gradedAt = new Date().toISOString();
+    const outcome = bp === 10000 ? 'correct' : bp ? 'partial' : 'incorrect';
+    writePage(run, id, i, 'exam', page, {
+      lastManualRevision: undefined,
+      manualVerdict: {
+        factId, operationId: token, casRevision, bp, outcome, rationale, revoked: false, gradedBy: actor.id, gradedAt,
+        ...(['write', 'confirm'].includes(origin) ? { source: 'write' } : {}),
+      },
+    });
+    if (rationale) {
+      writePage(run, id, i, 'red', readPage(get, id, i, 'red'), { teacherComment: rationale, teacherBp: bp, updatedAt: gradedAt });
+    }
+    return { payload: { factId, rationale, bp }, receipt: { fact, basis, initial } };
+  };
+}
+
 export function createGradeBatch(once, commitVerdict, commitPublication) {
-  return function gradeBatch(actor, row, token, { grades, release, portal = false }) {
+  return function gradeBatch(actor, row, token, { grades, release, origin = 'teacher' }) {
     const { id, state } = row;
     const items = prepareGrades(state, grades);
     const first = items[0];
     const request = batchRequest(items, release);
     const stepToken = item => token + ':g:' + item.slot + ':e' + item.epoch;
     const publicationToken = token + ':pub';
-    const commit = item => commitVerdict(actor, id, items.length === 1 ? token : stepToken(item), item);
+    const commit = item => commitVerdict(actor, id, items.length === 1 ? token : stepToken(item), item, origin);
     const result = once(actor, id, request.type, token, request, () => {
       if (!first) {
         return { ack: release ? commitPublication(actor, id) : { phase: state.phase } };
@@ -49,13 +101,18 @@ export function createGradeBatch(once, commitVerdict, commitPublication) {
           token: publicationToken,
         }).ack;
       }
-      return { ...primary, epochs: items.map(item => item.epoch), phase: last.phase };
+      return { ...primary, origin, epochs: items.map(item => item.epoch), phase: last.phase };
     }, {
       body: first ? command(first) : request,
-      token: portal ? token : first ? stepToken(first) : publicationToken,
+      token: origin !== 'teacher' ? token : first ? stepToken(first) : publicationToken,
       detail: first?.detail,
-      ...(portal ? {} : { group: 'grade-and-release', alternateKind: first ? 'publish' : 'grade' }),
+      ...(origin === 'teacher' ? { group: 'grade-and-release', alternateKind: first ? 'publish' : 'grade' } : {}),
+      ...(origin === 'write' ? { previousRequest: command(first) } : {}),
     });
+    if (first && !result.historical && result.origin !== origin) {
+      if ((origin === 'write' || result.origin === 'write') && !result.initial) conflict();
+      if (origin === 'portal' && !sameVerdict(first, result.basis)) conflict();
+    }
     // 门户不传纪元。专用入口如指定纪元，只能重放首次提交实际使用的那一版。
     const epochs = result.epochs ?? [result.epoch];
     for (const [index, grade] of grades.entries()) {

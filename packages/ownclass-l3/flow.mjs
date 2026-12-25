@@ -7,7 +7,7 @@ import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
 import { evidenceWriter, exposureFor, lockedQuestions, recordObservation } from './evidence.mjs';
 import { deliveryFact, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
-import { createGradeBatch } from './grading.mjs';
+import { createGradeBatch, createVerdictWriter } from './grading.mjs';
 import { start, step } from './run.mjs';
 
 const ok = (x) => {
@@ -517,7 +517,12 @@ export function connect(db, { deferDrain = false } = {}) {
       }
     }
     const evaluated = type === 'confirm' || (type === 'grade' && prev.slots[i].bp === null && state.slots[i].bp !== null);
-    if (evaluated) addMark(actor, row, state, cmd, human);
+    if (evaluated) {
+      const payload = type === 'confirm'
+        ? writeVerdict(actor, row, options.token, { slot: i, bp: cmd.bp, epoch }, 'confirm')?.payload
+        : options.verdict;
+      addMark(actor, row, state, cmd, human, payload);
+    }
     const evaluations = readRunMarks(db, id);
     if (evaluated) {
       const slot = state.slots[i];
@@ -542,7 +547,11 @@ export function connect(db, { deferDrain = false } = {}) {
     if (type === 'hint') return observe(actor, id, token).ack;
     return atomically(() => {
       const row = runFor(actor, id, ['begin', 'seal', 'draft'].includes(type) ? 'student' : 'teacher');
-      return once(actor, id, type, token, cmd, () => ({ ack: apply(actor, row, cmd) })).ack;
+      if (type === 'grade' && row.state.slots[i]?.kind === 'manual') {
+        const grades = [{ slot: i, epoch: cmd.epoch, bp: cmd.bp }];
+        return gradeBatch(actor, row, token, { grades, release: false, origin: 'write' }).ack;
+      }
+      return once(actor, id, type, token, cmd, () => ({ ack: apply(actor, row, cmd, { token }) })).ack;
     });
   }
 
@@ -589,14 +598,14 @@ export function connect(db, { deferDrain = false } = {}) {
         seen.add(item.slot);
         return prepareDelivery(questions[item.slot], item);
       });
-      const request = { answers: deliveries.map(d => d.intent), seal };
       const command = item => ({ type: 'attempt', i: item.slot, answer: item.answer });
       const first = deliveries[0];
       const body = first ? command(first) : { type: 'seal' };
+      const request = first ? { answers: deliveries.map(d => d.intent), seal } : body;
       const stepToken = source === 'portal' ? 'sub:' + token : source === 'write' ? token
         : first ? token + ':att:' + first.slot : token + ':seal';
       ok(first || seal);
-      const result = once(actor, id, 'attempt', token, request, () => {
+      const result = once(actor, id, body.type, token, request, () => {
         let active = source === 'write' ? row : beginIfNeeded(actor, row, source === 'exam' ? token + ':begin' : 'auto_begin:' + id);
         if (['SUBMITTED_FROZEN', 'RELEASED'].includes(active.state.phase)) throw new Error('RUN_FROZEN');
         const facts = [];
@@ -606,8 +615,11 @@ export function connect(db, { deferDrain = false } = {}) {
           const current = readPage(get, id, slot);
           const previous = current.data.deliveries ?? [];
           const fact = deliveryFact(active, item, token, previous.length + 1, exposureFor(active.state, slot));
+          const verdict = current.data.manualVerdict;
           writePage(run, id, slot, 'exam', current, {
             deliveries: [...previous, fact], submittedAt: fact.recordedAt,
+            // 重答后不能再显示上次原生手批，保留版本号以免下一笔复用旧事实号。
+            ...(verdict?.source === 'write' ? { manualVerdict: null, lastManualRevision: verdict.casRevision } : {}),
             ...(companionInk ? { companionInk } : {}),
           });
           const cmd = command(item);
@@ -638,7 +650,10 @@ export function connect(db, { deferDrain = false } = {}) {
           active = runFor(actor, id, 'student');
         }
         return { ack, fact: facts[0], autoGraded };
-      }, { body, token: stepToken, detail });
+      }, {
+        body, token: stepToken, detail,
+        ...(source === 'exam' ? { group: 'exam-submit', alternateKind: first ? 'seal' : 'attempt' } : {}),
+      });
       if (result.historical && first) {
         const old = readPage(get, id, first.slot).data.deliveries?.find(d => d.operationId === token);
         if (old) {
@@ -759,33 +774,20 @@ export function connect(db, { deferDrain = false } = {}) {
     });
   }
 
-  function commitVerdict(actor, id, token, input) {
+  const writeVerdict = createVerdictWriter(get, run);
+
+  function commitVerdict(actor, id, token, input, origin) {
     const row = runFor(actor, id, 'teacher');
-    const { slot: i, target, bp, epoch, rationale = null } = input;
+    const { slot: i, target, bp, epoch } = input;
     const cmd = { type: 'grade', i, epoch, bp };
+    const verdict = writeVerdict(actor, row, token, input, origin);
+    if (origin === 'write') {
+      const ack = apply(actor, row, cmd, { verdict: verdict?.payload });
+      return { ack, epoch, ...verdict?.receipt };
+    }
     const state = structuredClone(row.state);
     const slot = state.slots[i];
-    ok(Number.isInteger(bp) && bp >= 0 && bp <= 10000 && slot.epoch === epoch);
-    const page = readPage(get, id, i);
-    const delivery = page.data.deliveries?.at(-1);
-    if (target) {
-      if (delivery?.factId !== target.deliveryId) conflict();
-      ok(!target.slotId || delivery.entries.some(entry => entry.slotId === target.slotId));
-    }
-    const previous = page.data.manualVerdict?.casRevision ?? 0;
-    if (typeof input.expectedRevision === 'number' && input.expectedRevision !== previous) conflict();
-    const casRevision = previous + 1;
-    const factId = ('vrd_' + id + '_' + i + '_' + casRevision).replace(/[^A-Za-z0-9_.:-]/g, '_');
-    const fact = { factId, casRevision, runSeq: casRevision };
-    const gradedAt = new Date().toISOString();
-    const outcome = bp === 10000 ? 'correct' : bp ? 'partial' : 'incorrect';
-    writePage(run, id, i, 'exam', page, {
-      manualVerdict: { factId, operationId: token, casRevision, bp, outcome, rationale, revoked: false, gradedBy: actor.id, gradedAt },
-    });
-    if (rationale) {
-      writePage(run, id, i, 'red', readPage(get, id, i, 'red'), { teacherComment: rationale, teacherBp: bp, updatedAt: gradedAt });
-    }
-    const seq = addMark(actor, row, state, cmd, true, { factId, rationale, bp });
+    const seq = addMark(actor, row, state, cmd, true, verdict.payload);
     Object.assign(slot, { bp, submitted: true, needs_human_recheck: false });
     if (target && (row.policy.disclosure !== 'on_cohort_release' || row.cohort_released === 1)) state.published = true;
     const events = [];
@@ -795,7 +797,7 @@ export function connect(db, { deferDrain = false } = {}) {
     }
     saveState(actor, row, { state, events }, readRunMarks(db, id));
     notify(row, 'confirm', state, events);
-    return { ack: { seq, phase: state.phase }, fact, epoch };
+    return { ack: { seq, phase: state.phase }, epoch, ...verdict.receipt };
   }
 
   const gradeBatch = createGradeBatch(once, commitVerdict, (actor, id) =>
@@ -807,7 +809,7 @@ export function connect(db, { deferDrain = false } = {}) {
       const slot = input.target ? row.state.slots.findIndex((s, index) =>
         readPage(get, id, index).data.deliveries?.some(d => d.factId === input.target.deliveryId)) : input.slot;
       if (!Number.isInteger(slot) || !row.state.slots[slot]) throw new Error('MISSING_VERDICT');
-      return gradeBatch(actor, row, token, { grades: [{ ...input, slot }], release: false, portal: true });
+      return gradeBatch(actor, row, token, { grades: [{ ...input, slot }], release: false, origin: 'portal' });
     });
   }
 
