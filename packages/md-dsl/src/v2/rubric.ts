@@ -4,18 +4,24 @@ import {
   RUBRIC_ITEM_TITLE_MAX_CHARS,
   RUBRIC_ITEMS_MAX,
   RUBRIC_LEVEL_MAX,
-  type Rubric,
+  type Question,
 } from "@tutor/contract";
 import { makeIssue } from "./shared.ts";
 
 const objectiveQuestionTypes = new Set(["judge", "choice", "multi"]);
 
+type Rubric = NonNullable<Question["rubric"]>;
 type RubricItemFields = Omit<Rubric["items"][number], "id">;
 
 function parseRubricItem(text: string): RubricItemFields | string {
   const stripped = text.replace(/^(?:[-*+]|\d+[.)])\s+/, "");
   const splitAt = stripped.search(/[：:]/);
-  const title = (splitAt === -1 ? stripped : stripped.slice(0, splitAt)).trim();
+  const label = (splitAt === -1 ? stripped : stripped.slice(0, splitAt)).trim();
+  const weight = /\{weightBp=([1-9]\d{0,4})\}$/.exec(label);
+  const title = weight ? label.slice(0, weight.index).trim() : label;
+  if (/\{\s*weightBp\s*[=＝]/i.test(title) || (weight && Number(weight[1]) > 10000)) {
+    return "量表项权重请写成「项名{weightBp=6000}」，填 1 至 10000 的整数";
+  }
   const desc = splitAt === -1 ? "" : stripped.slice(splitAt + 1).trim();
   if (title === "" || title.length > RUBRIC_ITEM_TITLE_MAX_CHARS) {
     return `量表项「${stripped.slice(0, 20)}」不合法：项名不能为空且不超过 ${RUBRIC_ITEM_TITLE_MAX_CHARS} 字`;
@@ -23,7 +29,11 @@ function parseRubricItem(text: string): RubricItemFields | string {
   if (desc.length > RUBRIC_ITEM_DESC_MAX_CHARS) {
     return `量表项「${title}」的说明超过 ${RUBRIC_ITEM_DESC_MAX_CHARS} 字`;
   }
-  return desc === "" ? { title } : { title, desc };
+  return {
+    title,
+    ...(desc === "" ? {} : { desc }),
+    ...(weight ? { weightBp: Number(weight[1]) } : {}),
+  };
 }
 
 /**

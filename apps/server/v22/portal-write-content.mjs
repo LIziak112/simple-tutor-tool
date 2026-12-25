@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { parseDocument, wrapSingleQuestionMd } from '@tutor/md-dsl';
+import { compileParsedSlots, lintDocument, publicDocumentBody, wrapSingleQuestionMd } from '@tutor/md-dsl';
 import { deprecateEntity, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import {
   buildActorProfile,
@@ -33,7 +33,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
 
   function parseMarkdownForImport(markdown, filename = 'import.md') {
     const baseTitle = String(filename || 'import.md').replace(/\.[^.]+$/, '').trim() || '未命名文档';
-    const parsed = parseDocument(String(markdown ?? ''));
+    const { parsed } = lintDocument(String(markdown ?? ''));
     const kind = parsed?.frontmatter?.kind || (parsed?.units?.length > 0 && !parsed?.lectures?.length ? 'practice' : 'lecture');
     const typeDistribution = {};
     let questionCount = 0;
@@ -129,7 +129,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
       save(db, 'shared_library', sharedId, {
         type: 'lecture',
         title: sanitizePublicText(ent.title, safeBase),
-        stemMd: sanitizePublicText(md, safeBase),
+        stemMd: sanitizePublicText(publicDocumentBody(md), safeBase),
         rawSharedMarkdown: md,
         filename,
         sharedKind: expectedKind === 'unit' ? 'practice' : (ent.restrictedSlot?.kind === 'lesson' ? 'lesson' : 'lecture'),
@@ -146,6 +146,12 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
   function commitImportInternal(actor, params) {
     const markdown = String(params?.markdown ?? '');
     const filename = String(params?.filename ?? 'import.md');
+    const { info } = buildPreviewPayload(markdown, filename, actor.space);
+    const failure = info.issues.find((issue) => issue.level === 'error');
+    if (failure) return err(400, 'LINT_ERROR', failure.message, { _issues: info.issues });
+    const slots = compileParsedSlots(info.parsed);
+    let cursor = 0;
+    const publicBody = publicDocumentBody(markdown);
     let folderId = params?.folderId ?? null;
     if (!folderId && typeof params?.folderName === 'string' && params.folderName.trim()) {
       const fname = params.folderName.trim();
@@ -160,11 +166,6 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
         }));
         folderId = fid;
       }
-    }
-    const { info } = buildPreviewPayload(markdown, filename, actor.space);
-    const hardErrors = info.issues.filter((i) => i.level === 'error');
-    if (hardErrors.length > 0) {
-      return err(400, 'LINT_ERROR', hardErrors[0].message || 'Markdown 语法存在错误', { _issues: info.issues });
     }
     const existing = new Map(loadSpaceEntities(db, actor.space, { includeDeprecated: true }).map((e) => [e.id, e]));
     const now = new Date().toISOString();
@@ -183,7 +184,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
           const qEntId = `q_${rawUnitId}_${qLocalId}`;
           const prevQ = existing.get(qEntId);
           const nextVer = (Number(prevQ?.restrictedSlot?.version) || 0) + 1;
-          const qDesc = buildQuestionDescriptorFromDsl(q, {
+          const qDesc = buildQuestionDescriptorFromDsl(slots[cursor++], {
             unitId: rawUnitId,
             questionLocalId: qLocalId,
             order: idx,
@@ -204,7 +205,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
           {
             type: 'lecture',
             title: sanitizePublicText(unitTitle, rawUnitId),
-            stemMd: sanitizePublicText(markdown, unitTitle),
+            stemMd: sanitizePublicText(publicBody, unitTitle),
             fullUnitMarkdown: markdown,
             topic: u.topic ?? info.parsed?.frontmatter?.topic ?? null,
             folderId,
@@ -232,7 +233,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
           {
             type: 'lecture',
             title: sanitizePublicText(title, '讲义'),
-            stemMd: sanitizePublicText(lecMd, title),
+            stemMd: sanitizePublicText(publicDocumentBody(lecMd), title),
             fullMarkdown: lecMd,
             kind: info.kind === 'lesson' ? 'lesson' : 'lecture',
             topic: lec.topic ?? info.parsed?.frontmatter?.topic ?? null,
@@ -328,23 +329,34 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
         const qEnt = entities.find((e) => candidates.includes(e.id) || e.restrictedSlot?.questionLocalId === qId);
         if (!qEnt) return err(404, 'QUESTION_NOT_FOUND', '题目不存在');
         const srcMd = String(params?.request?.sourceMd ?? '');
-        const parsed = parseDocument(srcMd.includes('---') ? srcMd : wrapSingleQuestionMd(srcMd));
-        const dslQ = parsed?.units?.[0]?.questions?.[0];
-        const nextVer = Math.max(2, (Number(qEnt.restrictedSlot?.version) || 1) + 1);
-        const desc = dslQ
-          ? buildQuestionDescriptorFromDsl(dslQ, {
-              ...(qEnt.restrictedSlot ?? {}),
-              version: nextVer,
-              sourceMd: srcMd,
-              updatedAt: now,
-            })
-          : {
-              ...(qEnt.restrictedSlot ?? qEnt.publicSlot),
-              stemMd: sanitizePublicText(srcMd, qId),
-              version: nextVer,
-              sourceMd: srcMd,
-              updatedAt: now,
-            };
+        const previous = qEnt.restrictedSlot;
+        const nextVer = Math.max(2, (Number(previous.version) || 1) + 1);
+        const metadata = { version: nextVer, sourceMd: srcMd, updatedAt: now };
+        let desc;
+        let issues = [];
+        const document = /^---\s*$/m.test(srcMd.split(/\r?\n/, 1)[0]);
+        if (document || /:::/u.test(srcMd)) {
+          const owner = previous.unitId || unitId || 'unit';
+          const context = previous.materials?.map((material) => material.sourceMd) ?? [];
+          const md = document ? srcMd : wrapSingleQuestionMd(owner, [...context, srcMd].join('\n\n'));
+          const { parsed } = lintDocument(md, { unitId: owner, questionStartNumber: (previous.order ?? 0) + 1 });
+          issues = parsed.issues;
+          const failure = issues.find((issue) => issue.level === 'error');
+          if (failure) return err(400, 'LINT_ERROR', failure.message, { _issues: issues });
+          const slots = compileParsedSlots(document ? parsed : { ...parsed, groups: previous.groups });
+          const [slot] = slots;
+          if (slots.length !== 1 || (previous.questionLocalId && slot.id !== previous.questionLocalId)) {
+            return err(400, 'INVALID_DSL', '请只编辑当前题目并保留原题号');
+          }
+          desc = buildQuestionDescriptorFromDsl(slot, {
+            ...(previous.unitId && { unitId: previous.unitId }),
+            ...(previous.questionLocalId && { questionLocalId: previous.questionLocalId }),
+            ...(previous.order !== undefined && { order: previous.order }),
+            ...metadata,
+          });
+        } else {
+          desc = { ...previous, stemMd: sanitizePublicText(srcMd, qId), ...metadata };
+        }
         save(db, actor.space, qEnt.id, desc, { lifecycle: qEnt.lifecycle });
         return {
           ok: true,
@@ -354,7 +366,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
             type: desc.type || 'solve',
             difficulty: desc.difficulty || 1,
             knowledge: desc.knowledge || [],
-            issues: parsed?.issues ?? [],
+            issues,
           },
         };
       }
@@ -387,7 +399,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
             ...(ent.restrictedSlot ?? {}),
             type: 'lecture',
             title: sanitizePublicText(title, '讲义'),
-            stemMd: sanitizePublicText(md, title),
+            stemMd: sanitizePublicText(publicDocumentBody(md), title),
             fullMarkdown: md,
             updatedAt: now,
           },
