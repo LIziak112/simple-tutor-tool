@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 import { createKernelProjectionEngine, parseSlotIndex, renderMinimalInkPng, sha256Hex } from './portal-kernel-projection.mjs';
 
-export function createKernelGateway({ db, stores, core, projections, uuidMapper }) {
+export function createKernelGateway({ db, stores, core, uuidMapper }) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
-  const kp = createKernelProjectionEngine({ db, stores, core, projections, uuidMapper });
+  const kp = createKernelProjectionEngine({ db, stores, uuidMapper });
   const {
     readJsonPage,
     writeJsonPage,

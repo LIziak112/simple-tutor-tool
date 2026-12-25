@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { readLockedComponent } from '../ownclass-l1/assets.mjs';
+import { readLockedPaper } from '../ownclass-l1/assets.mjs';
 import { append, buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../ownclass-l2/kernel.mjs';
 
 export function lockedQuestions(db, row) {
-  const locked = readLockedComponent(db, row.lock);
-  if (!locked) throw new Error('EVENT_CONFLICT');
-  const body = locked.restricted;
-  return body.questions ?? body.items ?? [body];
+  const paper = readLockedPaper(db, row.space, row.lock);
+  if (!paper || paper.items.length !== row.state.slots.length) throw new Error('EVENT_CONFLICT');
+  // 事件保留整卷修订和槽下标。每题正文只取该下标绑定的冻结子修订。
+  return paper.items.map(item => item.restricted);
 }
 
 export function exposureFor(state, slot) {

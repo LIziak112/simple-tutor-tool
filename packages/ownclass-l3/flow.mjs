@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readComponent, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
-import { afterCommit, transactionScope } from '../ownclass-l1/transaction.mjs';
+import { afterCommit } from '../ownclass-l1/transaction.mjs';
 import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
 import { evidenceWriter, exposureFor, lockedQuestions, recordObservation } from './evidence.mjs';
@@ -410,7 +410,7 @@ export function connect(db, { deferDrain = false } = {}) {
   }
 
   function atomically(work) {
-    return transactionScope(db, () => transaction(db, work));
+    return transaction(db, work);
   }
 
   function afterWrite() {
