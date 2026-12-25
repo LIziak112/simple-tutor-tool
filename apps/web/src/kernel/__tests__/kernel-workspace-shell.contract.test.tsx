@@ -435,6 +435,9 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
       if (path === `/api/kernel/runs/${RUN_ID}/bootstrap`) {
         boots.push(phase);
         const view = fixture.buildView();
+        if (!view.nodes || !view.nodes[Q1] || !view.nodes[Q2] || !view.nodes[Q3]) {
+          throw new Error('直链测试的作答视图必须包含三道题。');
+        }
         const nodes = Object.fromEntries(Object.entries(view.nodes).map(([id, node]) => [id, extended ? node : {
           ...node, canStartNewAttempt: false, allowedCommands: [],
         }]));
