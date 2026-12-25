@@ -25,6 +25,33 @@ function extractH1Title(md, fallback = '未命名文档') {
   return m?.[1]?.trim() || fallback;
 }
 
+// 材料槽可以由同组的其他题绑定。单题编辑时只替换待改片段，其他题以当前实体原稿为准。
+function questionEditContext(entities, target, owner, source) {
+  const byId = new Map(entities.map((entity) => [entity.id, entity]));
+  const items = byId.get(owner)?.manifestSlot?.items ?? [];
+  const position = items.findIndex((item) => item.entityId === target.id);
+  const siblings = position < 0 ? [target] : items.map((item) => byId.get(item.entityId));
+  const materials = new Map();
+  const groups = new Map();
+  for (const entity of siblings) {
+    for (const mat of entity?.restrictedSlot?.materials ?? []) materials.set(mat.id, mat.sourceMd);
+    for (const group of entity?.restrictedSlot?.groups ?? []) groups.set(group.id, group.sourceMd);
+  }
+  const shared = materials.size > 0 || groups.size > 0;
+  const questions = shared ? siblings.map((entity) => {
+    if (entity === target) return source;
+    if (!entity?.restrictedSlot?.sourceMd || entity.lifecycle === 'deprecated') throw new Error('ENTITY_NOT_FOUND');
+    return entity.restrictedSlot.sourceMd;
+  }) : [source];
+  const body = [...materials.values(), ...groups.values(), ...questions].join('\n\n');
+  return {
+    md: wrapSingleQuestionMd(owner, body),
+    position: shared && position >= 0 ? position : 0,
+    count: questions.length,
+    start: shared && position >= 0 ? 1 : (target.restrictedSlot.order ?? 0) + 1,
+  };
+}
+
 export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignmentMutateOp }) {
   const { toContractUuid, fromContractUuid } = uuidMapper;
   const get = (sql, ...args) => db.prepare(sql).get(...args);
@@ -324,9 +351,10 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
       case 'teacher.updateQuestion': {
         const qId = String(params?.id ?? '');
         const unitId = params?.unitId ? String(params.unitId) : '';
-        const candidates = [unitId ? `q_${unitId}_${qId}` : null, qId].filter(Boolean);
         const entities = loadSpaceEntities(db, actor.space, { includeDeprecated: true });
-        const qEnt = entities.find((e) => candidates.includes(e.id) || e.restrictedSlot?.questionLocalId === qId);
+        const qEnt = entities.find((e) => unitId && e.id === `q_${unitId}_${qId}`) ??
+          entities.find((e) => (!unitId || e.restrictedSlot.unitId === unitId) &&
+            (e.id === qId || e.restrictedSlot.questionLocalId === qId));
         if (!qEnt) return err(404, 'QUESTION_NOT_FOUND', '题目不存在');
         const srcMd = String(params?.request?.sourceMd ?? '');
         const previous = qEnt.restrictedSlot;
@@ -337,15 +365,16 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
         const document = /^---\s*$/m.test(srcMd.split(/\r?\n/, 1)[0]);
         if (document || /:::/u.test(srcMd)) {
           const owner = previous.unitId || unitId || 'unit';
-          const context = previous.materials?.map((material) => material.sourceMd) ?? [];
-          const md = document ? srcMd : wrapSingleQuestionMd(owner, [...context, srcMd].join('\n\n'));
-          const { parsed } = lintDocument(md, { unitId: owner, questionStartNumber: (previous.order ?? 0) + 1 });
+          const context = document
+            ? { md: srcMd, count: 1, position: 0, start: (previous.order ?? 0) + 1 }
+            : questionEditContext(entities, qEnt, owner, srcMd);
+          const { parsed } = lintDocument(context.md, { unitId: owner, questionStartNumber: context.start });
           issues = parsed.issues;
           const failure = issues.find((issue) => issue.level === 'error');
           if (failure) return err(400, 'LINT_ERROR', failure.message, { _issues: issues });
-          const slots = compileParsedSlots(document ? parsed : { ...parsed, groups: previous.groups });
-          const [slot] = slots;
-          if (slots.length !== 1 || (previous.questionLocalId && slot.id !== previous.questionLocalId)) {
+          const slots = compileParsedSlots(parsed);
+          const slot = slots[context.position];
+          if (slots.length !== context.count || !slot || (previous.questionLocalId && slot.id !== previous.questionLocalId)) {
             return err(400, 'INVALID_DSL', '请只编辑当前题目并保留原题号');
           }
           desc = buildQuestionDescriptorFromDsl(slot, {
@@ -355,6 +384,7 @@ export function createContentWriteHandler({ db, uuidMapper, handleCourseAssignme
             ...metadata,
           });
         } else {
+          if (previous.materials?.length || previous.groups?.length) return err(400, 'INVALID_DSL', '请保留完整题目与材料引用');
           desc = { ...previous, stemMd: sanitizePublicText(srcMd, qId), ...metadata };
         }
         save(db, actor.space, qEnt.id, desc, { lifecycle: qEnt.lifecycle });

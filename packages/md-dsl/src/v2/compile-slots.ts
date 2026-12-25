@@ -12,6 +12,7 @@ import {
 } from "@tutor/contract";
 import { SKIP, visit } from "unist-util-visit";
 import { lintDocument } from "../lint/lint.ts";
+import { visitMaterialSlots } from "./materials.ts";
 import { studentStemMd, stemMdLeaksAnswers } from "./public-stem.ts";
 import { expandSelectionIds } from "./references.ts";
 import {
@@ -45,20 +46,24 @@ function publicMaterial(mat: Material, refs: MaterialRef[]) {
   }
 
   const lines = mat.contentMd.split(/\r?\n/);
-  const blocks: string[] = [];
+  const tree = processor.parse(mat.contentMd);
+  const ranges: [number, number][] = [];
   let index = 0;
-  for (const child of processor.parse(mat.contentMd).children) {
+  for (const child of tree.children) {
     if (!isContainer(child) || canonicalName(child) !== "seg") continue;
-    if (selected.has(ids[index++])) blocks.push(sliceLines(lines, ...lineRange(child)));
+    if (selected.has(ids[index++])) ranges.push(lineRange(child));
   }
-  if (!blocks.length || blocks.length !== selected.size) throw new SlotCompilationError("材料分段与引用不一致");
-  const contentMd = blocks.join("\n\n");
+  if (!ranges.length || ranges.length !== selected.size) throw new SlotCompilationError("材料分段与引用不一致");
+  const contentMd = ranges.map(([start, end]) => sliceLines(lines, start, end)).join("\n\n");
+  const shown = new Set<string>();
+  visitMaterialSlots(tree, (id, line) => {
+    if (ranges.some(([start, end]) => start <= line && line <= end)) shown.add(id);
+  });
   return {
     ...visible,
     contentMd,
     anchors: visible.anchors.filter((a) => selected.has(a.id)).map((a, order) => ({ ...a, order })),
-    slots: visible.slots.filter((s) => contentMd.includes("{{" + s.id + "}}"))
-      .map((s, order) => ({ ...s, order })),
+    slots: visible.slots.filter((s) => shown.has(s.id)),
     mediaPaths: visible.mediaPaths.filter((src) => contentMd.includes(src)),
   };
 }

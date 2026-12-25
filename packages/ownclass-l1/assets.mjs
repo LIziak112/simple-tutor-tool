@@ -46,6 +46,14 @@ const invalidExtension = extendedKeys.map((key) => {
     OR ${invalidPublicValue(variants[0].properties[key], 'field')}`;
 }).join('\n');
 
+const projectionOrigin = `CREATE TABLE IF NOT EXISTS entity_projection_origin(
+  space_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  rev TEXT NOT NULL,
+  PRIMARY KEY(space_id,entity_id),
+  FOREIGN KEY(space_id,entity_id) REFERENCES entities(space_id,id) ON DELETE CASCADE
+) STRICT;`;
+
 export const assets = `
 CREATE TABLE IF NOT EXISTS entities(
   space_id TEXT,
@@ -64,6 +72,13 @@ CREATE TABLE IF NOT EXISTS entity_components(
   PRIMARY KEY(space_id, id, slot),
   FOREIGN KEY(space_id, id) REFERENCES entities ON DELETE CASCADE
 ) STRICT;
+${projectionOrigin}
+CREATE TRIGGER IF NOT EXISTS protect_projection_insert BEFORE INSERT ON entity_projection_origin
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE');END;
+CREATE TRIGGER IF NOT EXISTS protect_projection_update BEFORE UPDATE ON entity_projection_origin
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE');END;
+CREATE TRIGGER IF NOT EXISTS retire_projection AFTER UPDATE OF rev ON entities
+BEGIN DELETE FROM entity_projection_origin WHERE space_id=OLD.space_id AND entity_id=OLD.id;END;
 CREATE TRIGGER IF NOT EXISTS component_version_insert BEFORE INSERT ON entities
 WHEN NEW.component_schema_version IS NOT 2 BEGIN SELECT RAISE(ABORT,'SCHEMA_VERSION'); END;
 CREATE TRIGGER IF NOT EXISTS component_version_update BEFORE UPDATE ON entities
@@ -235,6 +250,7 @@ const componentTable = (slots) => ddlTokens(`CREATE TABLE entity_components(
   PRIMARY KEY(space_id,id,slot),FOREIGN KEY(space_id,id) REFERENCES entities ON DELETE CASCADE) STRICT`);
 const dualSlots = componentTable("'public','restricted'");
 const tripleSlots = componentTable("'public','restricted','manifest'");
+const projectionTable = ddlTokens(projectionOrigin.replace('IF NOT EXISTS ', '').slice(0, -1));
 const entityTable = (extra) => ddlTokens(`CREATE TABLE entities(
   space_id TEXT,id TEXT,rev TEXT NOT NULL,${extra} PRIMARY KEY(space_id,id)) STRICT`);
 const lifecycleFields = "lifecycle TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('incubating','active','deprecated')),superseded_by TEXT,";
@@ -254,13 +270,17 @@ function prepareComponentRead(db, sql) {
 }
 
 function componentLayout(db) {
-  const tables = prepareComponentRead(db, "SELECT name,sql FROM sqlite_schema WHERE name IN ('entities','entity_components')").all();
+  const tables = prepareComponentRead(db, `SELECT name,sql FROM sqlite_schema WHERE type='table'
+    AND name IN ('entities','entity_components','entity_projection_origin','snapshot_lock_items')`).all();
   if (!tables.length) return null;
   const ddl = Object.fromEntries(tables.map(({ name, sql }) => [name, ddlTokens(sql)]));
+  const origin = Boolean(ddl.entity_projection_origin);
+  if (origin && ddl.entity_projection_origin !== projectionTable) throw new Error('LEGACY_SOURCE');
+  const bound = Boolean(ddl.snapshot_lock_items);
   const dual = ddl.entity_components === dualSlots;
   if (!dual && ddl.entity_components !== tripleSlots) throw new Error('LEGACY_SOURCE');
-  if (!dual && ddl.entities === currentEntities) return { dual, versioned: true, legacy: false };
-  if (ddl.entities === upgradedEntities) return { dual, versioned: true, legacy: true };
+  if (!dual && ddl.entities === currentEntities) return { dual, origin, bound, versioned: true, legacy: false };
+  if (ddl.entities === upgradedEntities) return { dual, origin, bound, versioned: true, legacy: true };
   if (ddl.entities === legacyEntities || (dual && ddl.entities === originalEntities)) {
     return { dual, versioned: false, legacy: true };
   }
@@ -269,9 +289,35 @@ function componentLayout(db) {
 
 export function prepareComponentSchema(db) {
   const layout = componentLayout(db);
+  if (layout?.versioned && !layout.origin && !layout.bound) rememberOriginalProjections(db);
   if (!layout || layout.versioned) return;
   ensureL1Columns(db);
   db.exec('ALTER TABLE entities ADD COLUMN component_schema_version INTEGER NOT NULL DEFAULT 0 CHECK(component_schema_version IN (0,2))');
+}
+
+// 旧 v2 已有字数、排序和材料等受限字段，但当时的公开投影没有它们。
+// 只在首次安装锁卷表的事务内核对原文并登记来源，之后只能随实体重存或删除而撤销。
+function rememberOriginalProjections(db) {
+  db.exec(projectionOrigin);
+  const insert = db.prepare('INSERT INTO entity_projection_origin(space_id,entity_id,rev) VALUES(?,?,?)');
+  const candidates = db.prepare(`SELECT e.space_id,e.id,e.rev,p.body AS pub,r.body AS raw
+    FROM entities e JOIN entity_revisions r USING(space_id,id,rev)
+    JOIN entity_components p ON p.space_id=e.space_id AND p.id=e.id AND p.slot='public'
+    JOIN entity_components s ON s.space_id=e.space_id AND s.id=e.id AND s.slot='restricted'
+    WHERE e.component_schema_version=2 AND r.body=s.body
+      AND (${extendedKeys.map((key) => `instr(s.body,'"${key}":')>0`).join(' OR ')})`);
+  for (const row of candidates.iterate()) {
+    try {
+      const q = assertComponent('restricted', JSON.parse(row.raw));
+      if (!extendedKeys.some((key) => Object.hasOwn(q, key)) || JSON.stringify(q) !== row.raw ||
+          createHash('sha256').update(row.raw).digest('hex') !== row.rev ||
+          JSON.stringify(projectPublic(q, false, undefined, true)) !== row.pub) continue;
+    } catch {
+      // 损坏的旧行不取得兼容资格，继续由读取端逐行拒绝。
+      continue;
+    }
+    insert.run(row.space_id, row.id, row.rev);
+  }
 }
 
 export function ensureL1Columns(db) {
@@ -545,7 +591,10 @@ function verifyRevision(revision, slots, allowOriginalPair, checked, legacy = fa
 }
 
 function componentColumns(layout) {
-  return `e.rev, ${layout.versioned ? 'e.component_schema_version' : '0'} AS sourceVersion, c.slot, c.body, ${validBody}`;
+  const old = layout.origin ? `EXISTS(SELECT 1 FROM entity_projection_origin o
+    WHERE o.space_id=e.space_id AND o.entity_id=e.id AND o.rev=e.rev)` : '0';
+  return `e.rev, ${layout.versioned ? 'e.component_schema_version' : '0'} AS sourceVersion,
+    ${old} AS oldProjection,c.slot,c.body,${validBody}`;
 }
 
 function decodeEntity(rows, layout, checked) {
@@ -557,8 +606,9 @@ function decodeEntity(rows, layout, checked) {
   if (!isDeepStrictEqual(slots.get('restricted').body.manifest, slots.get('manifest')?.body)) {
     throw new Error('COMPONENT_SHAPE');
   }
-  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual, checked, sourceVersion === 0);
-  return { revision, sourceVersion, slots };
+  const oldProjection = Boolean(rows[0].oldProjection);
+  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual, checked, sourceVersion === 0 || oldProjection);
+  return { revision, sourceVersion, slots, oldProjection };
 }
 
 function readComponents(db, space, id, layout = componentLayout(db), checked) {
@@ -635,21 +685,24 @@ export function readLockSource(db, space, id) {
 }
 
 export function readLockedComponent(db, lockId) {
+  const layout = componentLayout(db);
+  const version = layout?.bound ? `(SELECT source_version FROM snapshot_lock_items i
+    WHERE i.lock_id=l.lock_id AND i.position=-1)` : 'NULL';
   const rows = prepareComponentRead(db, `
-    WITH locked AS (SELECT rev,errata_epoch,public,restricted FROM snapshot_locks WHERE lock_id=?),
+    WITH locked AS (SELECT rev,errata_epoch,public,restricted,${version} AS sourceVersion
+      FROM snapshot_locks l WHERE lock_id=?),
     slots AS (
-      SELECT rev,errata_epoch,'public' AS slot,public AS body FROM locked
-      UNION ALL SELECT rev,errata_epoch,'restricted',restricted FROM locked
+      SELECT rev,errata_epoch,sourceVersion,'public' AS slot,public AS body FROM locked
+      UNION ALL SELECT rev,errata_epoch,sourceVersion,'restricted',restricted FROM locked
     )
-    SELECT rev,errata_epoch,slot,body,${validBody} FROM slots
+    SELECT rev,errata_epoch,sourceVersion,slot,body,${validBody} FROM slots
   `).all(lockId);
   if (!rows.length) return null;
-  const revision = rows[0].rev;
-  const slots = decodeSlots(rows, fieldRegistry.version);
-  // 锁没有独立版本。只有原双槽表可能同时留有最早的精简投影和升级后的完整投影。
-  const ddl = prepareComponentRead(db, "SELECT sql FROM sqlite_schema WHERE type='table' AND name='entity_components'").get()?.sql;
-  const old = rows[0].errata_epoch === 0;
-  verifyRevision(revision, slots, old && ddl && ddlTokens(ddl) === dualSlots, undefined, old);
+  const { rev: revision, sourceVersion, errata_epoch: epoch } = rows[0];
+  const slots = decodeSlots(rows, sourceVersion ?? fieldRegistry.version);
+  // 只有发布绑定出现之前的旧锁没有记录组件版本。
+  const old = sourceVersion === 0 || (sourceVersion === null && epoch === 0);
+  verifyRevision(revision, slots, old && layout?.dual, undefined, old);
   return { revision, public: slots.get('public').body, restricted: slots.get('restricted').body };
 }
 
@@ -745,6 +798,11 @@ function preparePaper(db, space, id, weights) {
     assertPaperChild(body, child.slots.get('restricted').body, position);
     refs.push({ id: item.entityId, position, slot: item.id, ...child });
   }
+  for (const ref of refs) {
+    if (!ref.oldProjection) continue;
+    const visible = assertComponent('public', projectPublic(ref.slots.get('restricted').body));
+    ref.slots.set('public', { raw: JSON.stringify(visible), body: visible });
+  }
   return refs;
 }
 
@@ -753,8 +811,13 @@ export function lock(db, from, id, to, key, weights, pool) {
     const refs = preparePaper(db, from, id, weights);
     const root = refs[0];
     const bodies = refs.map((ref) => ref.slots.get('restricted').body);
+    const copyOriginal = root.sourceVersion === 0 && !bodies[0].manifest && !bodies[0].questions;
     bodies.forEach(assertNoPrivatePoolRef);
-    if (from !== to) materializeMedia(db, pool, from, to, bodies);
+    const visible = refs.map((ref) => ref.slots.get('public').body);
+    if (!bodies[0].manifest && bodies[0].questions) {
+      for (const item of bodies[0].questions) visible.push(embeddedPublic(item, bodies[0].type === 'practice'));
+    }
+    if (from !== to) materializeMedia(db, pool, from, to, bodies, visible);
     const readRevision = db.prepare('SELECT body FROM entity_revisions WHERE space_id=? AND id=? AND rev=?');
     const copy = db.prepare('INSERT OR IGNORE INTO entity_revisions(space_id,id,rev,body,parent_rev) VALUES(?,?,?,?,NULL)');
     for (const ref of refs) {
@@ -766,7 +829,7 @@ export function lock(db, from, id, to, key, weights, pool) {
     }
     db.prepare(
       'INSERT INTO snapshot_locks(lock_id,space_id,rev,errata_epoch,weights,public,restricted) VALUES(?,?,?,?,?,?,?)',
-    ).run(key, to, root.revision, root.sourceVersion === 0 ? 0 : 1, JSON.stringify(weights),
+    ).run(key, to, root.revision, copyOriginal ? 0 : 1, JSON.stringify(weights),
       root.slots.get('public').raw, root.slots.get('restricted').raw);
     const bind = db.prepare(`INSERT INTO snapshot_lock_items
       (lock_id,position,slot_id,entity_id,rev,source_version,public) VALUES(?,?,?,?,?,?,?)`);
@@ -811,12 +874,17 @@ function boundRevisions(db, space, lockId) {
   return result;
 }
 
+function embeddedPublic(original, practice) {
+  const question = practice
+    ? { type: original.kind === 'numeric' ? 'solve' : original.kind, stemMd: original.stemMd }
+    : original.type === 'short' ? { type: 'response', stemMd: original.stemMd } : original;
+  return assertComponent('public', projectPublic(question));
+}
+
 function embeddedItem(original, parent, index, entityId) {
   if (!original) return { entityId, ...parent };
-  const { restricted, public: pub } = parent;
-  const visible = restricted.type === 'practice' ? pub : projectPublic(original);
-  assertNoForbiddenPublicKeys(visible);
-  return { entityId: original.id ?? entityId, revision: parent.revision, public: visible, restricted: original };
+  const visible = embeddedPublic(original, parent.restricted.type === 'practice');
+  return { entityId: original.id ?? `q_${index + 1}`, revision: parent.revision, public: visible, restricted: original };
 }
 
 export function readLockedPaper(db, spaceId, lockId) {
@@ -830,9 +898,12 @@ export function readLockedPaper(db, spaceId, lockId) {
   const body = parent.restricted;
   assertNoPrivatePoolRef(body);
   assertWeights(weights);
-  const manifest = errataEpoch ? paperManifest(body, weights) : [];
   const bound = boundRevisions(db, spaceId, lockId);
   const root = bound.get(-1);
+  if (!root && body.type === 'lecture' && body.manifest?.items.length && !body.questions?.length) {
+    throw new Error('LOCK_SOURCE_MISSING');
+  }
+  const manifest = root || errataEpoch ? paperManifest(body, weights) : [];
   if (root && (root.revision !== parent.revision || !isDeepStrictEqual(root.public, parent.public))) {
     throw new Error('REVISION_MISMATCH');
   }

@@ -29,6 +29,8 @@
     "workspace.entity_facets.space_id": { "action": "PURGE_ROWS", "reason": "删除该主体的派生视图，其他主体的视图按需重算。" },
     "workspace.entity_facets.principal_id": { "action": "PURGE_ROWS", "reason": "删除该主体的派生视图，其他主体的视图按需重算。" },
     "workspace.entity_facets.target_key": { "action": "PURGE_ROWS", "reason": "删除对应实体的个人投影索引。" },
+    "workspace.entity_projection_origin.space_id": { "action": "PURGE_ROWS", "reason": "旧公开投影的来源登记受实体外键约束，随该空间实体删除。" },
+    "workspace.entity_projection_origin.entity_id": { "action": "PURGE_ROWS", "reason": "重存时撤销旧投影资格，擦除实体时级联删除该修订的来源登记。" },
     "workspace.entity_revisions.space_id": { "action": "PURGE_ROWS", "reason": "随所属实体清除各版本正文。" },
     "workspace.entity_revisions.id": { "action": "PURGE_ROWS", "reason": "随所属实体清除各版本正文。" },
     "workspace.event_links.run": { "action": "PURGE_ROWS", "reason": "移除场次和执行者的关联，因果事件骨架留在账本。" },
