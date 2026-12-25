@@ -1,4 +1,5 @@
 import { authorityWeights } from '../ownclass-l0/contracts-ledger.ts';
+import { readLockedPaper } from '../ownclass-l1/assets.mjs';
 import { DETERMINISTIC_GRADER_ID, readEvent } from '../ownclass-l2/kernel.mjs';
 
 export function assertEventMatch(condition) {
@@ -88,6 +89,40 @@ function needsRunMark(event) {
   return s?.slot != null && (s.kind === 'Attempt' || (s.kind === 'Evaluate' && s.parentSeqs?.length === 1));
 }
 
+function checkRuleChain(db, run, slots, corrections) {
+  const heads = new Map();
+  for (const event of corrections) {
+    const { slot, spaceId, lockId, eventId, errataEpoch } = event;
+    assertEventMatch(run?.lock === lockId && run.space === spaceId && slots[slot]);
+    const versionId = eventId.split(':')[1];
+    const branch = readLockedPaper(db, spaceId, versionId);
+    const prior = heads.get(slot);
+    assertEventMatch(branch?.originLockId === lockId && branch.correctedSlot === slot &&
+      branch.priorLockId === (prior?.versionId ?? lockId) && branch.errataEpoch === errataEpoch &&
+      errataEpoch === (prior?.errataEpoch ?? Math.max(1, run.firstEpoch)) + 1);
+    heads.set(slot, { versionId, errataEpoch });
+  }
+  for (const [i, slot] of slots.entries()) {
+    const last = heads.get(i);
+    assertEventMatch((slot.versionId ?? null) === (last?.versionId ?? null));
+    if (last) assertEventMatch(slot.errataEpoch === last.errataEpoch);
+  }
+}
+
+function checkRevocations(run, marks, revocations) {
+  const current = new Map();
+  let index = 0;
+  for (const [seq, event] of revocations) {
+    while (index < marks.length && marks[index].seq < event.seq) {
+      const mark = marks[index++];
+      if (mark.attempt === undefined) current.set(mark.i, { attempt: mark.seq, manual: [] });
+      else if (mark.human && current.get(mark.i)?.attempt === mark.attempt) current.get(mark.i).manual.push(mark.seq);
+    }
+    assertEventMatch(run?.lock === event.lockId && run.space === event.spaceId &&
+      current.get(event.slot)?.manual.pop() === seq);
+  }
+}
+
 // 与写命令共用连接上的预编译语句，不缓存场次数据或校验结果。
 export function createMarkReader(prepare) {
   function hasTable(db, name) {
@@ -113,6 +148,11 @@ export function createMarkReader(prepare) {
     const event = readEvent(db, seq);
     const mark = markAt(db, seq);
     if (!mark) {
+      if (event?.skeleton.kind === 'Govern.Errata' || event?.skeleton.kind === 'Govern.VerdictRevoked') {
+        const link = hasTable(db, 'event_links') && prepare(db, 'SELECT run FROM event_links WHERE seq=?').get(seq);
+        if (link?.run) readRunEvidence(db, link.run, event.skeleton.slot);
+        else assertEventMatch(event.payload === null);
+      }
       if (event?.sourceVersion < 2 && ['Evaluate', 'EvaluateSelf'].includes(event.skeleton.kind) &&
           event.skeleton.parentSeqs === null) throw new Error('LEGACY_SOURCE');
       if (needsRunMark(event) && hasTable(db, 'event_links')) {
@@ -134,13 +174,17 @@ export function createMarkReader(prepare) {
     // 只沿场次链接核对缺边。命令、自评和单独提交没有正式评分边，不能根据分值推断作答。
     const selfReviews = [];
     const revocations = new Map();
+    const corrections = [];
+    const run = markRun(db, runId);
+    const slots = run?.state ? JSON.parse(run.state).slots ?? [] : [];
     const unmatched = prepare(db, `SELECT l.seq FROM event_links l
       LEFT JOIN oc_marks m ON m.seq=l.seq AND m.run=l.run
-      WHERE l.run=? AND m.seq IS NULL`).all(runId);
+      WHERE l.run=? AND m.seq IS NULL ORDER BY l.seq`).all(runId);
     for (const { seq } of unmatched) {
       const event = readEvent(db, seq);
       assertEventMatch(event && (!needsRunMark(event) || (slot !== undefined && event.skeleton.slot !== slot)));
       if (event.skeleton.kind === 'EvaluateSelf') selfReviews.push(event.skeleton);
+      if (event.skeleton.kind === 'Govern.Errata') corrections.push(event.skeleton);
       if (event.skeleton.kind === 'Govern.VerdictRevoked') {
         const { parentSeqs, slot: i, actorRole } = event.skeleton;
         if (slot !== undefined && slot !== i) continue;
@@ -149,13 +193,12 @@ export function createMarkReader(prepare) {
         revocations.set(parentSeqs[0], event.skeleton);
       }
     }
+    checkRuleChain(db, run, slots, corrections);
     const rows = slot === undefined
       ? prepare(db, liveMarks + ' WHERE m.run=? ORDER BY m.seq').all(runId)
       : prepare(db, liveMarks + ' WHERE m.run=? AND m.slot=? ORDER BY m.seq').all(runId, slot);
     const attempts = new Map();
     if (!rows.length && !revocations.size) return { marks: [], attempts, selfReviews };
-    const run = markRun(db, runId);
-    const slots = run?.state ? JSON.parse(run.state).slots : [];
     const counts = new Map();
     const ungradedSeals = new Set();
     const hasErased = hasTable(db, 'erased_mark_edges');
@@ -181,10 +224,7 @@ export function createMarkReader(prepare) {
       const weight = skeleton.envelope?.authority === source ? skeleton.envelope.authorityWeight : authorityWeights[source];
       return { i, seq, attempt, epoch, errataEpoch, human: Boolean(human), weight, bp: skeleton.bp };
     });
-    for (const [seq, revoked] of revocations) {
-      const mark = marks.find(m => m.seq === seq);
-      assertEventMatch(mark?.human && mark.i === revoked.slot && run.lock === revoked.lockId && run.space === revoked.spaceId);
-    }
+    checkRevocations(run, marks, revocations);
     const active = ungradedSeals.size || revocations.size
       ? marks.filter(m => !ungradedSeals.has(m.seq) && !revocations.has(m.seq)) : marks;
     return { marks: active, attempts, selfReviews };
