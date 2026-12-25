@@ -282,6 +282,20 @@ async function outputs(room, run, scores) {
   }
 }
 
+async function amend(room, run, questions, revised) {
+  const { data } = await room.request(teacher, '/teacher/errata', {
+    runs: [run.runId], entityId: run.entityId, nonce: 'revise_' + run.runId, slot: 0,
+    newDescriptor: {
+      type: 'practice', title: '测验', stemMd: '题干',
+      questions: questions.map((q, i) => i === 0 ? { ...q, answer: revised } : q),
+    },
+  });
+  assert.equal(data.ok, true);
+  assert.deepEqual(data.results, [{
+    runId: run.runId, phaseAfterErrata: 'SUBMITTED_FROZEN', immediateAckPhase: 'SUBMITTED_FROZEN',
+  }]);
+}
+
 test('K06 两题与四题卷各自覆盖未放榜、正式放榜、勘误撤榜和再放榜', async t => {
   const room = await exam(t);
   for (const { questions, answers, revised } of samples) {
@@ -303,30 +317,83 @@ test('K06 两题与四题卷各自覆盖未放榜、正式放榜、勘误撤榜�
       assert.equal((await kernel(room, run, 'view')).summary.numerator, count - 1);
       await outputs(room, run, [count === 2 ? 5000 : 7500]);
       const queued = routes.map(route => room.svc.core.output(learner, run.entityId, route));
-      await room.request(teacher, '/teacher/errata', {
-        runs: [run.runId], entityId: run.entityId, nonce: 'revise_' + run.runId, slot: 0,
-        newDescriptor: {
-          type: 'practice', title: '测验', stemMd: '题干',
-          questions: questions.map((q, i) => i === 0 ? { ...q, answer: revised } : q),
-        },
-      });
-      await t.test(label + ' 撤榜前排队的旧输出不得发送，最新分数及导出为空', async () => {
-        assert.equal(runStatus(room, run).phase, 'SUBMITTED_FROZEN');
+      room.svc.pauseRegrades();
+      try {
+        await amend(room, run, questions, revised);
+        await t.test(label + ' 撤榜前排队的旧输出不得发送，最新分数及导出为空', async () => {
+          assert.equal(runStatus(room, run).phase, 'SUBMITTED_FROZEN');
+          const sent = [];
+          for (const output of queued) await assert.rejects(output(bytes => sent.push(bytes)));
+          assert.deepEqual(sent, []);
+          await outputs(room, run, []);
+        });
+        await t.test(label + ' 撤榜后学生刷新及历史读回', async () => {
+          const view = await phase(room, run);
+          assert.equal(view.effectiveReleased, false);
+          assert.equal(view.slots.every(slot => slot.bp == null), true);
+          hidden((await kernel(room, run, 'bootstrap')).initialView);
+          privateHistory(await query(room, 'student.attemptContext', { attemptId: run.runId }));
+        });
+        await t.test(label + ' 末笔重评后公布新分，撤榜一次、放榜两次', async () => {
+          await grade(room, run, 'regrade', [{ slot: 0, bp: 10000 }], true);
+          assert.deepEqual(transitions(room, run), ['Govern.RunReleased', 'Govern.RunUnpublished', 'Govern.RunReleased']);
+          assert.equal((await kernel(room, run, 'view')).summary.numerator, count);
+          await outputs(room, run, [10000]);
+        });
+      } finally {
+        room.svc.resumeRegrades();
+      }
+    }
+  }
+});
+
+test('K06 正常调度重判两题与四题卷，再放榜后仍不能交付旧输出', async t => {
+  const room = await exam(t);
+  for (const { questions, answers, revised } of samples) {
+    for (const grouped of [false, true]) {
+      const count = questions.length;
+      const label = count + ' 题' + (grouped ? '有班级' : '无班级');
+      await t.test(label + ' 自动重判只替换首槽的有效评价并保留旧版本', async sub => {
+        const [run] = await author(room, 'scheduled_' + count + '_' + grouped, {
+          questions, policy: grouped ? { disclosure: 'on_cohort_release' } : null,
+        });
+        await submit(room, run, answers.map((answer, slot) => ({ slot, answer })));
+        await grade(room, run, 'publish', [], true);
+        const before = count === 2 ? 5000 : 7500;
+        await outputs(room, run, [before]);
+        const queued = routes.map(route => room.svc.core.output(learner, run.entityId, route));
+        const original = events(room.db, run.runId);
+        const lock = room.db.prepare('SELECT * FROM snapshot_locks WHERE lock_id=?');
+        const originalLock = lock.get(run.lockId);
+        assert.equal(originalLock.errata_epoch, 1);
+        await amend(room, run, questions, revised);
+        // 等真实调度完成。读口必须拒绝在首次放榜时取得的权限，即使此刻已重新放榜。
+        await sub.waitFor(() => assert.equal(runStatus(room, run).phase, 'RELEASED'), { interval: 25, timeout: 5000 });
         const sent = [];
         for (const output of queued) await assert.rejects(output(bytes => sent.push(bytes)));
         assert.deepEqual(sent, []);
-        await outputs(room, run, []);
-      });
-      await t.test(label + ' 撤榜后学生刷新及历史读回', async () => {
-        const view = await phase(room, run);
-        assert.equal(view.effectiveReleased, false);
-        assert.equal(view.slots.every(slot => slot.bp == null), true);
-        hidden((await kernel(room, run, 'bootstrap')).initialView);
-        privateHistory(await query(room, 'student.attemptContext', { attemptId: run.runId }));
-      });
-      await t.test(label + ' 末笔重评后公布新分，撤榜一次、放榜两次', async () => {
-        await grade(room, run, 'regrade', [{ slot: 0, bp: 10000 }], true);
+        const status = runStatus(room, run);
+        assert.equal(status.slots[0].pendingRegrade, undefined);
+        assert.deepEqual(status.slots.map(slot => slot.bp), answers.map(() => 10000));
+        assert.deepEqual(lock.get(run.lockId), originalLock);
+        const correctedLock = lock.get(status.slots[0].versionId);
+        assert.equal(correctedLock.errata_epoch, 2);
+        assert.notEqual(correctedLock.rev, originalLock.rev);
+        const history = events(room.db, run.runId);
+        assert.deepEqual(history.slice(0, original.length), original);
+        assert.deepEqual(kinds(history.slice(original.length)), [
+          'Govern.Errata', 'Govern.RunUnpublished', 'Evaluate', 'Govern.RunReleased',
+        ]);
         assert.deepEqual(transitions(room, run), ['Govern.RunReleased', 'Govern.RunUnpublished', 'Govern.RunReleased']);
+        const rows = history.map(row => ({ ...row, skeleton: JSON.parse(row.skeleton_json) }));
+        const firstAnswer = rows.find(row => row.skeleton.kind === 'Attempt' && row.skeleton.slot === 0);
+        const marks = rows.filter(row => row.skeleton.kind === 'Evaluate' && row.skeleton.slot === 0);
+        assert.deepEqual(marks.map(row => [row.errata_epoch, row.skeleton.parentSeqs, row.actor_role, row.bp]), [
+          [1, [firstAnswer.seq], 'deterministic', 0], [2, [firstAnswer.seq], 'deterministic', 10000],
+        ]);
+        assert.deepEqual(rows.filter(row => row.skeleton.kind === 'Govern.RunReleased').map(row => row.bp), [before, 10000]);
+        const result = await query(room, 'student.attemptContext', { attemptId: run.runId });
+        assert.deepEqual([result.runId, result.answersReleased, result.score], [run.runId, true, 100]);
         assert.equal((await kernel(room, run, 'view')).summary.numerator, count);
         await outputs(room, run, [10000]);
       });
