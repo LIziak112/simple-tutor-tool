@@ -188,6 +188,12 @@ test('P05 教师发题，学生提示后交卷，教师手批，重启后原答�
   const [card] = cards;
   assert.equal(card.questionId, 'eq-p05');
   assert.equal(card.deliveryId, delivered.fact.factId);
+  const frozen = (await room.request(student, '/view/interaction', { run })).data;
+  assert.deepEqual([frozen.phase, frozen.effectiveReleased, frozen.score], ['SUBMITTED_FROZEN', false, undefined]);
+  const beforeGrade = events(room.db, run);
+  assert.deepEqual(kinds(beforeGrade), ['Govern', 'ObserveAid', 'Attempt', 'Govern', 'Govern']);
+  assert.deepEqual(beforeGrade.map(row => JSON.parse(row.payload).body.cmd.type),
+    ['begin', 'hint', 'attempt', 'seal', 'publish']);
   const rationale = '说明了移项依据。';
   const graded = await room.request(teacher, `/api/kernel/runs/${run}/commands`, {
     kind: 'record_verdict', action: 'assert', runId: run, operationId: randomUUID(),
@@ -196,13 +202,19 @@ test('P05 教师发题，学生提示后交卷，教师手批，重启后原答�
   });
   assert.ok(graded.data.value.fact.factId);
   const original = events(room.db, run);
-  const evaluation = original.at(-1);
+  assert.deepEqual(original.slice(0, beforeGrade.length), beforeGrade);
+  const added = original.slice(beforeGrade.length);
+  assert.deepEqual(kinds(added), ['Evaluate', 'Govern.RunReleased']);
+  const [evaluation, release] = added;
   assertTime(evaluation, graded);
   assert.equal(evaluation.bp, 10000);
   assert.deepEqual(JSON.parse(evaluation.skeleton_json).parentSeqs, [delivered.seq]);
   assert.equal(evaluation.skeleton_json.includes(rationale), false);
   assert.equal(JSON.parse(evaluation.payload).factId, graded.data.value.fact.factId);
   assert.equal(JSON.parse(evaluation.payload).rationale, rationale);
+  assertTime(release, graded);
+  assert.equal(release.bp, 10000);
+  assert.deepEqual(JSON.parse(release.payload).body, { type: 'Govern.RunReleased', id: run });
   async function verify() {
     assert.deepEqual(events(room.db, run), original);
     assert.equal(room.db.prepare('SELECT attempt FROM oc_marks WHERE seq=?').get(evaluation.seq).attempt, delivered.seq);
@@ -213,7 +225,9 @@ test('P05 教师发题，学生提示后交卷，教师手批，重启后原答�
     const view = await readView(room, run);
     assert.equal(view.runCompleted, true);
     assertDelivery(view, submit, delivered.fact.factId);
-    assert.equal((await room.request(student, '/view/interaction', { run })).data.score, 10000);
+    const released = (await room.request(student, '/view/interaction', { run })).data;
+    assert.deepEqual([released.phase, released.effectiveReleased], ['RELEASED', true]);
+    assert.equal(released.score, 10000);
   }
   await verify();
   await room.restart();
