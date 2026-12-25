@@ -77,8 +77,19 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
 
+  // 语句只属于当前连接。每次读取仍重新绑定参数并执行，能看到事务内的写入和回滚。
+  function fixedRead(sql) {
+    let statement;
+    return (...args) => {
+      statement ??= db.prepare(sql);
+      return statement.get(...args);
+    };
+  }
+  const pageByKey = fixedRead('SELECT rev, content FROM oc_pages WHERE run=? AND slot=? AND layer=?');
+  const draftBySlot = fixedRead('SELECT * FROM participant_draft_meta WHERE run=? AND slot=?');
+
   function readJsonPage(runId, slot, layer) {
-    const row = get('SELECT rev, content FROM oc_pages WHERE run=? AND slot=? AND layer=?', runId, slot, layer);
+    const row = pageByKey(runId, slot, layer);
     return {
       rev: row ? Number(row.rev) || 0 : 0,
       raw: row?.content ?? '',
@@ -121,33 +132,22 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
     return { erased: false, tombstone: null, originErasureSeq: maxSubjectSeq };
   }
 
+  const runById = fixedRead(
+    `SELECT r.*, l.weights AS lock_weights,
+            c.policy_json AS cohort_policy_json, c.released AS cohort_released, c.deadline_ms AS cohort_deadline_ms, c.entity_id AS cohort_entity_id
+     FROM oc_runs r
+     JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
+     LEFT JOIN cohort_sessions c ON c.cohort_id = r.cohort_id AND c.space_id = r.space
+     WHERE r.space = ? AND r.id = ?`,
+  );
+
   function resolveRunRow(spaceId, rawOrUuid) {
-    const direct = get(
-      `SELECT r.*, l.weights AS lock_weights,
-              c.policy_json AS cohort_policy_json, c.released AS cohort_released, c.deadline_ms AS cohort_deadline_ms, c.entity_id AS cohort_entity_id
-       FROM oc_runs r
-       JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
-       LEFT JOIN cohort_sessions c ON c.cohort_id = r.cohort_id AND c.space_id = r.space
-       WHERE r.space = ? AND r.id = ?`,
-      spaceId,
-      String(rawOrUuid || ''),
-    );
+    const raw = String(rawOrUuid || '');
+    const direct = runById(spaceId, raw);
     if (direct) return direct;
-    const mapped = fromContractUuid(String(rawOrUuid || ''));
-    if (mapped && mapped !== rawOrUuid) {
-      const hit = get(
-        `SELECT r.*, l.weights AS lock_weights,
-                c.policy_json AS cohort_policy_json, c.released AS cohort_released, c.deadline_ms AS cohort_deadline_ms, c.entity_id AS cohort_entity_id
-         FROM oc_runs r
-         JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
-         LEFT JOIN cohort_sessions c ON c.cohort_id = r.cohort_id AND c.space_id = r.space
-         WHERE r.space = ? AND r.id = ?`,
-        spaceId,
-        mapped,
-      );
-      if (hit) return hit;
-    }
-    return null;
+    const mapped = fromContractUuid(raw);
+    if (!mapped || mapped === rawOrUuid) return null;
+    return runById(spaceId, mapped) ?? null;
   }
 
   function extractRunQuestions(runRow) {
@@ -226,7 +226,7 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
       const round = readJsonPage(runId, i, 'round');
       const red = readJsonPage(runId, i, 'red');
       const book = readJsonPage(runId, i, 'book');
-      const draftMeta = get('SELECT * FROM participant_draft_meta WHERE run=? AND slot=?', runId, i);
+      const draftMeta = draftBySlot(runId, i);
       out.push({ exam, round, red, book, draftMeta });
     }
     return out;

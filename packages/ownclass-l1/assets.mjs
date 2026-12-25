@@ -244,11 +244,18 @@ export function ensureL1Columns(db) {
   }
 }
 
+// 同一批场次会反复读取相同公开原文。只在本连接最外层事务内复用通过的文本检查。
+const checkedLockTexts = new WeakMap();
+const MAX_CHECKED_TEXTS = 64;
+const MAX_CHECKED_LENGTH = 2048;
+
 let savepointSeq = 0;
 export function transaction(db, f) {
   const nested = Boolean(db.inTransaction ?? db.isTransaction);
   const sp = nested ? `oc_sp_${++savepointSeq}` : null;
   db.exec(nested ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE');
+  const ownsChecks = !checkedLockTexts.has(db);
+  if (ownsChecks) checkedLockTexts.set(db, new Set());
   try {
     const r = f();
     db.exec(nested ? `RELEASE SAVEPOINT ${sp}` : 'COMMIT');
@@ -256,60 +263,66 @@ export function transaction(db, f) {
   } catch (e) {
     db.exec(nested ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}` : 'ROLLBACK');
     throw e;
+  } finally {
+    if (ownsChecks) checkedLockTexts.delete(db);
   }
 }
 
-function assertCleanPublicString(text, label = 'ANSWER_LEAK') {
+function assertCleanPublicString(text, label = 'ANSWER_LEAK', checked) {
   if (
     typeof text !== 'string' ||
     /artifacts_principal\//i.test(text) ||
-    stemMdLeaksAnswers(text) ||
+    (!checked?.has(text) && stemMdLeaksAnswers(text)) ||
     SEMANTIC_LEAK_MARKER_RE.test(text) ||
     /:::[\s\u00a0]*(?:answer|analysis|explain|rubric|hint|solution)\b/i.test(text)
   ) {
     throw new Error(label);
   }
+  // 只保留需要解析 Markdown 的短文本。超过上限仍逐次验证。
+  if (checked && checked.size < MAX_CHECKED_TEXTS && text.length <= MAX_CHECKED_LENGTH && /[\[&]/.test(text)) {
+    checked.add(text);
+  }
 }
 
-function sanitizeTextList(items, label) {
+function sanitizeTextList(items, label, checked) {
   return items.map((item) => {
     const text = typeof item === 'string' ? item : item?.text;
-    assertCleanPublicString(text, label);
+    assertCleanPublicString(text, label, checked);
     return { text };
   });
 }
 
-function assertNoForbiddenPublicKeys(node) {
+function assertNoForbiddenPublicKeys(node, checked) {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
-    for (const item of node) assertNoForbiddenPublicKeys(item);
+    for (const item of node) assertNoForbiddenPublicKeys(item, checked);
     return;
   }
   for (const [k, v] of Object.entries(node)) {
     if (FORBIDDEN_PUBLIC_KEY_RE.test(k)) throw new Error('ANSWER_LEAK');
-    if (typeof v === 'string') assertCleanPublicString(v, 'ANSWER_LEAK');
-    else assertNoForbiddenPublicKeys(v);
+    if (typeof v === 'string') assertCleanPublicString(v, 'ANSWER_LEAK', checked);
+    else assertNoForbiddenPublicKeys(v, checked);
   }
 }
 
-function projectPublic(q, originalPair = false) {
+function projectPublic(q, originalPair = false, checked) {
   const stemMd = !originalPair && (q.type === 'lecture' || q.type === 'memo' || q.type === 'course')
     ? q.stemMd
     : studentStemMd(q);
-  assertCleanPublicString(stemMd, 'ANSWER_LEAK');
+  assertCleanPublicString(stemMd, 'ANSWER_LEAK', checked);
   const pub = { type: q.type, stemMd };
   if (!originalPair && q.title !== undefined) {
-    assertCleanPublicString(q.title, 'ANSWER_LEAK');
+    assertCleanPublicString(q.title, 'ANSWER_LEAK', checked);
     pub.title = q.title;
   }
-  if (q.options) pub.options = sanitizeTextList(q.options, 'OPTION');
+  if (q.options) pub.options = sanitizeTextList(q.options, 'OPTION', checked);
   if (originalPair) return pub;
-  if (q.prompts) pub.prompts = sanitizeTextList(q.prompts, 'PROMPT');
-  if (q.items) pub.items = sanitizeTextList(q.items, 'ITEM');
+  if (q.prompts) pub.prompts = sanitizeTextList(q.prompts, 'PROMPT', checked);
+  if (q.items) pub.items = sanitizeTextList(q.items, 'ITEM', checked);
   if (Number.isInteger(q.blankCount) && q.blankCount > 0) pub.blankCount = q.blankCount;
   if (Array.isArray(q.blocks)) {
     pub.blocks = q.blocks.map((b, idx) => {
-      assertCleanPublicString(b?.md ?? '', 'ANSWER_LEAK');
+      assertCleanPublicString(b?.md ?? '', 'ANSWER_LEAK', checked);
       return { id: b.id ?? `b${idx}`, kind: b.kind ?? 'paragraph', md: b.md };
     });
   }
@@ -430,6 +443,10 @@ function assertJsonData(value, parents = new Set()) {
 }
 
 export function assertComponent(slot, body, sourceVersion = 2) {
+  return validateComponent(slot, body, sourceVersion);
+}
+
+function validateComponent(slot, body, sourceVersion, checked) {
   const versions = componentVersions(slot);
   if (!Number.isInteger(sourceVersion) || !Object.hasOwn(versions, sourceVersion)) throw new Error('SCHEMA_VERSION');
   const schema = versions[sourceVersion].body;
@@ -441,7 +458,7 @@ export function assertComponent(slot, body, sourceVersion = 2) {
   }
   if (slot === 'manifest') validateManifest(body);
   if (!validators.get(schema)(body)) throw new Error('COMPONENT_SHAPE');
-  if (slot === 'public') assertNoForbiddenPublicKeys(body);
+  if (slot === 'public') assertNoForbiddenPublicKeys(body, checked);
   return body;
 }
 
@@ -450,7 +467,7 @@ const validBody = `CASE WHEN json_valid(body) THEN NOT EXISTS (
   SELECT 1 FROM json_tree(body) WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1
 ) END AS valid`;
 
-function decodeSlots(rows, sourceVersion) {
+function decodeSlots(rows, sourceVersion, checked) {
   const slots = new Map();
   for (const { slot, body, valid } of rows) {
     if (!valid || typeof body !== 'string') throw new Error('COMPONENT_SHAPE');
@@ -460,21 +477,19 @@ function decodeSlots(rows, sourceVersion) {
     } catch {
       throw new Error('COMPONENT_SHAPE');
     }
-    slots.set(slot, { raw: body, body: assertComponent(slot, parsed, sourceVersion) });
+    slots.set(slot, { raw: body, body: validateComponent(slot, parsed, sourceVersion, checked) });
   }
   if (!slots.has('public') || !slots.has('restricted')) throw new Error('COMPONENT_SHAPE');
   return slots;
 }
 
-const projectOriginalPair = (q) => projectPublic(q, true);
-
-function verifyRevision(revision, slots, allowOriginalPair) {
+function verifyRevision(revision, slots, allowOriginalPair, checked) {
   const pub = slots.get('public');
   const restricted = slots.get('restricted');
   // 95461de0 扩展了公开投影，却保留了旧库的双槽表。两代原文都要逐字节匹配。
-  const projections = allowOriginalPair ? [projectOriginalPair, projectPublic] : [projectPublic];
+  const matches = (original) => JSON.stringify(projectPublic(restricted.body, original, checked)) === pub.raw;
   if (createHash('sha256').update(restricted.raw).digest('hex') !== revision ||
-      !projections.some((project) => JSON.stringify(project(restricted.body)) === pub.raw)) {
+      !((allowOriginalPair && matches(true)) || matches(false))) {
     throw new Error('REVISION_MISMATCH');
   }
 }
@@ -483,20 +498,20 @@ function componentColumns(layout) {
   return `e.rev, ${layout.versioned ? 'e.component_schema_version' : '0'} AS sourceVersion, c.slot, c.body, ${validBody}`;
 }
 
-function decodeEntity(rows, layout) {
+function decodeEntity(rows, layout, checked) {
   const { rev: revision, sourceVersion } = rows[0];
   if (revision === null || rows[0].slot === null) throw new Error('COMPONENT_SHAPE');
   if (sourceVersion !== 2 && !(sourceVersion === 0 && layout.legacy)) throw new Error('SCHEMA_VERSION');
-  const slots = decodeSlots(rows, sourceVersion);
+  const slots = decodeSlots(rows, sourceVersion, checked);
   if (layout.dual && slots.has('manifest')) throw new Error('COMPONENT_SLOT');
   if (!isDeepStrictEqual(slots.get('restricted').body.manifest, slots.get('manifest')?.body)) {
     throw new Error('COMPONENT_SHAPE');
   }
-  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual);
+  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual, checked);
   return { revision, sourceVersion, slots };
 }
 
-function readComponents(db, space, id, layout = componentLayout(db)) {
+function readComponents(db, space, id, layout = componentLayout(db), checked) {
   if (!layout) return null;
   const rows = prepareComponentRead(db, `
     WITH target(space_id,id) AS (VALUES (?,?))
@@ -504,7 +519,7 @@ function readComponents(db, space, id, layout = componentLayout(db)) {
     FROM target LEFT JOIN entities e USING(space_id,id) LEFT JOIN entity_components c USING(space_id,id)
   `).all(space, id);
   if (rows[0].rev === null && rows[0].slot === null) return null;
-  return decodeEntity(rows, layout);
+  return decodeEntity(rows, layout, checked);
 }
 
 export function readComponent(db, space, id, slot) {
@@ -562,7 +577,7 @@ export function readSpaceComponents(db, space, { includeDeprecated = false, ids 
 }
 
 export function readLockSource(db, space, id) {
-  const entity = readComponents(db, space, id);
+  const entity = readComponents(db, space, id, componentLayout(db), checkedLockTexts.get(db));
   if (!entity) throw new Error('ENTITY_NOT_FOUND');
   const restricted = entity.slots.get('restricted');
   assertNoPrivatePoolRef(restricted.body);
