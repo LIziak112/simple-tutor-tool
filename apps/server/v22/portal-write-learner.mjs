@@ -1,7 +1,7 @@
 import { studentAnswerFromScalar } from '@tutor/contract';
 import { randomUUID } from 'node:crypto';
-import { lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
-import { append, buildSkeleton, evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
+import { lock, save } from '../../../packages/ownclass-l1/assets.mjs';
+import { evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
 import {
   countEntityQuestions,
   isRealCourseEntity,
@@ -51,7 +51,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
     const stBefore = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
     const nowIso = new Date().toISOString();
     if (!['SUBMITTED_FROZEN', 'RELEASED'].includes(stBefore.phase)) {
-      transaction(db, () => {
+      core.atomically(() => {
         if (stBefore.phase === 'NOT_STARTED') {
           core.write(asStudent, runRow.id, `begin:${runRow.id}`, { type: 'begin' });
         }
@@ -79,7 +79,6 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
 
         const afterAuto = kernelGateway.resolveRunRow(actor.space, runRow.id);
         const pol = safeJsonParse(afterAuto.cohort_policy_json, {});
-        const afterSt = safeJsonParse(afterAuto.state, { phase: 'SUBMITTED_FROZEN', published: false, slots: [] });
         if (pol.disclosure !== 'on_cohort_release' || afterAuto.cohort_released === 1) {
           core.write(
             { space: actor.space, id: 'system_publisher', role: 'teacher' },
@@ -88,16 +87,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
             { type: 'publish' },
           );
         }
-        for (const q of questions) {
-          if (q.id) {
-            run('INSERT OR IGNORE INTO oc_deps VALUES(?,?)', runRow.id, JSON.stringify([actor.space, runRow.student, q.id]));
-          }
-        }
-        if (afterSt.slots.every((s) => s.bp !== null)) {
-          projections.bumpGapTargets(actor.space, runRow.student, questions.map((q) => q.id).filter(Boolean));
-        }
       });
-      projections.drainFacets();
     }
     return kernelGateway.resolveRunRow(actor.space, runRow.id);
   }
@@ -180,7 +170,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
     const paperId = `paper_${runId}`;
     const nowIso = new Date().toISOString();
 
-    transaction(db, () => {
+    core.atomically(() => {
       save(db, actor.space, paperId, {
         type: 'lecture',
         title: sanitizePublicText(title, '练习'),
@@ -309,7 +299,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
           const newRunId = `run_${String(runRow.cohort_id || 'asg').slice(0, 8)}_${randomUUID().slice(0, 8)}`;
           const kinds = st.slots.map((s) => s.kind || 'manual');
           const targetEntity = safeJsonParse(runRow.target, [])[2] || runRow.cohort_entity_id;
-          transaction(db, () => {
+          core.atomically(() => {
             core.create({ space: actor.space, id: 'system_redo', role: 'teacher' }, newRunId, actor.id, runRow.lock, targetEntity, kinds, {
               ...(runRow.cohort_id ? { cohortId: runRow.cohort_id } : {}),
             });
@@ -538,36 +528,10 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         const stuckAt = String(body.stuckAt || '');
         const errorCause = String(body.errorCause || '');
         const noteText = String(body.note ?? body.text ?? '');
-        const prevCount = get('SELECT COUNT(*) AS c FROM slot_reflections WHERE run_id=? AND slot=?', runRow.id, slotIdx)?.c ?? 0;
-        transaction(db, () => {
-          const skel = buildSkeleton({
-            kind: 'Synthesize',
-            spaceId: actor.space,
-            slot: slotIdx,
-            envelope: { authority: 'student', exposure: 2, ai: 0, container: 'reflection' },
-          });
-          const evSeq = append(db, {
-            eventId: `syn:${randomUUID()}`,
-            lockId: runRow.lock,
-            spaceId: actor.space,
-            actorRole: 'student',
-            conceptIds: [],
-            occurred: Date.now(),
-            bp: null,
-            skeleton: skel,
-            payload: JSON.stringify({ stuckAt, errorCause, noteText }),
-          });
-          run('INSERT INTO event_links VALUES(?,?,?)', evSeq, runRow.id, actor.id);
-          run('INSERT INTO slot_reflections(event_seq,run_id,slot,stuck_at,error_cause,note_text) VALUES(?,?,?,?,?,?)', evSeq, runRow.id, slotIdx, stuckAt, errorCause, noteText);
+        const student = { space: actor.space, id: actor.id, role: 'student' };
+        const { correction } = core.reflect(student, runRow.id, body.operationId ?? randomUUID(), slotIdx, {
+          stuckAt, errorCause, noteText, text: body.text,
         });
-        const correction = {
-          revision: prevCount + 1,
-          text: String(body.text || noteText),
-          stuckAt,
-          errorCause,
-          note: noteText,
-          updatedAt: new Date().toISOString(),
-        };
         sendOk({ nodeId, correction });
         return true;
       }

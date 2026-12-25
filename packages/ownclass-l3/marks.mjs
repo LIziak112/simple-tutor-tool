@@ -1,0 +1,137 @@
+import { authorityWeights } from '../ownclass-l0/contracts-ledger.ts';
+import { DETERMINISTIC_GRADER_ID, readEvent } from '../ownclass-l2/kernel.mjs';
+
+export function assertEventMatch(condition) {
+  if (!condition) throw new Error('EVENT_CONFLICT');
+}
+
+function resolveMark(event, mark, run, parent) {
+  assertEventMatch(event);
+  const { sourceVersion, skeleton, payload } = event;
+  const { slot, epoch, attempt, human } = mark;
+  const kind = attempt === null ? 'Attempt' : 'Evaluate';
+  const unknownKind = sourceVersion < 2 && skeleton.kind === 'Event' && payload === null;
+  assertEventMatch(unknownKind || skeleton.kind === kind);
+  assertEventMatch(Number.isSafeInteger(slot) && slot >= 0 && (skeleton.slot === slot || (sourceVersion < 2 && skeleton.slot === null)));
+  assertEventMatch(Number.isSafeInteger(epoch) && epoch >= 0 && (skeleton.errataEpoch === epoch || (sourceVersion < 2 && skeleton.errataEpoch === null)));
+  if (Object.hasOwn(mark, 'run')) {
+    assertEventMatch(typeof mark.run === 'string' && mark.run.length > 0);
+    if (run) {
+      assertEventMatch(run.lock === skeleton.lockId && run.space === run.lockSpace);
+      assertEventMatch(run.space === skeleton.spaceId || (sourceVersion < 2 && !skeleton.spaceId));
+      assertEventMatch(mark.linkedRun === mark.run || (payload === null && mark.linkedRun === null));
+    } else {
+      // 旧账本可能只有评分表与事件链接。必须由两处同序号的记录确证场次。
+      assertEventMatch(sourceVersion < 2 && mark.linkedRun === mark.run);
+    }
+  } else {
+    assertEventMatch(payload === null);
+  }
+  let parentSeqs = skeleton.parentSeqs;
+  if (attempt === null) {
+    assertEventMatch(human === 0 && !parentSeqs?.length);
+  } else {
+    assertEventMatch((human === 0 || human === 1) && skeleton.bp !== null);
+    if (skeleton.graderId !== null) {
+      assertEventMatch(skeleton.graderId === (human ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID));
+    }
+    assertEventMatch(parent && parent.kind === 'Attempt' && parent.seq === attempt && attempt < mark.seq);
+    assertEventMatch(parent.lockId === skeleton.lockId && parent.slot === slot && parent.errataEpoch <= epoch);
+    if (parentSeqs === null || (unknownKind && parentSeqs.length === 0)) {
+      assertEventMatch(sourceVersion < 2);
+      parentSeqs = [attempt];
+    }
+    assertEventMatch(parentSeqs.length === 1 && parentSeqs[0] === attempt);
+  }
+  return { sourceVersion, skeleton: { ...skeleton, kind, slot, errataEpoch: epoch, parentSeqs }, payload };
+}
+
+function needsRunMark(event) {
+  const s = event?.skeleton;
+  return s?.kind === 'Evaluate' && s.slot !== null && s.parentSeqs?.length === 1;
+}
+
+// 与写命令共用连接上的预编译语句，不缓存场次数据或校验结果。
+export function createMarkReader(prepare) {
+  function hasTable(db, name) {
+    return Boolean(prepare(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+  }
+
+  const liveMarks = 'SELECT m.*, l.run AS linkedRun FROM oc_marks m LEFT JOIN event_links l ON l.seq=m.seq';
+
+  function markRun(db, id) {
+    if (id === undefined || !hasTable(db, 'oc_runs')) return null;
+    return prepare(db, `SELECT r.lock, r.space, l.space_id AS lockSpace FROM oc_runs r
+      LEFT JOIN snapshot_locks l ON l.lock_id=r.lock WHERE r.id=?`).get(id);
+  }
+
+  function markAt(db, seq) {
+    const live = hasTable(db, 'oc_marks') && prepare(db, liveMarks + ' WHERE m.seq=?').get(seq);
+    const erased = hasTable(db, 'erased_mark_edges') && prepare(db, 'SELECT * FROM erased_mark_edges WHERE seq=?').get(seq);
+    assertEventMatch(!live || !erased);
+    return live || erased;
+  }
+
+  function readLinkedEvent(db, seq) {
+    const event = readEvent(db, seq);
+    const mark = markAt(db, seq);
+    if (!mark) {
+      if (event?.sourceVersion < 2 && ['Evaluate', 'EvaluateSelf'].includes(event.skeleton.kind) &&
+          event.skeleton.parentSeqs === null) throw new Error('LEGACY_SOURCE');
+      if (needsRunMark(event) && hasTable(db, 'event_links')) {
+        assertEventMatch(!prepare(db, 'SELECT 1 FROM event_links WHERE seq=? AND run IS NOT NULL').get(seq));
+      }
+      return event;
+    }
+    const run = markRun(db, mark.run);
+    let parent;
+    if (mark.attempt !== null) {
+      const attempt = markAt(db, mark.attempt);
+      assertEventMatch(attempt && attempt.attempt === null && attempt.run === mark.run);
+      parent = resolveMark(readEvent(db, mark.attempt), attempt, run).skeleton;
+    }
+    return resolveMark(event, mark, run, parent);
+  }
+
+  function readRunMarks(db, runId, slot) {
+    // 只沿场次链接核对缺边。命令、自评和单独提交没有正式评分边，不能根据分值推断作答。
+    const unmatched = prepare(db, `SELECT l.seq FROM event_links l
+      LEFT JOIN oc_marks m ON m.seq=l.seq AND m.run=l.run
+      WHERE l.run=? AND m.seq IS NULL`).all(runId);
+    for (const { seq } of unmatched) {
+      const event = readEvent(db, seq);
+      assertEventMatch(event && (!needsRunMark(event) || (slot !== undefined && event.skeleton.slot !== slot)));
+    }
+    const rows = slot === undefined
+      ? prepare(db, liveMarks + ' WHERE m.run=? ORDER BY m.seq').all(runId)
+      : prepare(db, liveMarks + ' WHERE m.run=? AND m.slot=? ORDER BY m.seq').all(runId, slot);
+    if (!rows.length) return [];
+    const run = markRun(db, runId);
+    const attempts = new Map();
+    const hasErased = hasTable(db, 'erased_mark_edges');
+    return rows.map((mark) => {
+      const { seq, attempt, epoch, human } = mark;
+      if (hasErased) assertEventMatch(!prepare(db, 'SELECT 1 FROM erased_mark_edges WHERE seq=?').get(seq));
+      const { skeleton } = resolveMark(readEvent(db, seq), mark, run, attempts.get(attempt));
+      const i = skeleton.slot;
+      if (attempt === null) {
+        attempts.set(seq, skeleton);
+        return { i, seq, epoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope };
+      }
+      // 早期规则判分沿用了教师调用身份。旧记录按判分器恢复其真实权重。
+      const source = human ? 'teacher' : 'deterministic';
+      const weight = skeleton.envelope?.authority === source ? skeleton.envelope.authorityWeight : authorityWeights[source];
+      return { i, seq, attempt, epoch, human: Boolean(human), weight, bp: skeleton.bp };
+    });
+  }
+
+  function latestAttempt(db, row, i) {
+    const mark = prepare(db, 'SELECT seq FROM oc_marks WHERE run=? AND slot=? AND attempt IS NULL ORDER BY seq DESC LIMIT 1').get(row.id, i);
+    if (!mark) throw new Error('INVALID_OR_DENIED');
+    const parent = readLinkedEvent(db, mark.seq)?.skeleton;
+    assertEventMatch(parent?.kind === 'Attempt' && parent.lockId === row.lock && parent.slot === i);
+    return parent;
+  }
+
+  return { readLinkedEvent, readRunMarks, latestAttempt };
+}

@@ -2,7 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readComponent, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
-import { append, buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION, readEvent } from '../ownclass-l2/kernel.mjs';
+import { afterCommit } from '../ownclass-l1/transaction.mjs';
+import { assertEventMatch, createMarkReader } from './marks.mjs';
+import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
+import { evidenceWriter, exposureFor, lockedQuestions, recordObservation } from './evidence.mjs';
+import { deliveryFact, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
+import { createGradeBatch, createVerdictWriter, followsManualGrade } from './grading.mjs';
 import { start, step } from './run.mjs';
 
 const ok = (x) => {
@@ -82,126 +87,10 @@ export function reduce(weights, epochs, events, sealed) {
   return { status, score: status === 'EVALUATED' ? Math.round(total / 10000) : null, needs_human_recheck };
 }
 
-function requireMatch(condition) {
-  if (!condition) throw new Error('EVENT_CONFLICT');
-}
+const { readLinkedEvent, readRunMarks, latestAttempt } = createMarkReader(_prep);
+export { readLinkedEvent, readRunMarks };
 
-function hasTable(db, name) {
-  return Boolean(_prep(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
-}
-
-const liveMarks = 'SELECT m.*, l.run AS linkedRun FROM oc_marks m LEFT JOIN event_links l ON l.seq=m.seq';
-
-function markRun(db, id) {
-  if (id === undefined || !hasTable(db, 'oc_runs')) return null;
-  return _prep(db, `SELECT r.lock, r.space, l.space_id AS lockSpace FROM oc_runs r
-    LEFT JOIN snapshot_locks l ON l.lock_id=r.lock WHERE r.id=?`).get(id);
-}
-
-function markAt(db, seq) {
-  const live = hasTable(db, 'oc_marks') && _prep(db, liveMarks + ' WHERE m.seq=?').get(seq);
-  const erased = hasTable(db, 'erased_mark_edges') && _prep(db, 'SELECT * FROM erased_mark_edges WHERE seq=?').get(seq);
-  requireMatch(!live || !erased);
-  return live || erased;
-}
-
-function resolveMark(event, mark, run, parent) {
-  requireMatch(event);
-  const { sourceVersion, skeleton, payload } = event;
-  const { slot, epoch, attempt, human } = mark;
-  const kind = attempt === null ? 'Attempt' : 'Evaluate';
-  const unknownKind = sourceVersion < 2 && skeleton.kind === 'Event' && payload === null;
-  requireMatch(unknownKind || skeleton.kind === kind);
-  requireMatch(Number.isSafeInteger(slot) && slot >= 0 && (skeleton.slot === slot || (sourceVersion < 2 && skeleton.slot === null)));
-  requireMatch(Number.isSafeInteger(epoch) && epoch >= 0 && (skeleton.errataEpoch === epoch || (sourceVersion < 2 && skeleton.errataEpoch === null)));
-  if (Object.hasOwn(mark, 'run')) {
-    requireMatch(typeof mark.run === 'string' && mark.run.length > 0);
-    if (run) {
-      requireMatch(run.lock === skeleton.lockId && run.space === run.lockSpace);
-      requireMatch(run.space === skeleton.spaceId || (sourceVersion < 2 && !skeleton.spaceId));
-      requireMatch(mark.linkedRun === mark.run || (payload === null && mark.linkedRun === null));
-    } else {
-      // 旧账本可能只有评分表与事件链接。必须由两处同序号的记录确证场次。
-      requireMatch(sourceVersion < 2 && mark.linkedRun === mark.run);
-    }
-  } else {
-    requireMatch(payload === null);
-  }
-  let parentSeqs = skeleton.parentSeqs;
-  if (attempt === null) {
-    requireMatch(human === 0 && !parentSeqs?.length);
-  } else {
-    requireMatch((human === 0 || human === 1) && skeleton.bp !== null);
-    if (skeleton.graderId !== null) {
-      requireMatch(skeleton.graderId === (human ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID));
-    }
-    requireMatch(parent && parent.kind === 'Attempt' && parent.seq === attempt && attempt < mark.seq);
-    requireMatch(parent.lockId === skeleton.lockId && parent.slot === slot && parent.errataEpoch <= epoch);
-    if (parentSeqs === null || (unknownKind && parentSeqs.length === 0)) {
-      requireMatch(sourceVersion < 2);
-      parentSeqs = [attempt];
-    }
-    requireMatch(parentSeqs.length === 1 && parentSeqs[0] === attempt);
-  }
-  return { sourceVersion, skeleton: { ...skeleton, kind, slot, errataEpoch: epoch, parentSeqs }, payload };
-}
-
-function needsRunMark(event) {
-  const s = event?.skeleton;
-  return s?.kind === 'Evaluate' && s.slot !== null && s.parentSeqs?.length === 1;
-}
-
-export function readLinkedEvent(db, seq) {
-  const event = readEvent(db, seq);
-  const mark = markAt(db, seq);
-  if (!mark) {
-    if (event?.sourceVersion < 2 && ['Evaluate', 'EvaluateSelf'].includes(event.skeleton.kind) &&
-        event.skeleton.parentSeqs === null) throw new Error('LEGACY_SOURCE');
-    if (needsRunMark(event) && hasTable(db, 'event_links')) {
-      requireMatch(!_prep(db, 'SELECT 1 FROM event_links WHERE seq=? AND run IS NOT NULL').get(seq));
-    }
-    return event;
-  }
-  const run = markRun(db, mark.run);
-  let parent;
-  if (mark.attempt !== null) {
-    const attempt = markAt(db, mark.attempt);
-    requireMatch(attempt && attempt.attempt === null && attempt.run === mark.run);
-    parent = resolveMark(readEvent(db, mark.attempt), attempt, run).skeleton;
-  }
-  return resolveMark(event, mark, run, parent);
-}
-
-export function readRunMarks(db, runId, slot) {
-  // 只沿场次链接核对缺边。命令、自评和单独提交没有正式评分边，不能根据分值推断作答。
-  const unmatched = _prep(db, `SELECT l.seq FROM event_links l
-    LEFT JOIN oc_marks m ON m.seq=l.seq AND m.run=l.run
-    WHERE l.run=? AND m.seq IS NULL`).all(runId);
-  for (const { seq } of unmatched) {
-    const event = readEvent(db, seq);
-    requireMatch(event && (!needsRunMark(event) || (slot !== undefined && event.skeleton.slot !== slot)));
-  }
-  const rows = slot === undefined
-    ? _prep(db, liveMarks + ' WHERE m.run=? ORDER BY m.seq').all(runId)
-    : _prep(db, liveMarks + ' WHERE m.run=? AND m.slot=? ORDER BY m.seq').all(runId, slot);
-  if (!rows.length) return [];
-  const run = markRun(db, runId);
-  const attempts = new Map();
-  const hasErased = hasTable(db, 'erased_mark_edges');
-  return rows.map((mark) => {
-    const { seq, attempt, epoch, human } = mark;
-    if (hasErased) requireMatch(!_prep(db, 'SELECT 1 FROM erased_mark_edges WHERE seq=?').get(seq));
-    const { skeleton } = resolveMark(readEvent(db, seq), mark, run, attempts.get(attempt));
-    const i = skeleton.slot;
-    if (attempt === null) {
-      attempts.set(seq, skeleton);
-      return { i, seq, epoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope };
-    }
-    return { i, seq, attempt, epoch, human: Boolean(human), weight: human ? 9 : 1, bp: skeleton.bp };
-  });
-}
-
-export function connect(db) {
+export function connect(db, { deferDrain = false } = {}) {
   const run = (sql, ...p) => _prep(db, sql).run(...p);
   const get = (sql, ...p) => _prep(db, sql).get(...p);
   const all = (sql, ...p) => _prep(db, sql).all(...p);
@@ -281,6 +170,10 @@ export function connect(db) {
     all('SELECT concept FROM lock_concepts WHERE lock_id=? ORDER BY concept', lockId)
       .map((x) => x.concept);
 
+  installReceipts(db);
+  const once = createReceipts(db);
+  const { record, updateAi } = evidenceWriter(db, { get, all, run, concepts });
+
   function view(a, id) {
     check(a);
     const teacher = a.role === 'teacher';
@@ -330,6 +223,7 @@ export function connect(db) {
   }
 
   function drain() {
+    if (db.inTransaction ?? db.isTransaction) return;
     transaction(db, () => {
       for (const { target, v } of all('SELECT target, v FROM oc_views WHERE applied < v')) {
         const body = all(
@@ -343,7 +237,7 @@ export function connect(db) {
       for (const hook of drainHooks) hook();
     });
   }
-  drain();
+  if (!deferDrain) drain();
 
   function createCohort(t, cohortId, lockId, entityId, policy = {}, deadlineMs = null) {
     check(t);
@@ -515,208 +409,479 @@ export function connect(db) {
     return current ? { ...current } : { rev: 0, text: '' };
   }
 
-  function write(actor, id, token, cmd) {
-    check(actor);
-    const { type, i, epoch, bp } = cmd;
-    ok(typeof token === 'string' && token.length > 0);
-    const allowed =
-      type === 'draft'
-        ? ['type', 'i', 'layer', 'rev', 'text']
-        : type === 'attempt'
-          ? ['type', 'i', 'answer']
-          : ['grade', 'confirm'].includes(type)
-            ? ['type', 'i', 'epoch', 'bp']
-            : type === 'errata'
-              ? ['type', 'i']
-              : ['type'];
-    ok(Object.keys(cmd).every((k) => allowed.includes(k)) && allowed.every((k) => Object.hasOwn(cmd, k)));
-    const k = json([actor.space, actor.role, actor.id, id, token]);
-    const ack = transaction(db, () => {
-      const row = get(
-        'SELECT r.*, l.weights FROM oc_runs r JOIN snapshot_locks l ON r.lock=l.lock_id WHERE r.id=? AND r.space=?',
-        id,
-        actor.space,
-      );
-      ok(
-        row &&
-          (['begin', 'seal', 'hint', 'attempt', 'draft'].includes(type)
-            ? actor.role === 'student' && row.student === actor.id
-            : actor.role === 'teacher'),
-      );
-      const old = get('SELECT * FROM oc_commands WHERE k=?', k);
-      if (old) {
-        ok(isDeepStrictEqual(JSON.parse(old.body), cmd));
-        return JSON.parse(old.ack);
-      }
-      const prev = JSON.parse(row.state);
-      if (i !== undefined) ok(Number.isInteger(i) && prev.slots[i]);
-      if (type === 'draft') {
-        const { layer, rev, text } = cmd;
-        const current = page(actor, id, i, layer);
-        ok(current.rev === rev && typeof text === 'string' && Buffer.byteLength(text) <= 1048576);
-        const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(prev.phase);
-        ok(layer === 'book' || (layer === 'red' ? sealed : prev.phase === 'IN_PROGRESS' && !prev.slots[i].submitted));
-        run(
-          `INSERT INTO oc_pages VALUES(?,?,?,?,?) ON CONFLICT(run,slot,layer)
-           DO UPDATE SET rev=excluded.rev, content=excluded.content`,
-          id,
-          i,
-          layer,
-          rev + 1,
-          text,
-        );
-        const res = { rev: rev + 1 };
-        run('INSERT INTO oc_commands VALUES(?,?,?)', k, json(cmd), json(res));
-        return res;
-      }
-
-      const freeze = (slot) => ({ snapshot: page(actor, id, slot, 'exam'), round: page(actor, id, slot, 'round') });
-      const { state, events, dispatch } = step(prev, cmd);
-      const release = state.phase === 'RELEASED';
-      const weights = JSON.parse(row.weights);
-      let slotFlag = null;
-      if (i !== undefined) {
-        slotFlag = get('SELECT student_flag FROM participant_draft_meta WHERE run=? AND slot=?', id, i)?.student_flag ?? null;
-      } else {
-        const flags = db
-          .prepare('SELECT student_flag FROM participant_draft_meta WHERE run=? AND student_flag IS NOT NULL')
-          .all(id)
-          .map((r) => r.student_flag);
-        slotFlag = flags.includes('unsure') ? 'unsure' : flags.includes('confident') ? 'confident' : null;
-      }
-      if (prev.phase === 'IN_PROGRESS') {
-        const hasProposalsTable = Boolean(get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='staging_proposals_v22'"));
-        const liveAiCount = hasProposalsTable
-          ? (get('SELECT count(*) AS n FROM staging_proposals_v22 WHERE run=? AND space=?', id, row.space)?.n ?? 0)
-          : 0;
-        if (liveAiCount > 0) state.ai = Math.max(state.ai ?? 0, 1);
-      }
-      const cohortRow = row.cohort_id
-        ? get('SELECT policy_json FROM cohort_sessions WHERE cohort_id=? AND space_id=?', row.cohort_id, row.space)
-        : null;
-      const containerKind = cohortRow ? JSON.parse(cohortRow.policy_json).containerKind ?? 'assignment' : 'assignment';
-      const envelope = {
-        authority: actor.role,
-        exposure: state.exposure ?? 0,
-        ai: state.ai ?? 0,
-        container: containerKind,
-      };
-      const eventConcepts = concepts(row.lock);
-      const commandEpoch = type === 'attempt' ? state.slots[i].epoch : epoch ?? 0;
-      const record = (kindLabel, body, value = null, slotIdx = i ?? null, ep = commandEpoch, isHumanEval = false) => {
-        const skel = buildSkeleton({
-          kind: kindLabel,
-          spaceId: row.space,
-          slot: slotIdx,
-          errataEpoch: ep,
-          parentSeqs: kindLabel === 'Evaluate' ? [body.attempt] : [],
-          graderId: value !== null ? (isHumanEval ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID) : null,
-          ruleVersion: value !== null ? DETERMINISTIC_RULE_VERSION : null,
-          envelope: { ...envelope, studentFlag: slotFlag },
-        });
-        const n = append(db, {
-          eventId: 'evt:' + randomUUID(),
-          lockId: row.lock,
-          spaceId: row.space,
-          actorRole: actor.role,
-          errataEpoch: ep,
-          graderId: skel.graderId,
-          ruleVersion: skel.ruleVersion,
-          conceptIds: eventConcepts,
-          occurred: Date.now(),
-          bp: value,
-          skeleton: skel,
-          payload: json({ body, envelope }),
-        });
-        run('INSERT INTO event_links VALUES(?,?,?)', n, id, actor.id);
-        return n;
-      };
-
-      const seq = record(type === 'attempt' ? 'Attempt' : type === 'hint' ? 'ObserveAid' : 'Govern', {
-        cmd,
-        dispatch,
-        ...(type === 'attempt' ? freeze(i) : {}),
-      });
-      if (type === 'attempt') {
-        ok(cmd.answer !== undefined);
-        run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', id, seq, i, state.slots[i].epoch);
-      }
-      if (type === 'seal' && prev.phase !== state.phase) {
-        for (const [slot, s] of state.slots.entries()) {
-          if (s.submitted) continue;
-          const attempt = record('Attempt', { type: 'Attempt', slot, ...freeze(slot) }, null, slot, s.epoch);
-          run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', id, attempt, slot, s.epoch);
-        }
-      }
-      if (type === 'confirm' || (type === 'grade' && prev.slots[i].bp === null && state.slots[i].bp !== null)) {
-        const attempt = get(
-          'SELECT seq FROM oc_marks WHERE run=? AND slot=? AND attempt IS NULL ORDER BY seq DESC LIMIT 1',
-          id,
-          i,
-        )?.seq;
-        ok(attempt);
-        const isManual = state.slots[i].kind === 'manual';
-        const mark = record('Evaluate', { type: 'Evaluate', attempt, epoch, i }, bp, i, epoch, isManual);
-        run('INSERT INTO oc_marks VALUES(?,?,?,?,?,?)', id, mark, i, attempt, epoch, Number(isManual));
-      }
-
-      const evaluations = readRunMarks(db, id);
-      const score = release ? reduce(weights, state.slots.map((s) => s.epoch), evaluations, true).score : null;
-      if (release) ok(score !== null);
-      run('UPDATE oc_runs SET state=?, score=? WHERE id=?', json(state), score, id);
-      for (const event of events) record(event, { type: event, id }, score);
-
-      const previous = db
-        .prepare('SELECT target FROM oc_deps WHERE run=?')
-        .all(id)
-        .map((x) => x.target);
-      const current = new Set([row.target, ...eventConcepts.map((name) => key({ space: row.space, id: row.student }, name))]);
-      const allAffectedTargets = [...new Set([...previous, ...current])];
-
-      if (events.length || (release && type === 'confirm')) {
-        for (const target of allAffectedTargets) {
-          run("INSERT INTO oc_views VALUES(?,1,0,'[]') ON CONFLICT(target) DO UPDATE SET v=v+1", target);
-          if (current.has(target)) run('INSERT OR IGNORE INTO oc_deps VALUES(?,?)', id, target);
-          else run('DELETE FROM oc_deps WHERE run=? AND target=?', id, target);
-        }
-      }
-
-      for (const hook of txCommitHooks) {
-        hook({
-          runId: id,
-          spaceId: row.space,
-          studentId: row.student,
-          cmdType: type,
-          prevPhase: prev.phase,
-          nextPhase: state.phase,
-          events,
-          affectedTargets: allAffectedTargets,
-        });
-      }
-
-      const res = { seq, phase: state.phase };
-      run('INSERT INTO oc_commands VALUES(?,?,?)', k, json(cmd), json(res));
-      return res;
-    });
-    if (!paused) drain();
-    return ack;
+  function atomically(work) {
+    return transaction(db, work);
   }
 
-  function publishCohort(t, cohortId, token) {
-    check(t);
-    ok(t.role === 'teacher' && typeof token === 'string' && token.length > 0);
-    const results = [];
-    transaction(db, () => {
-      const cohort = get('SELECT * FROM cohort_sessions WHERE cohort_id=? AND space_id=?', cohortId, t.space);
-      ok(cohort);
-      run('UPDATE cohort_sessions SET released=1 WHERE cohort_id=?', cohortId);
-      const runs = db.prepare('SELECT id FROM oc_runs WHERE cohort_id=? AND space=? ORDER BY id').all(cohortId, t.space);
-      for (const r of runs) {
-        results.push(write(t, r.id, `${token}:${r.id}`, { type: 'publish' }));
+  function afterWrite() {
+    if (!paused) drain();
+  }
+
+  function runFor(actor, id, role) {
+    check(actor);
+    ok(actor.role === role);
+    const row = get(
+      `SELECT r.*, l.weights, c.policy_json, c.released AS cohort_released FROM oc_runs r
+       JOIN snapshot_locks l ON r.lock=l.lock_id AND l.space_id=r.space
+       LEFT JOIN cohort_sessions c ON c.cohort_id=r.cohort_id AND c.space_id=r.space
+       WHERE r.id=? AND r.space=?`,
+      id, actor.space,
+    );
+    ok(row && (role === 'teacher' || row.student === actor.id));
+    return { ...row, policy: JSON.parse(row.policy_json ?? '{}'), state: JSON.parse(row.state) };
+  }
+
+  function notify(row, type, state, events, extraEntities = []) {
+    const previous = all('SELECT target FROM oc_deps WHERE run=?', row.id).map(x => x.target);
+    const current = new Set([row.target]);
+    const student = { space: row.space, id: row.student };
+    for (const name of [...concepts(row.lock), ...extraEntities]) current.add(key(student, name));
+    const affectedTargets = [...new Set([...previous, ...current])];
+    if (events.length || (state.phase === 'RELEASED' && type === 'confirm')) {
+      for (const target of affectedTargets) {
+        run("INSERT INTO oc_views VALUES(?,1,0,'[]') ON CONFLICT(target) DO UPDATE SET v=v+1", target);
+        if (current.has(target)) run('INSERT OR IGNORE INTO oc_deps VALUES(?,?)', row.id, target);
+        else run('DELETE FROM oc_deps WHERE run=? AND target=?', row.id, target);
+      }
+    }
+    for (const hook of txCommitHooks) {
+      hook({
+        runId: row.id, spaceId: row.space, studentId: row.student, cmdType: type,
+        prevPhase: row.state.phase, nextPhase: state.phase, events, affectedTargets,
+      });
+    }
+    afterCommit(db, afterWrite);
+  }
+
+  function saveState(actor, row, { state, events, authority = actor.role }, evaluations) {
+    const released = state.phase === 'RELEASED';
+    const score = released ? reduce(JSON.parse(row.weights), state.slots.map(s => s.epoch), evaluations, true).score : null;
+    if (released) ok(score !== null);
+    run('UPDATE oc_runs SET state=?, score=? WHERE id=?', json(state), score, row.id);
+    for (const event of events) {
+      record(actor, row, state, event, { bp: score, body: { type: event, id: row.id }, authority });
+    }
+  }
+
+  function addMark(actor, row, state, cmd, human, payload) {
+    const { i, epoch, bp } = cmd;
+    const parent = latestAttempt(db, row, i);
+    const mark = record(actor, row, state, 'Evaluate', {
+      authority: human ? 'teacher' : 'deterministic',
+      slot: i, epoch, bp, parent, payload,
+      body: { type: 'Evaluate', attempt: parent.seq, epoch, i },
+    });
+    run('INSERT INTO oc_marks VALUES(?,?,?,?,?,?)', row.id, mark, i, parent.seq, epoch, Number(human));
+    return mark;
+  }
+
+  function apply(actor, row, cmd, options = {}) {
+    const { type, i, epoch, bp } = cmd;
+    const { id, state: prev } = row;
+    if (i !== undefined) ok(Number.isInteger(i) && prev.slots[i]);
+    if (type === 'draft') {
+      const { layer, rev, text } = cmd;
+      const current = page(actor, id, i, layer);
+      ok(current.rev === rev && typeof text === 'string' && Buffer.byteLength(text) <= 1048576);
+      const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(prev.phase);
+      ok(layer === 'book' || (layer === 'red' ? sealed : prev.phase === 'IN_PROGRESS' && !prev.slots[i].submitted));
+      run(`INSERT INTO oc_pages VALUES(?,?,?,?,?) ON CONFLICT(run,slot,layer)
+           DO UPDATE SET rev=excluded.rev, content=excluded.content`, id, i, layer, rev + 1, text);
+      return { rev: rev + 1 };
+    }
+    const freeze = slot => ({ snapshot: page(actor, id, slot, 'exam'), round: page(actor, id, slot, 'round') });
+    const { state, events, dispatch } = step(prev, cmd);
+    if (type === 'hint') recordObservation(prev, state, options.observedSlot, options.observationType);
+    if (prev.phase === 'IN_PROGRESS') updateAi(row, state);
+    const human = options.human ?? (state.slots[i]?.kind === 'manual');
+    const automatic = type === 'grade' && !human;
+    const kind = type === 'attempt' ? 'Attempt' : type === 'hint' ? 'ObserveAid' : 'Govern';
+    const seq = record(actor, row, state, kind, {
+      authority: automatic ? 'deterministic' : actor.role,
+      slot: i ?? options.observedSlot ?? null, epoch: type === 'attempt' ? state.slots[i].epoch : epoch ?? 0,
+      body: { cmd, dispatch, ...(type === 'attempt' ? freeze(i) : {}) },
+      payload: options.observationType === 'reveal' ? { observationType: 'reveal' } : undefined,
+      question: options.question,
+    });
+    if (type === 'attempt') {
+      run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', id, seq, i, state.slots[i].epoch);
+    }
+    if (type === 'seal' && prev.phase !== state.phase) {
+      const questions = lockedQuestions(db, row);
+      for (const [slot, s] of state.slots.entries()) {
+        if (s.submitted) continue;
+        const attempt = record(actor, row, state, 'Attempt', {
+          slot, epoch: s.epoch, question: questions[slot], body: { type: 'Attempt', slot, ...freeze(slot) },
+        });
+        run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', id, attempt, slot, s.epoch);
+      }
+    }
+    const evaluated = type === 'confirm' || (type === 'grade' && prev.slots[i].bp === null && state.slots[i].bp !== null);
+    if (evaluated) {
+      const evaluationSeq = addMark(actor, row, state, cmd, human);
+      options.onEvaluated?.(evaluationSeq);
+    }
+    const evaluations = readRunMarks(db, id);
+    if (evaluated) {
+      const slot = state.slots[i];
+      const verdict = reduce([10000], [slot.epoch], evaluations.filter(m => m.i === i).map(m => ({ ...m, i: 0 })), true);
+      slot.bp = verdict.score;
+      slot.needs_human_recheck = verdict.needs_human_recheck;
+    }
+    saveState(actor, row, { state, events, authority: automatic ? 'deterministic' : actor.role }, evaluations);
+    notify(row, type, state, events, options.extraEntities);
+    return { seq, phase: state.phase };
+  }
+
+  function write(actor, id, token, cmd) {
+    const { type, i, answer } = cmd;
+    const allowed =
+      type === 'draft' ? ['type', 'i', 'layer', 'rev', 'text']
+        : type === 'attempt' ? ['type', 'i', 'answer']
+          : ['grade', 'confirm'].includes(type) ? ['type', 'i', 'epoch', 'bp']
+            : type === 'errata' ? ['type', 'i'] : ['type'];
+    ok(Object.keys(cmd).every(k => allowed.includes(k)) && allowed.every(k => Object.hasOwn(cmd, k)));
+    if (type === 'attempt') return submit(actor, id, token, [{ slot: i, answer }], { source: 'write' }).ack;
+    if (type === 'hint') return observe(actor, id, token).ack;
+    return atomically(() => {
+      const row = runFor(actor, id, ['begin', 'seal', 'draft'].includes(type) ? 'student' : 'teacher');
+      if (type === 'grade' && row.state.slots[i]?.kind === 'manual') {
+        const grades = [{ slot: i, epoch: cmd.epoch, bp: cmd.bp }];
+        return gradeBatch(actor, row, token, { grades, release: false, origin: 'write' }).ack;
+      }
+      if (type === 'confirm') return once(actor, id, type, token, cmd, () => commitNativeVerdict(actor, row, token, cmd)).ack;
+      return once(actor, id, type, token, cmd, () => ({ ack: apply(actor, row, cmd) })).ack;
+    });
+  }
+
+  function beginIfNeeded(actor, row, token) {
+    if (row.state.phase !== 'NOT_STARTED') return row;
+    write(actor, row.id, token, { type: 'begin' });
+    return runFor(actor, row.id, 'student');
+  }
+
+  function observe(actor, id, token, input) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'student');
+      const observationType = input?.observationType ?? 'hint';
+      ok(['hint', 'reveal'].includes(observationType));
+      const body = { type: 'hint' };
+      const slot = input?.slot ?? null;
+      if (slot !== null) ok(Number.isInteger(slot) && row.state.slots[slot]);
+      const observedSlot = row.state.slots.length === 1 ? null : slot;
+      const request = observedSlot === null ? { observationType } : { observationType, slot: observedSlot };
+      const result = once(actor, id, 'hint', token, request, () => {
+        const active = input ? beginIfNeeded(actor, row, 'auto_begin:' + id) : row;
+        const ack = apply(actor, active, body, { observationType, observedSlot });
+        return { ack, fact: {
+          factId: 'obs_' + randomUUID().replaceAll('-', '').slice(0, 16),
+          kind: 'observation', observationType, recordedAt: new Date().toISOString(),
+        } };
+      }, { body, token: input ? 'obs:' + token : token, detail: input });
+      if (result.historical) {
+        const event = readLinkedEvent(db, result.ack.seq)?.skeleton;
+        assertEventMatch(event?.kind === 'ObserveAid');
+        result.fact = { factId: event.eventId, kind: 'observation', observationType: 'hint', recordedAt: new Date(event.recordedAt).toISOString() };
+      }
+      return result;
+    });
+  }
+
+  function submit(actor, id, token, answers, { source, seal = false, detail } = {}) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'student');
+      const questions = lockedQuestions(db, row);
+      const seen = new Set();
+      const deliveries = answers.map(item => {
+        ok(Number.isInteger(item.slot) && row.state.slots[item.slot] && !seen.has(item.slot));
+        seen.add(item.slot);
+        return prepareDelivery(questions[item.slot], item);
+      });
+      const command = item => ({ type: 'attempt', i: item.slot, answer: item.answer });
+      const first = deliveries[0];
+      const body = first ? command(first) : { type: 'seal' };
+      const request = first ? { answers: deliveries.map(d => d.intent), seal } : body;
+      const stepToken = source === 'portal' ? 'sub:' + token : source === 'write' ? token
+        : first ? token + ':att:' + first.slot : token + ':seal';
+      ok(first || seal);
+      const result = once(actor, id, body.type, token, request, () => {
+        let active = source === 'write' ? row : beginIfNeeded(actor, row, source === 'exam' ? token + ':begin' : 'auto_begin:' + id);
+        if (['SUBMITTED_FROZEN', 'RELEASED'].includes(active.state.phase)) throw new Error('RUN_FROZEN');
+        const facts = [];
+        let ack;
+        for (const item of deliveries) {
+          const { slot, companionInk, question } = item;
+          const current = readPage(get, id, slot);
+          const previous = current.data.deliveries ?? [];
+          const fact = deliveryFact(active, item, token, previous.length + 1, exposureFor(active.state, slot));
+          const verdict = current.data.manualVerdict;
+          writePage(run, id, slot, 'exam', current, {
+            deliveries: [...previous, fact], submittedAt: fact.recordedAt,
+            // 重答后不再展示上次手批，保留版本号以免下一笔复用旧事实号。
+            ...(followsManualGrade(verdict) ? { manualVerdict: null, lastManualRevision: verdict.casRevision } : {}),
+            ...(companionInk ? { companionInk } : {}),
+          });
+          const cmd = command(item);
+          const execute = () => apply(actor, active, cmd, { question });
+          if (!ack) ack = execute();
+          else once(actor, id, 'attempt:' + slot, token, cmd, () => ({ ack: execute() }), { token: token + ':att:' + slot });
+          facts.push(fact);
+          active = runFor(actor, id, 'student');
+        }
+        if (seal) {
+          if (first) write(actor, id, token + ':seal', { type: 'seal' });
+          else ack = apply(actor, active, body);
+          active = runFor(actor, id, 'student');
+        }
+        const autoGraded = [];
+        const grader = { space: actor.space, id: source === 'exam' ? 'auto_grader_' + actor.space : 'system_auto_grader', role: 'teacher' };
+        for (const item of deliveries) {
+          const state = active.state.slots[item.slot];
+          if (state.kind !== 'auto' || state.bp !== null) continue;
+          const grade = gradeDelivery(item);
+          if (!grade) continue;
+          const subToken = source === 'exam' ? token + ':autograde:' + item.slot + ':e' + state.epoch : 'autograde:' + token;
+          const cmd = { type: 'grade', i: item.slot, epoch: state.epoch, bp: grade.bp };
+          once(grader, id, 'autograde:' + item.slot, token, cmd, () => ({
+            ack: apply(grader, active, cmd, { human: false }),
+          }), { token: subToken });
+          autoGraded.push({ slot: item.slot, bp: grade.bp, verdict: grade.verdict });
+          active = runFor(actor, id, 'student');
+        }
+        return { ack, fact: facts[0], autoGraded };
+      }, {
+        body, token: stepToken, detail,
+        ...(source === 'exam' ? { group: 'exam-submit', alternateKind: first ? 'seal' : 'attempt' } : {}),
+      });
+      if (result.historical && first) {
+        const old = readPage(get, id, first.slot).data.deliveries?.find(d => d.operationId === token);
+        if (old) {
+          if (digest(old.entries) !== digest(first.entries)) conflict();
+          result.fact = old;
+        }
+      }
+      return result;
+    });
+  }
+
+  function saveDraft(actor, id, slot, slotId, input) {
+    const { expectedRevision, value, studentFlag, clientMutationId } = input;
+    return atomically(() => {
+      const row = runFor(actor, id, 'student');
+      ok(Number.isInteger(slot) && row.state.slots[slot]);
+      const current = readPage(get, id, slot);
+      const previous = { revision: current.data.draftRevision ?? 0, value: current.data.draftValue ?? null };
+      const request = { type: 'answer_draft', slot, slotId, expectedRevision, value, studentFlag };
+      const persist = () => {
+        const active = beginIfNeeded(actor, row, 'auto_begin:' + id);
+        if (active.state.phase !== 'IN_PROGRESS' || active.state.slots[slot].submitted) throw new Error('DRAFT_LOCKED');
+        if (expectedRevision !== previous.revision) conflict();
+        const revision = previous.revision + 1;
+        writePage(run, id, slot, 'exam', current, {
+          draftRevision: revision, draftValue: value, lastDraftMutationId: clientMutationId ?? null, updatedAt: new Date().toISOString(),
+        });
+        recordDraftProgress(actor, id, slot, {
+          answerText: typeof value === 'string' ? value : value !== null ? json(value) : '', studentFlag, activeDeltaSec: 1,
+        });
+        return { ack: { revision, value } };
+      };
+      try {
+        return clientMutationId ? once(actor, id, request.type, clientMutationId, request, persist).ack : persist().ack;
+      } catch (error) {
+        if (error.code === 'WORKFLOW_MUTATION_CONFLICT') error.current = previous;
+        throw error;
       }
     });
-    if (!paused) drain();
-    return results;
+  }
+
+  function selfReview(actor, id, token, slot, bp) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'student');
+      const request = { type: 'self_review', slot, bp };
+      return once(actor, id, request.type, token, request, () => {
+        const state = row.state;
+        ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
+        const parent = latestAttempt(db, row, slot);
+        const eventSeq = record(actor, row, state, 'EvaluateSelf', {
+          slot, epoch: state.slots[slot].epoch, bp, parent, payload: { selfReviewBp: bp, slot },
+        });
+        run('INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)', eventSeq, id, slot, parent.seq, bp);
+        afterCommit(db, afterWrite);
+        return { ack: { eventSeq, attemptSeq: parent.seq, scoreSelf: bp, scoreAuto: state.slots[slot].kind === 'manual' ? null : state.slots[slot].bp } };
+      }).ack;
+    });
+  }
+
+  function reflect(actor, id, token, slot, { stuckAt, errorCause, noteText, redPenInk, text }) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'student');
+      const payload = { stuckAt, errorCause, noteText };
+      const request = { type: 'reflection', slot, ...payload, redPenInk };
+      return once(actor, id, request.type, token, request, () => {
+        const state = row.state;
+        ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase) && state.slots[slot]);
+        const parent = latestAttempt(db, row, slot);
+        if (typeof redPenInk === 'string' && redPenInk.length > 0) {
+          const { rev } = page(actor, id, slot, 'red');
+          write(actor, id, 'red:' + token, { type: 'draft', i: slot, layer: 'red', rev, text: redPenInk });
+        }
+        const eventSeq = record(actor, row, state, 'Synthesize', { slot, epoch: state.slots[slot].epoch, parent, payload });
+        run('INSERT INTO slot_reflections(event_seq,run_id,slot,stuck_at,error_cause,note_text) VALUES(?,?,?,?,?,?)',
+          eventSeq, id, slot, stuckAt, errorCause, noteText);
+        const { revision } = get('SELECT count(*) AS revision FROM slot_reflections WHERE run_id=? AND slot=?', id, slot);
+        afterCommit(db, afterWrite);
+        return {
+          ack: { eventSeq, redLayer: page(actor, id, slot, 'red') },
+          correction: { revision, text: text ?? noteText, stuckAt, errorCause, note: noteText, updatedAt: new Date().toISOString() },
+        };
+      }, { detail: text });
+    });
+  }
+
+  function recordCalibration(actor, { targetKey, action, targetEventSeq = null, occurredAtMs, nonce = randomUUID() }) {
+    principal(actor);
+    ok(typeof targetKey === 'string' && targetKey.trim() && ['slip_exempt', 'shelved', 'reactivate'].includes(action));
+    return atomically(() => {
+      const target = key(actor, targetKey);
+      const ref = targetEventSeq === null
+        ? get('SELECT run FROM oc_deps WHERE target=? ORDER BY run LIMIT 1', target)
+        : get('SELECT run FROM event_links WHERE seq=?', targetEventSeq);
+      ok(ref);
+      const row = runFor(actor, ref.run, 'student');
+      const request = { type: 'calibrate', targetKey, action, targetEventSeq, occurredAtMs };
+      return once(actor, row.id, request.type, nonce, request, () => {
+        const parent = targetEventSeq === null ? null : readLinkedEvent(db, targetEventSeq)?.skeleton;
+        if (targetEventSeq !== null) {
+          assertEventMatch(parent && parent.lockId === row.lock);
+          ok(get('SELECT 1 FROM oc_deps WHERE run=? AND target=?', row.id, target));
+        }
+        const occurred = occurredAtMs ?? Date.now();
+        const effectiveOccurredAt = parent?.occurredAt ?? occurred;
+        const eventSeq = record(actor, row, row.state, 'Calibrate', {
+          slot: parent?.slot ?? null, epoch: parent?.errataEpoch ?? 0, parent, occurred,
+          payload: { targetKey, action, targetEventSeq },
+        });
+        run(`INSERT INTO learner_calibrations(event_seq, space_id, principal_id, target_key, target_event_seq, effective_occurred_at, action)
+          VALUES(?,?,?,?,?,?,?)`, eventSeq, actor.space, actor.id, targetKey, targetEventSeq, effectiveOccurredAt, action);
+        for (const hook of txCommitHooks) {
+          hook({ runId: row.id, spaceId: row.space, studentId: row.student, cmdType: 'calibrate',
+            prevPhase: row.state.phase, nextPhase: row.state.phase, events: [], affectedTargets: [target] });
+        }
+        afterCommit(db, afterWrite);
+        return { ack: { eventSeq, effectiveOccurredAt } };
+      }).ack;
+    });
+  }
+
+  const writeVerdict = createVerdictWriter(get, run);
+
+  // 原生回执指向批改命令，评价仍用原生载荷。只在确实产生评价时把它和门户事实绑定。
+  function commitNativeVerdict(actor, row, token, cmd) {
+    let receipt;
+    const ack = apply(actor, row, cmd, {
+      onEvaluated(evaluationSeq) {
+        const input = { slot: cmd.i, bp: cmd.bp, epoch: cmd.epoch, evaluationSeq };
+        const origin = cmd.type === 'confirm' ? 'confirm' : 'write';
+        receipt = writeVerdict(actor, row, token, input, origin)?.receipt;
+      },
+    });
+    return { ack, epoch: cmd.epoch, ...receipt };
+  }
+
+  function commitVerdict(actor, id, token, input, origin) {
+    const row = runFor(actor, id, 'teacher');
+    const { slot: i, target, bp, epoch } = input;
+    const cmd = { type: 'grade', i, epoch, bp };
+    if (origin === 'write') return commitNativeVerdict(actor, row, token, cmd);
+    const verdict = writeVerdict(actor, row, token, input, origin);
+    const state = structuredClone(row.state);
+    const slot = state.slots[i];
+    const seq = addMark(actor, row, state, cmd, true, verdict.payload);
+    Object.assign(slot, { bp, submitted: true, needs_human_recheck: false });
+    if (target && (row.policy.disclosure !== 'on_cohort_release' || row.cohort_released === 1)) state.published = true;
+    const events = [];
+    if (state.phase === 'SUBMITTED_FROZEN' && state.published && state.slots.every(s => Number.isInteger(s.bp))) {
+      state.phase = 'RELEASED';
+      events.push('Govern.RunReleased');
+    }
+    saveState(actor, row, { state, events }, readRunMarks(db, id));
+    notify(row, 'confirm', state, events);
+    return { ack: { seq, phase: state.phase }, epoch, ...verdict.receipt };
+  }
+
+  const gradeBatch = createGradeBatch(once, commitVerdict, (actor, id) =>
+    apply(actor, runFor(actor, id, 'teacher'), { type: 'publish' }));
+
+  function verdict(actor, id, token, input) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'teacher');
+      const slot = input.target ? row.state.slots.findIndex((s, index) =>
+        readPage(get, id, index).data.deliveries?.some(d => d.factId === input.target.deliveryId)) : input.slot;
+      if (!Number.isInteger(slot) || !row.state.slots[slot]) throw new Error('MISSING_VERDICT');
+      return gradeBatch(actor, row, token, { grades: [{ ...input, slot }], release: false, origin: 'portal' });
+    });
+  }
+
+  function gradeAndRelease(actor, id, token, batch) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'teacher');
+      const result = gradeBatch(actor, row, token, batch);
+      return { ok: true, runId: id, phase: result.phase ?? result.ack.phase };
+    });
+  }
+
+  function revoke(actor, id, token, revokedFactId) {
+    return atomically(() => {
+      const row = runFor(actor, id, 'teacher');
+      const request = { type: 'revoke', revokedFactId };
+      return once(actor, id, request.type, token, request, () => {
+        const state = structuredClone(row.state);
+        const i = state.slots.findIndex((slot, index) => {
+          const mark = readPage(get, id, index).data.manualVerdict;
+          return mark && !mark.revoked && mark.factId === revokedFactId;
+        });
+        if (i < 0) throw new Error('MISSING_VERDICT');
+        const page = readPage(get, id, i);
+        const casRevision = page.data.manualVerdict.casRevision + 1;
+        const factId = ('rev_' + id + '_' + i + '_' + casRevision).replace(/[^A-Za-z0-9_.:-]/g, '_');
+        writePage(run, id, i, 'exam', page, {
+          manualVerdict: { ...page.data.manualVerdict, casRevision, revoked: true, revokedAt: new Date().toISOString() },
+        });
+        const slot = state.slots[i];
+        const parent = latestAttempt(db, row, i);
+        const marks = readRunMarks(db, id).filter(m => m.attempt !== parent.seq || !m.human);
+        const automatic = marks.findLast(m => m.attempt === parent.seq && m.epoch === slot.epoch);
+        slot.bp = automatic?.bp ?? null;
+        slot.needs_human_recheck = false;
+        const events = [];
+        if (state.phase === 'RELEASED' && slot.bp === null) {
+          state.phase = 'SUBMITTED_FROZEN';
+          events.push('Govern.RunUnpublished');
+        }
+        saveState(actor, row, { state, events }, marks);
+        notify(row, 'confirm', state, events);
+        const fact = { factId, casRevision, runSeq: casRevision };
+        return { ack: fact, fact };
+      });
+    });
+  }
+
+  function publishCohort(actor, cohortId, token, detail) {
+    check(actor);
+    ok(actor.role === 'teacher' && typeof token === 'string' && token.length > 0);
+    return atomically(() => {
+      const cohort = get('SELECT * FROM cohort_sessions WHERE cohort_id=? AND space_id=?', cohortId, actor.space);
+      ok(cohort);
+      if (!cohort.released) run('UPDATE cohort_sessions SET released=1 WHERE cohort_id=?', cohortId);
+      const runs = all('SELECT id FROM oc_runs WHERE cohort_id=? AND space=? ORDER BY id', cohortId, actor.space);
+      return runs.map(({ id }) => {
+        const row = runFor(actor, id, 'teacher');
+        const cmd = { type: 'publish' };
+        return once(actor, id, cmd.type, token, cmd, () => ({ ack: apply(actor, row, cmd) }), {
+          token: token + ':' + id, detail,
+        }).ack;
+      });
+    });
   }
 
   function prepare(a, entity) {
@@ -798,6 +963,16 @@ export function connect(db) {
     recordDraftProgress,
     inspect,
     write,
+    atomically,
+    saveDraft,
+    submit,
+    observe,
+    selfReview,
+    reflect,
+    recordCalibration,
+    verdict,
+    gradeAndRelease,
+    revoke,
     prepare,
     read: (a, e) => prepare(a, e)(),
     drain,

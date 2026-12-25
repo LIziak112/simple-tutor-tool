@@ -1,7 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { linkEdge, lock, save, transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { readableMedia } from '../../../packages/ownclass-l1/lock-media.mjs';
-import { append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
 import { readLinkedEvent, readRunMarks } from '../../../packages/ownclass-l3/flow.mjs';
 import { evaluateSlotRollupPolicy, SUPPORTED_ROLLUP_POLICIES } from '../../../packages/ownclass-l3/rollup.mjs';
 import { renderInkBenchHtml } from './ink-bench-page.mjs';
@@ -761,12 +760,14 @@ export function mountPortalV22Routes({
         return true;
       }
       if (body.action === 'submit_and_release') {
-        core.write(asStudent, p.runId, p.nonce ?? randomUUID(), { type: 'attempt', i: p.slot ?? 0, answer: p.answer });
-        core.write(asStudent, p.runId, `seal:${p.runId}`, { type: 'seal' });
-        if (typeof p.bp === 'number') {
-          core.write(asTeacher, p.runId, `grade:${p.runId}`, { type: 'grade', i: p.slot ?? 0, epoch: 0, bp: p.bp });
-        }
-        core.write(asTeacher, p.runId, `pub:${p.runId}`, { type: 'publish' });
+        core.atomically(() => {
+          core.write(asStudent, p.runId, p.nonce ?? randomUUID(), { type: 'attempt', i: p.slot ?? 0, answer: p.answer });
+          core.write(asStudent, p.runId, `seal:${p.runId}`, { type: 'seal' });
+          if (typeof p.bp === 'number') {
+            core.write(asTeacher, p.runId, `grade:${p.runId}`, { type: 'grade', i: p.slot ?? 0, epoch: 0, bp: p.bp });
+          }
+          core.write(asTeacher, p.runId, `pub:${p.runId}`, { type: 'publish' });
+        });
         res.end(
           JSON.stringify({
             view: projections.assembleInteractionView(asStudent, p.runId),
@@ -779,98 +780,27 @@ export function mountPortalV22Routes({
     }
 
     if (req.url === '/exam/self-review') {
-      only('run', 'slot', 'bp');
+      only('run', 'slot', 'bp', 'nonce');
       ok(['student', 'personal'].includes(actor.role));
       ok(Number.isInteger(body.slot) && Number.isInteger(body.bp) && body.bp >= 0 && body.bp <= 10000);
-      const out = transaction(db, () => {
-        const r = get('SELECT * FROM oc_runs WHERE id=? AND space=? AND student=?', body.run, actor.space, actor.id);
-        ok(r);
-        const st = JSON.parse(r.state);
-        ok(['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase) && st.slots[body.slot]);
-        const latestAtt = get(
-          'SELECT seq FROM oc_marks WHERE run=? AND slot=? AND attempt IS NULL ORDER BY seq DESC LIMIT 1',
-          body.run,
-          body.slot,
-        );
-        ok(latestAtt);
-        const skel = buildSkeleton({
-          kind: 'EvaluateSelf',
-          spaceId: actor.space,
-          slot: body.slot,
-          errataEpoch: st.slots[body.slot].epoch,
-          graderId: 'ownclass.student-self-review',
-          ruleVersion: 'v2.2.0',
-          parentSeqs: [latestAtt.seq],
-          envelope: { authority: 'student', exposure: st.exposure ?? 2, ai: st.ai ?? 0, container: 'assignment' },
-        });
-        const evSeq = append(db, {
-          eventId: `self:${randomUUID()}`,
-          lockId: r.lock,
-          spaceId: actor.space,
-          actorRole: 'student',
-          errataEpoch: st.slots[body.slot].epoch,
-          graderId: skel.graderId,
-          ruleVersion: skel.ruleVersion,
-          conceptIds: [],
-          occurred: Date.now(),
-          bp: body.bp,
-          skeleton: skel,
-          payload: JSON.stringify({ selfReviewBp: body.bp, slot: body.slot }),
-        });
-        run('INSERT INTO event_links VALUES(?,?,?)', evSeq, body.run, actor.id);
-        run('INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)', evSeq, body.run, body.slot, latestAtt.seq, body.bp);
-        return { eventSeq: evSeq, attemptSeq: latestAtt.seq, scoreSelf: body.bp, scoreAuto: st.slots[body.slot].kind === 'manual' ? null : st.slots[body.slot].bp };
-      });
+      const out = core.selfReview(asStudent, body.run, body.nonce ?? randomUUID(), body.slot, body.bp);
       res.end(JSON.stringify(out));
       return true;
     }
 
     if (req.url === '/exam/reflect') {
-      only('run', 'slot', 'stuckAt', 'errorCause', 'noteText', 'redPenInk');
-      ok(['student', 'personal'].includes(actor.role));
+      only('run', 'slot', 'stuckAt', 'errorCause', 'noteText', 'redPenInk', 'nonce');
+      ok(['student', 'personal'].includes(actor.role) && Number.isInteger(body.slot));
       ok(typeof body.stuckAt === 'string' && typeof body.errorCause === 'string' && typeof body.noteText === 'string');
-      const out = transaction(db, () => {
-        const r = get('SELECT * FROM oc_runs WHERE id=? AND space=? AND student=?', body.run, actor.space, actor.id);
-        ok(r && ['SUBMITTED_FROZEN', 'RELEASED'].includes(JSON.parse(r.state).phase));
-        if (typeof body.redPenInk === 'string' && body.redPenInk.length > 0) {
-          const curRed = core.page(asStudent, body.run, body.slot, 'red');
-          core.write(asStudent, body.run, `red:${randomUUID()}`, {
-            type: 'draft',
-            i: body.slot,
-            layer: 'red',
-            rev: curRed.rev,
-            text: body.redPenInk,
-          });
-        }
-        const skel = buildSkeleton({
-          kind: 'Synthesize',
-          spaceId: actor.space,
-          slot: body.slot,
-          envelope: { authority: 'student', exposure: 2, ai: 0, container: 'reflection' },
-        });
-        const evSeq = append(db, {
-          eventId: `syn:${randomUUID()}`,
-          lockId: r.lock,
-          spaceId: actor.space,
-          actorRole: 'student',
-          conceptIds: [],
-          occurred: Date.now(),
-          bp: null,
-          skeleton: skel,
-          payload: JSON.stringify({ stuckAt: body.stuckAt, errorCause: body.errorCause, noteText: body.noteText }),
-        });
-        run('INSERT INTO event_links VALUES(?,?,?)', evSeq, body.run, actor.id);
-        run('INSERT INTO slot_reflections(event_seq,run_id,slot,stuck_at,error_cause,note_text) VALUES(?,?,?,?,?,?)', evSeq, body.run, body.slot, body.stuckAt, body.errorCause, body.noteText);
-        return { eventSeq: evSeq, redLayer: core.page(asStudent, body.run, body.slot, 'red') };
-      });
-      res.end(JSON.stringify(out));
+      const out = core.reflect(asStudent, body.run, body.nonce ?? randomUUID(), body.slot, body);
+      res.end(JSON.stringify(out.ack));
       return true;
     }
 
     if (req.url === '/exam/redo') {
       only('sourceRun', 'newRun', 'useLatestRevision');
       ok(['student', 'personal'].includes(actor.role) && validId(body.newRun));
-      const out = transaction(db, () => {
+      const out = core.atomically(() => {
         const src = get('SELECT * FROM oc_runs WHERE id=? AND space=? AND student=?', body.sourceRun, actor.space, actor.id);
         ok(src && JSON.parse(src.state).phase === 'RELEASED');
         const parentEntity = JSON.parse(src.target)[2];

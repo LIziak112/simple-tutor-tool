@@ -4,6 +4,7 @@ import { compileSlots as compileDsl, publicQuestionFields, SlotCompilationError,
 import { z } from 'zod';
 import { fieldRegistry } from '../ownclass-l0/registry.js';
 import { materializeMedia } from './lock-media.mjs';
+import { transactionScope } from './transaction.mjs';
 import { assertPaperChild, assertWeights, lockItemsSchema, paperManifest } from './lock-paper.mjs';
 
 const LIFECYCLES = new Set(['incubating', 'active', 'deprecated']);
@@ -341,6 +342,10 @@ const MAX_CHECKED_LENGTH = 2048;
 
 let savepointSeq = 0;
 export function transaction(db, f) {
+  return transactionScope(db, () => sqlTransaction(db, f));
+}
+
+function sqlTransaction(db, f) {
   const nested = Boolean(db.inTransaction ?? db.isTransaction);
   const sp = nested ? `oc_sp_${++savepointSeq}` : null;
   db.exec(nested ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE');
@@ -852,7 +857,12 @@ export function lock(db, from, id, to, key, weights, pool) {
 function boundRevisions(db, space, lockId) {
   const rows = prepareComponentRead(db, `
     WITH bound AS (
-      SELECT i.position,i.slot_id,i.entity_id,i.rev,i.source_version,i.public,r.body AS restricted
+      SELECT i.position,i.slot_id,i.entity_id,i.rev,i.source_version,i.public,
+        -- 父修订撤源后可核对锁单自带的原文。子题和仍有修订记录的父题必须校验各自的原件。
+        CASE WHEN i.position=-1 AND r.rev IS NULL THEN (
+          SELECT l.restricted FROM snapshot_locks l
+          WHERE l.space_id=? AND l.lock_id=i.lock_id AND l.rev=i.rev
+        ) ELSE r.body END AS restricted
       FROM snapshot_lock_items i LEFT JOIN entity_revisions r
         ON r.space_id=? AND r.id=i.entity_id AND r.rev=i.rev
       WHERE i.lock_id=?
@@ -861,7 +871,7 @@ function boundRevisions(db, space, lockId) {
       UNION ALL
       SELECT position,slot_id,entity_id,rev,source_version,'restricted',restricted FROM bound
     )
-    SELECT *,${validBody} FROM slots ORDER BY position,slot`).all(space, lockId);
+    SELECT *,${validBody} FROM slots ORDER BY position,slot`).all(space, space, lockId);
   const result = new Map();
   for (let i = 0; i < rows.length; i += 2) {
     const { position, slot_id: slotId, entity_id: entityId, rev: revision, source_version: version } = rows[i];

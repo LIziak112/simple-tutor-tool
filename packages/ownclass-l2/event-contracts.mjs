@@ -130,6 +130,9 @@ function checkSkeleton(skeleton, version, stored) {
   }
   if ((skeleton.graderId === null) !== (skeleton.ruleVersion === null)) fail();
   if (new Set(skeleton.parentSeqs).size !== skeleton.parentSeqs.length) fail();
+  if (version === 2 && skeleton.envelope && skeleton.envelope.authorityWeight !== authorityWeights[skeleton.envelope.authority]) {
+    fail('EVENT_CONFLICT');
+  }
   return skeleton;
 }
 
@@ -420,6 +423,8 @@ function checkFacts(s, version) {
     else agree(s.parentSeqs?.length === 1);
     agree(s.bp !== null);
     if (s.kind === 'EvaluateSelf') agree(s.graderId === 'ownclass.student-self-review');
+  } else if (s.kind === 'Synthesize' && s.parentSeqs?.length) {
+    agree(version === 2 && s.parentSeqs.length === 1 && s.slot !== null && s.actorRole === 'student' && !s.eventId.startsWith('mig_'));
   } else if (s.kind === 'Calibrate') {
     agree(s.parentSeqs.length <= 1);
   } else if (s.parentSeqs?.length) {

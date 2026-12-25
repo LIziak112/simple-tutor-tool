@@ -126,11 +126,11 @@ export function recover(dir, opts = {}) {
   const db = stores.workspace;
   try {
     install(db);
-    const core = connect(db);
+    const core = connect(db, { deferDrain: true });
     ensureAuthSchema(db);
-    const projections = attachProjections(db, core);
+    const projections = attachProjections(db, core, { deferDrain: true });
     replay(stores);
-    projections.drainFacets();
+    core.drain();
     return { stores, db, core, projections };
   } catch (e) {
     stores.close();
@@ -454,15 +454,8 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
             }),
           );
         case '/calibrate':
-          only('targetKey', 'action', 'targetEventSeq', 'occurredAtMs');
-          return reply(
-            projections.recordCalibration(effectiveActor, {
-              targetKey: body.targetKey,
-              action: body.action,
-              targetEventSeq: body.targetEventSeq ?? null,
-              occurredAtMs: body.occurredAtMs ?? Date.now(),
-            }),
-          );
+          only('targetKey', 'action', 'targetEventSeq', 'occurredAtMs', 'nonce');
+          return reply(core.recordCalibration(effectiveActor, body));
         case '/pack/export': {
           only('course', 'cohort');
           res.setHeader('Content-Type', 'application/zip');
@@ -493,7 +486,11 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
         default:
           return deny(404);
       }
-    } catch {
+    } catch (error) {
+      if (error.code === 'WORKFLOW_MUTATION_CONFLICT') {
+        res.writeHead(409);
+        return reply({ ok: false, error: { code: error.code, message: '同一操作号已用于其他内容' } });
+      }
       deny();
     }
   });

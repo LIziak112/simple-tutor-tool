@@ -1,8 +1,5 @@
-import { studentAnswerFromScalar } from '@tutor/contract';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
-import { evaluateDeterministicSlot, append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
-import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 import { lockedQuestions } from './portal-locked-questions.mjs';
 
@@ -64,10 +61,8 @@ function parseSlotIndex(nodeId) {
 }
 
 export { parseSlotIndex, renderMinimalInkPng, sha256Hex };
-export function createKernelProjectionEngine({ db, stores, core, projections, uuidMapper }) {
+export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
   const { toContractUuid, fromContractUuid } = uuidMapper;
-  const get = (sql, ...args) => db.prepare(sql).get(...args);
-  const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
 
   // 语句只属于当前连接。每次读取仍重新绑定参数并执行，能看到事务内的写入和回滚。
@@ -430,177 +425,6 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
     };
   }
 
-  function applyTeacherSlotVerdict({ runRow, asTeacher, slotIdx, bp, rationale, opId, questions }) {
-    const curPage = readJsonPage(runRow.id, slotIdx, 'exam');
-    const curObj = curPage.data && typeof curPage.data === 'object' ? curPage.data : {};
-    if (curObj.manualVerdict?.operationId === opId && !curObj.manualVerdict.revoked) {
-      return {
-        factId: curObj.manualVerdict.factId,
-        casRevision: curObj.manualVerdict.casRevision,
-        runSeq: curObj.manualVerdict.casRevision,
-      };
-    }
-    const nextCas = (Number(curObj.manualVerdict?.casRevision) || 0) + 1;
-    const factId = `vrd_${runRow.id}_${slotIdx}_${nextCas}`.replace(/[^A-Za-z0-9_.:-]/g, '_');
-
-    transaction(db, () => {
-      writeJsonPage(runRow.id, slotIdx, 'exam', curPage.rev + 1, {
-        ...curObj,
-        manualVerdict: {
-          factId,
-          operationId: opId,
-          casRevision: nextCas,
-          bp,
-          outcome: bp >= 10000 ? 'correct' : 'incorrect',
-          rationale,
-          revoked: false,
-          gradedBy: asTeacher.id,
-          gradedAt: new Date().toISOString(),
-        },
-      });
-      if (rationale) {
-        const redCur = readJsonPage(runRow.id, slotIdx, 'red');
-        const redObj = redCur.data && typeof redCur.data === 'object' ? redCur.data : {};
-        writeJsonPage(runRow.id, slotIdx, 'red', redCur.rev + 1, {
-          ...redObj,
-          teacherComment: rationale,
-          teacherBp: bp,
-          updatedAt: new Date().toISOString(),
-        });
-      }
-
-      const freshRun = resolveRunRow(runRow.space, runRow.id);
-      const st = safeJsonParse(freshRun.state, { phase: 'SUBMITTED_FROZEN', published: false, slots: [] });
-      if (st.slots[slotIdx]) {
-        const epoch = st.slots[slotIdx].epoch ?? 0;
-        let attemptSeq = get(
-          'SELECT seq FROM oc_marks WHERE run=? AND slot=? AND attempt IS NULL ORDER BY seq DESC LIMIT 1',
-          runRow.id,
-          slotIdx,
-        )?.seq;
-        if (!attemptSeq) {
-          const attSkel = buildSkeleton({
-            kind: 'Attempt',
-            spaceId: runRow.space,
-            slot: slotIdx,
-            errataEpoch: epoch,
-            envelope: { authority: 'student', exposure: 0, ai: 0, container: 'assignment' },
-          });
-          attemptSeq = append(db, {
-            eventId: `evt:att:${runRow.id}:${slotIdx}:${randomUUID()}`,
-            lockId: runRow.lock,
-            spaceId: runRow.space,
-            actorRole: 'student',
-            errataEpoch: epoch,
-            conceptIds: [],
-            occurred: Date.now(),
-            bp: null,
-            skeleton: attSkel,
-            payload: JSON.stringify({ synthesizedOnGrade: true, slot: slotIdx }),
-          });
-          run('INSERT INTO event_links VALUES(?,?,?)', attemptSeq, runRow.id, runRow.student);
-          run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', runRow.id, attemptSeq, slotIdx, epoch);
-        }
-
-        const evalSkel = buildSkeleton({
-          kind: 'Evaluate',
-          spaceId: runRow.space,
-          slot: slotIdx,
-          errataEpoch: epoch,
-          graderId: 'ownclass.teacher-rubric',
-          ruleVersion: '2.2.0',
-          parentSeqs: [attemptSeq],
-          envelope: { authority: 'teacher', authorityWeight: 9, exposure: 0, ai: 0, container: 'assignment' },
-        });
-        const evalSeq = append(db, {
-          eventId: `evt:grade:${factId}:${randomUUID().slice(0, 8)}`,
-          lockId: runRow.lock,
-          spaceId: runRow.space,
-          actorRole: 'teacher',
-          errataEpoch: epoch,
-          graderId: 'ownclass.teacher-rubric',
-          ruleVersion: '2.2.0',
-          conceptIds: [],
-          occurred: Date.now(),
-          bp,
-          skeleton: evalSkel,
-          payload: JSON.stringify({ factId, rationale, bp }),
-        });
-        run('INSERT INTO event_links VALUES(?,?,?)', evalSeq, runRow.id, asTeacher.id);
-        run('INSERT INTO oc_marks VALUES(?,?,?,?,?,1)', runRow.id, evalSeq, slotIdx, attemptSeq, epoch);
-
-        st.slots[slotIdx].bp = bp;
-        st.slots[slotIdx].submitted = true;
-        st.slots[slotIdx].needs_human_recheck = false;
-      }
-
-      const pol = safeJsonParse(freshRun.cohort_policy_json, {});
-      const shouldAutoPublish = pol.disclosure !== 'on_cohort_release' || freshRun.cohort_released === 1;
-      if (shouldAutoPublish) st.published = true;
-      const allGraded = st.slots.length > 0 && st.slots.every((s) => Number.isInteger(s.bp));
-      if (['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase) && st.published && allGraded) {
-        st.phase = 'RELEASED';
-      }
-      const weights = safeJsonParse(freshRun.lock_weights, []);
-      const finalScore =
-        st.phase === 'RELEASED' && weights.length === st.slots.length
-          ? Math.round(st.slots.reduce((acc, s, idx) => acc + (s.bp ?? 0) * weights[idx], 0) / 10000)
-          : null;
-      run('UPDATE oc_runs SET state=?, score=? WHERE id=?', JSON.stringify(st), finalScore, runRow.id);
-
-      const targetKey = safeJsonParse(freshRun.target, [])[2];
-      const qIds = questions.map((q) => q.id).filter(Boolean);
-      for (const qid of qIds) {
-        const dep = JSON.stringify([runRow.space, runRow.student, qid]);
-        run('INSERT OR IGNORE INTO oc_deps VALUES(?,?)', runRow.id, dep);
-      }
-      projections.bumpGapTargets(runRow.space, runRow.student, [targetKey, ...qIds].filter(Boolean));
-    });
-    projections.drainFacets();
-    return { factId, casRevision: nextCas, runSeq: nextCas };
-  }
-
-  function revokeTeacherSlotVerdict({ runRow, hitSlot, questions }) {
-    const curPage = readJsonPage(runRow.id, hitSlot, 'exam');
-    const curObj = curPage.data && typeof curPage.data === 'object' ? curPage.data : {};
-    const nextCas = (Number(curObj.manualVerdict?.casRevision) || 0) + 1;
-    const factId = `rev_${runRow.id}_${hitSlot}_${nextCas}`.replace(/[^A-Za-z0-9_.:-]/g, '_');
-
-    transaction(db, () => {
-      writeJsonPage(runRow.id, hitSlot, 'exam', curPage.rev + 1, {
-        ...curObj,
-        manualVerdict: {
-          ...(curObj.manualVerdict ?? {}),
-          casRevision: nextCas,
-          revoked: true,
-          revokedAt: new Date().toISOString(),
-        },
-      });
-      const freshRun = resolveRunRow(runRow.space, runRow.id);
-      const st = safeJsonParse(freshRun.state, { phase: 'SUBMITTED_FROZEN', published: false, slots: [] });
-      if (st.slots[hitSlot]) {
-        const q = questions[hitSlot];
-        let fallbackBp = null;
-        if (q?.slotKind === 'auto' && q.answers !== null) {
-          const latestAns = curObj.deliveries?.at(-1)?.entries?.[0]?.payload?.value ?? curObj.draftValue ?? null;
-          fallbackBp = evaluateDeterministicSlot(q, studentAnswerFromScalar(q.type, latestAns) ?? undefined).bp;
-        }
-        st.slots[hitSlot].bp = fallbackBp;
-        if (fallbackBp === null && st.phase === 'RELEASED') {
-          st.phase = 'SUBMITTED_FROZEN';
-        }
-      }
-      const weights = safeJsonParse(freshRun.lock_weights, []);
-      const finalScore =
-        st.phase === 'RELEASED' && weights.length === st.slots.length
-          ? Math.round(st.slots.reduce((acc, s, idx) => acc + (s.bp ?? 0) * weights[idx], 0) / 10000)
-          : null;
-      run('UPDATE oc_runs SET state=?, score=? WHERE id=?', JSON.stringify(st), finalScore, runRow.id);
-    });
-    projections.drainFacets();
-    return { factId, casRevision: nextCas, runSeq: nextCas };
-  }
-
   return {
     readJsonPage,
     writeJsonPage,
@@ -609,8 +433,6 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
     extractRunQuestions,
     readLedgerMeta,
     buildRunSpecAndView,
-    applyTeacherSlotVerdict,
-    revokeTeacherSlotVerdict,
     toContractUuid,
   };
 }
