@@ -194,6 +194,58 @@ describe("teacher grading route focus target", () => {
   });
 });
 
+function slotTarget(nodeId: string, deliveryId: string, unitId = "auto_response") {
+  return { scope: "slot", deliveryId, nodeId, slotId: "response", unitId };
+}
+
+function pendingFeedback(nodeId: string, deliveryId: string, latestCasRevision: number, unitId = "auto_response") {
+  return {
+    unitVerdicts: [{ target: slotTarget(nodeId, deliveryId, unitId), latestCasRevision, status: "pending", diagnosticTags: [] }],
+  };
+}
+
+function manualFeedback(
+  nodeId: string, deliveryId: string, factId: string, latestCasRevision: number,
+  outcome: "correct" | "incorrect", rationale: string | null, unitId = "auto_response",
+) {
+  const verdictFields = { outcome, score: outcome === "correct" ? 1 : 0, rationale };
+  return {
+    verdictFields,
+    unitVerdicts: [{
+      ...verdictFields, target: slotTarget(nodeId, deliveryId, unitId), latestCasRevision,
+      status: "resolved", diagnosticTags: [], winningLane: "manual", winningFactId: factId,
+    }],
+  };
+}
+
+function gradingCommand(init: RequestInit | undefined, expectedRunId: string) {
+  const headers = new Headers(init?.headers);
+  expect([init?.method, headers.get("x-portal"), headers.get("content-type"), init?.credentials])
+    .toEqual(["POST", "teacher", "application/json", "include"]);
+  if (typeof init?.body !== "string") throw new Error("缺少批改命令正文");
+  const body = JSON.parse(init.body);
+  expect(body).toMatchObject({
+    runId: expectedRunId, kind: "record_verdict", operationId: expect.stringMatching(/\S/), expectedRevision: expect.any(Number),
+  });
+  return body;
+}
+
+function refreshedView(init: RequestInit | undefined, view: unknown) {
+  expect([init?.method, new Headers(init?.headers).get("x-portal"), init?.credentials, init?.body])
+    .toEqual(["GET", "teacher", "include", undefined]);
+  return Response.json({ ok: true, value: view });
+}
+
+async function refreshOldCard(section: HTMLElement, commands: readonly unknown[]) {
+  expect(within(section).getByText(/缺少完整的批改目标或版本/)).toBeVisible();
+  expect(within(section).queryByRole("button", { name: /判对|判错|保存部分分|撤回人工批改/ })).toBeNull();
+  expect(within(section).queryByLabelText("教师评语（选填）")).toBeNull();
+  expect(commands).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "刷新批改结果" }));
+  await waitFor(() => expect(within(section).getByLabelText("教师评语（选填）")).toBeEnabled());
+  expect(commands).toHaveLength(0);
+}
+
 describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained revoke", () => {
   it("writes rationale on subjective assert, updates via 保存评语, and chains revoke with dynamically incremented expectedRevision", async () => {
     const subjRunId = "run_subj_comment";
@@ -204,12 +256,13 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
 
     const baseNode = {
+      nodeId,
       allowedCommands: ["record_verdict"],
       hasPendingEval: false,
       attempts: [{
         attemptNo: 1,
         deliveries: [{
-          factId: deliveryId,
+          factId: deliveryId, nodeId, runId: subjRunId,
           entries: [{ slotId: "response", payload: { kind: "scalar", value: "任取 x1 < x2 作差" } }],
         }],
       }],
@@ -235,7 +288,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
             }],
             initialView: {
               runId: subjRunId,
-              nodes: { [nodeId]: { ...baseNode, feedback: { unitVerdicts: [] } } },
+              nodes: { [nodeId]: { ...baseNode, hasPendingEval: true, feedback: pendingFeedback(nodeId, deliveryId, 0) } },
             },
             teacherReview: {
               [`${deliveryId}:response`]: {
@@ -251,7 +304,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
         });
       }
       if (pathname === `/api/kernel/runs/${subjRunId}/commands`) {
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        const body = gradingCommand(init, subjRunId);
         commands.push(body);
         if (body.action === "assert") {
           const isFirst = commands.filter((c) => c.action === "assert").length === 1;
@@ -269,7 +322,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
                     feedback: {
                       verdictFields: { outcome: "correct", score: 1 },
                       unitVerdicts: [{
-                        target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                        target: slotTarget(nodeId, deliveryId),
                         outcome: "correct",
                         score: 1,
                         winningLane: "manual",
@@ -296,11 +349,12 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
               nodes: {
                 [nodeId]: {
                   ...baseNode,
+                  hasPendingEval: !stillManual,
                   feedback: stillManual
                     ? {
                         verdictFields: { outcome: "correct", score: 1 },
                         unitVerdicts: [{
-                          target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                          target: slotTarget(nodeId, deliveryId),
                           outcome: "correct",
                           score: 1,
                           winningLane: "manual",
@@ -309,7 +363,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
                           rationale: "初评：推理严谨",
                         }],
                       }
-                    : { unitVerdicts: [] },
+                    : pendingFeedback(nodeId, deliveryId, 4),
                 },
               },
             },
@@ -331,11 +385,11 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
       kind: "record_verdict",
       action: "assert",
       lane: "manual",
-      expectedRevision: "append_only",
+      expectedRevision: 0,
       outcome: "correct",
       score: 1,
       rationale: "初评：推理严谨",
-      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+      target: slotTarget(nodeId, deliveryId),
     });
     expect(await within(section).findByRole("button", { name: "撤回人工批改" })).toBeVisible();
     expect(within(within(section).getByRole("region", { name: "已存评语" })).getByText("初评：推理严谨")).toBeVisible();
@@ -344,7 +398,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["teacher", "analytics"] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["teacher", "question-review"] });
 
-    fireEvent.change(commentBox, { target: { value: "复评：补充边界说明" } });
+    fireEvent.change(within(section).getByLabelText("教师评语（选填）"), { target: { value: "复评：补充边界说明" } });
     const saveCommentBtn = await within(section).findByRole("button", { name: "保存评语" });
     fireEvent.click(saveCommentBtn);
 
@@ -353,7 +407,8 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
       kind: "record_verdict",
       action: "assert",
       lane: "manual",
-      expectedRevision: "append_only",
+      expectedRevision: 1,
+      target: slotTarget(nodeId, deliveryId),
       outcome: "correct",
       score: 1,
       rationale: "复评：补充边界说明",
@@ -361,36 +416,43 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
     await waitFor(() => expect(within(within(section).getByRole("region", { name: "已存评语" })).getByText("复评：补充边界说明")).toBeVisible());
 
     fireEvent.click(within(section).getByRole("button", { name: "撤回人工批改" }));
+    await waitFor(() => expect(within(section).getByLabelText("教师评语（选填）")).toHaveValue("初评：推理严谨"));
+    expect(commands).toHaveLength(3);
+    expect(within(within(section).getByRole("region", { name: "已存评语" })).getByText("初评：推理严谨")).toBeVisible();
+    fireEvent.click(within(section).getByRole("button", { name: "撤回人工批改" }));
     await waitFor(() => expect(commands).toHaveLength(4));
     expect(commands[2]).toMatchObject({
       kind: "record_verdict",
       action: "revoke",
       revokedFactId: "vrd_2",
       expectedRevision: 2,
+      target: slotTarget(nodeId, deliveryId),
     });
     expect(commands[3]).toMatchObject({
       kind: "record_verdict",
       action: "revoke",
       revokedFactId: "vrd_1",
       expectedRevision: 3,
+      target: slotTarget(nodeId, deliveryId),
     });
     await waitFor(() => expect(within(section).getByText("待人工批改")).toBeVisible());
     expect(within(section).queryByRole("button", { name: "撤回人工批改" })).toBeNull();
   });
 
-  it("overrides an objective auto verdict with comment and restores auto outcome on revoke", async () => {
+  it.each([0, 1])("overrides an objective auto verdict with comment and restores auto outcome on revoke, revision %i", async initial => {
     const objRunId = "run_obj_override";
     const nodeId = "an_obj_1";
     const deliveryId = "del_obj_1";
     const commands: Record<string, unknown>[] = [];
 
     const baseNode = {
+      nodeId,
       allowedCommands: ["record_verdict"],
       hasPendingEval: false,
       attempts: [{
         attemptNo: 1,
         deliveries: [{
-          factId: deliveryId,
+          factId: deliveryId, nodeId, runId: objRunId,
           entries: [{ slotId: "response", payload: { kind: "scalar", value: "B" } }],
         }],
       }],
@@ -421,12 +483,12 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
                   feedback: {
                     verdictFields: { outcome: "incorrect", score: 0 },
                     unitVerdicts: [{
-                      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                      target: slotTarget(nodeId, deliveryId),
                       outcome: "incorrect",
                       score: 0,
                       winningLane: "auto",
                       winningFactId: "vrd_auto_1",
-                      latestCasRevision: 1,
+                      latestCasRevision: initial,
                     }],
                   },
                 },
@@ -436,13 +498,13 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
         });
       }
       if (pathname === `/api/kernel/runs/${objRunId}/commands`) {
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        const body = gradingCommand(init, objRunId);
         commands.push(body);
         if (body.action === "assert") {
           return Response.json({
             ok: true,
             value: {
-              fact: { factId: "vrd_man_1", casRevision: 2 },
+              fact: { factId: "vrd_man_1", casRevision: initial + 1 },
               view: {
                 runId: objRunId,
                 nodes: {
@@ -451,12 +513,12 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
                     feedback: {
                       verdictFields: { outcome: "correct", score: 1 },
                       unitVerdicts: [{
-                        target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                        target: slotTarget(nodeId, deliveryId),
                         outcome: "correct",
                         score: 1,
                         winningLane: "manual",
                         winningFactId: "vrd_man_1",
-                        latestCasRevision: 2,
+                        latestCasRevision: initial + 1,
                         rationale: body.rationale,
                       }],
                     },
@@ -469,7 +531,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
         return Response.json({
           ok: true,
           value: {
-            fact: { factId: "vrd_rev_obj", casRevision: 3 },
+            fact: { factId: "vrd_rev_obj", casRevision: initial + 2 },
             view: {
               runId: objRunId,
               nodes: {
@@ -478,12 +540,12 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
                   feedback: {
                     verdictFields: { outcome: "incorrect", score: 0 },
                     unitVerdicts: [{
-                      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                      target: slotTarget(nodeId, deliveryId),
                       outcome: "incorrect",
                       score: 0,
                       winningLane: "auto",
                       winningFactId: "vrd_auto_1",
-                      latestCasRevision: 3,
+                      latestCasRevision: initial + 2,
                     }],
                   },
                 },
@@ -502,6 +564,10 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
     fireEvent.change(within(section).getByLabelText("教师评语（选填）"), { target: { value: "勘误给分" } });
     fireEvent.click(within(section).getByRole("button", { name: "判对（人工 · 1 分）" }));
     await waitFor(() => expect(commands).toHaveLength(1));
+    expect(commands[0]).toMatchObject({
+      action: "assert", lane: "manual", outcome: "correct", score: 1, expectedRevision: initial,
+      target: slotTarget(nodeId, deliveryId), rationale: "勘误给分",
+    });
     expect(await within(section).findByRole("button", { name: "撤回人工批改" })).toBeVisible();
 
     fireEvent.click(within(section).getByRole("button", { name: "撤回人工批改" }));
@@ -510,25 +576,27 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
       kind: "record_verdict",
       action: "revoke",
       revokedFactId: "vrd_man_1",
-      expectedRevision: 2,
+      expectedRevision: initial + 1,
+      target: slotTarget(nodeId, deliveryId),
     });
     await waitFor(() => expect(within(section).getByText(/已判错/)).toBeVisible());
     expect(within(section).queryByRole("button", { name: "撤回人工批改" })).toBeNull();
   });
 
-  it("supports personal management portal grading and revoke when unitVerdicts is undefined", async () => {
+  it("个人管理端旧摘要缺判分单元时只读，刷新取得本次完整目标后可撤回与改判", async () => {
     const pRunId = "run_personal_manage";
     const nodeId = "an_p_1";
     const deliveryId = "del_p_1";
     const commands: Record<string, unknown>[] = [];
 
     const baseNode = {
+      nodeId,
       allowedCommands: ["record_verdict"],
       hasPendingEval: false,
       attempts: [{
         attemptNo: 1,
         deliveries: [{
-          factId: deliveryId,
+          factId: deliveryId, nodeId, runId: pRunId,
           entries: [{ slotId: "response", payload: { kind: "scalar", value: "自学答案" } }],
         }],
       }],
@@ -577,8 +645,14 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
           },
         });
       }
+      if (pathname === `/api/kernel/runs/${pRunId}/view`) {
+        return refreshedView(init, {
+          runId: pRunId,
+          nodes: { [nodeId]: { ...baseNode, feedback: manualFeedback(nodeId, deliveryId, "vrd_p_1", 1, "correct", "个人复盘备注") } },
+        });
+      }
       if (pathname === `/api/kernel/runs/${pRunId}/commands`) {
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        const body = gradingCommand(init, pRunId);
         commands.push(body);
         if (body.action === "revoke") {
           return Response.json({
@@ -587,7 +661,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
               fact: { factId: "vrd_p_rev", casRevision: 2 },
               view: {
                 runId: pRunId,
-                nodes: { [nodeId]: { ...baseNode, feedback: {} } },
+                nodes: { [nodeId]: { ...baseNode, hasPendingEval: true, feedback: pendingFeedback(nodeId, deliveryId, 2) } },
               },
             },
           });
@@ -598,7 +672,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
             fact: { factId: "vrd_p_2", casRevision: 3 },
             view: {
               runId: pRunId,
-              nodes: { [nodeId]: { ...baseNode, feedback: { verdictFields: { outcome: "incorrect", score: 0 } } } },
+              nodes: { [nodeId]: { ...baseNode, feedback: manualFeedback(nodeId, deliveryId, "vrd_p_2", 3, "incorrect", null) } },
             },
           },
         });
@@ -608,6 +682,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
 
     renderRoute(`/p/manage/data/attempts/${pRunId}`, undefined, "personal");
     const section = await screen.findByText("个人管理端主观题").then((el) => el.closest("section")!);
+    await refreshOldCard(section, commands);
     expect(within(section).getByLabelText("教师评语（选填）")).toHaveValue("个人复盘备注");
     fireEvent.click(within(section).getByRole("button", { name: "撤回人工批改" }));
 
@@ -617,6 +692,7 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
       action: "revoke",
       revokedFactId: "vrd_p_1",
       expectedRevision: 1,
+      target: slotTarget(nodeId, deliveryId),
     });
     await waitFor(() => expect(within(section).getByText("待人工批改")).toBeVisible());
 
@@ -626,8 +702,10 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
       kind: "record_verdict",
       action: "assert",
       outcome: "incorrect",
-      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+      expectedRevision: 2, score: 0,
+      target: slotTarget(nodeId, deliveryId),
     });
+    await waitFor(() => expect(within(section).getByText(/已判错/)).toBeVisible());
   });
 });
 
@@ -641,17 +719,22 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
     attempts: [{ attemptNo: 1, deliveries: [{ factId: delId, runSeq: 1, entries: [{ slotId: "response", payload: { kind: "scalar", value: answer } }] }] }],
     feedback,
   });
-  const mkManualFeedback = (delId: string, unitId: string, outcome: "correct" | "incorrect", factId: string, cas: number, rationale: string) => ({
-    verdictFields: { outcome, score: outcome === "correct" ? 1 : 0 },
-    unitVerdicts: [{
-      target: { scope: "slot", deliveryId: delId, slotId: "response", unitId },
-      outcome, score: outcome === "correct" ? 1 : 0, winningLane: "manual", winningFactId: factId, latestCasRevision: cas, rationale,
-    }],
+  const answerNode = (
+    runId: string, nodeId: string, deliveryId: string, answer: string, feedback: Record<string, unknown>, pending = false,
+  ) => ({
+    nodeId, allowedCommands: ["record_verdict"], hasPendingEval: pending,
+    attempts: [{ sequence: 1, deliveries: [{
+      nodeId, runId, factId: deliveryId, entries: [{ slotId: "response", payload: { kind: "scalar", value: answer } }],
+    }] }],
+    feedback,
   });
 
   it("rejects out-of-order stale projectionVersion (runSeq=11 arrives before runSeq=10) without left/right rail tear", async () => {
     const raceRunId = "run_fast_cross_grade";
     const [q1, q2, del1, del2] = ["an_fast_1", "an_fast_2", "del_fast_1", "del_fast_2"];
+    const commands: Record<string, unknown>[] = [];
+    const first = (feedback: Record<string, unknown>, pending = false) => answerNode(raceRunId, q1, del1, "学生答1", feedback, pending);
+    const second = (feedback: Record<string, unknown>, pending = false) => answerNode(raceRunId, q2, del2, "学生答2", feedback, pending);
     const slowQ1Deferred: { resolve?: (res: Response) => void } = {};
     const slowQ1Promise = new Promise<Response>((resolve) => { slowQ1Deferred.resolve = resolve; });
 
@@ -670,13 +753,17 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
             ],
             initialView: {
               runId: raceRunId, projectionVersion: mkVersion(5),
-              nodes: { [q1]: mkNode(del1, "学生答1", { unitVerdicts: [] }), [q2]: mkNode(del2, "学生答2", { unitVerdicts: [] }) },
+              nodes: {
+                [q1]: first(pendingFeedback(q1, del1, 0), true),
+                [q2]: second(pendingFeedback(q2, del2, 1), true),
+              },
             },
           },
         });
       }
       if (pathname === `/api/kernel/runs/${raceRunId}/commands`) {
-        const body = JSON.parse(String(init?.body)) as { target?: { deliveryId?: string } };
+        const body = gradingCommand(init, raceRunId);
+        commands.push(body);
         if (body.target?.deliveryId === del1) return slowQ1Promise;
         return Response.json({
           ok: true,
@@ -685,8 +772,8 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
             view: {
               runId: raceRunId, projectionVersion: mkVersion(11),
               nodes: {
-                [q1]: mkNode(del1, "学生答1", mkManualFeedback(del1, "auto_response", "correct", "vrd_fast_1", 1, "第1题批注")),
-                [q2]: mkNode(del2, "学生答2", mkManualFeedback(del2, "auto_response", "incorrect", "vrd_fast_2", 2, "第2题批注")),
+                [q1]: first(manualFeedback(q1, del1, "vrd_fast_1", 1, "correct", "第1题批注")),
+                [q2]: second(manualFeedback(q2, del2, "vrd_fast_2", 2, "incorrect", "第2题批注")),
               },
             },
           },
@@ -707,6 +794,10 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
 
     await waitFor(() => expect(within(nav).getByRole("link", { name: "第 2 题（已判错）" })).toBeVisible());
     expect(within(nav).getByRole("link", { name: "第 1 题（已判对）" })).toBeVisible();
+    expect(commands).toEqual([
+      expect.objectContaining({ target: slotTarget(q1, del1), expectedRevision: 0, score: 1, rationale: "第1题批注" }),
+      expect.objectContaining({ target: slotTarget(q2, del2), expectedRevision: 1, score: 0, rationale: "第2题批注" }),
+    ]);
 
     slowQ1Deferred.resolve?.(Response.json({
       ok: true,
@@ -715,8 +806,8 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
         view: {
           runId: raceRunId, projectionVersion: mkVersion(10),
           nodes: {
-            [q1]: mkNode(del1, "学生答1", mkManualFeedback(del1, "auto_response", "correct", "vrd_fast_1", 1, "第1题批注")),
-            [q2]: mkNode(del2, "学生答2", { unitVerdicts: [] }),
+            [q1]: first(manualFeedback(q1, del1, "vrd_fast_1", 1, "correct", "第1题批注")),
+            [q2]: second(pendingFeedback(q2, del2, 1), true),
           },
         },
       },
@@ -730,7 +821,7 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
     expect(within(sec2).getByRole("button", { name: "撤回人工批改" })).toBeVisible();
   });
 
-  it("unmasks initial teacherReview with outcome: null so grading immediately exposes revoke button and custom defaultUnitId", async () => {
+  it.each(["auto_response", "rubric_custom_unit"])("旧摘要不能授权手批，刷新后使用当前判分单元 %s", async unitId => {
     const unmaskRunId = "run_unmask_null_review";
     const [nodeId, deliveryId] = ["an_unmask_1", "del_unmask_1"];
     const sentCommands: Record<string, unknown>[] = [];
@@ -755,13 +846,24 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
           },
         });
       }
+      if (pathname === `/api/kernel/runs/${unmaskRunId}/view`) {
+        return refreshedView(init, {
+          runId: unmaskRunId,
+          nodes: { [nodeId]: answerNode(unmaskRunId, nodeId, deliveryId, "x = 3", pendingFeedback(nodeId, deliveryId, 0, unitId), true) },
+        });
+      }
       if (pathname === `/api/kernel/runs/${unmaskRunId}/commands`) {
-        sentCommands.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        sentCommands.push(gradingCommand(init, unmaskRunId));
         return Response.json({
           ok: true,
           value: {
             fact: { factId: "vrd_unmask_1", casRevision: 1 },
-            view: { runId: unmaskRunId, nodes: { [nodeId]: mkNode(deliveryId, "x = 3", mkManualFeedback(deliveryId, "rubric_custom_unit", "correct", "vrd_unmask_1", 1, "检验完整")) } },
+            view: {
+              runId: unmaskRunId, nodes: {
+                [nodeId]: answerNode(unmaskRunId, nodeId, deliveryId, "x = 3",
+                  manualFeedback(nodeId, deliveryId, "vrd_unmask_1", 1, "correct", "检验完整", unitId)),
+              },
+            },
           },
         });
       }
@@ -772,11 +874,14 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
     const section = await screen.findByText("解方程并检验").then((el) => el.closest("section")!);
     expect(within(section).queryByRole("button", { name: "撤回人工批改" })).toBeNull();
 
+    await refreshOldCard(section, sentCommands);
     fireEvent.change(within(section).getByLabelText("教师评语（选填）"), { target: { value: "检验完整" } });
     fireEvent.click(within(section).getByRole("button", { name: "判对（人工 · 1 分）" }));
 
     await waitFor(() => expect(sentCommands).toHaveLength(1));
-    expect(sentCommands[0]).toMatchObject({ action: "assert", target: { scope: "slot", deliveryId, slotId: "response", unitId: "rubric_custom_unit" } });
+    expect(sentCommands[0]).toMatchObject({
+      action: "assert", target: slotTarget(nodeId, deliveryId, unitId), expectedRevision: 0, rationale: "检验完整",
+    });
     expect(await within(section).findByRole("button", { name: "撤回人工批改" })).toBeVisible();
     expect(screen.getByRole("link", { name: "第 1 题（已判对）" })).toBeVisible();
   });
@@ -817,12 +922,17 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
     expect(headerBadge).toHaveTextContent("0.5 分");
   });
 
-  it("preserves slot rationale and revoke chain on out-of-order cross-slot responses when unitVerdicts is undefined", async () => {
+  it("个人端旧摘要只读，刷新后保留跨题乱序回复中的评语和逐笔撤回链", async () => {
     const [pRaceId, q1, q2, del1, del2] = ["run_personal_race", "an_pr_1", "an_pr_2", "del_pr_1", "del_pr_2"];
     const commands: Record<string, unknown>[] = [];
     const slowQ1: { resolve?: (res: Response) => void } = {};
     const slowQ1Promise = new Promise<Response>((resolve) => { slowQ1.resolve = resolve; });
     let revokeCount = 0;
+    const first = (feedback: Record<string, unknown>, pending = false) => answerNode(pRaceId, q1, del1, "答1", feedback, pending);
+    const second = (feedback: Record<string, unknown>, pending = false) => answerNode(pRaceId, q2, del2, "答2", feedback, pending);
+    const oldFirst = (revision: number) => first(manualFeedback(q1, del1, "vrd_boot_1", revision, "correct", "旧评语"));
+    const updatedFirst = first(manualFeedback(q1, del1, "vrd_pr_1_new", 2, "correct", "新评语"));
+    const updatedSecond = second(manualFeedback(q2, del2, "vrd_pr_2", 1, "incorrect", "第2题评语"));
 
     vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
       const { pathname } = new URL(input, "http://localhost");
@@ -851,8 +961,14 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
           },
         });
       }
+      if (pathname === `/api/kernel/runs/${pRaceId}/view`) {
+        return refreshedView(init, {
+          runId: pRaceId, projectionVersion: mkVersion(6),
+          nodes: { [q1]: oldFirst(1), [q2]: second(pendingFeedback(q2, del2, 0), true) },
+        });
+      }
       if (pathname === `/api/kernel/runs/${pRaceId}/commands`) {
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown> & { target?: { deliveryId?: string } };
+        const body = gradingCommand(init, pRaceId);
         commands.push(body);
         if (body.action === "assert" && body.target?.deliveryId === del1) return slowQ1Promise;
         if (body.action === "assert") {
@@ -863,8 +979,8 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
               view: {
                 runId: pRaceId, projectionVersion: mkVersion(11),
                 nodes: {
-                  [q1]: mkNode(del1, "答1", { verdictFields: { outcome: "correct", score: 1 } }),
-                  [q2]: mkNode(del2, "答2", { verdictFields: { outcome: "incorrect", score: 0 } }),
+                  [q1]: updatedFirst,
+                  [q2]: updatedSecond,
                 },
               },
             },
@@ -878,8 +994,8 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
             view: {
               runId: pRaceId, projectionVersion: mkVersion(11 + revokeCount),
               nodes: {
-                [q1]: mkNode(del1, "答1", revokeCount === 1 ? { verdictFields: { outcome: "correct", score: 1 } } : {}),
-                [q2]: mkNode(del2, "答2", { verdictFields: { outcome: "incorrect", score: 0 } }),
+                [q1]: revokeCount === 1 ? oldFirst(3) : first(pendingFeedback(q1, del1, 4), true),
+                [q2]: updatedSecond,
               },
             },
           },
@@ -893,6 +1009,8 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
     const sec2 = screen.getByText("个人端乱序第2题").closest("section")!;
     const nav = screen.getByRole("navigation", { name: "批改目录" });
 
+    expect(within(sec2).queryByLabelText("教师评语（选填）")).toBeNull();
+    await refreshOldCard(sec1, commands);
     const box1 = within(sec1).getByLabelText("教师评语（选填）");
     expect(box1).toHaveValue("旧评语");
     fireEvent.change(box1, { target: { value: "新评语" } });
@@ -908,7 +1026,7 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
         fact: { factId: "vrd_pr_1_new", casRevision: 2, runSeq: 10 },
         view: {
           runId: pRaceId, projectionVersion: mkVersion(10),
-          nodes: { [q1]: mkNode(del1, "答1", { verdictFields: { outcome: "correct", score: 1 } }), [q2]: mkNode(del2, "答2", {}) },
+          nodes: { [q1]: updatedFirst, [q2]: second(pendingFeedback(q2, del2, 0), true) },
         },
       },
     }));
@@ -920,10 +1038,18 @@ describe("F-03 monotonic HostProjectionGate, unmasked teacherReview, and partial
     expect(within(sec1).getByLabelText("教师评语（选填）")).toHaveValue("新评语");
 
     fireEvent.click(within(sec1).getByRole("button", { name: "撤回人工批改" }));
+    await waitFor(() => expect(within(sec1).getByLabelText("教师评语（选填）")).toHaveValue("旧评语"));
+    expect(commands).toHaveLength(3);
+    expect(commands[0]).toMatchObject({ target: slotTarget(q1, del1), expectedRevision: 1, rationale: "新评语", score: 1 });
+    expect(commands[1]).toMatchObject({ target: slotTarget(q2, del2), expectedRevision: 0, rationale: "第2题评语", score: 0 });
+    expect(within(sec2).getByLabelText("教师评语（选填）")).toHaveValue("第2题评语");
+    fireEvent.click(within(sec1).getByRole("button", { name: "撤回人工批改" }));
     await waitFor(() => expect(commands).toHaveLength(4));
-    expect(commands[2]).toMatchObject({ action: "revoke", revokedFactId: "vrd_pr_1_new", expectedRevision: 2 });
-    expect(commands[3]).toMatchObject({ action: "revoke", revokedFactId: "vrd_boot_1", expectedRevision: 3 });
+    expect(commands[2]).toMatchObject({ action: "revoke", target: slotTarget(q1, del1), revokedFactId: "vrd_pr_1_new", expectedRevision: 2 });
+    expect(commands[3]).toMatchObject({ action: "revoke", target: slotTarget(q1, del1), revokedFactId: "vrd_boot_1", expectedRevision: 3 });
     await waitFor(() => expect(within(sec1).getByText("待人工批改")).toBeVisible());
+    expect(within(sec2).getByLabelText("教师评语（选填）")).toHaveValue("第2题评语");
+    expect(within(nav).getByRole("link", { name: "第 2 题（已判错）" })).toBeVisible();
   });
 
   it("keeps latest rationale and CAS/runSeq monotonically when applyManualAssertReceipt receives same-slot stale receipts", () => {

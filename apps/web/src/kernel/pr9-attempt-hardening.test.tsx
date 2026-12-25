@@ -656,6 +656,8 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
     let failNetwork = true;
     const target = { scope: 'slot', deliveryId: 'deliv_sub_1', nodeId, slotId, unitId: 'auto_response' };
     const fact = { factId: 'manual_sub_1', casRevision: 1, runSeq: 3 };
+    const originalNode = initialView.nodes?.[nodeId];
+    if (!originalNode) throw new Error('旧题面缺少本次交付所在的题目');
     function gradingView(marked: boolean) {
       const fields = marked ? { outcome: 'correct', score: 1 } : {};
       return {
@@ -663,7 +665,7 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
         projectionVersion: { ...initialView.projectionVersion, runSeq: marked ? 3 : 2 },
         nodes: {
           [nodeId]: {
-            ...initialView.nodes[nodeId], hasPendingEval: !marked,
+            ...originalNode, hasPendingEval: !marked,
             feedback: {
               verdictFields: fields,
               unitVerdicts: [{
