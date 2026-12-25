@@ -61,9 +61,11 @@ export function evidenceWriter(db, { get, all, run, concepts }) {
     authority = actor.role, occurred = Date.now(), question, eventId = 'evt:' + randomUUID(),
   }) {
     const prior = parent?.envelope;
+    const currentExposure = exposureFor(state, slot);
     const envelope = {
       authority,
-      exposure: prior?.exposure ?? exposureFor(state, slot),
+      // 作答后仍可看提示。只给新裁定签发本题的最新水位，原作答的信封保持不变。
+      exposure: kind === 'Evaluate' ? Math.max(prior?.exposure ?? 0, currentExposure) : prior?.exposure ?? currentExposure,
       ai: prior?.ai ?? state.ai ?? 0,
       container: prior?.container ?? row.policy.containerKind ?? 'assignment',
     };

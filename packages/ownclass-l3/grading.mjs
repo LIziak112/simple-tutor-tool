@@ -1,12 +1,13 @@
 import { readPage, writePage } from './delivery.mjs';
 import { conflict } from './receipts.mjs';
 
-function prepareGrades(state, grades) {
+function prepareGrades(state, grades, origin) {
   const seen = new Set();
   return grades.map(grade => {
     const { slot, bp, epoch, confirm } = grade;
+    // 原生命令先核对重放收据，再由状态机在落账前校验分值并返回 BP。
     if (!Number.isInteger(slot) || !state.slots[slot] || seen.has(slot) ||
-        !Number.isInteger(bp) || bp < 0 || bp > 10000 ||
+        (origin !== 'write' && (!Number.isInteger(bp) || bp < 0 || bp > 10000)) ||
         (epoch !== undefined && (!Number.isInteger(epoch) || epoch < 0)) ||
         (confirm !== undefined && typeof confirm !== 'boolean')) throw new Error('INVALID_OR_DENIED');
     seen.add(slot);
@@ -86,13 +87,13 @@ export function createVerdictWriter(get, run) {
 export function createGradeBatch(once, commitVerdict, commitPublication) {
   return function gradeBatch(actor, row, token, { grades, release, origin = 'teacher' }) {
     const { id, state } = row;
-    const items = prepareGrades(state, grades);
+    const gradeOrigin = grades.length === 1 && !release && !grades[0].confirm ? origin : 'batch';
+    const items = prepareGrades(state, grades, gradeOrigin);
     const first = items[0];
     const request = batchRequest(items, release);
     const stepToken = item => token + ':g:' + item.slot + ':e' + item.epoch;
     const publicationToken = token + ':pub';
-    const single = items.length === 1 && !release && !first.confirm;
-    const commit = item => commitVerdict(actor, id, items.length === 1 ? token : stepToken(item), item, single ? origin : 'batch');
+    const commit = item => commitVerdict(actor, id, items.length === 1 ? token : stepToken(item), item, gradeOrigin);
     const result = once(actor, id, request.type, token, request, () => {
       if (!first) {
         return { ack: release ? commitPublication(actor, id) : { phase: state.phase } };
