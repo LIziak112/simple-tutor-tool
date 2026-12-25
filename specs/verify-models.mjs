@@ -508,6 +508,7 @@ function verifyV22Rule31(mutant = 'none') {
       extendedAfterPublish: false,
       invalidSubmission: false,
       lostManualRecheck: false,
+      incorrectTransition: false,
     },
   ];
 
@@ -522,6 +523,27 @@ function verifyV22Rule31(mutant = 'none') {
       };
     }
     const { state: nextRun, events, dispatch } = v22Step(s.run, cmd);
+    const current = s.run.slots[cmd.i];
+    const changed = nextRun.slots[cmd.i];
+    const correction = cmd.type === 'errata';
+    const stale = cmd.type === 'grade' && cmd.epoch !== current.epoch;
+    if (mutant === 'reanswer_advances_rule' && cmd.type === 'attempt' && current.submitted) changed.errataEpoch++;
+    if (mutant === 'lose_pending_redispatch' && correction && current.bp === null) dispatch.length = 0;
+    if (mutant === 'stale_grade_accepted' && stale) changed.bp = cmd.bp;
+    const redispatch = correction && current.kind === 'auto' && current.submitted;
+    const badDispatch = redispatch
+      ? dispatch.length !== 1 || dispatch[0].i !== cmd.i || dispatch[0].epoch !== changed.epoch
+      : dispatch.length !== 0;
+    const illegalChange = nextRun.slots.some((slot, i) => {
+      const prior = s.run.slots[i];
+      const answer = cmd.type === 'attempt' && i === cmd.i;
+      const revised = correction && i === cmd.i;
+      return slot.errataEpoch !== prior.errataEpoch + Number(revised) ||
+        slot.attemptCount !== prior.attemptCount + Number(answer) ||
+        slot.epoch !== prior.epoch + Number(revised || Boolean(answer && prior.submitted)) ||
+        ((answer || (revised && slot.kind === 'auto')) && slot.bp !== null) ||
+        slot.unlocked !== (prior.unlocked || (nextRun.phase === 'IN_PROGRESS' && slot.bp !== null));
+    });
     if (mutant === 'seal_forges_attempt' && cmd.type === 'seal') nextRun.slots[0].submitted = true;
     if (mutant === 'missing_slot_blocks_release' && nextRun.phase === 'RELEASED' && nextRun.slots.some(x => !x.submitted)) {
       nextRun.phase = 'SUBMITTED_FROZEN';
@@ -546,6 +568,7 @@ function verifyV22Rule31(mutant = 'none') {
         Boolean(slot.submitted) !== (Boolean(s.run.slots[i].submitted) || (cmd.type === 'attempt' && cmd.i === i))) ||
         dispatch.some(({ i }) => !nextRun.slots[i].submitted),
       lostManualRecheck: s.lostManualRecheck || (manualErrataHit && !nextRun.slots[1].needs_human_recheck),
+      incorrectTransition: badDispatch || illegalChange || (stale && JSON.stringify(nextRun) !== JSON.stringify(s.run)),
     };
   }
 
@@ -562,8 +585,8 @@ function verifyV22Rule31(mutant = 'none') {
         out.push({ action: 'expire', next: applyStep(s, { type: 'expire' }) });
       }
       if (p === 'IN_PROGRESS') {
-        if (!s0.submitted) out.push({ action: 'attempt(auto)', next: applyStep(s, { type: 'attempt', i: 0 }) });
-        if (!s1.submitted) out.push({ action: 'attempt(manual)', next: applyStep(s, { type: 'attempt', i: 1 }) });
+        if (s0.attemptCount < 2) out.push({ action: 'attempt(auto)', next: applyStep(s, { type: 'attempt', i: 0 }) });
+        if (s1.attemptCount < 2) out.push({ action: 'attempt(manual)', next: applyStep(s, { type: 'attempt', i: 1 }) });
         if ((s.run.exposure ?? 0) < 2) out.push({ action: 'hint', next: applyStep(s, { type: 'hint' }) });
         out.push({ action: 'expire', next: applyStep(s, { type: 'expire' }) });
         out.push({ action: 'seal', next: applyStep(s, { type: 'seal' }) });
@@ -576,22 +599,32 @@ function verifyV22Rule31(mutant = 'none') {
         out.push({ action: 'publish_cohort', next: applyStep(s, { type: 'publish' }) });
       }
       if (p !== 'NOT_STARTED') {
-        if (s0.submitted && s0.bp === null && s0.epoch <= 1) {
+        if (s0.submitted && s0.bp === null) {
           out.push({ action: `grade(auto,ep=${s0.epoch})`, next: applyStep(s, { type: 'grade', i: 0, epoch: s0.epoch, bp: 10000 }) });
         }
-        if (s1.submitted && s1.bp === null && s1.epoch <= 1) {
+        if (s1.submitted && s1.bp === null) {
           out.push({ action: `grade(manual,ep=${s1.epoch})`, next: applyStep(s, { type: 'grade', i: 1, epoch: s1.epoch, bp: 8000 }) });
         }
         if (s1.needs_human_recheck) {
           out.push({ action: `confirm(manual,ep=${s1.epoch})`, next: applyStep(s, { type: 'confirm', i: 1, epoch: s1.epoch, bp: 9000 }) });
         }
       }
-      if (p === 'RELEASED') {
-        if (s0.epoch === 0) {
-          out.push({ action: 'errata(auto_withdraw_release)', next: applyStep(s, { type: 'errata', i: 0 }) });
+      for (const [i, slot] of s.run.slots.entries()) {
+        if (slot.errataEpoch === 1) {
+          const revision = { versionId: 'rule_' + i, errataEpoch: 2 };
+          out.push({ action: 'errata(' + slot.kind + ')', next: applyStep(s, { type: 'errata', i, revision }) });
         }
-        if (s1.epoch === 0) {
-          out.push({ action: 'errata(manual_flag_recheck)', next: applyStep(s, { type: 'errata', i: 1 }) });
+        if (slot.submitted && slot.epoch > 0) {
+          const late = { type: 'grade', i, epoch: slot.epoch - 1, bp: 4000 };
+          out.push({ action: 'stale(' + slot.kind + ')', next: applyStep(s, late) });
+        } else if (!slot.submitted) {
+          const previous = JSON.stringify(s.run);
+          let denied = false;
+          try { v22Step(s.run, { type: 'grade', i, epoch: slot.epoch, bp: 4000 }); }
+          catch (error) { denied = error.message === 'INVALID_OR_DENIED'; }
+          if (!denied || previous !== JSON.stringify(s.run)) {
+            out.push({ action: 'grade(missing)', next: { ...s, invalidSubmission: true } });
+          }
         }
       }
       return out;
@@ -599,6 +632,10 @@ function verifyV22Rule31(mutant = 'none') {
     checkInvariants: (s) => {
       if (s.extendedAfterPublish) {
         return 'V22-3.1 VIOLATION: LOCKED_EXPIRED extended back to IN_PROGRESS after cohort answers were published';
+      }
+      if (s.incorrectTransition || s.run.slots.some(slot =>
+        slot.errataEpoch < 1 || slot.epoch !== slot.errataEpoch - 1 + Math.max(0, slot.attemptCount - 1))) {
+        return 'V22-3.1 VIOLATION: 细则纪元、重答次数、重派、迟到回包或延期解锁错误';
       }
       if (s.invalidSubmission || s.run.slots.some(x => !x.submitted && (x.bp !== null || x.unlocked))) {
         return 'V22-3.1 VIOLATION: 未作答槽被记录为提交、派发判分或解锁';
@@ -899,7 +936,8 @@ if (import.meta.main) {
       verifyV22Rule31,
       'V22-3.1',
       ['allow_extend_after_publish_bug', 'errata_auto_keeps_released_stale_score_bug', 'manual_errata_drops_needs_recheck_bug',
-        'seal_forges_attempt', 'missing_slot_blocks_release'],
+        'seal_forges_attempt', 'missing_slot_blocks_release', 'reanswer_advances_rule', 'lose_pending_redispatch',
+        'stale_grade_accepted'],
     ],
     [
       verifyV22Rule32,

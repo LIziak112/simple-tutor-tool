@@ -65,9 +65,25 @@ export function resolveRevocation(get, row, revokedFactId, expectedRevision, tar
   return { i, page, manual };
 }
 
+function priorIdentity(get, id, i, manual, prior) {
+  if (prior.payload?.factId) return { factId: prior.payload.factId };
+  const { seq, spaceId } = prior.skeleton;
+  const saved = get(`SELECT json_extract(k,'$[4]') AS token, receipt
+    FROM oc_commands WHERE json_extract(k,'$[0]')=? AND json_extract(k,'$[1]')='teacher'
+    AND json_extract(k,'$[2]')=(SELECT actor FROM event_links WHERE seq=? AND run=?)
+    AND json_extract(k,'$[3]')=? AND json_extract(receipt,'$.data.evaluationSeq')=?
+    GROUP BY json_extract(receipt,'$.data.evaluationSeq') HAVING count(*)=1`, spaceId, seq, id, id, seq);
+  if (!saved) missing();
+  const { fact, basis, initial } = JSON.parse(saved.receipt).data;
+  const deliveryId = manual.deliveryId ?? basis?.deliveryId;
+  if (!fact || !deliveryId || basis?.deliveryId !== deliveryId || basis?.nodeId !== 'node_' + i ||
+      fact.factId !== verdictId(id, i, fact.casRevision)) missing();
+  return { factId: fact.factId, operationId: saved.token, source: 'write', ...(initial ? { initial } : {}) };
+}
+
 function refreshManual(get, run, id, i, page, manual, casRevision, winner, prior) {
   const next = prior ? {
-    factId: prior.payload?.factId, casRevision, evaluationSeq: winner.seq, deliveryId: manual.deliveryId,
+    ...priorIdentity(get, id, i, manual, prior), casRevision, evaluationSeq: winner.seq, deliveryId: manual.deliveryId,
     bp: winner.bp, outcome: winner.bp === 10000 ? 'correct' : winner.bp ? 'partial' : 'incorrect',
     rationale: prior.payload?.rationale ?? null, revoked: false,
     gradedBy: get('SELECT actor FROM event_links WHERE seq=?', winner.seq)?.actor,
