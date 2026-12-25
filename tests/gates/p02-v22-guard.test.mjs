@@ -426,4 +426,27 @@ test('Q02 两套静态门禁按库和外键列核对擦除登记', async (t) => 
       });
     }
   }
+
+  for (const kind of ['Govern.Errata', 'Govern.VerdictRevoked']) {
+    await t.test('Go 和 Node 都逐项拒绝漏登 ' + kind + '，恢复后通过', () => {
+      const original = readFileSync(join(root, policyFile));
+      const incomplete = JSON.parse(original.toString('utf8'));
+      assert.ok(Object.hasOwn(incomplete.events, kind));
+      delete incomplete.events[kind];
+      try {
+        writeSource(root, policyFile, JSON.stringify(incomplete));
+        const go = spawnSync(bin, ['--fast-hook', '--root', root], { encoding: 'utf8' });
+        assert.ifError(go.error);
+        assert.equal(go.signal, null);
+        assert.equal(go.status, 1, go.stderr);
+        const goIssues = [...go.stderr.matchAll(/^\s*-\s+(.+)$/gm)].map(([, issue]) => issue);
+        const expected = policyFile + ':1:1 [UNREGISTERED_ERASURE_EVENT] ' + kind + '. Fix: 登记对应处置动作和非空依据。';
+        assert.deepEqual(goIssues, [expected]);
+        assert.deepEqual(checkStructuralRedlines(root), [expected]);
+      } finally {
+        writeSource(root, policyFile, original);
+        checkColumns([]);
+      }
+    });
+  }
 });
