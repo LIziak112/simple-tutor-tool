@@ -162,6 +162,7 @@ export function connect(db, { deferDrain = false } = {}) {
     CREATE INDEX IF NOT EXISTS oc_by_target ON oc_deps(target, run);
     INSERT OR IGNORE INTO oc_deps SELECT id, target FROM oc_runs;
     CREATE INDEX IF NOT EXISTS oc_target ON oc_runs(target, id);
+    CREATE INDEX IF NOT EXISTS oc_pending_regrade ON oc_runs(id) WHERE instr(state,'"pendingRegrade"')>0;
     CREATE TABLE IF NOT EXISTS oc_views(target TEXT PRIMARY KEY, v INTEGER, applied INTEGER, body TEXT) STRICT;
     CREATE TABLE IF NOT EXISTS oc_marks(
       run TEXT,
@@ -851,7 +852,7 @@ export function connect(db, { deferDrain = false } = {}) {
     atomically, get, run, runFor, once, record, readLinkedEvent, readRunMarks, latestAttempt, reduce, saveState, notify,
   });
 
-  const { errata, drainErrata, onPendingRegrade } = createErrata(db, {
+  const { errata, drainErrata, onPendingRegrade, hasPendingRegrade } = createErrata(db, {
     all, get, atomically, once, runFor, record, readLinkedEvent, latestAttempt, readRunMarks, addMark, saveState, notify, ok,
   });
 
@@ -972,6 +973,7 @@ export function connect(db, { deferDrain = false } = {}) {
     errata,
     drainErrata,
     onPendingRegrade,
+    hasPendingRegrade,
     prepare,
     read: (a, e) => prepare(a, e)(),
     drain,

@@ -32,7 +32,12 @@ export function createErrata(db, {
   all, get, atomically, once, runFor, record, readLinkedEvent, latestAttempt, readRunMarks, addMark, saveState, notify, ok,
 }) {
   const pending = new Set();
-  const queued = `SELECT id,space FROM oc_runs WHERE instr(state,'"pendingRegrade":')>0`;
+  const queued = `SELECT id,space FROM oc_runs WHERE instr(state,'"pendingRegrade"')>0
+    AND EXISTS (SELECT 1 FROM json_each(state,'$.slots') s WHERE json_type(s.value,'$.pendingRegrade')='object')`;
+
+  function hasPendingRegrade() {
+    return Boolean(get(queued + ' LIMIT 1'));
+  }
 
   function onPendingRegrade(fn) {
     ok(typeof fn === 'function');
@@ -41,7 +46,7 @@ export function createErrata(db, {
   }
 
   function signal() {
-    if (pending.size && get(queued + ' LIMIT 1')) {
+    if (pending.size && hasPendingRegrade()) {
       for (const handler of pending) handler();
     }
   }
@@ -133,20 +138,28 @@ export function createErrata(db, {
     }).ack);
   }
 
-  function drainErrata() {
+  function drainErrata({ onError } = {}) {
+    ok(onError === undefined || typeof onError === 'function');
     if (db.inTransaction ?? db.isTransaction) return 0;
     let processed = 0;
     for (const { id, space } of all(queued + ' ORDER BY id')) {
       const grader = { id: 'system_auto_grader', space, role: 'teacher' };
-      atomically(() => {
-        const row = runFor(grader, id, 'teacher');
-        for (const [i, slot] of row.state.slots.entries()) {
-          if (slot.pendingRegrade && complete(runFor(grader, id, 'teacher'), i)) processed += 1;
-        }
-      });
+      try {
+        processed += atomically(() => {
+          const row = runFor(grader, id, 'teacher');
+          let finished = 0;
+          for (const [i, slot] of row.state.slots.entries()) {
+            if (slot.pendingRegrade && complete(runFor(grader, id, 'teacher'), i)) finished += 1;
+          }
+          return finished;
+        });
+      } catch (error) {
+        if (!onError) throw error;
+        onError(error, id);
+      }
     }
     return processed;
   }
 
-  return { errata, drainErrata, onPendingRegrade };
+  return { errata, drainErrata, onPendingRegrade, hasPendingRegrade };
 }
