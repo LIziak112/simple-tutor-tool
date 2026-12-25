@@ -1,14 +1,11 @@
 import { TEACHER_QUICK_COMMENT_TAGS, UI_COPY } from '@/lib/copy';
+import { OperationIdSchema, type RunId } from '@ownclass/workspace-shell/core';
 import {
-  KERNEL_ID_PATTERN,
-  type DeliveryId, type FactId, type NodeId, type ObjectiveId, type OperationId,
-  type ProjectedNodeView, type ProjectedView, type RunId, type SlotId, type VerdictOutcome, type VerdictTarget,
-} from '@learning-kernel/core';
-import type { OwnClassKernelClient } from '@ownclass/web-sdk';
+  gradingTarget, verdictReceipt, type GradeIntent, type TeacherNode, type VerdictReceipt,
+} from '@/features/teacher-grading/teacher-verdict';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
 import { Check, RotateCcw, X } from 'lucide-react';
 import { useId, useState } from 'react';
-import { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { SolutionFold } from '@/features/question-display/SolutionFold';
@@ -18,39 +15,13 @@ import {
   normalizeStorageScopePart,
 } from '@/lib/scoped-web-storage';
 
-const verdictOutcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']);
-
-const manualTargetGroupSchema = z.object({
-  unitId: z.string().min(1),
-  objectiveId: z.string().min(1).optional(),
-  latestCasRevision: z.number().int().nonnegative(),
-  activeManualFactIds: z.array(z.string().min(1)),
-});
-
-const teacherSlotReviewSchema = z.object({
-  defaultUnitId: z.string().min(1),
-  defaultUnitLatestCasRevision: z.number().int().nonnegative(),
-  manualTargets: z.array(manualTargetGroupSchema),
-  outcome: verdictOutcomeSchema.nullable(),
-  rationale: z.string().nullable(),
-  hasAutoVerdict: z.boolean(),
-});
-
-export interface TeacherManualTargetGroupState {
+interface TeacherManualTargetGroupState {
   readonly unitId: string;
-  readonly objectiveId?: ObjectiveId;
+  readonly objectiveId?: string;
   readonly latestCasRevision: number;
   readonly activeManualFactIds: readonly string[];
 }
 
-export interface SlotManualLedgerState {
-  readonly defaultUnitId: string;
-  readonly manualTargets: readonly TeacherManualTargetGroupState[];
-  readonly outcome: VerdictOutcome | null;
-  readonly rationale: string | null;
-}
-
-/** 本地仅记录命令回执元数据（历史 append_only factId、单槽最新 runSeq 与无 unitVerdicts 门户的评语兜底），绝不缓存覆盖 view 的独立 outcome */
 export interface SlotReceiptMeta {
   readonly manualTargets: readonly TeacherManualTargetGroupState[];
   readonly rationale: string | null;
@@ -66,11 +37,6 @@ function isPlainObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-function parseVerdictOutcome(raw: unknown): VerdictOutcome | null {
-  const parsed = verdictOutcomeSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
-}
-
 const TEACHER_GRADING_OPS_PREFIX = 'ownclass:teacher-grading-ops:v1:';
 
 const teacherGradingOpsKV = createScopedWebStorageKV<Record<string, string>>({
@@ -79,7 +45,7 @@ const teacherGradingOpsKV = createScopedWebStorageKV<Record<string, string>>({
     if (!isPlainObj(raw)) return null;
     const clean: Record<string, string> = {};
     for (const [k, v] of Object.entries(raw)) {
-      if (typeof v === 'string' && v.length > 0 && v.length <= 128 && KERNEL_ID_PATTERN.test(v)) {
+      if (typeof v === 'string' && v.length > 0 && v.length <= 128 && OperationIdSchema.safeParse(v).success) {
         clean[k] = v;
       }
     }
@@ -99,19 +65,19 @@ export function teacherGradingOpStorageKey(
 export function readPersistedTeacherOpIds(
   runId: RunId,
   scope?: TeacherGradingOpStorageScope,
-): Map<string, OperationId> {
-  const out = new Map<string, OperationId>();
+): Map<string, string> {
+  const out = new Map<string, string>();
   const stored = teacherGradingOpsKV.get(teacherGradingOpStorageKey(runId, scope));
   if (!stored) return out;
   for (const [k, v] of Object.entries(stored)) {
-    out.set(k, v as OperationId);
+    out.set(k, v);
   }
   return out;
 }
 
 export function writePersistedTeacherOpIds(
   runId: RunId,
-  map: ReadonlyMap<string, OperationId>,
+  map: ReadonlyMap<string, string>,
   scope?: TeacherGradingOpStorageScope,
 ): void {
   const storageKey = teacherGradingOpStorageKey(runId, scope);
@@ -126,112 +92,32 @@ export function writePersistedTeacherOpIds(
   teacherGradingOpsKV.set(storageKey, serialized);
 }
 
-export function makeTeacherOpId(prefix: string): OperationId {
-  const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
-    : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  return `${prefix}_${rand}` as OperationId;
+export function extractVerdictReceipt(rawFact: unknown): VerdictReceipt | null {
+  const receipt = verdictReceipt.safeParse(rawFact);
+  return receipt.success ? receipt.data : null;
 }
 
-export function extractVerdictReceipt(
-  rawFact: unknown,
-): { readonly factId: string; readonly casRevision: number; readonly runSeq?: number } | null {
-  if (!isPlainObj(rawFact) || typeof rawFact['factId'] !== 'string' || typeof rawFact['casRevision'] !== 'number') {
-    return null;
-  }
+// 作废依据只能取当前提交的胜出事实。历史回执只用于核对顺序，不能作为下一笔的版本。
+export function resolveInitialSlotLedger(node: TeacherNode, slotId: string, deliveryId: string | undefined) {
+  const units = node.feedback?.unitVerdicts?.filter(({ target }) =>
+    target.scope === 'slot' && target.deliveryId === deliveryId && target.slotId === slotId);
+  const unit = units?.length === 1 ? units[0] : undefined;
+  const target = gradingTarget.safeParse(unit?.target);
+  if (!unit || unit.latestCasRevision === undefined || !target.success || target.data.nodeId !== node.nodeId) return null;
+  const manual = unit.winningLane === 'manual';
   return {
-    factId: rawFact['factId'],
-    casRevision: rawFact['casRevision'],
-    ...(typeof rawFact['runSeq'] === 'number' ? { runSeq: rawFact['runSeq'] } : {}),
-  };
-}
-
-export function parseTeacherReviewMap(raw: unknown): Readonly<Record<string, SlotManualLedgerState>> {
-  if (!isPlainObj(raw)) return {};
-  const out: Record<string, SlotManualLedgerState> = {};
-  for (const [key, val] of Object.entries(raw)) {
-    const parsed = teacherSlotReviewSchema.safeParse(val);
-    if (!parsed.success) continue;
-    out[key] = {
-      defaultUnitId: parsed.data.defaultUnitId,
-      manualTargets: parsed.data.manualTargets.map((g) => ({
-        unitId: g.unitId,
-        ...(g.objectiveId !== undefined ? { objectiveId: g.objectiveId as ObjectiveId } : {}),
-        latestCasRevision: g.latestCasRevision,
-        activeManualFactIds: g.activeManualFactIds,
-      })),
-      outcome: parsed.data.outcome,
-      rationale: parsed.data.rationale,
-    };
-  }
-  return out;
-}
-
-export function resolveInitialSlotLedger(
-  slotId: SlotId,
-  deliveryId: DeliveryId | undefined,
-  parsedTeacherReview: Readonly<Record<string, SlotManualLedgerState>>,
-  nodeView: ProjectedNodeView,
-  questionMetaRow?: TeacherAttemptDetailData['questions'][number] | undefined,
-  receiptMeta?: SlotReceiptMeta | undefined,
-): SlotManualLedgerState {
-  const slotKey = deliveryId ? `${deliveryId}:${slotId}` : '';
-  const fromBootstrap = slotKey ? parsedTeacherReview[slotKey] : undefined;
-
-  if (nodeView.feedback?.unitVerdicts !== undefined) {
-    const slotUnits = nodeView.feedback.unitVerdicts.filter(
-      (u) => u.target.scope === 'slot' && u.target.deliveryId === deliveryId && u.target.slotId === slotId,
-    );
-    const defaultUnitId = slotUnits[0]?.target.unitId ?? fromBootstrap?.defaultUnitId ?? `auto_${slotId}`;
-    const manualGroups: TeacherManualTargetGroupState[] = [];
-    let manualOutcome: VerdictOutcome | null = null;
-    let manualRationale: string | null = null;
-
-    for (const u of slotUnits) {
-      if (u.winningLane === 'manual') {
-        manualOutcome = u.outcome ?? null;
-        manualRationale = u.rationale ?? null;
-        if (typeof u.winningFactId === 'string' && typeof u.latestCasRevision === 'number') {
-          const matchGroup = (groups: readonly TeacherManualTargetGroupState[] | undefined) =>
-            groups?.find((g) => g.unitId === u.target.unitId && (g.objectiveId ?? undefined) === u.target.objectiveId);
-          const priorIds =
-            matchGroup(receiptMeta?.manualTargets)?.activeManualFactIds ??
-            matchGroup(fromBootstrap?.manualTargets)?.activeManualFactIds ??
-            [];
-          const winIdx = priorIds.indexOf(u.winningFactId);
-          const activeManualFactIds = winIdx >= 0 ? priorIds.slice(0, winIdx + 1) : [...priorIds, u.winningFactId];
-          manualGroups.push({
-            unitId: u.target.unitId,
-            ...(u.target.objectiveId !== undefined ? { objectiveId: u.target.objectiveId } : {}),
-            latestCasRevision: u.latestCasRevision,
-            activeManualFactIds,
-          });
-        }
-      }
-    }
-    return { defaultUnitId, manualTargets: manualGroups, outcome: manualOutcome, rationale: manualRationale };
-  }
-
-  const defaultUnitId = fromBootstrap?.defaultUnitId ?? `auto_${slotId}`;
-  const projectedOutcome = parseVerdictOutcome(nodeView.feedback?.verdictFields?.outcome);
-  if (projectedOutcome === null) {
-    return { defaultUnitId, manualTargets: [], outcome: null, rationale: null };
-  }
-  const fallbackSource = receiptMeta ?? fromBootstrap;
-  return {
-    defaultUnitId,
-    manualTargets: fallbackSource?.manualTargets ?? [],
-    outcome: projectedOutcome,
-    rationale: fallbackSource ? fallbackSource.rationale : (questionMetaRow?.teacherComment ?? null),
+    target: target.data, expectedRevision: unit.latestCasRevision,
+    winningFactId: manual ? unit.winningFactId : undefined,
+    rationale: manual ? unit.rationale : null, score: unit.score, outcome: unit.outcome,
   };
 }
 
 export function applyManualAssertReceipt(
   prev: SlotReceiptMeta | undefined,
-  currentLedger: Pick<SlotManualLedgerState, 'manualTargets' | 'rationale'>,
-  target: Extract<VerdictTarget, { scope: 'slot' }>,
+  currentLedger: Pick<SlotReceiptMeta, 'manualTargets' | 'rationale'>,
+  target: { readonly unitId: string; readonly objectiveId?: string },
   trimmedComment: string,
-  receipt: { readonly factId: string; readonly casRevision: number; readonly runSeq?: number } | null,
+  receipt: VerdictReceipt | null,
 ): SlotReceiptMeta {
   const baseGroups = prev?.manualTargets ?? currentLedger.manualTargets;
   const priorRationale = prev !== undefined ? prev.rationale : currentLedger.rationale;
@@ -290,153 +176,42 @@ export function applyManualAssertReceipt(
   };
 }
 
-export async function revokeSlotManualLedger(opts: {
-  readonly client: OwnClassKernelClient;
-  readonly runId: RunId;
-  readonly nodeId: NodeId;
-  readonly slotId: SlotId;
-  readonly deliveryId: DeliveryId;
-  readonly currentLedger: SlotManualLedgerState;
-  readonly initialView: ProjectedView | null;
-  readonly isCurrentRun: () => boolean;
-  readonly onStepView: (view: ProjectedView) => boolean;
-  readonly pendingOpIds?: Map<string, OperationId> | undefined;
-  readonly onPersistPendingOpIds?: (() => void) | undefined;
-}): Promise<
-  | { readonly ok: true; readonly clearedMeta: SlotReceiptMeta }
-  | { readonly ok: false; readonly message: string; readonly partialMeta: SlotReceiptMeta }
-  | { readonly aborted: true }
-> {
-  const {
-    client, runId, nodeId, slotId, deliveryId, currentLedger,
-    isCurrentRun, onStepView, pendingOpIds, onPersistPendingOpIds,
-  } = opts;
-  let latestView = opts.initialView;
-  const seenRevoked = new Set<string>();
-  const remaining = currentLedger.manualTargets.map((g) => ({ ...g, activeManualFactIds: [...g.activeManualFactIds] }));
-
-  const resolveRevokeOpId = (factId: string): OperationId => {
-    const opKey = `revoke:${factId}`;
-    const existing = pendingOpIds?.get(opKey);
-    if (existing) return existing;
-    const created = makeTeacherOpId('revoke');
-    pendingOpIds?.set(opKey, created);
-    onPersistPendingOpIds?.();
-    return created;
-  };
-
-  const clearRevokeOpId = (opKey: string) => {
-    if (pendingOpIds?.delete(opKey)) {
-      onPersistPendingOpIds?.();
-    }
-  };
-
-  for (let gi = remaining.length - 1; gi >= 0; gi -= 1) {
-    const group = remaining[gi]!;
-    let cursorCas = group.latestCasRevision;
-    for (let fi = group.activeManualFactIds.length - 1; fi >= 0; fi -= 1) {
-      const factId = group.activeManualFactIds[fi]!;
-      const opKey = `revoke:${factId}`;
-      const res = await client.executeCommand(runId, {
-        kind: 'record_verdict', action: 'revoke', operationId: resolveRevokeOpId(factId),
-        runId, revokedFactId: factId as FactId, expectedRevision: cursorCas,
-      });
-      if (!isCurrentRun()) return { aborted: true };
-      if (!res.ok) {
-        if (!res.error.retryable && res.error.code !== 'CAPABILITY_UNAVAILABLE') {
-          clearRevokeOpId(opKey);
-        }
-        return {
-          ok: false,
-          message: res.error.message,
-          partialMeta: { manualTargets: remaining.filter((g) => g.activeManualFactIds.length > 0), rationale: currentLedger.rationale },
-        };
-      }
-      clearRevokeOpId(opKey);
-      seenRevoked.add(factId);
-      group.activeManualFactIds.splice(fi, 1);
-      const receipt = extractVerdictReceipt(res.value.fact);
-      cursorCas = receipt ? receipt.casRevision : cursorCas + 1;
-      group.latestCasRevision = cursorCas;
-      if (onStepView(res.value.view)) {
-        latestView = res.value.view;
-      }
-    }
-  }
-
-  for (let guard = 0; guard < 16; guard += 1) {
-    const residual = (latestView?.nodes?.[nodeId]?.feedback?.unitVerdicts ?? []).find(
-      (u) =>
-        u.target.scope === 'slot' && u.target.deliveryId === deliveryId && u.target.slotId === slotId &&
-        u.winningLane === 'manual' && typeof u.winningFactId === 'string' &&
-        typeof u.latestCasRevision === 'number' && !seenRevoked.has(u.winningFactId),
-    );
-    if (!residual?.winningFactId || typeof residual.latestCasRevision !== 'number') break;
-    const opKey = `revoke:${residual.winningFactId}`;
-    const res = await client.executeCommand(runId, {
-      kind: 'record_verdict', action: 'revoke', operationId: resolveRevokeOpId(residual.winningFactId),
-      runId, revokedFactId: residual.winningFactId as FactId, expectedRevision: residual.latestCasRevision,
-    });
-    if (!isCurrentRun()) return { aborted: true };
-    if (!res.ok) {
-      if (!res.error.retryable && res.error.code !== 'CAPABILITY_UNAVAILABLE') {
-        clearRevokeOpId(opKey);
-      }
-      return { ok: false, message: res.error.message, partialMeta: { manualTargets: [], rationale: currentLedger.rationale } };
-    }
-    clearRevokeOpId(opKey);
-    seenRevoked.add(residual.winningFactId);
-    if (onStepView(res.value.view)) {
-      latestView = res.value.view;
-    }
-  }
-
-  return { ok: true, clearedMeta: { manualTargets: [], rationale: null } };
-}
-
-export interface KernelTeacherSlotGradingPanelProps {
-  readonly slotId: SlotId;
-  readonly deliveryId: DeliveryId | undefined;
-  readonly nodeView: ProjectedNodeView;
+interface KernelTeacherSlotGradingPanelProps {
+  readonly deliveryId: string | undefined;
   readonly canRecordVerdict: boolean;
   readonly isPending: boolean;
-  readonly isBlankDelivery?: boolean | undefined;
+  readonly disabled: boolean;
   readonly refAnswerSummary: string | null;
   readonly questionMetaRow: TeacherAttemptDetailData['questions'][number] | undefined;
-  readonly ledger: SlotManualLedgerState;
-  readonly onGrade: (target: Extract<VerdictTarget, { scope: 'slot' }>, outcome: 'correct' | 'incorrect', comment: string) => void;
-  readonly onRevoke: () => void;
+  readonly ledger: ReturnType<typeof resolveInitialSlotLedger>;
+  readonly onGrade: (intent: GradeIntent) => void;
+  readonly onRevoke: (intent: GradeIntent) => void;
 }
 
 export function KernelTeacherSlotGradingPanel({
-  slotId, deliveryId, nodeView, canRecordVerdict, isPending, isBlankDelivery, refAnswerSummary, questionMetaRow, ledger, onGrade, onRevoke,
+  deliveryId, canRecordVerdict, isPending, disabled, refAnswerSummary, questionMetaRow, ledger, onGrade, onRevoke,
 }: KernelTeacherSlotGradingPanelProps) {
   const commentInputId = useId();
-  const savedComment = ledger.rationale ?? '';
-  const syncKey = `${deliveryId ?? ''}\u0000${slotId}\u0000${savedComment}`;
-  const [lastSyncKey, setLastSyncKey] = useState(syncKey);
+  const percentId = useId();
+  const savedComment = ledger?.rationale ?? '';
   const [draftComment, setDraftComment] = useState(savedComment);
-  if (lastSyncKey !== syncKey) {
-    setLastSyncKey(syncKey);
-    setDraftComment(savedComment);
-  }
-
-  const targets = (nodeView.feedback?.unitVerdicts ?? [])
-    .map((unit) => unit.target)
-    .filter((t): t is Extract<VerdictTarget, { scope: 'slot' }> => t.scope === 'slot' && t.deliveryId === deliveryId && t.slotId === slotId);
-  if (deliveryId && targets.length === 0 && !nodeView.hasPendingEval) {
-    targets.push({ scope: 'slot', deliveryId, slotId, unitId: ledger.defaultUnitId });
-  }
-
-  const hasActiveManual = ledger.manualTargets.some((g) => g.activeManualFactIds.length > 0);
-  const canRevoke = Boolean(deliveryId) && canRecordVerdict && hasActiveManual;
-  const activeManualBinary = hasActiveManual && (ledger.outcome === 'correct' || ledger.outcome === 'incorrect') ? ledger.outcome : null;
+  const [percent, setPercent] = useState('');
+  const percentage = Number(percent);
+  const validPercent = /^\d+(?:\.\d{1,2})?$/.test(percent) && percentage > 0 && percentage < 100;
+  const locked = isPending || disabled;
   const commentDirty = draftComment.trim() !== savedComment.trim();
-  const winningGroup = ledger.manualTargets.at(-1);
-  const primarySaveTarget =
-    (winningGroup && deliveryId
-      ? { scope: 'slot' as const, deliveryId, slotId, unitId: winningGroup.unitId, ...(winningGroup.objectiveId !== undefined ? { objectiveId: winningGroup.objectiveId } : {}) }
-      : undefined) ?? targets[0];
+  const outcome = ledger?.outcome;
+  const score = ledger?.score;
+  const winningFactId = ledger?.winningFactId;
+
+  function grade(outcome: 'correct' | 'incorrect' | 'partial', score: number) {
+    if (!ledger || locked || !canRecordVerdict) return;
+    const rationale = draftComment.trim();
+    onGrade({
+      action: 'assert', target: ledger.target, expectedRevision: ledger.expectedRevision,
+      score, outcome, ...(rationale ? { rationale } : {}),
+    });
+  }
 
   return (
     <>
@@ -462,7 +237,7 @@ export function KernelTeacherSlotGradingPanel({
 
       {!deliveryId ? (
         <p className="text-xs text-muted-foreground">等待学生提交后即可在此判分。</p>
-      ) : canRecordVerdict && targets.length > 0 ? (
+      ) : canRecordVerdict && ledger ? (
         <div className="space-y-3 pt-1">
           <div data-slot="grading-rubric-pane" className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -472,7 +247,7 @@ export function KernelTeacherSlotGradingPanel({
                   <button
                     key={tag}
                     type="button"
-                    disabled={isPending}
+                    disabled={locked}
                     onClick={() => setDraftComment((prev) => (prev.trim() ? `${prev.trim()}；${tag}` : tag))}
                     className="min-h-6 pointer-coarse:min-h-11 shrink-0 whitespace-nowrap rounded-md border border-[var(--grade-red-border,var(--border-subtle))] bg-[var(--grade-red-soft,var(--subtle-surface))] px-2 py-0.5 text-[11px] font-medium text-[var(--grade-red,var(--foreground))] transition-opacity hover:opacity-85 disabled:opacity-50"
                   >
@@ -485,49 +260,60 @@ export function KernelTeacherSlotGradingPanel({
               id={commentInputId}
               rows={2}
               value={draftComment}
-              disabled={isPending}
+              disabled={locked}
               onChange={(e) => setDraftComment(e.target.value)}
               placeholder="输入本题批改评语，公布答案后学生可见…"
               className="w-full rounded-lg border border-[var(--border-control)] bg-card px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 focus-visible:outline-none disabled:opacity-60"
             />
           </div>
 
-          {targets.map((target) => (
-            <div key={JSON.stringify([target.unitId, target.objectiveId])} className="space-y-2">
-              {targets.length > 1 && <p className="text-xs text-muted-foreground">评分项：{target.unitId} {target.objectiveId}</p>}
-              <div className="flex flex-wrap gap-2">
-                <Button type="button" disabled={isPending} onClick={() => onGrade(target, 'correct', draftComment)} className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 flex-1 bg-emerald-700 text-xs font-semibold text-white hover:bg-emerald-800">
-                  <Check aria-hidden className="size-4" />
-                  判对（人工 · 1 分）
-                </Button>
-                <Button type="button" variant="destructive" disabled={isPending} onClick={() => onGrade(target, 'incorrect', draftComment)} className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 flex-1 text-xs font-semibold">
-                  <X aria-hidden className="size-4" />
-                  判错（人工 · 0 分）
-                </Button>
-              </div>
-            </div>
-          ))}
-
-          {(activeManualBinary && commentDirty && primarySaveTarget) || canRevoke ? (
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" disabled={locked} onClick={() => grade('correct', 1)} className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 flex-1 bg-emerald-700 text-xs font-semibold text-white hover:bg-emerald-800">
+              <Check aria-hidden className="size-4" />
+              判对（人工 · 1 分）
+            </Button>
+            <Button type="button" variant="destructive" disabled={locked} onClick={() => grade('incorrect', 0)} className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 flex-1 text-xs font-semibold">
+              <X aria-hidden className="size-4" />
+              判错（人工 · 0 分）
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor={percentId} className="text-xs font-medium">部分得分（%）</label>
+            <input
+              id={percentId} type="number" inputMode="decimal" min="0.01" max="99.99" step="0.01"
+              value={percent} onChange={event => setPercent(event.target.value)}
+              disabled={locked} aria-invalid={percent !== '' && !validPercent}
+              className="min-h-9 w-24 rounded-md border border-[var(--border-control)] bg-card px-2 text-sm pointer-coarse:min-h-11"
+            />
+            <Button type="button" variant="outline" disabled={locked || !validPercent}
+              onClick={() => grade('partial', Math.round(percentage * 100) / 10000)}
+              className="h-9 text-xs pointer-coarse:min-h-11">
+              保存部分分
+            </Button>
+          </div>
+          {percent !== '' && !validPercent && (
+            <p role="alert" className="text-xs text-destructive">请输入大于 0、小于 100 的百分数，最多两位小数。</p>
+          )}
+          {winningFactId && (
             <div className="flex flex-wrap items-center gap-2">
-              {activeManualBinary && commentDirty && primarySaveTarget ? (
-                <Button type="button" variant="outline" size="sm" disabled={isPending} onClick={() => onGrade(primarySaveTarget, activeManualBinary, draftComment)} className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 text-xs font-medium">
+              {commentDirty && score !== undefined && (outcome === 'correct' || outcome === 'incorrect' || outcome === 'partial') ? (
+                <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => grade(outcome, score)} className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 text-xs font-medium">
                   保存评语
                 </Button>
               ) : null}
-              {canRevoke ? (
-                <Button type="button" variant="outline" size="sm" disabled={isPending} onClick={onRevoke} className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 text-xs font-medium text-muted-foreground hover:text-foreground">
-                  <RotateCcw aria-hidden className="size-3.5" />
-                  撤回人工批改
-                </Button>
-              ) : null}
+              <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => onRevoke({
+                action: 'revoke', target: ledger.target, expectedRevision: ledger.expectedRevision, revokedFactId: winningFactId,
+              })} className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 text-xs font-medium text-muted-foreground hover:text-foreground">
+                <RotateCcw aria-hidden className="size-3.5" />
+                撤回人工批改
+              </Button>
             </div>
-          ) : null}
-
+          )}
+          {isPending && <p role="status" className="text-xs text-muted-foreground">正在保存批改结果…</p>}
           <p className="text-[11px] leading-relaxed text-muted-foreground">判分结果会实时记录并同步更新错题本与学情统计。</p>
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">{isBlankDelivery ? '学生未作答本题（已按未作答 0 分记录，不计入错题）。' : '本题已按客观规则自动判定完成。'}</p>
+        <p className="text-xs text-muted-foreground">{canRecordVerdict ? '缺少完整的批改目标或版本，请刷新批改结果。' : '当前只能查看这道题的批改结果。'}</p>
       )}
     </>
   );

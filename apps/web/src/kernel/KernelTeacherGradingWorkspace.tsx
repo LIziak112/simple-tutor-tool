@@ -1,36 +1,33 @@
-/**
- * OwnClass v3 Teacher Manual Grading Workspace (v11 Split-Pane De-Glare Grading Desk)
- * Protected handwriting ancestor container: zero transform / filter / backdrop-filter / contain.
- */
-import type {
-  DeliveryId, NamespaceId, NodeId, OperationId, PrincipalId, ProjectedView, RunId, SlotId, VerdictTarget,
-} from '@learning-kernel/core';
-import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import { evaluateProjectionAcceptance, type RunId } from '@ownclass/workspace-shell/core';
+import {
+  belongsToQuestion, hasSubmittedAnswer, latestSubmissions, makeTeacherOpId, postTeacherVerdict, readGradingView, teacherViewSchema,
+  type GradeIntent, type TeacherView,
+} from '@/features/teacher-grading/teacher-verdict';
+import { ApiError } from '@/lib/api-error';
+import type { KernelWorkspaceFrameContext } from './kernel-view-schema.js';
+import type { KernelInkViewerProps } from './KernelInkViewer.js';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
 import { ArrowLeft, ClipboardCheck, Download } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { formatCnTime } from '@/lib/time';
-import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
-import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelTeacherQuestionCard } from './KernelTeacherQuestionCard.js';
 import {
-  applyManualAssertReceipt, extractVerdictReceipt, makeTeacherOpId, parseTeacherReviewMap,
-  readPersistedTeacherOpIds, revokeSlotManualLedger, type SlotManualLedgerState, type SlotReceiptMeta,
-  writePersistedTeacherOpIds,
+  readPersistedTeacherOpIds, resolveInitialSlotLedger, writePersistedTeacherOpIds,
 } from './KernelTeacherSlotGradingPanel.js';
 
 export interface KernelTeacherGradingWorkspaceProps {
   readonly runId: RunId;
-  readonly namespaceId?: NamespaceId | string | undefined;
-  readonly principalId?: PrincipalId | string | undefined;
-  readonly spec: PublicRunSpec;
-  readonly publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
-  readonly client: OwnClassKernelClient;
-  readonly initialView?: ProjectedView | undefined;
+  readonly namespaceId?: string | undefined;
+  readonly principalId?: string | undefined;
+  readonly spec: KernelWorkspaceFrameContext['spec'];
+  readonly publicItems: KernelWorkspaceFrameContext['publicItems'];
+  readonly client: KernelInkViewerProps['client'];
+  readonly baseUrl?: string;
+  readonly initialView?: unknown;
   readonly teacherReview?: unknown;
   readonly onCommandComplete?: (() => void) | undefined;
   readonly attemptMeta?: TeacherAttemptDetailData | null | undefined;
@@ -59,187 +56,134 @@ function buildCsvExportHref(meta: TeacherAttemptDetailData): string {
   return `/api/teacher/export/csv?${qs.toString()}`;
 }
 
-export function KernelTeacherGradingWorkspace({
-  runId, namespaceId, principalId, spec, publicItems, client, initialView, teacherReview,
+export function KernelTeacherGradingWorkspace(props: KernelTeacherGradingWorkspaceProps) {
+  const account = useOptionalPortalRuntime()?.subject;
+  const principalId = props.principalId ?? (account ? `${account.type}:${account.id}` : undefined);
+  return <GradingDesk key={JSON.stringify([props.runId, props.namespaceId, principalId, props.baseUrl])}
+    {...props} principalId={principalId} />;
+}
+
+interface GradingProblem {
+  readonly message: string;
+  readonly retry?: GradeIntent;
+}
+
+function GradingDesk({
+  runId, namespaceId, principalId, spec, publicItems, client, initialView, baseUrl = '',
   onCommandComplete, attemptMeta, backHref, backLabel, pendingQueueHref,
 }: KernelTeacherGradingWorkspaceProps) {
-  const runtime = useOptionalPortalRuntime();
-  const runtimeAccountId = runtime?.subject
-    ? `${runtime.subject.type}:${runtime.subject.id}`
-    : undefined;
-  const opStorageScope = useMemo(
-    () => ({ namespaceId, accountId: principalId ?? runtimeAccountId }),
-    [namespaceId, principalId, runtimeAccountId],
-  );
-  const parsedTeacherReview = useMemo(() => parseTeacherReviewMap(teacherReview), [teacherReview]);
-  const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
-  const [view, setView] = useState<ProjectedView | null>(() => {
-    if (initialView?.runId !== runId) return null;
-    const decision = projectionGateRef.current.acceptServerProjection({
-      contextKey: makeHostProjectionContext({ runId }), view: initialView,
-    });
-    return decision.accepted ? initialView : null;
-  });
-  const [receiptMetaBySlot, setReceiptMetaBySlot] = useState<Readonly<Record<string, SlotReceiptMeta>>>({});
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const scope = useMemo(() => ({ namespaceId, accountId: principalId }), [namespaceId, principalId]);
+  const [pendingIds] = useState(() => readPersistedTeacherOpIds(runId, scope));
+  const initial = useMemo(() => {
+    const parsed = teacherViewSchema.safeParse(initialView);
+    return parsed.success && parsed.data.runId === runId ? parsed.data : null;
+  }, [initialView, runId]);
+  const [view, setView] = useState(initial);
+  const latest = useRef(view);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [problems, setProblems] = useState<ReadonlyMap<string, GradingProblem>>(() => new Map());
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const inFlightLocksRef = useRef<Set<string>>(new Set());
-  const pendingOpIds = useRef<Map<string, OperationId>>(readPersistedTeacherOpIds(runId, opStorageScope));
-  const activeRunIdRef = useRef<RunId>(runId);
-  const gateBoundRunIdRef = useRef<RunId>(runId);
+  const locks = useRef(new Set<string>());
+  const controller = useRef<AbortController | null>(null);
+  const reading = useRef(false);
+  const refreshRequired = Array.from(problems.values()).some(p => !p.retry);
 
-  const acceptServerProjection = (nextView: ProjectedView): boolean => {
-    if (nextView.runId !== activeRunIdRef.current) return false;
-    const decision = projectionGateRef.current.acceptServerProjection({
-      contextKey: makeHostProjectionContext({ runId: nextView.runId }), view: nextView,
-    });
-    if (!decision.accepted) return false;
-    setView(nextView);
+  const acceptProjection = useCallback((next: TeacherView) => {
+    const previous = latest.current?.projectionVersion;
+    if (next.runId !== runId || (previous && (!next.projectionVersion ||
+      !evaluateProjectionAcceptance(previous, next.projectionVersion).accept))) return false;
+    latest.current = next;
+    setView(next);
     return true;
-  };
+  }, [runId]);
+
+  const refresh = useCallback(async () => {
+    const signal = controller.current?.signal;
+    if (!signal || signal.aborted || reading.current || locks.current.size) return;
+    reading.current = true;
+    setRefreshing(true);
+    setLoadError(null);
+    try {
+      const incoming = await readGradingView(runId, baseUrl, signal);
+      if (signal.aborted) return;
+      if (!acceptProjection(incoming)) {
+        setLoadError('暂时没有取得最新的批改结果，请重试。');
+        return;
+      }
+      setProblems(new Map());
+      onCommandComplete?.();
+    } catch (error) {
+      if (!signal.aborted) setLoadError(error instanceof ApiError ? error.message : '加载批改结果失败，请重试。');
+    } finally {
+      if (!signal.aborted) {
+        reading.current = false;
+        setRefreshing(false);
+      }
+    }
+  }, [acceptProjection, baseUrl, runId, onCommandComplete]);
 
   useEffect(() => {
-    activeRunIdRef.current = runId;
-    const ac = new AbortController();
-    const switchedRun = gateBoundRunIdRef.current !== runId;
-    if (switchedRun) {
-      gateBoundRunIdRef.current = runId;
-      projectionGateRef.current.resetAll();
-      setErrorMsg(null);
-      setReceiptMetaBySlot({});
-      setPendingKeys(new Set());
-      inFlightLocksRef.current.clear();
-      pendingOpIds.current = readPersistedTeacherOpIds(runId, opStorageScope);
-    }
-    if (initialView?.runId === runId) {
-      acceptServerProjection(initialView);
-      return () => ac.abort();
-    }
-    if (switchedRun) setView(null);
-    void (async () => {
-      try {
-        const res = await client.getView(runId, ac.signal);
-        if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
-        if (res.ok) {
-          acceptServerProjection(res.value);
-        } else {
-          setErrorMsg(res.error.message);
-        }
-      } catch (err) {
-        if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
-        setErrorMsg(err instanceof Error ? err.message : '加载批改视图失败。');
-      }
-    })();
-    return () => ac.abort();
-  }, [client, initialView, opStorageScope, runId]);
+    const active = new AbortController();
+    controller.current = active;
+    return () => { active.abort(); reading.current = false; };
+  }, []);
 
-  const releaseLock = (lockKey: string, capturedRunId: RunId) => {
-    inFlightLocksRef.current.delete(lockKey);
-    if (activeRunIdRef.current === capturedRunId) {
-      setPendingKeys((prev) => { const next = new Set(prev); next.delete(lockKey); return next; });
-    }
-  };
+  useEffect(() => {
+    if (initial) acceptProjection(initial);
+    else if (!latest.current) void refresh();
+  }, [initial, acceptProjection, refresh]);
 
-  const handleManualGrade = async (
-    currentLedger: SlotManualLedgerState,
-    target: Extract<VerdictTarget, { scope: 'slot' }>,
-    outcome: 'correct' | 'incorrect',
-    rawComment: string,
-  ) => {
-    const slotKey = `${target.deliveryId}:${target.slotId}`;
-    const lockKey = `mark:${slotKey}`;
-    const trimmed = rawComment.trim();
-    const opMapKey = JSON.stringify([lockKey, target.unitId, target.objectiveId ?? null, outcome, trimmed]);
-    if (inFlightLocksRef.current.has(lockKey)) return;
-    const capturedRunId = runId;
-    inFlightLocksRef.current.add(lockKey);
-    setPendingKeys((prev) => new Set(prev).add(lockKey));
+  const submit = async (intent: GradeIntent) => {
+    const signal = controller.current?.signal;
+    const { deliveryId, nodeId, slotId } = intent.target;
+    const lock = `mark:${deliveryId}:${slotId}`;
+    if (!signal || signal.aborted || reading.current || refreshRequired || locks.current.has(lock)) return;
+    const node = latest.current?.nodes[nodeId];
+    const visible = node && latestSubmissions(node).get(slotId);
+    const ledger = node && resolveInitialSlotLedger(node, slotId, deliveryId);
+    if (!node?.allowedCommands.includes('record_verdict') || !belongsToQuestion(node, runId, nodeId) ||
+      visible?.deliveryId !== deliveryId || ledger?.target.unitId !== intent.target.unitId ||
+      ledger.expectedRevision !== intent.expectedRevision ||
+      (intent.action === 'revoke' && intent.revokedFactId !== ledger.winningFactId)) {
+      setProblems(previous => new Map(previous).set(lock, { message: '批改记录已更新，请刷新后核对。' }));
+      return;
+    }
+    locks.current.add(lock);
+    setPendingKeys(new Set(locks.current));
+    setProblems(previous => { const next = new Map(previous); next.delete(lock); return next; });
+    const key = JSON.stringify([runId, intent]);
+    const operationId = pendingIds.get(key) ?? makeTeacherOpId(intent.action);
+    pendingIds.set(key, operationId);
+    writePersistedTeacherOpIds(runId, pendingIds, scope);
+    function finishOperation() {
+      pendingIds.delete(key);
+      writePersistedTeacherOpIds(runId, pendingIds, scope);
+    }
     try {
-      let opId = pendingOpIds.current.get(opMapKey);
-      if (!opId) {
-        opId = makeTeacherOpId('mark');
-        pendingOpIds.current.set(opMapKey, opId);
-        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope);
-      }
-      const res = await client.executeCommand(capturedRunId, {
-        kind: 'record_verdict', action: 'assert', operationId: opId, runId: capturedRunId,
-        target, lane: 'manual', expectedRevision: 'append_only', outcome,
-        score: outcome === 'correct' ? 1 : 0, ...(trimmed.length > 0 ? { rationale: trimmed } : {}),
-      });
-      if (activeRunIdRef.current !== capturedRunId) return;
-      if (res.ok) {
-        pendingOpIds.current.delete(opMapKey);
-        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope);
-        const receipt = extractVerdictReceipt(res.value.fact);
-        const projectionAccepted = acceptServerProjection(res.value.view);
-        setReceiptMetaBySlot((prev) => ({
-          ...prev, [slotKey]: applyManualAssertReceipt(prev[slotKey], currentLedger, target, trimmed, receipt),
-        }));
-        setErrorMsg(null);
-        if (projectionAccepted) {
-          onCommandComplete?.();
-        }
-      } else {
-        if (!res.error.retryable && res.error.code !== 'CAPABILITY_UNAVAILABLE') {
-          pendingOpIds.current.delete(opMapKey);
-          writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope);
-        }
-        setErrorMsg(res.error.message);
-      }
-    } catch (err) {
-      if (activeRunIdRef.current !== capturedRunId) return;
-      setErrorMsg(err instanceof Error ? err.message : '批改请求异常。');
+      const result = await postTeacherVerdict(runId, intent, operationId, baseUrl, signal);
+      if (signal.aborted) return;
+      finishOperation();
+      if (acceptProjection(result.view)) onCommandComplete?.();
+    } catch (error) {
+      if (signal.aborted) return;
+      const blocked = error instanceof ApiError && [400, 401, 403, 404, 409, 422].includes(error.status);
+      if (blocked) finishOperation();
+      const message = error instanceof ApiError ? error.message : '未能确认批改结果，请重试。';
+      setProblems(previous => new Map(previous).set(lock, { message, ...(blocked ? {} : { retry: intent }) }));
     } finally {
-      releaseLock(lockKey, capturedRunId);
-    }
-  };
-
-  const handleRevokeManualGrade = async (
-    nodeId: NodeId, slotId: SlotId, deliveryId: DeliveryId, currentLedger: SlotManualLedgerState,
-  ) => {
-    const slotKey = `${deliveryId}:${slotId}`;
-    const lockKey = `mark:${slotKey}`;
-    if (inFlightLocksRef.current.has(lockKey)) return;
-    const capturedRunId = runId;
-    inFlightLocksRef.current.add(lockKey);
-    setPendingKeys((prev) => new Set(prev).add(lockKey));
-    try {
-      let anyProjectionAccepted = false;
-      const out = await revokeSlotManualLedger({
-        client, runId: capturedRunId, nodeId, slotId, deliveryId, currentLedger, initialView: view,
-        isCurrentRun: () => activeRunIdRef.current === capturedRunId,
-        onStepView: (nextView) => {
-          const accepted = acceptServerProjection(nextView);
-          if (accepted) anyProjectionAccepted = true;
-          return accepted;
-        },
-        pendingOpIds: pendingOpIds.current,
-        onPersistPendingOpIds: () => writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current, opStorageScope),
-      });
-      if ('aborted' in out) return;
-      if (out.ok) {
-        setReceiptMetaBySlot((prev) => ({ ...prev, [slotKey]: out.clearedMeta }));
-        setErrorMsg(null);
-        if (anyProjectionAccepted) {
-          onCommandComplete?.();
-        }
-      } else {
-        setReceiptMetaBySlot((prev) => ({ ...prev, [slotKey]: out.partialMeta }));
-        setErrorMsg(out.message);
-      }
-    } catch (err) {
-      if (activeRunIdRef.current !== capturedRunId) return;
-      setErrorMsg(err instanceof Error ? err.message : '撤回批改异常。');
-    } finally {
-      releaseLock(lockKey, capturedRunId);
+      locks.current.delete(lock);
+      if (!signal.aborted) setPendingKeys(new Set(locks.current));
     }
   };
 
   if (!view) {
     return (
       <PageShellContainer width="wide">
-        <div className="mx-auto flex min-h-[50vh] max-w-3xl items-center justify-center p-8 text-sm text-muted-foreground">
-          {errorMsg ?? '正在加载教师批改工作区…'}
+        <div className="mx-auto flex min-h-[50vh] max-w-3xl items-center justify-center gap-3 p-8 text-sm text-muted-foreground">
+          {loadError
+            ? <><p role="alert">{loadError}</p><Button type="button" onClick={() => void refresh()}>重试</Button></>
+            : <p role="status">正在加载教师批改工作区…</p>}
         </div>
       </PageShellContainer>
     );
@@ -248,9 +192,10 @@ export function KernelTeacherGradingWorkspace({
   const WRONG_OUTCOMES = new Set(['incorrect', 'incomplete', 'uncertain', 'unscorable']);
   let correctCount = 0, wrongCount = 0, partialCount = 0, pendingCount = 0, unansweredCount = 0;
   for (const n of spec.nodes) {
-    const nv = view.nodes?.[n.nodeId];
+    const entry = view.nodes[n.nodeId];
+    const nv = entry && belongsToQuestion(entry, runId, n.nodeId) ? entry : undefined;
     const outcome = nv?.feedback?.verdictFields?.outcome;
-    const hasSub = hasNonBlankNodeDelivery(nv);
+    const hasSub = hasSubmittedAnswer(nv);
     if (outcome === 'correct') correctCount += 1;
     else if (!hasSub) unansweredCount += 1;
     else if (outcome === 'partial') partialCount += 1;
@@ -278,6 +223,7 @@ export function KernelTeacherGradingWorkspace({
             <ArrowLeft aria-hidden className="size-3.5" />{backLabel ?? '返回数据页'}
           </Link>
           <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" disabled={refreshing || pendingKeys.size > 0} onClick={() => void refresh()}>刷新批改结果</Button>
             {attemptMeta ? (
               <Button variant="outline" className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 text-xs" asChild>
                 <a href={buildCsvExportHref(attemptMeta)} download><Download aria-hidden className="size-3.5" />导出 CSV</a>
@@ -317,9 +263,10 @@ export function KernelTeacherGradingWorkspace({
             </div>
             <div className="grid grid-cols-6 gap-1.5 sm:grid-cols-8 lg:grid-cols-4">
               {spec.nodes.map((nodeSpec, idx) => {
-                const nv = view.nodes?.[nodeSpec.nodeId];
+                const entry = view.nodes[nodeSpec.nodeId];
+                const nv = entry && belongsToQuestion(entry, runId, nodeSpec.nodeId) ? entry : undefined;
                 const outcome = nv?.feedback?.verdictFields?.outcome;
-                const hasSub = hasNonBlankNodeDelivery(nv);
+                const hasSub = hasSubmittedAnswer(nv);
                 const isWrong = hasSub && typeof outcome === 'string' && WRONG_OUTCOMES.has(outcome);
                 const isPartial = hasSub && outcome === 'partial';
                 const statusText = outcome === 'correct'
@@ -357,10 +304,20 @@ export function KernelTeacherGradingWorkspace({
         </aside>
 
         <div className="min-w-0 space-y-5">
-          {errorMsg ? (
-            <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive">{errorMsg}</div>
-          ) : null}
-          {answeredCount === 0 ? (
+          {refreshing && <p role="status">正在刷新批改结果…</p>}
+          {loadError && <div role="alert">{loadError} <Button type="button" onClick={() => void refresh()}>重试</Button></div>}
+          {Array.from(problems, ([key, problem]) => (
+            <div key={key} role="alert" className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive">
+              {problem.message}
+              {problem.retry && !refreshRequired && (
+                <Button type="button" variant="outline" disabled={refreshing || pendingKeys.has(key)}
+                  onClick={() => { if (problem.retry) void submit(problem.retry); }}>重试</Button>
+              )}
+            </div>
+          ))}
+          {spec.nodes.length === 0 || Object.keys(view.nodes).length === 0
+            ? <p role="status">这份答卷还没有可查看的题目。</p>
+            : answeredCount === 0 ? (
             isSubmittedAttempt ? (
               <div className="flex flex-col gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs text-muted-foreground">
                 <p className="font-semibold text-foreground">已交卷：全卷未作答</p>
@@ -380,9 +337,8 @@ export function KernelTeacherGradingWorkspace({
               <KernelTeacherQuestionCard
                 key={nodeSpec.nodeId} runId={runId} idx={idx} nodeSpec={nodeSpec} nodeView={nodeView}
                 publicItems={publicItems} client={client} attemptMeta={attemptMeta}
-                parsedTeacherReview={parsedTeacherReview} receiptMetaBySlot={receiptMetaBySlot} pendingKeys={pendingKeys}
-                onManualGrade={(ledger, target, outcome, comment) => void handleManualGrade(ledger, target, outcome, comment)}
-                onRevokeManualGrade={(nId, sId, dId, ledger) => void handleRevokeManualGrade(nId, sId, dId, ledger)}
+                pendingKeys={pendingKeys} disabled={refreshing || refreshRequired}
+                onManualGrade={submit} onRevokeManualGrade={submit}
               />
             );
           })}

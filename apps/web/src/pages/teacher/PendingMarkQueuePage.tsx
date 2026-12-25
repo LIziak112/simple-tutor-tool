@@ -30,14 +30,13 @@ import { useTeacherCourses } from "@/features/courses/course-queries";
 import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format";
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { useStudents } from "@/features/students/student-queries";
+import { ApiError } from "@/lib/api-error";
+import { gradingTarget, gradingRevision } from "@/features/teacher-grading/teacher-verdict";
 import {
-  buildAssertPendingMarkOpKey,
-  buildRevokePendingMarkOpKey,
   type PendingMarkListParams,
-  resolveStablePendingMarkOpId,
-  useAssertPendingMark,
+  resolvePendingMark,
+  usePendingMarkCommand,
   usePendingMarks,
-  useRevokePendingMark,
 } from "@/features/teacher-grading/mark-queries";
 import { PendingMarkCardPanel } from "@/features/teacher-grading/PendingMarkCardPanel";
 
@@ -52,6 +51,16 @@ interface UndoSnapshot {
 interface RestoredCardEntry {
   readonly card: PendingMarkCard;
   readonly index: number;
+}
+
+function readTarget(card: PendingMarkCard) {
+  return gradingTarget.safeParse({
+    scope: "slot",
+    nodeId: card.nodeId,
+    deliveryId: card.deliveryId,
+    slotId: card.slotId,
+    unitId: card.targetUnitId,
+  });
 }
 
 function cardKeyOf(card: PendingMarkCard): string {
@@ -278,8 +287,8 @@ export function PendingMarkQueuePage() {
     enabled: caps.assignments,
   });
   const studentsQuery = useStudents(true, { enabled: caps.members });
-  const assertMutation = useAssertPendingMark();
-  const revokeMutation = useRevokePendingMark();
+  const assertMutation = usePendingMarkCommand();
+  const revokeMutation = usePendingMarkCommand();
   const queryClient = useQueryClient();
 
   const [optimisticHiddenKeys, setOptimisticHiddenKeys] = useState<
@@ -296,6 +305,7 @@ export function PendingMarkQueuePage() {
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>(
     {},
   );
+  const [conflict, setConflict] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [inkZoomed, setInkZoomed] = useState(false);
   const pendingOpIdsRef = useRef<Map<string, string>>(new Map());
@@ -303,6 +313,7 @@ export function PendingMarkQueuePage() {
   const [activeParamsKey, setActiveParamsKey] = useState(paramsKey);
   if (activeParamsKey !== paramsKey) {
     setActiveParamsKey(paramsKey);
+    setConflict(false);
     setSessionGradedKeys(new Set());
     setOptimisticRestoredCards([]);
     setActiveCardKey(null);
@@ -384,6 +395,28 @@ export function PendingMarkQueuePage() {
     !assertMutation.isPending &&
     !revokeMutation.isPending;
 
+  const missingTarget = current && (!readTarget(current).success ||
+    !gradingRevision.safeParse(current.latestCasRevision).success);
+  function checkConflict(err: Error, opKey: string): boolean {
+    if (!(err instanceof ApiError) || err.status !== 409) return false;
+    pendingOpIdsRef.current.delete(opKey);
+    setConflict(true);
+    setUndoState(null);
+    setActionError(err.message);
+    setOptimisticHiddenKeys(new Set());
+    setOptimisticRestoredCards([]);
+    setSessionGradedKeys(new Set());
+    return true;
+  }
+
+  async function refreshQueue() {
+    const result = await marksQuery.refetch();
+    if (result.isSuccess) {
+      setConflict(false);
+      setActionError(null);
+    }
+  }
+
   function gradeCurrent(mark: "correct" | "wrong"): void {
     const card = current;
     if (card === null || assertMutation.isPending || revokeMutation.isPending) {
@@ -399,19 +432,18 @@ export function PendingMarkQueuePage() {
       (entry) => cardKeyOf(entry.card) === key,
     );
 
-    const opKey = buildAssertPendingMarkOpKey({
-      runId: card.runId,
-      deliveryId: card.deliveryId,
-      slotId: card.slotId,
-      targetUnitId: card.targetUnitId,
-      mark,
-      comment: submittedDraft,
+    const target = readTarget(card);
+    const version = gradingRevision.safeParse(card.latestCasRevision);
+    if (!target.success || !version.success || conflict || marksQuery.isError) return;
+    const rationale = submittedDraft.trim();
+    const { key: opKey, variables } = resolvePendingMark(pendingOpIdsRef.current, card.runId, {
+      action: "assert",
+      target: target.data,
+      expectedRevision: version.data,
+      outcome: mark === "correct" ? "correct" : "incorrect",
+      score: mark === "correct" ? 1 : 0,
+      ...(rationale ? { rationale } : {}),
     });
-    const operationId = resolveStablePendingMarkOpId(
-      pendingOpIdsRef.current,
-      opKey,
-      "grade",
-    );
 
     setUndoState(null);
     setOptimisticHiddenKeys((prev) => new Set(prev).add(key));
@@ -422,15 +454,7 @@ export function PendingMarkQueuePage() {
     setActiveCardKey(fallbackKey);
 
     assertMutation.mutate(
-      {
-        runId: card.runId,
-        deliveryId: card.deliveryId,
-        slotId: card.slotId,
-        targetUnitId: card.targetUnitId,
-        mark,
-        comment: submittedDraft,
-        operationId,
-      },
+      variables,
       {
         onSuccess: (receipt) => {
           pendingOpIdsRef.current.delete(opKey);
@@ -444,6 +468,7 @@ export function PendingMarkQueuePage() {
           });
         },
         onError: (err: Error) => {
+          if (checkConflict(err, opKey)) return;
           setActionError(
             `「${card.studentName}」这道题批改未保存：${
               err instanceof Error ? err.message : "网络异常，请重试"
@@ -482,12 +507,12 @@ export function PendingMarkQueuePage() {
     }
     const snapshot = undoState;
     const key = cardKeyOf(snapshot.card);
-    const opKey = buildRevokePendingMarkOpKey(snapshot.factId);
-    const operationId = resolveStablePendingMarkOpId(
-      pendingOpIdsRef.current,
-      opKey,
-      "revoke",
-    );
+    const target = readTarget(snapshot.card);
+    if (!target.success || conflict) return;
+    const { key: opKey, variables } = resolvePendingMark(pendingOpIdsRef.current, snapshot.card.runId, {
+      action: "revoke", target: target.data, expectedRevision: snapshot.casRevision,
+      revokedFactId: snapshot.factId,
+    });
 
     setUndoState(null);
     setOptimisticHiddenKeys((prev) => {
@@ -508,18 +533,16 @@ export function PendingMarkQueuePage() {
     setCommentDrafts((prev) => ({ ...prev, [key]: snapshot.draftComment }));
 
     revokeMutation.mutate(
+      variables,
       {
-        runId: snapshot.card.runId,
-        revokedFactId: snapshot.factId,
-        expectedRevision: snapshot.casRevision,
-        operationId,
-      },
-      {
-        onSuccess: () => {
+        onSuccess: (receipt) => {
+          setOptimisticRestoredCards(prev => prev.map(entry => cardKeyOf(entry.card) === key
+            ? { ...entry, card: { ...entry.card, latestCasRevision: receipt.casRevision } } : entry));
           pendingOpIdsRef.current.delete(opKey);
           setActionError(null);
         },
         onError: (err: Error) => {
+          if (checkConflict(err, opKey)) return;
           setActionError(
             `撤销未成功：${err instanceof Error ? err.message : "网络异常，请重试"}`,
           );
@@ -745,6 +768,15 @@ export function PendingMarkQueuePage() {
             </div>
           ) : null}
 
+          {(missingTarget || conflict) && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              {missingTarget && <span role="status">缺少完整的批改目标或版本，请刷新待批队列。</span>}
+              <Button type="button" variant="outline" disabled={marksQuery.isFetching} onClick={() => void refreshQueue()}>
+                刷新待批队列
+              </Button>
+            </div>
+          )}
+
           {marksQuery.isPending || isSwitchingFilter ? (
             <LoadingSkeleton label="正在加载待批队列" count={2} />
           ) : null}
@@ -784,6 +816,7 @@ export function PendingMarkQueuePage() {
                 />
               )
             ) : (
+              <fieldset className="min-w-0" disabled={Boolean(missingTarget || conflict || assertMutation.isPending || revokeMutation.isPending)}>
               <PendingMarkCardPanel
                 key={cardKeyOf(current)}
                 card={current}
@@ -791,8 +824,8 @@ export function PendingMarkQueuePage() {
                 commentValue={commentOf(cardKeyOf(current))}
                 markPending={
                   assertMutation.isPending &&
-                  assertMutation.variables?.deliveryId === current.deliveryId &&
-                  assertMutation.variables?.slotId === current.slotId
+                  assertMutation.variables?.intent.target.deliveryId === current.deliveryId &&
+                  assertMutation.variables?.intent.target.slotId === current.slotId
                 }
                 onCommentChange={(value) =>
                   setCommentDrafts((prev) => ({
@@ -803,6 +836,7 @@ export function PendingMarkQueuePage() {
                 onMark={gradeCurrent}
                 onZoomChange={setInkZoomed}
               />
+              </fieldset>
             )
           ) : null}
         </div>

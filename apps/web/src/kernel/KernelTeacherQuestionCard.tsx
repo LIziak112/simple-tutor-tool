@@ -2,12 +2,14 @@
  * Single-question manual grading card (`KernelTeacherQuestionCard`).
  * Protected handwriting & annotation ancestor container: zero transform / filter / backdrop-filter / contain.
  */
-import type {
-  DeliveryId, NodeId, ProjectedNodeView, RunId, SlotDeliveryEntry, SlotId, VerdictTarget,
-} from '@learning-kernel/core';
+import type { RunId } from '@ownclass/workspace-shell/core';
+import { z } from 'zod';
 import {
-  type OwnClassKernelClient, type PublicRunSpec, parseQuestionSlotMeta, type RunBootstrapData,
-} from '@ownclass/web-sdk';
+  belongsToQuestion, hasSubmittedAnswer, latestSubmissions, teacherNodeSchema,
+  type GradeIntent, type TeacherPublicItem as PublicItem,
+} from '@/features/teacher-grading/teacher-verdict';
+import type { KernelWorkspaceFrameContext } from './kernel-view-schema.js';
+import type { KernelInkViewerProps } from './KernelInkViewer.js';
 import {
   dispatchBehavior, emptyPublicStructure, formatQuestionAnswers, type PublicOption,
   studentAnswerFromScalar, studentPickedOptionIndexes, structuredStudentAnswerFromScalar,
@@ -22,7 +24,6 @@ import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { OptionComparisonList, optionCorrectOf } from '@/features/question-display/views/choice-comparison';
 import { KERNEL_QUESTION_TYPE_LABELS } from './kernel-attempt-formatters.js';
 import { KernelAnnotationPanel, optionInkAnchor, questionInkAnchor } from './KernelAnnotationPanel.js';
-import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelTeacherAiHelpDrawer } from './KernelTeacherAiHelpDrawer.js';
@@ -38,7 +39,6 @@ import {
 } from './KernelTeacherQuestionFace.js';
 import {
   KernelTeacherSlotGradingPanel, resolveInitialSlotLedger,
-  type SlotManualLedgerState, type SlotReceiptMeta,
 } from './KernelTeacherSlotGradingPanel.js';
 import { readOrderingInput } from './OrderingSlotInput.js';
 import { createReactBlockRegistry } from './react-registries.js';
@@ -52,7 +52,23 @@ const OUTCOME_LABELS: Readonly<Record<string, string>> = {
 };
 
 type QuestionMetaRow = TeacherAttemptDetailData['questions'][number];
-type PublicItem = RunBootstrapData['publicItems'][number];
+const questionFields = z.object({
+  id: z.string().optional(), type: z.string().optional(), questionType: z.string().optional(),
+  options: z.array(z.string()).catch([]),
+  wordMin: z.number().int().nonnegative().optional().catch(undefined),
+  wordMax: z.number().int().positive().optional().catch(undefined),
+});
+
+function readQuestionFields(item: PublicItem | undefined) {
+  const result = questionFields.safeParse(item?.publicPayload);
+  const payload = result.success ? result.data : undefined;
+  return {
+    id: payload?.id,
+    questionType: payload?.questionType ?? payload?.type ?? item?.kind.replace(/^ownclass\.question\./, '') ?? 'scalar',
+    options: payload?.options ?? [], wordMin: payload?.wordMin, wordMax: payload?.wordMax,
+  };
+}
+
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -140,7 +156,7 @@ function stripOptionsFromStemItem(
 }
 
 function TeacherQuestionAnnotation({ runId, nodeId, client, targetId }: {
-  readonly runId: RunId; readonly nodeId: string; readonly client: OwnClassKernelClient; readonly targetId: string;
+  readonly runId: RunId; readonly nodeId: string; readonly client: KernelInkViewerProps['client']; readonly targetId: string;
 }) {
   const [open, setOpen] = useState(false);
   const [opened, setOpened] = useState(false);
@@ -219,39 +235,38 @@ function QuestionTelemetryBadges({
 export interface KernelTeacherQuestionCardProps {
   readonly runId: RunId;
   readonly idx: number;
-  readonly nodeSpec: PublicRunSpec['nodes'][number];
-  readonly nodeView: ProjectedNodeView;
+  readonly nodeSpec: KernelWorkspaceFrameContext['spec']['nodes'][number];
+  readonly nodeView: unknown;
   readonly publicItems: ReadonlyMap<string, PublicItem>;
-  readonly client: OwnClassKernelClient;
+  readonly client: KernelInkViewerProps['client'];
   readonly attemptMeta?: TeacherAttemptDetailData | null | undefined;
   readonly questionMetaRow?: QuestionMetaRow | undefined;
   readonly canRecordVerdict?: boolean | undefined;
-  readonly parsedTeacherReview: Readonly<Record<string, SlotManualLedgerState>>;
-  readonly receiptMetaBySlot: Readonly<Record<string, SlotReceiptMeta>>;
+  readonly parsedTeacherReview?: unknown;
+  readonly receiptMetaBySlot?: unknown;
   readonly pendingKeys: ReadonlySet<string>;
-  readonly onManualGrade: (
-    ledger: SlotManualLedgerState,
-    target: Extract<VerdictTarget, { readonly scope: 'slot' }>,
-    outcome: 'correct' | 'incorrect',
-    comment: string,
-  ) => void;
-  readonly onRevokeManualGrade: (
-    nodeId: NodeId, slotId: SlotId, deliveryId: DeliveryId, ledger: SlotManualLedgerState,
-  ) => void;
+  readonly disabled?: boolean;
+  readonly onManualGrade: (intent: GradeIntent) => void;
+  readonly onRevokeManualGrade: (intent: GradeIntent) => void;
 }
 
 export function KernelTeacherQuestionCard({
-  runId, idx, nodeSpec, nodeView, publicItems, client, attemptMeta,
+  runId, idx, nodeSpec, nodeView: rawNodeView, publicItems, client, attemptMeta,
   questionMetaRow: questionMetaRowProp, canRecordVerdict: canRecordVerdictProp,
-  parsedTeacherReview, receiptMetaBySlot, pendingKeys, onManualGrade, onRevokeManualGrade,
+  disabled = false, pendingKeys, onManualGrade, onRevokeManualGrade,
 }: KernelTeacherQuestionCardProps) {
   const [aiHelpDrawerOpen, setAiHelpDrawerOpen] = useState(false);
-  const canRecordVerdict = canRecordVerdictProp ?? nodeView.allowedCommands.includes('record_verdict');
+  const parsed = teacherNodeSchema.safeParse(rawNodeView);
+  if (!parsed.success || !belongsToQuestion(parsed.data, runId, nodeSpec.nodeId)) {
+    return <p role="alert">第 {idx + 1} 题的答题记录不完整，请刷新后查看。</p>;
+  }
+  const nodeView = parsed.data;
+  const canRecordVerdict = canRecordVerdictProp !== false && nodeView.allowedCommands.includes('record_verdict');
   const deliveries = nodeView.attempts?.at(-1)?.deliveries ?? [];
   const primaryItem = nodeSpec.slots[0]?.itemRef
     ? publicItems.get(`${nodeSpec.slots[0].itemRef.itemId}@${nodeSpec.slots[0].itemRef.version}`)
     : undefined;
-  const meta = parseQuestionSlotMeta(primaryItem);
+  const meta = readQuestionFields(primaryItem);
   const matching = readMatchingInput(primaryItem, nodeSpec.materialRefs, publicItems);
   const ordering = readOrderingInput(primaryItem);
   const answerLabels = matching ? {
@@ -262,10 +277,10 @@ export function KernelTeacherQuestionCard({
   } : undefined;
 
   const currentOutcome = nodeView.feedback?.verdictFields?.outcome;
-  const hasNonBlankSub = hasNonBlankNodeDelivery(nodeView);
-  const questionMetaRow = questionMetaRowProp ?? attemptMeta?.questions.find(
-    (q) => q.questionId === nodeSpec.nodeId || (meta.questionType !== 'matching' && q.no === idx + 1),
-  );
+  const hasSubmission = hasSubmittedAnswer(nodeView);
+  const questionMetaRow = questionMetaRowProp ??
+    attemptMeta?.questions.find(q => q.questionId === meta.id || q.questionId === nodeSpec.nodeId) ??
+    (meta.questionType !== 'matching' && !meta.id ? attemptMeta?.questions.find(q => q.no === idx + 1) : undefined);
   const scratchEvidence = questionMetaRow?.scratchEvidence ?? attemptMeta?.questions.find((q) => q.questionId === nodeSpec.nodeId)?.scratchEvidence;
   const annotationTargetId = `grade-annotation-target-${nodeSpec.nodeId}`;
   const refAnswerSummary = questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
@@ -274,14 +289,7 @@ export function KernelTeacherQuestionCard({
       })
     : null;
 
-  const latestBySlot = new Map<SlotId, { readonly deliveryId: DeliveryId; readonly entry: SlotDeliveryEntry }>();
-  for (let i = deliveries.length - 1; i >= 0; i--) {
-    const d = deliveries[i];
-    if (!d) continue;
-    for (const entry of d.entries) {
-      if (!latestBySlot.has(entry.slotId)) latestBySlot.set(entry.slotId, { deliveryId: d.factId, entry });
-    }
-  }
+  const latestBySlot = latestSubmissions(nodeView);
 
   const effectiveType = questionMetaRow?.type ?? meta.questionType;
   const primaryIsChoice = CHOICE_TYPES.has(meta.questionType) || CHOICE_TYPES.has(effectiveType);
@@ -301,7 +309,7 @@ export function KernelTeacherQuestionCard({
   const slotEntries = nodeSpec.slots.map((slot, slotIndex) => {
     const slotItem = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
     const anchorSourceItem = slotItem ?? (slotIndex === 0 ? primaryItem : undefined);
-    const slotMeta = slotItem ? parseQuestionSlotMeta(slotItem) : (slotIndex === 0 ? meta : parseQuestionSlotMeta(undefined));
+    const slotMeta = slotItem ? readQuestionFields(slotItem) : (slotIndex === 0 ? meta : readQuestionFields(undefined));
     const slotEffectiveType = slotIndex === 0 ? effectiveType : slotMeta.questionType;
     const sub = latestBySlot.get(slot.slotId);
     const rawPayload = sub
@@ -502,13 +510,13 @@ export function KernelTeacherQuestionCard({
                 <span className="ml-1.5 tabular-nums">· {nodeView.feedback.verdictFields.score} 分</span>
               )}
             </span>
-          ) : !hasNonBlankSub ? (
+          ) : !hasSubmission ? (
             <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
               {deliveries.length > 0 ? (
                 <>
                   未作答
                   <span className="ml-1.5 tabular-nums">
-                    · {typeof nodeView.feedback?.verdictFields?.score === 'number' ? nodeView.feedback.verdictFields.score : 0} 分
+                    {typeof nodeView.feedback?.verdictFields?.score === 'number' && <>· {nodeView.feedback.verdictFields.score} 分</>}
                   </span>
                 </>
               ) : (
@@ -591,10 +599,7 @@ export function KernelTeacherQuestionCard({
         {slotEntries.map(({ slot, slotIndex, sub, rawPayload, slotEffectiveType, slotChoiceOptions }) => {
           const slotKey = sub ? `${sub.deliveryId}:${slot.slotId}` : '';
           const lockKey = sub ? `mark:${slotKey}` : '';
-          const effectiveLedger = resolveInitialSlotLedger(
-            slot.slotId, sub?.deliveryId, parsedTeacherReview, nodeView,
-            questionMetaRow, slotKey ? receiptMetaBySlot[slotKey] : undefined,
-          );
+          const effectiveLedger = resolveInitialSlotLedger(nodeView, slot.slotId, sub?.deliveryId);
           const companionInk =
             slotIndex === 0
               ? submittedInkLocator(questionMetaRow?.ink?.documentUrl, runId, nodeSpec.nodeId)
@@ -673,12 +678,11 @@ export function KernelTeacherQuestionCard({
 
               <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
                 <KernelTeacherSlotGradingPanel
-                  slotId={slot.slotId} deliveryId={sub?.deliveryId} nodeView={nodeView}
+                  key={JSON.stringify([sub?.deliveryId, slot.slotId, effectiveLedger?.expectedRevision, effectiveLedger?.winningFactId])}
+                  deliveryId={sub?.deliveryId} disabled={disabled}
                   canRecordVerdict={canRecordVerdict} isPending={Boolean(lockKey && pendingKeys.has(lockKey))}
-                  isBlankDelivery={rawPayload?.kind === 'explicit_blank'}
                   refAnswerSummary={refAnswerSummary} questionMetaRow={questionMetaRow} ledger={effectiveLedger}
-                  onGrade={(target, outcome, comment) => onManualGrade(effectiveLedger, target, outcome, comment)}
-                  onRevoke={() => { if (sub) onRevokeManualGrade(nodeSpec.nodeId, slot.slotId, sub.deliveryId, effectiveLedger); }}
+                  onGrade={onManualGrade} onRevoke={onRevokeManualGrade}
                 />
               </div>
             </div>

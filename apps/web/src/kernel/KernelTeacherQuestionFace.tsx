@@ -4,9 +4,9 @@
  * `OrderingSlotInput`, and `slot-input-renderers` to keep 1:1 `data-question-ink-anchor` parity
  * across all 10 question types without parallel parsing or duplicated visual primitives.
  */
-import type { DeliveryPayload } from '@learning-kernel/core';
-import { optionIndexToLetter, type PublicItemDto } from '@ownclass/web-sdk';
+import type { TeacherDeliveryPayload, TeacherPublicItem } from '@/features/teacher-grading/teacher-verdict';
 import {
+  lettersOf,
   isInlineFillQuestionType,
   judgeComparisonOf,
   matchingComparisonOf,
@@ -75,7 +75,7 @@ export interface ResolvedTeacherSlotAnswer {
  */
 export function resolveTeacherSlotAnswer(input: {
   readonly hasDelivery: boolean;
-  readonly rawPayload: DeliveryPayload | undefined;
+  readonly rawPayload: TeacherDeliveryPayload | undefined;
   readonly effectiveType: string;
 }): ResolvedTeacherSlotAnswer {
   if (!input.hasDelivery) {
@@ -148,7 +148,7 @@ export function TeacherJudgeComparisonFace({
   resolvedAnswer,
   referenceAnswers,
 }: {
-  readonly anchorSourceItem: PublicItemDto | undefined;
+  readonly anchorSourceItem: TeacherPublicItem | undefined;
   readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
   readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
@@ -205,7 +205,7 @@ export function TeacherMatchingComparisonFace({
   referenceAnswers,
 }: {
   readonly matching: MatchingInput;
-  readonly anchorSourceItem: PublicItemDto | undefined;
+  readonly anchorSourceItem: TeacherPublicItem | undefined;
   readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
   readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
@@ -218,7 +218,7 @@ export function TeacherMatchingComparisonFace({
   const optionById = new Map(
     matching.pool.options.map((opt, idx) => [
       opt.id,
-      { ...opt, letter: optionIndexToLetter(idx) },
+      { ...opt, letter: lettersOf(idx) },
     ]),
   );
 
@@ -245,7 +245,7 @@ export function TeacherMatchingComparisonFace({
         </div>
         <ol className="space-y-2">
           {matching.pool.options.map((opt, idx) => {
-            const letter = optionIndexToLetter(idx);
+            const letter = lettersOf(idx);
             const studentOrdinals = studentSlotsByOption.get(opt.id) ?? [];
             const isPicked = studentOrdinals.length > 0;
             return (
@@ -351,7 +351,7 @@ export function TeacherOrderingComparisonFace({
   referenceAnswers,
 }: {
   readonly ordering: OrderingInputData;
-  readonly anchorSourceItem: PublicItemDto | undefined;
+  readonly anchorSourceItem: TeacherPublicItem | undefined;
   readonly resolvedAnswer: ResolvedTeacherSlotAnswer;
   readonly referenceAnswers: QuestionMetaRow['answers'] | undefined;
 }) {
@@ -482,7 +482,7 @@ export function TeacherScalarSlotFace({
   readonly nodeId: string;
   readonly slotId: string;
   readonly effectiveType: string;
-  readonly anchorSourceItem: PublicItemDto;
+  readonly anchorSourceItem: TeacherPublicItem;
   readonly wordMin?: number | undefined;
   readonly wordMax?: number | undefined;
   readonly resolvedAnswer: ResolvedTeacherSlotAnswer;

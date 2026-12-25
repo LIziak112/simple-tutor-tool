@@ -219,6 +219,7 @@ export function KernelRunPage({
     syncedReleaseBootRef.current = null;
   }, [rawRunId, reviewAttemptId]);
 
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     setActiveView(null);
     prevReadOnlyRef.current = Boolean(readOnly);
@@ -246,7 +247,7 @@ export function KernelRunPage({
       }
     })();
     return () => ac.abort();
-  }, [client, rawRunId]);
+  }, [client, rawRunId, reload]);
 
   useLayoutEffect(() => {
     if (portal !== 'student' || state.kind !== 'ready') {
@@ -469,6 +470,7 @@ export function KernelRunPage({
             <p role="alert" className="font-medium text-destructive">
               加载失败：{state.message}
             </p>
+            <Button type="button" onClick={() => setReload(value => value + 1)}>重试</Button>
             <Button asChild variant="outline" size="sm">
               <Link to={resolvedBackHref}>{backLabel ?? '返回数据页'}</Link>
             </Button>
@@ -488,6 +490,7 @@ export function KernelRunPage({
       if (portal === 'teacher') {
         return (
           <KernelTeacherGradingWorkspace
+            baseUrl={baseUrl}
             runId={state.data.runId}
             namespaceId={state.data.namespaceId}
             principalId={state.data.principalId}
