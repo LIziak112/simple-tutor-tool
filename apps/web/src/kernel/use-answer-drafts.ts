@@ -25,7 +25,7 @@ export interface AnswerDraftSlot {
 interface DraftRow {
   slot: AnswerDraftSlot;
   intent?: DraftIntent | undefined;
-  readonly desired: DraftValue | undefined;
+  readonly desired?: DraftValue | undefined;
   confirmed?: KernelAnswerDraft | undefined;
   conflict?: KernelAnswerDraft | undefined;
   status?: 'pending' | 'error' | 'locked' | undefined;
