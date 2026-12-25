@@ -144,7 +144,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
       feedbackMode: runMeta.feedbackMode || (allowPerQ ? 'per_question' : 'after_attempt'),
       allowPerQuestionFeedback: allowPerQ,
       allowedActions: {
-        submit: !sealed,
+        submit: built.canSeal,
         redo: sealed && pol.allowRedo !== false,
       },
       view: built.view,
@@ -547,10 +547,15 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         const errorCause = String(body.errorCause || '');
         const noteText = String(body.note ?? body.text ?? '');
         const student = { space: actor.space, id: actor.id, role: 'student' };
-        const { correction } = core.reflect(student, runRow.id, body.operationId ?? randomUUID(), slotIdx, {
-          stuckAt, errorCause, noteText, text: body.text, expectedRevision,
-        });
-        sendOk({ nodeId, correction });
+        try {
+          const { correction } = core.reflect(student, runRow.id, body.operationId ?? randomUUID(), slotIdx, {
+            stuckAt, errorCause, noteText, text: body.text, expectedRevision,
+          });
+          sendOk({ nodeId, correction });
+        } catch (error) {
+          if (error.code !== 'WORKFLOW_MUTATION_CONFLICT') throw error;
+          sendErr(409, { code: error.code, message: '订正内容已变更，请刷新后重试' });
+        }
         return true;
       }
     }

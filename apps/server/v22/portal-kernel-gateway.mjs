@@ -3,6 +3,24 @@ import { randomUUID } from 'node:crypto';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 import { createKernelProjectionEngine, parseSlotIndex, renderMinimalInkPng, sha256Hex } from './portal-kernel-projection.mjs';
 
+function verdictBasisPoints({ target, lane, expectedRevision, outcome, score, operationId, runId }) {
+  if (score !== undefined && (!Number.isFinite(score) || score < 0 || score > 1)) return null;
+  if (outcome === 'partial') {
+    if (score === undefined) {
+      // 旧版首批只有交付和局部槽，部分正确约定为半分。新批改须给出实际比例。
+      const legacy = operationId && runId && lane === 'manual' && target?.scope === 'slot' &&
+        target.deliveryId && target.slotId && target.unitId === undefined &&
+        (expectedRevision === 'append_only' || expectedRevision === undefined);
+      return legacy ? 5000 : null;
+    }
+    const bp = Math.round(score * 10000);
+    return bp > 0 && bp < 10000 ? bp : null;
+  }
+  if (!['correct', 'incorrect', 'wrong'].includes(outcome)) return null;
+  const ratio = outcome === 'correct' ? 1 : 0;
+  return score === undefined || score === ratio ? ratio * 10000 : null;
+}
+
 export function createKernelGateway({ db, stores, core, uuidMapper }) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -321,16 +339,11 @@ export function createKernelGateway({ db, stores, core, uuidMapper }) {
         } else if (kind === 'record_verdict') {
           if (command.action === 'assert') {
             const { target, outcome, lane, expectedRevision, score } = command;
-            if (!target?.deliveryId || (lane !== undefined && lane !== 'manual') ||
-                !['correct', 'incorrect', 'partial', 'wrong'].includes(outcome) ||
+            const bp = verdictBasisPoints(command);
+            if (bp === null || !target?.deliveryId || (lane !== undefined && lane !== 'manual') ||
                 (command.rationale != null && typeof command.rationale !== 'string')) {
               return invalid();
             }
-            if (score !== undefined && (!Number.isFinite(score) || score < 0 || score > 1)) return invalid();
-            const bp = score === undefined
-              ? (outcome === 'correct' ? 10000 : outcome === 'partial' ? 5000 : 0)
-              : Math.round(score * 10000);
-            if (outcome === 'partial' ? bp <= 0 || bp >= 10000 : bp !== (outcome === 'correct' ? 10000 : 0)) return invalid();
             const rationale = command.rationale?.trim() || null;
             fact = core.verdict(effective, id, token, { target, bp, rationale, expectedRevision,
               detail: { target, outcome, lane, expectedRevision, score, rationale },

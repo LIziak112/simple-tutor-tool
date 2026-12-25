@@ -126,15 +126,17 @@ export function createTeacherAdminRoutes({ dir, db, stores, core, projections, r
       ok(actor.role === 'teacher' || actor.role === 'personal');
       only('run', 'nonce', 'newDeadlineMs');
       ok(validId(body.run) && typeof body.nonce === 'string' && body.nonce.length > 0);
-      const out = core.atomically(() => {
-        if (body.newDeadlineMs !== undefined && body.newDeadlineMs !== null) {
-          ok(Number.isInteger(body.newDeadlineMs) && body.newDeadlineMs > 0);
-          run('UPDATE oc_runs SET deadline_override_ms=? WHERE id=? AND space=?', body.newDeadlineMs, body.run, actor.space);
-        }
-        const ack = core.write(asTeacher, body.run, body.nonce, { type: 'extend' });
-        return { ok: true, runId: body.run, phase: ack.phase, seq: ack.seq };
-      });
-      res.end(JSON.stringify(out));
+      const { newDeadlineMs } = body;
+      ok(newDeadlineMs === undefined || (Number.isSafeInteger(newDeadlineMs) && newDeadlineMs > 0));
+      try {
+        const command = newDeadlineMs === undefined ? { type: 'extend' } : { type: 'extend', newDeadlineMs };
+        const ack = core.write(asTeacher, body.run, body.nonce, command);
+        res.end(JSON.stringify({ ok: true, runId: body.run, phase: ack.phase, seq: ack.seq }));
+      } catch (error) {
+        if (error.message !== 'NOT_OPEN') throw error;
+        res.writeHead(409);
+        res.end(JSON.stringify({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: '当前场次不能延期' } }));
+      }
       return true;
     }
 

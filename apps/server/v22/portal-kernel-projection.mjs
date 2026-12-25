@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
-import { readRunSettlement } from '../../../packages/ownclass-l3/flow.mjs';
+import { readRunAccess, readRunSettlement } from '../../../packages/ownclass-l3/flow.mjs';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 import { lockedQuestions } from './portal-locked-questions.mjs';
 
@@ -159,10 +159,10 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
     const isTeacherView = portalRole === 'teacher' && (actor.role === 'teacher' || actor.role === 'personal');
     const reader = { space: actor.space, id: actor.id, role: isTeacherView ? 'teacher' : 'student' };
     const settlement = readRunSettlement(db, reader, runRow.id);
-    const sealed = settlement.phase === 'SUBMITTED_FROZEN' || settlement.phase === 'RELEASED';
-    const deadlineMs = runRow.deadline_override_ms ?? runRow.cohort_deadline_ms ?? null;
-    const deadlinePassed = Number.isFinite(deadlineMs) && deadlineMs !== null ? Date.now() > deadlineMs : false;
-    const answersReleased = isTeacherView || settlement.effectiveReleased;
+    const access = readRunAccess(db, reader, runRow.id);
+    const { deadlineMs, deadlinePassed, deadlineRevision, policyRevision } = access;
+    const sealed = access.phase === 'SUBMITTED_FROZEN' || access.effectiveReleased;
+    const answersReleased = isTeacherView || access.effectiveReleased;
 
     const nodesSpec = [];
     const publicItems = [];
@@ -180,6 +180,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
       const itemId = `item_${runRow.id}_${idx}`.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 96);
       const itemVersion = 'v1';
       const slotState = settlement.slots[idx];
+      const permission = access.slots[idx];
       const ledger = ledgers[idx];
       const examObj = ledger.exam.data && typeof ledger.exam.data === 'object' ? ledger.exam.data : {};
       totalRunSeq += ledger.exam.rev + ledger.round.rev + ledger.red.rev + ledger.book.rev;
@@ -228,7 +229,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
       if (outcome === 'correct') objectiveCorrect += 1;
 
       let feedback;
-      if (answersReleased || (slotState.submitted && bp !== undefined)) {
+      if (permission.canReadFeedback) {
         const manual = answersReleased ? examObj.manualVerdict : null;
         const hasManual = slotState.winningChannel === 'human' && manual && !manual.revoked;
         const revision = manual?.casRevision ?? 0;
@@ -273,27 +274,25 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
       }
 
       const allowedCommands = [];
-      if (!sealed && !isTeacherView) {
-        if (!hasDelivery) allowedCommands.push('submit_delivery');
-        else allowedCommands.push('amend_delivery');
-        allowedCommands.push('request_hint');
-      }
-      if (isTeacherView && hasDelivery) {
+      if (permission.canSubmit) allowedCommands.push('submit_delivery');
+      if (permission.canAmend && hasDelivery) allowedCommands.push('amend_delivery');
+      if (permission.canHint) allowedCommands.push('request_hint');
+      if (isTeacherView && hasDelivery && access.allowedCommands.includes('grade')) {
         allowedCommands.push('record_verdict');
       }
 
       const activeAmendTargetsBySlot =
-        !sealed && latestDel ? { [slotId]: latestDel.factId } : undefined;
+        permission.canAmend && latestDel ? { [slotId]: latestDel.factId } : undefined;
 
       nodesView[nodeId] = {
         nodeId,
-        active: !sealed,
+        active: access.phase === 'IN_PROGRESS',
         unlocked: true,
         completed: hasDelivery || sealed,
         hasPendingEval: slotState.submitted && bp === null,
         attemptCount: deliveries.length > 0 ? 1 : 0,
         ...(deliveries.length > 0 ? { currentOpenAttemptId: `att_${nodeId}_1` } : {}),
-        canStartNewAttempt: deliveries.length === 0 && !sealed,
+        canStartNewAttempt: permission.canSubmit,
         ...(activeAmendTargetsBySlot ? { activeAmendTargetsBySlot } : {}),
         allowedCommands,
         attempts:
@@ -305,19 +304,18 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
     });
 
     const unansweredNodes = Math.max(0, questions.length - submittedNodes - explicitBlankNodes);
-    const policyRevision = (runRow.cohort_released === 1 ? 2 : 1) + (settlement.phase === 'RELEASED' ? 2 : sealed ? 1 : 0);
     const view = {
       runId: runRow.id,
       runCompleted: sealed,
       deadlinePassed,
-      ...(deadlineMs ? { effectiveDeadline: resolveIsoTimestamp(deadlineMs) } : {}),
+      ...(deadlineMs !== null ? { effectiveDeadline: resolveIsoTimestamp(deadlineMs) } : {}),
       policyRevision,
-      deadlineRevision: 1,
+      deadlineRevision,
       projectionVersion: {
         restoreIncarnation: 1,
         runSeq: totalRunSeq,
         policyRevision,
-        deadlineRevision: 1,
+        deadlineRevision,
         authContextEpoch: 1,
       },
       progress: {
@@ -359,6 +357,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
       questions,
       ledgers,
       answersReleased,
+      canSeal: access.allowedCommands.includes('seal'),
       sealed,
     };
   }
