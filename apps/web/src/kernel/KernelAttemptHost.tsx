@@ -2,7 +2,7 @@
  * 双门户（`/s` 学生端 + `/p` 个人端）5 条做题路径统一宿主 `KernelAttemptHost`。
  * - 受保护手写祖先容器（第 19 个坐标洁净容器）：全文件严禁使用任何位移、缩放、滤镜或布局隔离类。
  * - 统一收口：`draftBridge` 同步生命周期注册、交卷前置 `drainVaultWrites()` + `flushAllDrafts()` 编排、
- *   限时倒计时归零自动交卷直通（免弹窗卡死）、手动交卷未答必答题核对确认弹窗、以及交卷后原地切只读复盘不整页卸载闪烁。
+ *   手动交卷未答必答题核对确认弹窗、以及交卷后原地切只读复盘。v2.2 计时归零仅核对服务端状态。
  */
 import type { ProjectedView } from '@learning-kernel/core';
 import type { ToolPlacementConfig } from '@ownclass/web-sdk';
@@ -15,6 +15,7 @@ import {
   useState,
 } from 'react';
 import { UI_COPY } from '@/lib/copy';
+import { isV22Runtime } from '@/portals/runtime-mode';
 import {
   type AttemptPostFlushInspection,
   type AttemptSessionAdapter,
@@ -93,6 +94,7 @@ export function KernelAttemptHost({
 
   const hostAbortRef = useRef<AbortController | null>(null);
   const submittingLockRef = useRef(false);
+  const deadlineBlockedRef = useRef(false);
   const activeRunIdRef = useRef(runId);
   activeRunIdRef.current = runId;
 
@@ -102,6 +104,11 @@ export function KernelAttemptHost({
     useState<AttemptPostFlushInspection | null>(null);
   const [inPlaceCommitted, setInPlaceCommitted] =
     useState<InPlaceCommittedSnapshot | null>(null);
+
+  const handleDeadlineBlock = useCallback((blocked: boolean) => {
+    deadlineBlockedRef.current = blocked;
+    if (blocked) setConfirmInspection(null);
+  }, []);
 
   useLayoutEffect(() => {
     hostAbortRef.current?.abort();
@@ -150,7 +157,7 @@ export function KernelAttemptHost({
   const executeSealAndCommit = useCallback(
     async (trigger: AttemptSubmitTrigger): Promise<boolean> => {
       const currentAdapter = adapterRef.current;
-      if (!currentAdapter.commitSubmit || submittingLockRef.current) return false;
+      if (!currentAdapter.commitSubmit || submittingLockRef.current || deadlineBlockedRef.current) return false;
       const capturedRunId = activeRunIdRef.current;
       const signal = hostAbortRef.current?.signal;
       if (!signal || signal.aborted) return false;
@@ -163,7 +170,7 @@ export function KernelAttemptHost({
         const activeBridge = draftBridgeRef.current;
         adapterRef.current.onBeforeSubmit?.();
         const sealed = await orchestrateFinalDraftSeal(activeBridge);
-        if (!sealed || signal.aborted || activeRunIdRef.current !== capturedRunId) {
+        if (!sealed || signal.aborted || activeRunIdRef.current !== capturedRunId || deadlineBlockedRef.current) {
           return false;
         }
         const outcome = await currentAdapter.commitSubmit({
@@ -206,11 +213,12 @@ export function KernelAttemptHost({
   const handleHostRequestSubmit = useCallback(
     async (trigger: AttemptSubmitTrigger): Promise<boolean> => {
       const currentAdapter = adapterRef.current;
-      if (effectiveReadOnly || !currentAdapter.commitSubmit || submittingLockRef.current) {
+      if (effectiveReadOnly || !currentAdapter.commitSubmit || submittingLockRef.current || deadlineBlockedRef.current) {
         return false;
       }
       if (trigger === 'auto_deadline') {
         setConfirmInspection(null);
+        if (isV22Runtime()) return false;
         return executeSealAndCommit('auto_deadline');
       }
 
@@ -226,7 +234,7 @@ export function KernelAttemptHost({
       let needsConfirm: AttemptPostFlushInspection | null = null;
       try {
         const pre = await orchestratePreSubmitDraftFlush(draftBridgeRef.current);
-        if (!pre.flushed || signal.aborted || activeRunIdRef.current !== capturedRunId) {
+        if (!pre.flushed || signal.aborted || activeRunIdRef.current !== capturedRunId || deadlineBlockedRef.current) {
           return false;
         }
         if (
@@ -313,6 +321,7 @@ export function KernelAttemptHost({
             : undefined
         }
         onHostRequestSubmit={canSubmit ? handleHostRequestSubmit : undefined}
+        onDeadlineBlock={handleDeadlineBlock}
         hostSubmitting={submitting}
         onRedoAttempt={adapter.onRedoAttempt}
         extraBottomActions={extraBottomActions}

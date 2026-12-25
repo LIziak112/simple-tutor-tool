@@ -98,5 +98,5 @@ export function createAssignmentSealing({ get, all, run, atomically, once, runFo
     });
   }
 
-  return { sealExpired, previewAssignmentSeal, sealExpiredAssignment };
+  return { previewAssignmentSeal, sealExpiredAssignment };
 }

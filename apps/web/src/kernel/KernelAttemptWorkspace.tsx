@@ -134,6 +134,7 @@ export interface KernelAttemptWorkspaceProps {
   readonly reviewSupplemental?: AttemptReviewSupplementalState | undefined;
   readonly onSubmitAttempt?: (() => Promise<void>) | undefined;
   readonly onHostRequestSubmit?: ((trigger: AttemptSubmitTrigger) => Promise<boolean>) | undefined;
+  readonly onCheckDeadline?: (() => void) | undefined;
   readonly hostSubmitting?: boolean | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly extraBottomActions?: ReactNode | undefined;
@@ -749,15 +750,21 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           leadingActionsSlot={<OptionalAiQueueButton currentAttemptId={p.reviewAttemptId} />}
           saveStatus={saveIndicator}
           timerSlot={
-            !isLesson ? (
+            !isLesson || (p.onCheckDeadline && view.effectiveDeadline) ? (
               <KernelAttemptTimerPill
+                key={p.onCheckDeadline ? view.deadlineRevision : undefined}
                 compactHidden
                 effectiveDeadline={view.effectiveDeadline}
-                historicalDeadline={p.historicalDeadline}
+                historicalDeadline={p.onCheckDeadline ? undefined : p.historicalDeadline}
                 startedAt={p.startedAt}
                 readOnly={readOnly}
                 onExpireAutoSubmit={
-                  canWholeSubmit
+                  p.onCheckDeadline
+                    ? () => {
+                        void drafts.drainVaultWrites?.();
+                        p.onCheckDeadline?.();
+                      }
+                    : canWholeSubmit
                     ? () => {
                         if (onHostRequestSubmitRef.current) {
                           void onHostRequestSubmitRef.current('auto_deadline');

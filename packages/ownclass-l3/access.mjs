@@ -16,6 +16,28 @@ export function canExtend(row) {
   return row.state.phase === 'LOCKED_EXPIRED' && !row.state.published && row.cohort_released !== 1;
 }
 
+export function checkWriteFields(cmd) {
+  const { type } = cmd;
+  const allowed =
+    type === 'draft' ? ['type', 'i', 'layer', 'rev', 'text']
+      : type === 'attempt' ? ['type', 'i', 'answer']
+        : ['grade', 'confirm'].includes(type) ? ['type', 'i', 'epoch', 'bp']
+          : type === 'extend' && Object.hasOwn(cmd, 'newDeadlineMs') ? ['type', 'newDeadlineMs']
+            : type === 'errata' ? ['type', 'i'] : ['type'];
+  if (!Object.keys(cmd).every(k => allowed.includes(k)) || !allowed.every(k => Object.hasOwn(cmd, k))) deny();
+}
+
+// 只校验新命令。已经交卷的同号重试由 once 返回当时的回执。
+export function checkDeadlineAccess(actor, row, type) {
+  const phase = row.state.phase;
+  if (type === 'begin' && phase === 'LOCKED_EXPIRED') throw new Error('NOT_OPEN');
+  if (type === 'extend' && !canExtend(row)) throw new Error('NOT_OPEN');
+  if (type === 'seal' && !(actor.role === 'system' && phase === 'LOCKED_EXPIRED') &&
+      !(actor.role === 'student' && phase === 'IN_PROGRESS')) {
+    throw Object.assign(new Error('NOT_OPEN'), { code: 'SEAL_NOT_OPEN' });
+  }
+}
+
 function commands(row, role) {
   const phase = row.state.phase;
   if (role === 'teacher') {

@@ -6,7 +6,6 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { aiStagingRequestSchema } from '@tutor/contract';
-import { z } from 'zod';
 import { openStores } from '../../../packages/authority-store/v22/storage.mjs';
 import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
 import { install } from '../../../packages/ownclass-l2/kernel.mjs';
@@ -33,13 +32,6 @@ const check = (x) => {
   if (!x) throw new Error('denied');
 };
 const valid = (x) => typeof x === 'string' && /^[\w-]{1,96}$/.test(x);
-const expiredSealJob = z.strictObject({
-  space: z.string().min(1),
-  runId: z.string().min(1),
-  nonce: z.string().min(1),
-  deadlineRevision: z.int().positive(),
-  deadlineMs: z.int().nullable(),
-});
 
 async function hash(secret, encoded) {
   check(typeof secret === 'string' && secret.length >= 6 && secret.length <= 512);
@@ -564,11 +556,6 @@ export async function listen(dir, { port = 0, host = '127.0.0.1', trustProxy = p
     aiTasks: portal.aiWriter.queue,
     pauseRegrades: regrades.pause,
     resumeRegrades: regrades.resume,
-    // 仅供进程内的封存任务调用。学生请求和页面计时器都不能指定这项操作。
-    sealExpired(job) {
-      const { space, runId, nonce, deadlineRevision, deadlineMs } = expiredSealJob.parse(job);
-      return core.sealExpired({ space, role: 'teacher', id: 'system_auto_seal' }, runId, nonce, { deadlineRevision, deadlineMs });
-    },
     legacyReadOnly: stores.legacyReadOnly,
     db,
     core,

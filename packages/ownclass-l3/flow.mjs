@@ -13,7 +13,7 @@ import { createGradeBatch, createVerdictWriter } from './grading.mjs';
 import { releaseIfReady, start, step } from './run.mjs';
 import { createSettlementReader } from './settlement.mjs';
 import { createReviews } from './reviews.mjs';
-import { createAccessReader, canExtend, publicationAllowed } from './access.mjs';
+import { checkDeadlineAccess, checkWriteFields, createAccessReader, publicationAllowed } from './access.mjs';
 import { createAssignmentSealing } from './assignment-sealing.mjs';
 import { checkDelivery, createRevoker, targetSlot, writeVerdictComment } from './verdict-targets.mjs';
 
@@ -526,13 +526,8 @@ export function connect(db, { deferDrain = false } = {}) {
     if (['attempt', 'confirm', 'grade', 'errata'].includes(type)) bindRuleEpochs(db, row);
     const { id, state: prev } = row;
     if (i !== undefined) ok(Number.isInteger(i) && prev.slots[i]);
-    if (type === 'begin' && prev.phase === 'LOCKED_EXPIRED') throw new Error('NOT_OPEN');
-    // 只校验新命令。已经交卷的同号重试由 once 返回当时的回执。
-    if (type === 'seal' && prev.phase !== (actor.role === 'system' ? 'LOCKED_EXPIRED' : 'IN_PROGRESS')) {
-      throw Object.assign(new Error('NOT_OPEN'), { code: 'SEAL_NOT_OPEN' });
-    }
+    checkDeadlineAccess(actor, row, type);
     if (type === 'extend') {
-      if (!canExtend(row)) throw new Error('NOT_OPEN');
       if (cmd.newDeadlineMs !== undefined || row.deadlineMs !== null) {
         ok(Number.isSafeInteger(cmd.newDeadlineMs) && cmd.newDeadlineMs > row.now);
         run('UPDATE oc_runs SET deadline_override_ms=? WHERE id=? AND space=?', cmd.newDeadlineMs, id, row.space);
@@ -598,13 +593,7 @@ export function connect(db, { deferDrain = false } = {}) {
 
   function write(actor, id, token, cmd) {
     const { type, i, answer } = cmd;
-    const allowed =
-      type === 'draft' ? ['type', 'i', 'layer', 'rev', 'text']
-        : type === 'attempt' ? ['type', 'i', 'answer']
-          : ['grade', 'confirm'].includes(type) ? ['type', 'i', 'epoch', 'bp']
-            : type === 'extend' && Object.hasOwn(cmd, 'newDeadlineMs') ? ['type', 'newDeadlineMs']
-              : type === 'errata' ? ['type', 'i'] : ['type'];
-    ok(Object.keys(cmd).every(k => allowed.includes(k)) && allowed.every(k => Object.hasOwn(cmd, k)));
+    checkWriteFields(cmd);
     if (type === 'attempt') return submit(actor, id, token, [{ slot: i, answer }], { source: 'write' }).ack;
     if (type === 'hint') return observe(actor, id, token).ack;
     return atomically(() => {
@@ -618,7 +607,7 @@ export function connect(db, { deferDrain = false } = {}) {
     });
   }
 
-  const { sealExpired, previewAssignmentSeal, sealExpiredAssignment } = createAssignmentSealing({
+  const { previewAssignmentSeal, sealExpiredAssignment } = createAssignmentSealing({
     get, all, run, atomically, once, runFor, apply,
   });
 
@@ -675,6 +664,7 @@ export function connect(db, { deferDrain = false } = {}) {
       const result = once(actor, id, body.type, token, request, () => {
         let active = source === 'write' ? row : beginIfNeeded(actor, row, source === 'exam' ? token + ':begin' : 'auto_begin:' + id);
         if (['SUBMITTED_FROZEN', 'RELEASED'].includes(active.state.phase)) throw new Error('RUN_FROZEN');
+        if (seal && first) checkDeadlineAccess(actor, active, 'seal');
         if (first && active.state.phase !== 'IN_PROGRESS') throw new Error('NOT_OPEN');
         const facts = [];
         let ack;
@@ -974,7 +964,6 @@ export function connect(db, { deferDrain = false } = {}) {
     recordDraftProgress,
     inspect,
     write,
-    sealExpired,
     previewAssignmentSeal,
     sealExpiredAssignment,
     atomically,

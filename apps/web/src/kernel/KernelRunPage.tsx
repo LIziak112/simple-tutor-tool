@@ -27,6 +27,7 @@ import {
   useResultReviewLocation,
 } from '@/features/student/result-review-location-store';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
+import { isV22Runtime } from '@/portals/runtime-mode';
 import type { AttemptSubmitTrigger } from './attempt-session-adapter.js';
 import { deriveComparableVersion } from './host-projection-gate.js';
 import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
@@ -109,6 +110,11 @@ function shouldPreferCandidateView(current: ProjectedView, candidate: ProjectedV
   ) {
     return true;
   }
+  // 到点不会新增作答记录。相同版本下，旧的可写视图不能覆盖已截止或已封卷的视图。
+  if (isV22Runtime()) {
+    if (candidate.runCompleted !== current.runCompleted) return candidate.runCompleted;
+    if (!candidate.runCompleted && candidate.deadlinePassed !== current.deadlinePassed) return candidate.deadlinePassed;
+  }
   if (candidate.summary !== undefined && current.summary === undefined) {
     return true;
   }
@@ -148,6 +154,7 @@ export interface KernelRunPageProps {
   readonly hasFixedBottomBar?: boolean | undefined;
   readonly onSubmitAttempt?: (() => Promise<void>) | undefined;
   readonly onHostRequestSubmit?: ((trigger: AttemptSubmitTrigger) => Promise<boolean>) | undefined;
+  readonly onDeadlineBlock?: ((blocked: boolean) => void) | undefined;
   readonly hostSubmitting?: boolean | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly isLesson?: boolean | undefined;
@@ -210,6 +217,7 @@ function RunContent({
   hasFixedBottomBar,
   onSubmitAttempt,
   onHostRequestSubmit,
+  onDeadlineBlock,
   hostSubmitting,
   onRedoAttempt,
   isLesson,
@@ -225,6 +233,10 @@ function RunContent({
   const rawRunId = runIdOverride ?? routeRunId;
   const [state, setState] = useState<BootstrapState>({ kind: 'loading' });
   const [activeView, setActiveView] = useState<ProjectedView | null>(null);
+  const serverDeadline = portal === 'student' && isV22Runtime();
+  const [deadlineView, setDeadlineView] = useState<ProjectedView>();
+  const [deadlineCheck, setDeadlineCheck] = useState<'idle' | 'checking' | 'failed' | 'open'>('idle');
+  const deadlineRequest = useRef<AbortController | null>(null);
   const prevReadOnlyRef = useRef(Boolean(readOnly));
   const syncedReleaseBootRef = useRef<string | null>(null);
   const onDraftBridgeChangeRef = useRef(onDraftBridgeChange);
@@ -252,6 +264,35 @@ function RunContent({
   useEffect(() => {
     syncedReleaseBootRef.current = null;
   }, [rawRunId, reviewAttemptId]);
+
+  useEffect(() => () => {
+    deadlineRequest.current?.abort();
+    deadlineRequest.current = null;
+  }, [client, rawRunId]);
+
+  // 浏览器只负责提醒。到点和手动刷新都只读当前场次，延期、截止和封卷由服务器判定。
+  const checkDeadline = useCallback(async () => {
+    if (!serverDeadline || !isValidRunId(rawRunId) || deadlineRequest.current || runtime?.signal.aborted) return;
+    const request = new AbortController();
+    deadlineRequest.current = request;
+    setDeadlineCheck('checking');
+    try {
+      const result = await client.getView(rawRunId, request.signal);
+      if (request.signal.aborted || runtime?.signal.aborted) return;
+      if (!result.ok || result.value.runId !== rawRunId) {
+        setDeadlineCheck('failed');
+        return;
+      }
+      const view = result.value;
+      setDeadlineView(prev => selectFreshestViewForRun(rawRunId, prev, view));
+      setDeadlineCheck(!view.runCompleted && !view.deadlinePassed && view.effectiveDeadline &&
+        Date.parse(view.effectiveDeadline) <= Date.now() ? 'open' : 'idle');
+    } catch {
+      if (!request.signal.aborted && !runtime?.signal.aborted) setDeadlineCheck('failed');
+    } finally {
+      if (deadlineRequest.current === request) deadlineRequest.current = null;
+    }
+  }, [client, rawRunId, runtime, serverDeadline]);
 
   const [reload, setReload] = useState(0);
   useEffect(() => {
@@ -417,8 +458,18 @@ function RunContent({
       state.data.runId,
       latestServerView,
       reviewSupplemental.refreshedView,
+      deadlineView,
     );
-  }, [latestServerView, portal, reviewSupplemental.refreshedView, state]);
+  }, [deadlineView, latestServerView, portal, reviewSupplemental.refreshedView, state]);
+
+  const currentView = state.kind === 'ready'
+    ? selectFreshestViewForRun(state.data.runId, state.data.initialView, activeView, workspaceLatestServerView)
+    : undefined;
+  const deadlineUnconfirmed = deadlineCheck === 'checking' || deadlineCheck === 'failed';
+  const blockSubmit = serverDeadline && Boolean(deadlineUnconfirmed || expired || currentView?.deadlinePassed || currentView?.runCompleted);
+  useLayoutEffect(() => {
+    onDeadlineBlock?.(blockSubmit);
+  }, [blockSubmit, onDeadlineBlock]);
 
   const breakdownReleased = useMemo(() => {
     if (portal !== 'student' || state.kind !== 'ready') return false;
@@ -550,13 +601,7 @@ function RunContent({
           />
         );
       }
-      const effectiveView =
-        selectFreshestViewForRun(
-          state.data.runId,
-          state.data.initialView,
-          activeView,
-          workspaceLatestServerView,
-        ) ?? state.data.initialView;
+      const effectiveView = currentView ?? state.data.initialView;
       if (state.data.runId !== rawRunId || state.data.initialView.runId !== state.data.runId) {
         return <p role="alert">打开的答卷与当前作答记录不符，请返回重试。</p>;
       }
@@ -610,7 +655,19 @@ function RunContent({
       return (
         <StudentQuestionContext.Provider value={studentQuestions}>
         <ResultReviewLocationContext.Provider value={reviewLocation}>
-          <div className={showBottomClearance ? 'pb-24' : 'pb-10'}>
+          {serverDeadline && !expired && !readOnly && !effectiveView.runCompleted && (expiredBeforeSubmit || deadlineCheck !== 'idle') && (
+            <div className="mx-auto my-6 flex max-w-2xl flex-wrap items-center gap-3 rounded-xl border bg-card p-5">
+              {deadlineCheck === 'failed' ? <p role="alert">暂时无法确认作答状态，请重试。</p> : (
+                <p role="status">{deadlineCheck === 'checking' ? '正在确认作答状态…' : expiredBeforeSubmit
+                  ? '作答已截止，目前只能查看。老师延期后可刷新状态。'
+                  : '服务器显示仍可作答，请以服务器时间为准。'}</p>
+              )}
+              <Button type="button" disabled={deadlineCheck === 'checking'} onClick={() => void checkDeadline()} className="pointer-coarse:min-h-11">
+                {deadlineCheck === 'failed' ? '重试' : '刷新作答状态'}
+              </Button>
+            </div>
+          )}
+          <div className={showBottomClearance ? 'pb-24' : 'pb-10'} inert={deadlineUnconfirmed && !readOnlyWorkspace}>
             <KernelAttemptWorkspace
               runId={state.data.runId}
               namespaceId={state.data.namespaceId}
@@ -646,6 +703,7 @@ function RunContent({
               reviewSupplemental={reviewSupplemental}
               onSubmitAttempt={readOnlyWorkspace ? undefined : onSubmitAttempt}
               onHostRequestSubmit={readOnlyWorkspace ? undefined : onHostRequestSubmit}
+              onCheckDeadline={serverDeadline ? checkDeadline : undefined}
               hostSubmitting={hostSubmitting}
               onRedoAttempt={onRedoAttempt}
               extraBottomActions={extraBottomActions}
