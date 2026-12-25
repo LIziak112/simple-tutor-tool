@@ -65,7 +65,18 @@ export function resolveRevocation(get, row, revokedFactId, expectedRevision, tar
   return { i, page, manual };
 }
 
+function anonymousId(get, id, i, event) {
+  const { eventId, seq, parentSeqs, actorRole, graderId } = event;
+  const row = get(`SELECT 1 FROM event_links l JOIN oc_marks m ON m.run=l.run AND m.seq=l.seq
+    WHERE l.run=? AND l.seq=? AND l.actor IS NULL AND m.slot=? AND m.human=1 AND m.attempt=?`,
+    id, seq, i, parentSeqs?.[0] ?? null);
+  if (!row || actorRole !== 'teacher' || graderId !== 'ownclass.teacher-rubric' ||
+      !/^evt:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(eventId)) missing();
+  return eventId;
+}
+
 function priorIdentity(get, id, i, manual, prior) {
+  if (prior.payload === null) return { factId: anonymousId(get, id, i, prior.skeleton) };
   if (prior.payload?.factId) return { factId: prior.payload.factId };
   const { seq, spaceId } = prior.skeleton;
   const saved = get(`SELECT json_extract(k,'$[4]') AS token, receipt
@@ -85,9 +96,12 @@ function refreshManual(get, run, id, i, page, manual, casRevision, winner, prior
   const next = prior ? {
     ...priorIdentity(get, id, i, manual, prior), casRevision, evaluationSeq: winner.seq, deliveryId: manual.deliveryId,
     bp: winner.bp, outcome: winner.bp === 10000 ? 'correct' : winner.bp ? 'partial' : 'incorrect',
-    rationale: prior.payload?.rationale ?? null, revoked: false,
-    gradedBy: get('SELECT actor FROM event_links WHERE seq=?', winner.seq)?.actor,
-    gradedAt: new Date(prior.skeleton.recordedAt).toISOString(),
+    revoked: false,
+    ...(prior.payload === null ? {} : {
+      rationale: prior.payload.rationale ?? null,
+      gradedBy: get('SELECT actor FROM event_links WHERE seq=?', winner.seq)?.actor,
+      gradedAt: new Date(prior.skeleton.recordedAt).toISOString(),
+    }),
   } : { factId: manual.factId, casRevision, revoked: true, revokedAt: new Date().toISOString() };
   writePage(run, id, i, 'exam', page, { manualVerdict: next });
   const red = readPage(get, id, i, 'red');
@@ -115,7 +129,9 @@ export function createRevoker(db, {
         if (!active || active.bp !== manual.bp) missing();
         const { skeleton: parent, payload } = readLinkedEvent(db, active.seq);
         if (parent.actorRole !== 'teacher' || parent.graderId !== 'ownclass.teacher-rubric' ||
-            (manual.evaluationSeq !== undefined ? manual.evaluationSeq !== active.seq : payload?.factId !== revokedFactId)) missing();
+            (manual.evaluationSeq !== undefined && manual.evaluationSeq !== active.seq)) missing();
+        if (payload === null && expectedRevision === undefined) missing();
+        if (priorIdentity(get, id, i, manual, { payload, skeleton: parent }).factId !== revokedFactId) missing();
         const epoch = slot.errataEpoch ?? Math.max(1, slot.epoch);
         const type = 'Govern.VerdictRevoked';
         record(actor, row, state, type, { parent, slot: i, epoch, body: { type, i, epoch } });
