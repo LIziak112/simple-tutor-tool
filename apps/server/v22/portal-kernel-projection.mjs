@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
+import { readRunSettlement } from '../../../packages/ownclass-l3/flow.mjs';
 import { resolveIsoTimestamp, safeJsonParse } from './portal-readonly-util.mjs';
 import { lockedQuestions } from './portal-locked-questions.mjs';
 
@@ -156,18 +157,14 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
   }
 
   function buildRunSpecAndView(actor, runRow, portalRole = 'student', questions = extractRunQuestions(runRow)) {
-    const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
-    const pol = safeJsonParse(runRow.cohort_policy_json, {});
     const ledgers = readLedgerMeta(runRow.id, questions.length);
     const isTeacherView = portalRole === 'teacher' && (actor.role === 'teacher' || actor.role === 'personal');
-    const sealed = st.phase === 'SUBMITTED_FROZEN' || st.phase === 'RELEASED';
+    const reader = { space: actor.space, id: actor.id, role: isTeacherView ? 'teacher' : 'student' };
+    const settlement = readRunSettlement(db, reader, runRow.id);
+    const sealed = settlement.phase === 'SUBMITTED_FROZEN' || settlement.phase === 'RELEASED';
     const deadlineMs = runRow.deadline_override_ms ?? runRow.cohort_deadline_ms ?? null;
     const deadlinePassed = Number.isFinite(deadlineMs) && deadlineMs !== null ? Date.now() > deadlineMs : false;
-    const answersReleased =
-      isTeacherView ||
-      st.phase === 'RELEASED' ||
-      (sealed && pol.disclosure !== 'on_cohort_release') ||
-      (pol.disclosure === 'on_cohort_release' && (runRow.cohort_released === 1 || deadlinePassed));
+    const answersReleased = isTeacherView || settlement.effectiveReleased;
 
     const nodesSpec = [];
     const publicItems = [];
@@ -177,7 +174,6 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
     let submittedNodes = 0;
     let explicitBlankNodes = 0;
     let objectiveCorrect = 0;
-    let pendingEval = 0;
     let totalRunSeq = 1;
 
     questions.forEach((q, idx) => {
@@ -185,7 +181,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
       const slotId = 'slot_0';
       const itemId = `item_${runRow.id}_${idx}`.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 96);
       const itemVersion = 'v1';
-      const slotState = st.slots[idx] ?? { kind: q.slotKind, epoch: 0, bp: null, submitted: false };
+      const slotState = settlement.slots[idx];
       const ledger = ledgers[idx];
       const examObj = ledger.exam.data && typeof ledger.exam.data === 'object' ? ledger.exam.data : {};
       totalRunSeq += ledger.exam.rev + ledger.round.rev + ledger.red.rev + ledger.book.rev;
@@ -222,113 +218,57 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
         },
       });
 
-      const deliveries = Array.isArray(examObj.deliveries) ? [...examObj.deliveries] : [];
-      if (deliveries.length === 0 && (slotState.submitted || sealed)) {
-        const fallbackDeliveryId = `del_${runRow.id}_${idx}_1`.replace(/[^A-Za-z0-9_.:-]/g, '_');
-        const draftVal = examObj.draftValue;
-        const payload =
-          draftVal !== undefined && draftVal !== null && String(draftVal).trim() !== ''
-            ? { kind: 'scalar', value: draftVal }
-            : { kind: 'explicit_blank' };
-        deliveries.push({
-          envelopeVersion: 1,
-          payloadVersion: 1,
-          factId: fallbackDeliveryId,
-          runSeq: idx + 1,
-          runId: runRow.id,
-          operationId: `op_${fallbackDeliveryId}`,
-          payloadHash: `sha256:jcs-v1:${sha256Hex(JSON.stringify(payload))}`,
-          actorOpaqueId: runRow.student,
-          actorKind: 'learner',
-          recordedAt: resolveIsoTimestamp(examObj.submittedAt || pol.createdAt),
-          kind: 'delivery',
-          nodeId,
-          attemptId: `att_${nodeId}_1`,
-          entries: [{ slotId, payload }],
-          isPostReveal: false,
-        });
-      }
+      const deliveries = slotState.submitted && Array.isArray(examObj.deliveries) ? examObj.deliveries : [];
       totalRunSeq += deliveries.length;
-
-      const latestDel = deliveries.at(-1) ?? null;
-      const latestPayload = latestDel?.entries?.[0]?.payload ?? null;
+      const latestDel = deliveries.at(-1);
       const hasDelivery = Boolean(latestDel);
-      const isBlank = latestPayload?.kind === 'explicit_blank';
-      if (hasDelivery && !isBlank) submittedNodes += 1;
-      else if (hasDelivery && isBlank) explicitBlankNodes += 1;
+      if (slotState.explicitBlank) explicitBlankNodes += 1;
+      else if (slotState.submitted) submittedNodes += 1;
 
-      const manualVerdict = examObj.manualVerdict ?? null;
-      const effectiveBp =
-        manualVerdict && !manualVerdict.revoked
-          ? manualVerdict.bp
-          : Number.isInteger(slotState.bp)
-            ? slotState.bp
-            : null;
-      const effectiveOutcome =
-        effectiveBp === null ? undefined : effectiveBp >= 10000 ? 'correct' : effectiveBp > 0 ? 'partial' : 'incorrect';
-
-      if (effectiveOutcome === 'correct') objectiveCorrect += 1;
-      else if (hasDelivery && !isBlank && effectiveOutcome === undefined) pendingEval += 1;
-
-      const canDiscloseNode =
-        isTeacherView ||
-        answersReleased ||
-        (Boolean(pol.allowPerQuestionFeedback || pol.isLesson) && hasDelivery);
+      const bp = slotState.bp;
+      const outcome = bp == null ? undefined : bp === 10000 ? 'correct' : bp > 0 ? 'partial' : 'incorrect';
+      if (outcome === 'correct') objectiveCorrect += 1;
 
       let feedback;
-      if (canDiscloseNode && (hasDelivery || sealed || isTeacherView)) {
-        const deliveryIdForTarget = latestDel?.factId || `del_${runRow.id}_${idx}_1`.replace(/[^A-Za-z0-9_.:-]/g, '_');
-        const unitTargetId = `auto_${slotId}`;
-        const hasManual = Boolean(manualVerdict && !manualVerdict.revoked);
-        if (hasManual) totalRunSeq += Number(manualVerdict.casRevision || 1);
-        const unitVerdict = {
-          target: { scope: 'slot', deliveryId: deliveryIdForTarget, slotId, unitId: unitTargetId },
-          status: effectiveOutcome ? 'resolved' : 'pending',
-          ...(effectiveOutcome ? { outcome: effectiveOutcome, score: effectiveBp === 10000 ? 1 : 0 } : {}),
-          diagnosticTags: [],
-          ...(hasManual && manualVerdict.rationale ? { rationale: manualVerdict.rationale } : {}),
-          ...(hasManual
-            ? {
-                winningLane: 'manual',
-                winningFactId: manualVerdict.factId,
-                latestCasRevision: manualVerdict.casRevision || 1,
-              }
-            : {
-                ...(effectiveOutcome ? { winningLane: 'auto' } : {}),
-                latestCasRevision: manualVerdict?.casRevision || 0,
-              }),
+      if (answersReleased || (slotState.submitted && bp !== undefined)) {
+        const manual = answersReleased ? examObj.manualVerdict : null;
+        const hasManual = slotState.winningChannel === 'human' && manual && !manual.revoked;
+        const revision = manual?.casRevision ?? 0;
+        if (hasManual) totalRunSeq += revision;
+        const verdictFields = {
+          ...(outcome ? { outcome, score: bp / 10000 } : {}),
+          ...(hasManual && manual.rationale ? { rationale: manual.rationale } : {}),
         };
+        const unitId = `auto_${slotId}`;
         feedback = {
-          verdictFields: {
-            ...(effectiveOutcome ? { outcome: effectiveOutcome, score: effectiveBp === 10000 ? 1 : 0 } : {}),
-            ...(hasManual && manualVerdict.rationale ? { rationale: manualVerdict.rationale } : {}),
-          },
+          verdictFields,
           assets: {
             ...(q.answers !== null ? { referenceAnswer: q.answers } : {}),
             ...(q.solutionMd ? { solutionMd: q.solutionMd } : {}),
           },
-          unitVerdicts: [unitVerdict],
+          unitVerdicts: latestDel ? [{
+            target: { scope: 'slot', deliveryId: latestDel.factId, slotId, unitId },
+            status: outcome ? 'resolved' : 'pending',
+            ...verdictFields,
+            diagnosticTags: [],
+            ...(answersReleased && outcome ? { winningLane: slotState.winningChannel === 'human' ? 'manual' : 'auto' } : {}),
+            ...(hasManual ? { winningFactId: manual.factId } : {}),
+            latestCasRevision: revision,
+          }] : [],
         };
-        const slotKey = `${deliveryIdForTarget}:${slotId}`;
-        teacherReview[slotKey] = {
-          defaultUnitId: unitTargetId,
-          defaultUnitLatestCasRevision: manualVerdict?.casRevision || 0,
-          manualTargets: hasManual
-            ? [
-                {
-                  unitId: unitTargetId,
-                  latestCasRevision: manualVerdict.casRevision || 1,
-                  activeManualFactIds: [manualVerdict.factId],
-                },
-              ]
-            : [],
-          outcome: effectiveOutcome ?? null,
-          rationale: hasManual ? (manualVerdict.rationale ?? null) : null,
-          hasAutoVerdict: q.slotKind === 'auto',
-        };
+        if (latestDel) {
+          teacherReview[`${latestDel.factId}:${slotId}`] = {
+            defaultUnitId: unitId,
+            defaultUnitLatestCasRevision: revision,
+            manualTargets: hasManual ? [{ unitId, latestCasRevision: revision, activeManualFactIds: [manual.factId] }] : [],
+            outcome: outcome ?? null,
+            rationale: verdictFields.rationale ?? null,
+            hasAutoVerdict: slotState.scoreAuto != null,
+          };
+        }
         historicalReview[nodeId] = {
-          teacherMark: hasManual ? (manualVerdict.bp >= 10000 ? 'correct' : 'wrong') : null,
-          teacherComment: hasManual ? (manualVerdict.rationale ?? null) : null,
+          teacherMark: hasManual && outcome !== 'partial' ? (bp === 10000 ? 'correct' : 'wrong') : null,
+          teacherComment: verdictFields.rationale ?? null,
           selfReview: null,
           selfReviewAllowed: false,
         };
@@ -340,7 +280,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
         else allowedCommands.push('amend_delivery');
         allowedCommands.push('request_hint');
       }
-      if (isTeacherView && (hasDelivery || sealed)) {
+      if (isTeacherView && hasDelivery) {
         allowedCommands.push('record_verdict');
       }
 
@@ -352,7 +292,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
         active: !sealed,
         unlocked: true,
         completed: hasDelivery || sealed,
-        hasPendingEval: hasDelivery && !isBlank && effectiveOutcome === undefined,
+        hasPendingEval: slotState.submitted && bp === null,
         attemptCount: deliveries.length > 0 ? 1 : 0,
         ...(deliveries.length > 0 ? { currentOpenAttemptId: `att_${nodeId}_1` } : {}),
         canStartNewAttempt: deliveries.length === 0 && !sealed,
@@ -367,7 +307,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
     });
 
     const unansweredNodes = Math.max(0, questions.length - submittedNodes - explicitBlankNodes);
-    const policyRevision = (runRow.cohort_released === 1 ? 2 : 1) + (st.phase === 'RELEASED' ? 2 : sealed ? 1 : 0);
+    const policyRevision = (runRow.cohort_released === 1 ? 2 : 1) + (settlement.phase === 'RELEASED' ? 2 : sealed ? 1 : 0);
     const view = {
       runId: runRow.id,
       runCompleted: sealed,
@@ -397,7 +337,7 @@ export function createKernelProjectionEngine({ db, stores, uuidMapper }) {
               breakdown: {
                 objectiveCorrect,
                 selfAuthoredPassed: 0,
-                pendingEval,
+                pendingEval: settlement.pendingCount,
                 postRevealOnly: 0,
                 explicitBlank: explicitBlankNodes,
                 unanswered: unansweredNodes,

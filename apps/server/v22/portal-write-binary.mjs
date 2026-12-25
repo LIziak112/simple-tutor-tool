@@ -14,6 +14,7 @@ import {
   writeSpaceMeta,
 } from './portal-readonly-util.mjs';
 import { replay } from './replay.mjs';
+import { readTeacherResult } from './portal-learner-projections.mjs';
 
 const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
@@ -558,13 +559,11 @@ export function createBinaryWriteHandler({ dir, db, stores, projections, verify,
         sendAuthJsonError(res, 403, 'FORBIDDEN', '无权导出成绩表');
         return true;
       }
-      const rows = all('SELECT id, student, cohort_id, state FROM oc_runs WHERE space=? ORDER BY id', actor.space);
+      const rows = all('SELECT id, student, cohort_id FROM oc_runs WHERE space=? ORDER BY id', actor.space);
       const lines = ['runId,studentId,assignmentId,phase,slotCount,score'];
       for (const r of rows) {
-        const st = safeJsonParse(r.state, { phase: 'NOT_STARTED', slots: [] });
-        const earnedBp = st.phase === 'RELEASED' ? st.slots.reduce((s, x) => s + (Number.isInteger(x.bp) ? x.bp : 0), 0) : 0;
-        const score = st.phase === 'RELEASED' && st.slots.length > 0 ? Math.round(earnedBp / (st.slots.length * 100)) : '';
-        lines.push(`${r.id},${r.student},${r.cohort_id || ''},${st.phase},${st.slots.length},${score}`);
+        const { settlement, result } = readTeacherResult(db, actor, r.id);
+        lines.push(`${r.id},${r.student},${r.cohort_id || ''},${settlement.phase},${settlement.slots.length},${result.scoreFinal ?? ''}`);
       }
       res.writeHead(200, {
         'Content-Type': 'text/csv; charset=utf-8',

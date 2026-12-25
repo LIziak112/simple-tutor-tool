@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { readTeacherResult } from './portal-learner-projections.mjs';
 import {
   buildActorProfile,
   countEntityQuestions,
@@ -173,50 +174,16 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
     return resolveEntityOrCohortTitle(db, spaceId, targetEnt, null, runRow.id);
   }
 
-  function loadPendingMarks(spaceId) {
-    const rows = all('SELECT id, student, cohort_id, target, state FROM oc_runs WHERE space=? ORDER BY id', spaceId);
-    const marks = [];
-    for (const r of rows) {
-      const st = safeJsonParse(r.state, { phase: 'NOT_STARTED', slots: [] });
-      if (st.phase !== 'SUBMITTED_FROZEN') continue;
-      st.slots.forEach((slot, idx) => {
-        if (slot.kind === 'manual' && slot.bp === null) {
-          const prof = get('SELECT display_name FROM space_member_profiles WHERE space_id=? AND principal_id=?', spaceId, r.student);
-          marks.push({
-            responseId: toContractUuid(`${r.id}:${idx}`),
-            attemptId: toContractUuid(r.id),
-            runId: r.id,
-            questionId: `${r.id}_q${idx}`,
-            questionOrder: idx,
-            studentId: toContractUuid(r.student),
-            studentName: String(prof?.display_name || r.student),
-            sourceType: 'assignment',
-            courseId: null,
-            courseName: null,
-            assignmentId: toContractUuid(r.cohort_id || r.id),
-            assignmentTitle: resolveRunSourceTitle(spaceId, r),
-            unitId: null,
-            unitTitle: null,
-            attemptNo: 1,
-            type: 'short',
-            difficulty: 1,
-            knowledge: [],
-            stemMd: '主观作答题',
-            answers: null,
-            solutionMd: null,
-            answerText: null,
-            studentFlag: null,
-            ink: null,
-            submittedAt: '2026-01-01T00:00:00.000Z',
-          });
-        }
+  function buildTeacherAssignmentSummary(actor, c) {
+    const spaceId = actor.space;
+    const runs = all('SELECT id, student FROM oc_runs WHERE space=? AND cohort_id=? ORDER BY id', spaceId, c.cohort_id)
+      .map(row => {
+        const { settlement, result } = readTeacherResult(db, actor, row.id);
+        const status = result.status === 'draft'
+          ? settlement.phase === 'NOT_STARTED' ? 'not_started' : 'in_progress'
+          : result.status;
+        return { ...row, status, questionCount: settlement.slots.length };
       });
-    }
-    return marks;
-  }
-
-  function buildTeacherAssignmentSummary(spaceId, c) {
-    const runs = all('SELECT id, student, state FROM oc_runs WHERE space=? AND cohort_id=? ORDER BY id', spaceId, c.cohort_id);
     const pol = safeJsonParse(c.policy_json, {});
     const entities = loadSpaceEntities(db, spaceId, { includeDeprecated: true });
     const entitiesById = new Map(entities.map((e) => [e.id, e]));
@@ -226,21 +193,18 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
       return {
         unitId: String(uid),
         title: ent ? String(ent.title) : resolveEntityOrCohortTitle(db, spaceId, uid, null, String(uid)),
-        questionCount: ent ? countEntityQuestions(ent) : (runs[0] ? (safeJsonParse(runs[0].state, {})?.slots?.length ?? 0) : 0),
+        questionCount: ent ? countEntityQuestions(ent) : (runs[0]?.questionCount ?? 0),
         deleted: ent ? ent.lifecycle === 'deprecated' : false,
       };
     });
     const totalQ = units.reduce((s, u) => s + u.questionCount, 0);
     const stats = { notStarted: 0, inProgress: 0, submitted: 0, graded: 0 };
-    let startedCount = 0;
-    for (const r of runs) {
-      const ph = safeJsonParse(r.state, {})?.phase;
-      if (ph && ph !== 'NOT_STARTED') startedCount += 1;
-      if (ph === 'RELEASED') stats.graded += 1;
-      else if (ph === 'SUBMITTED_FROZEN') stats.submitted += 1;
-      else if (ph === 'IN_PROGRESS' || ph === 'LOCKED_EXPIRED') stats.inProgress += 1;
-      else stats.notStarted += 1;
+    for (const { status } of runs) {
+      if (status === 'not_started') stats.notStarted += 1;
+      else if (status === 'in_progress') stats.inProgress += 1;
+      else stats[status] += 1;
     }
+    const startedCount = runs.length - stats.notStarted;
     const courseRaw = pol?.courseId ? fromContractUuid(pol.courseId) : null;
     const courseEnt = courseRaw ? entitiesById.get(courseRaw) : null;
     return {
@@ -646,7 +610,7 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
         const courseFilter = params?.courseId;
         const cohorts = all('SELECT cohort_id, entity_id, deadline_ms, policy_json FROM cohort_sessions WHERE space_id=? ORDER BY cohort_id DESC', actor.space);
         const assignments = cohorts
-          .map((c) => buildTeacherAssignmentSummary(actor.space, c).summary)
+          .map((c) => buildTeacherAssignmentSummary(actor, c).summary)
           .filter((a) => {
             if (!includeDeleted && a.deleted) return false;
             if (courseFilter === 'none') return a.courseId === null;
@@ -659,16 +623,15 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
         const targetId = fromContractUuid(params?.id);
         const c = get('SELECT cohort_id, entity_id, deadline_ms, policy_json FROM cohort_sessions WHERE space_id=? AND cohort_id=?', actor.space, targetId);
         if (!c) return { ok: false, status: 404, error: 'NOT_FOUND', message: '作业不存在' };
-        const { summary, runs } = buildTeacherAssignmentSummary(actor.space, c);
+        const { summary, runs } = buildTeacherAssignmentSummary(actor, c);
         const rosterEntries = runs.map((r) => {
-          const ph = safeJsonParse(r.state, {})?.phase;
           const prof = get('SELECT display_name FROM space_member_profiles WHERE space_id=? AND principal_id=?', actor.space, r.student);
           return {
             runId: r.id,
             studentId: toContractUuid(r.student),
             displayName: String(prof?.display_name || r.student),
-            status: ph === 'RELEASED' ? 'graded' : ph === 'SUBMITTED_FROZEN' ? 'submitted' : (ph === 'IN_PROGRESS' || ph === 'LOCKED_EXPIRED') ? 'in_progress' : 'not_started',
-            attemptId: ph === 'NOT_STARTED' ? null : toContractUuid(r.id),
+            status: r.status,
+            attemptId: r.status === 'not_started' ? null : toContractUuid(r.id),
             addedAt: summary.createdAt,
           };
         });
@@ -683,13 +646,10 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
         };
       }
       case 'teacher.attempts': {
-        const rows = all('SELECT id, student, cohort_id, target, state FROM oc_runs WHERE space=? ORDER BY id', actor.space);
+        const rows = all('SELECT id, student, cohort_id, target FROM oc_runs WHERE space=? ORDER BY id', actor.space);
         const attempts = rows.map((r) => {
-          const st = safeJsonParse(r.state, { phase: 'NOT_STARTED', slots: [] });
+          const { settlement, result } = readTeacherResult(db, actor, r.id);
           const prof = get('SELECT display_name FROM space_member_profiles WHERE space_id=? AND principal_id=?', actor.space, r.student);
-          const released = st.phase === 'RELEASED';
-          const earnedBp = released ? st.slots.reduce((sum, s) => sum + (Number.isInteger(s.bp) ? s.bp : 0), 0) : 0;
-          const score = released && st.slots.length > 0 ? Math.round(earnedBp / (st.slots.length * 100)) : null;
           return {
             sourceType: 'assignment',
             courseId: null,
@@ -704,13 +664,10 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
             studentId: toContractUuid(r.student),
             studentName: String(prof?.display_name || r.student),
             unitCount: 1,
-            questionCount: st.slots.length,
-            status: released ? 'graded' : st.phase === 'SUBMITTED_FROZEN' ? 'submitted' : 'draft',
-            scoreAuto: score,
-            scoreFinal: score,
-            pendingCount: st.slots.filter((s) => s.kind === 'manual' && s.bp === null).length,
+            questionCount: settlement.slots.length,
+            ...result,
             startedAt: '2026-01-01T00:00:00.000Z',
-            submittedAt: st.phase === 'NOT_STARTED' || st.phase === 'IN_PROGRESS' ? null : '2026-01-01T00:00:00.000Z',
+            submittedAt: result.status === 'draft' ? null : '2026-01-01T00:00:00.000Z',
             activeSec: 0,
           };
         });
@@ -719,10 +676,10 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
       case 'teacher.attemptDetail':
         return learnerWriter.buildTeacherAttemptDetail(actor, params?.id ?? params?.attemptId);
       case 'teacher.pendingMarks':
-        return { ok: true, data: { marks: learnerWriter ? learnerWriter.buildPendingMarks(actor, params) : loadPendingMarks(actor.space) } };
+        return { ok: true, data: { marks: learnerWriter.buildPendingMarks(actor, params) } };
       case 'teacher.analyticsOverview': {
         const roster = loadRoster(actor.space, true);
-        const pendingMarks = learnerWriter ? learnerWriter.buildPendingMarks(actor, {}) : loadPendingMarks(actor.space);
+        const pendingMarks = learnerWriter.buildPendingMarks(actor);
         const range = buildAnalyticsRange(params);
         const focusDays = Number.isInteger(Number(params?.focusDays)) && Number(params.focusDays) >= 1 ? Number(params.focusDays) : 14;
         const focusFrom = new Date(Date.now() - focusDays * 86400_000).toISOString();

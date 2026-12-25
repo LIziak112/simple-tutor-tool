@@ -1,7 +1,5 @@
-import { studentAnswerFromScalar } from '@tutor/contract';
 import { randomUUID } from 'node:crypto';
 import { lock, save } from '../../../packages/ownclass-l1/assets.mjs';
-import { evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
 import {
   countEntityQuestions,
   isRealCourseEntity,
@@ -58,28 +56,8 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         core.write(asStudent, runRow.id, `seal:${runRow.id}`, { type: 'seal' });
         writeRunMetaJson(runRow.id, { submittedAt: nowIso });
 
-        const midRow = kernelGateway.resolveRunRow(actor.space, runRow.id);
-        const midSt = safeJsonParse(midRow.state, { phase: 'SUBMITTED_FROZEN', published: false, slots: [] });
-        const questions = kernelGateway.extractRunQuestions(midRow);
-        const ledgers = kernelGateway.readLedgerMeta(midRow.id, questions.length);
-        questions.forEach((q, idx) => {
-          if (q.slotKind === 'auto' && midSt.slots[idx]?.bp === null) {
-            const info = inspectSlotState(midRow, idx, q, ledgers[idx]);
-            const evalRes = evaluateDeterministicSlot(q, studentAnswerFromScalar(q.type, info.rawScalar) ?? undefined);
-            if (evalRes.bp !== null) {
-              core.write(
-                { space: actor.space, id: 'system_auto_grader', role: 'teacher' },
-                midRow.id,
-                `seal_auto:${midRow.id}:${idx}`,
-                { type: 'grade', i: idx, epoch: midSt.slots[idx].epoch ?? 0, bp: evalRes.bp },
-              );
-            }
-          }
-        });
-
-        const afterAuto = kernelGateway.resolveRunRow(actor.space, runRow.id);
-        const pol = safeJsonParse(afterAuto.cohort_policy_json, {});
-        if (pol.disclosure !== 'on_cohort_release' || afterAuto.cohort_released === 1) {
+        const pol = safeJsonParse(runRow.cohort_policy_json, {});
+        if (pol.disclosure !== 'on_cohort_release' || runRow.cohort_released === 1) {
           core.write(
             { space: actor.space, id: 'system_publisher', role: 'teacher' },
             runRow.id,

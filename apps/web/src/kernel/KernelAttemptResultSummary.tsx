@@ -1,6 +1,6 @@
 /**
  * 已交卷/复盘态统一结果汇总面板与补充复盘数据静默拉取 hook：
- * - 总分/正确数、正确率环、待批题数、待自评题数、作答用时及各题型模块得分明细；
+ * - 卷面得分、答对题数、待批题数、待自评题数、作答用时及各题型模块得分明细；
  * - 未公布（after_due / 手动公布）态倒计时与回执横幅 + 「立即刷新」同步；
  * - 结果筛选切换条（全部 / 错题 / 待批 / 未作答 / 不会 / 已订正；公布前仅展示全部 / 未作答安全子集）与一键「练习本卷错题（N 题）」。
  */
@@ -559,12 +559,9 @@ function ResultSummaryBody({
       correctCount = view.summary.numerator;
     }
 
-    const serverScore = supplemental.contextMeta?.score ?? null;
-    const accuracyPct = !summaryReleased || totalCount === 0
-      ? null
-      : serverScore !== null
-        ? serverScore
-        : Math.round((correctCount / totalCount) * 100);
+    const score = summaryReleased && supplemental.contextMeta?.status === 'graded'
+      ? supplemental.contextMeta.score
+      : null;
     const pendingSelfReviewCount = breakdownReleased
       ? Math.max(
           supplemental.contextMeta?.pendingSelfReviewCount ?? pendingSelfCount,
@@ -582,7 +579,7 @@ function ResultSummaryBody({
       unansweredCount,
       pendingCount: supplemental.contextMeta?.pendingCount ?? pendingCount,
       pendingSelfReviewCount,
-      accuracyPct,
+      score,
       wrongQuestionIds,
       wrongNodes,
       breakdownRows,
@@ -650,7 +647,7 @@ function ResultSummaryBody({
 
   const ringRadius = 28;
   const ringCircumference = 2 * Math.PI * ringRadius;
-  const ringOffset = stats.accuracyPct !== null ? ringCircumference * (1 - Math.max(0, Math.min(100, stats.accuracyPct)) / 100) : ringCircumference;
+  const ringOffset = stats.score !== null ? ringCircumference * (1 - stats.score / 100) : ringCircumference;
 
   return (
     <section aria-label="交卷结果汇总" data-slot="kernel-attempt-result-summary" className="space-y-4 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] sm:p-6">
@@ -659,13 +656,13 @@ function ResultSummaryBody({
           <div className="relative flex size-18 shrink-0 items-center justify-center" aria-hidden="true">
             <svg viewBox="0 0 68 68" className="size-18">
               <circle cx="34" cy="34" r={ringRadius} fill="none" stroke="currentColor" strokeWidth="6" className="text-muted" />
-              {stats.accuracyPct !== null ? (
+              {stats.score !== null ? (
                 <circle cx="34" cy="34" r={ringRadius} fill="none" stroke="currentColor" strokeWidth="6" strokeLinecap="round"
                   strokeDasharray={ringCircumference} strokeDashoffset={ringOffset} transform="rotate(-90 34 34)" className="text-primary" />
               ) : null}
             </svg>
             <span className="absolute text-sm font-bold text-foreground tabular-nums">
-              {stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '待公布'}
+              {stats.score !== null ? `${stats.score}%` : '待公布'}
             </span>
           </div>
           <div className="space-y-1">

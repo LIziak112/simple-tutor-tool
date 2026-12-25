@@ -222,11 +222,11 @@ export function createLearnerReadonlyQueryHandler({
         return { ok: true, data: { assignments } };
       }
       case 'student.records':
-        return { ok: true, data: learnerWriter.buildStudentRecords(actor, params) };
+        return { ok: true, data: learnerWriter.buildStudentRecords(asStudent, params) };
       case 'student.wrongQuestions':
-        return { ok: true, data: { questions: learnerWriter.buildStudentWrongQuestions(actor, params) } };
+        return { ok: true, data: { questions: learnerWriter.buildStudentWrongQuestions(asStudent, params) } };
       case 'student.attemptContext': {
-        const recs = learnerWriter.buildStudentRecords(actor).records;
+        const recs = learnerWriter.buildStudentRecords(asStudent).records;
         const hit = recs.find((r) => r.attemptId === params?.attemptId || r.runId === params?.attemptId);
         if (!hit) return { ok: false, status: 404, error: 'NOT_FOUND', message: '作答记录不存在' };
         return { ok: true, data: hit };

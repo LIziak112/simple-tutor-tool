@@ -98,7 +98,7 @@ function buildScratchEvidence(runId, idx, scratchDoc, rawRev, sealed) {
     document: parsed.data,
   };
 }
-import { evaluateDeterministicSlot } from '../../../packages/ownclass-l2/kernel.mjs';
+import { readRunSettlement } from '../../../packages/ownclass-l3/flow.mjs';
 import {
   loadSpaceEntities,
   resolveEntityOrCohortTitle,
@@ -147,6 +147,50 @@ function formatAnswerDisplayText(rawVal) {
   }
   const s = String(rawVal).trim();
   return s.length > 0 ? s : null;
+}
+
+function percent(bp) {
+  return bp == null ? null : Math.round(bp / 100);
+}
+
+function attemptResult({ phase, slots, evaluationStatus, score, scoreAuto, pendingCount }) {
+  const sealed = phase === 'SUBMITTED_FROZEN' || phase === 'RELEASED';
+  const status = !sealed ? 'draft' : evaluationStatus === 'EVALUATED' ? 'graded' : 'submitted';
+  let resultCounts = null;
+  if (sealed && pendingCount !== undefined) {
+    let correctCount = 0, wrongCount = 0, unansweredCount = 0;
+    for (const slot of slots) {
+      if (!slot.submitted) unansweredCount += 1;
+      else if (slot.bp === 10000) correctCount += 1;
+      else if (slot.bp !== null) {
+        if (slot.explicitBlank && slot.scoreManual === null) unansweredCount += 1;
+        else wrongCount += 1;
+      }
+    }
+    resultCounts = { totalCount: slots.length, correctCount, wrongCount, unansweredCount, pendingCount, pendingSelfReviewCount: 0 };
+  }
+  return {
+    status,
+    scoreAuto: sealed ? percent(scoreAuto) : null,
+    scoreFinal: status === 'graded' ? percent(score) : null,
+    pendingCount: sealed ? pendingCount ?? null : 0,
+    resultCounts,
+  };
+}
+
+export function readTeacherResult(db, actor, runId) {
+  const reader = actor.role === 'personal' ? { ...actor, role: 'teacher' } : actor;
+  const settlement = readRunSettlement(db, reader, runId);
+  return { settlement, result: attemptResult(settlement) };
+}
+
+function questionScore(slot, sealed) {
+  if (!sealed) return { earned: null, max: 10000, verdictLabel: '未交卷' };
+  if (!slot.submitted) return { earned: 0, max: 10000, verdictLabel: '未作答' };
+  const earned = slot.bp;
+  const verdictLabel = earned == null ? '待人工批改' : earned === 10000 ? '已判对'
+    : earned > 0 ? '部分得分' : slot.explicitBlank && slot.scoreManual === null ? '未作答' : '已判错';
+  return { earned, max: 10000, verdictLabel };
 }
 
 export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway }) {
@@ -205,21 +249,22 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
     };
   }
 
-  function inspectSlotState(runRow, idx, q, ledger) {
+  function inspectSlotState(runRow, idx, q, ledger, slot) {
     const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
-    const slotState = st.slots[idx] ?? { kind: q.slotKind, epoch: 0, bp: null, submitted: false };
+    const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase);
     const examObj = ledger.exam.data && typeof ledger.exam.data === 'object' ? ledger.exam.data : {};
     const roundObj = ledger.round.data && typeof ledger.round.data === 'object' ? ledger.round.data : {};
-    const deliveries = Array.isArray(examObj.deliveries) ? examObj.deliveries : [];
+    const submitted = slot?.submitted ?? st.slots[idx].submitted;
+    const deliveries = submitted && Array.isArray(examObj.deliveries) ? examObj.deliveries : [];
     const latestDel = deliveries.at(-1) ?? null;
     const latestEntry = latestDel?.entries?.[0] ?? null;
     const payload = latestEntry?.payload ?? null;
 
     let rawScalar = null;
-    let inkRef = examObj.companionInk ?? null;
+    let inkRef = submitted && payload?.kind !== 'explicit_blank' ? examObj.companionInk : null;
     if (payload?.kind === 'scalar') rawScalar = payload.value;
     else if (payload?.kind === 'artifact_ref') inkRef = payload.ref;
-    else if (examObj.draftValue !== undefined && examObj.draftValue !== null) rawScalar = examObj.draftValue;
+    else if (!payload && !sealed) rawScalar = examObj.draftValue ?? null;
 
     const ink = inkRef?.artifactId
       ? {
@@ -242,21 +287,19 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
           idx,
           scratchDoc,
           roundObj?.scratch?.revision,
-          ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase),
+          sealed,
         )
       : { state: 'none' };
 
-    const manual = examObj.manualVerdict && !examObj.manualVerdict.revoked ? examObj.manualVerdict : null;
-    const autoEval = q.slotKind === 'auto' && q.answers !== null ? evaluateDeterministicSlot(q, studentAnswerFromScalar(q.type, rawScalar) ?? undefined) : { bp: null };
-    const autoCorrect = autoEval.bp === null ? null : autoEval.bp >= 10000;
-    const teacherMark = manual ? (manual.bp >= 10000 ? 'correct' : 'wrong') : null;
+    const manual = slot?.winningChannel === 'human' && !examObj.manualVerdict?.revoked ? examObj.manualVerdict : null;
+    const autoCorrect = slot?.scoreAuto == null ? null : slot.scoreAuto === 10000;
+    const teacherMark = slot?.scoreManual === 10000 ? 'correct' : slot?.scoreManual === 0 ? 'wrong' : null;
     const teacherComment = manual?.rationale ?? null;
-    const effectiveBp = manual ? manual.bp : (Number.isInteger(slotState.bp) ? slotState.bp : null);
-    const finalCorrect = effectiveBp === null ? null : effectiveBp >= 10000;
+    const finalCorrect = slot?.bp == null ? null : slot.bp === 10000;
     const answered = Boolean((rawScalar !== null && String(rawScalar).trim() !== '') || ink !== null);
 
     return {
-      deliveryId: latestDel?.factId || `del_${runRow.id}_${idx}_1`.replace(/[^A-Za-z0-9_.:-]/g, '_'),
+      deliveryId: latestDel?.factId,
       responseId: toContractUuid(`resp_${runRow.id}_${idx}`),
       rawScalar,
       answerObj: studentAnswerFromScalar(q.type, rawScalar),
@@ -268,7 +311,6 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
       finalCorrect,
       teacherMark,
       teacherComment,
-      effectiveBp,
       answered,
       studentFlag: ledger.draftMeta?.student_flag ?? null,
       changeCount: ledger.draftMeta?.change_count ?? 0,
@@ -310,35 +352,24 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
   function buildTeacherAttemptDetail(actor, attemptOrRunId) {
     const runRow = kernelGateway.resolveRunRow(actor.space, attemptOrRunId);
     if (!runRow) return { ok: false, status: 404, error: 'ATTEMPT_NOT_FOUND', message: '作答记录不存在' };
-    const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
-    const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase);
+    const { settlement, result } = readTeacherResult(db, actor, runRow.id);
+    const sealed = result.status !== 'draft';
     const questions = kernelGateway.extractRunQuestions(runRow);
     const ledgers = kernelGateway.readLedgerMeta(runRow.id, questions.length);
     const prof = get('SELECT display_name FROM space_member_profiles WHERE space_id=? AND principal_id=?', actor.space, runRow.student);
     const origin = describeRunOrigin(actor.space, runRow);
     const { startedAt, submittedAt } = resolveRunTimestamps(runRow, ledgers);
 
-    let correctCount = 0;
-    let wrongCount = 0;
-    let notDoneCount = 0;
-    let pendingCount = 0;
     let totalActiveSec = 0;
 
     const detailQuestions = questions.map((q, idx) => {
-      const info = inspectSlotState(runRow, idx, q, ledgers[idx]);
+      const slot = settlement.slots[idx];
+      const info = inspectSlotState(runRow, idx, q, ledgers[idx], slot);
       totalActiveSec += info.activeSec;
-      if (sealed) {
-        if (info.finalCorrect === true) correctCount += 1;
-        else if (info.finalCorrect === false) {
-          if (info.answered || info.teacherMark !== null) wrongCount += 1;
-          else notDoneCount += 1;
-        } else {
-          pendingCount += 1;
-        }
-      }
       return {
         questionId: q.id,
-        responseId: sealed ? info.responseId : null,
+        responseId: sealed && slot.submitted ? info.responseId : null,
+        authoritativeScore: questionScore(slot, sealed),
         no: idx + 1,
         unitId: q.unitId,
         unitTitle: origin.unitTitle || origin.assignmentTitle || '练习单元',
@@ -364,12 +395,6 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
       };
     });
 
-    const status = !sealed ? 'draft' : pendingCount === 0 ? 'graded' : 'submitted';
-    const scoreFinal =
-      status === 'graded' && questions.length > 0
-        ? Math.round((correctCount / questions.length) * 100)
-        : null;
-
     return {
       ok: true,
       data: {
@@ -378,13 +403,10 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
         attemptId: toContractUuid(runRow.id),
         studentId: toContractUuid(runRow.student),
         studentName: String(prof?.display_name || runRow.student),
-        status,
-        scoreAuto: scoreFinal,
-        scoreFinal,
-        correctCount,
-        wrongCount,
-        notDoneCount,
-        pendingCount,
+        ...result,
+        correctCount: result.resultCounts?.correctCount ?? 0,
+        wrongCount: result.resultCounts?.wrongCount ?? 0,
+        notDoneCount: result.resultCounts?.unansweredCount ?? 0,
         selfReviewPendingCount: 0,
         startedAt,
         submittedAt,
@@ -415,14 +437,17 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
       if (filters?.assignmentId && filters.assignmentId !== origin.assignmentId) continue;
       if (filters?.courseId && filters.courseId !== origin.courseId) continue;
 
+      const { settlement } = readTeacherResult(db, actor, runRow.id);
+      if (!settlement.pendingCount) continue;
       const prof = get('SELECT display_name FROM space_member_profiles WHERE space_id=? AND principal_id=?', actor.space, runRow.student);
       const questions = kernelGateway.extractRunQuestions(runRow);
       const ledgers = kernelGateway.readLedgerMeta(runRow.id, questions.length);
       const { submittedAt, startedAt } = resolveRunTimestamps(runRow, ledgers);
 
       questions.forEach((q, idx) => {
-        const info = inspectSlotState(runRow, idx, q, ledgers[idx]);
-        if (info.finalCorrect !== null) return;
+        const slot = settlement.slots[idx];
+        if (!slot.submitted || slot.kind !== 'manual' || slot.bp !== null) return;
+        const info = inspectSlotState(runRow, idx, q, ledgers[idx], slot);
         marks.push({
           ...origin,
           id: `${info.deliveryId}:slot_0`,
@@ -456,12 +481,33 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
     return marks.sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
   }
 
+  function studentRecord(actor, runRow, origin, ledgers) {
+    const settlement = readRunSettlement(db, actor, runRow.id);
+    const { status, scoreFinal, pendingCount, resultCounts } = attemptResult(settlement);
+    const { startedAt, submittedAt } = resolveRunTimestamps(runRow, ledgers);
+    const answersReleased = status === 'draft' || settlement.effectiveReleased;
+    return {
+      ...origin,
+      attemptId: toContractUuid(runRow.id),
+      runId: runRow.id,
+      status,
+      score: scoreFinal,
+      pendingCount,
+      pendingSelfReviewCount: answersReleased ? 0 : null,
+      wrongCount: resultCounts?.wrongCount ?? null,
+      unansweredCount: resultCounts?.unansweredCount ?? null,
+      resultCounts,
+      answersReleased,
+      startedAt,
+      submittedAt,
+      lastActivityAt: submittedAt || startedAt,
+    };
+  }
+
   function buildStudentRecords(actor, params = {}) {
     const rows = all(
-      `SELECT r.*, l.public AS lock_public, l.restricted AS lock_restricted, l.weights AS lock_weights,
-              c.policy_json AS cohort_policy_json, c.released AS cohort_released, c.deadline_ms AS cohort_deadline_ms, c.entity_id AS cohort_entity_id
+      `SELECT r.*, c.policy_json AS cohort_policy_json, c.entity_id AS cohort_entity_id
        FROM oc_runs r
-       JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
        LEFT JOIN cohort_sessions c ON c.cohort_id = r.cohort_id AND c.space_id = r.space
        WHERE r.space = ? AND r.student = ?
        ORDER BY r.id DESC`,
@@ -470,76 +516,15 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
     );
     const records = [];
     for (const runRow of rows) {
-      const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
+      const st = JSON.parse(runRow.state);
       if (st.phase === 'NOT_STARTED') continue;
-      const pol = safeJsonParse(runRow.cohort_policy_json, {});
       const origin = describeRunOrigin(actor.space, runRow);
       if (params?.sourceType && params.sourceType !== origin.sourceType) continue;
       if (params?.courseId && params.courseId !== origin.courseId) continue;
       if (params?.assignmentId && params.assignmentId !== origin.assignmentId) continue;
-
-      const questions = kernelGateway.extractRunQuestions(runRow);
-      const ledgers = kernelGateway.readLedgerMeta(runRow.id, questions.length);
-      const { startedAt, submittedAt } = resolveRunTimestamps(runRow, ledgers);
-      const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase);
-      const deadlineMs = runRow.deadline_override_ms ?? runRow.cohort_deadline_ms ?? null;
-      const deadlinePassed = Number.isFinite(deadlineMs) && deadlineMs !== null ? Date.now() > deadlineMs : false;
-      const answersReleased =
-        !sealed ||
-        st.phase === 'RELEASED' ||
-        pol.disclosure !== 'on_cohort_release' ||
-        runRow.cohort_released === 1 ||
-        deadlinePassed;
-
-      let correctCount = 0;
-      let wrongCount = 0;
-      let unansweredCount = 0;
-      let pendingCount = 0;
-      questions.forEach((q, idx) => {
-        const info = inspectSlotState(runRow, idx, q, ledgers[idx]);
-        if (!sealed) return;
-        if (info.finalCorrect === true) correctCount += 1;
-        else if (info.finalCorrect === false) {
-          if (info.answered || info.teacherMark !== null) wrongCount += 1;
-          else unansweredCount += 1;
-        } else {
-          pendingCount += 1;
-        }
-      });
-
-      const status = !sealed ? 'draft' : pendingCount === 0 ? 'graded' : 'submitted';
-      if (params?.status && params.status !== status) continue;
-      const score =
-        sealed && answersReleased && pendingCount === 0 && questions.length > 0
-          ? Math.round((correctCount / questions.length) * 100)
-          : null;
-
-      records.push({
-        ...origin,
-        attemptId: toContractUuid(runRow.id),
-        runId: runRow.id,
-        status,
-        score,
-        pendingCount: !sealed ? 0 : (answersReleased ? pendingCount : null),
-        pendingSelfReviewCount: !sealed ? 0 : (answersReleased ? 0 : null),
-        wrongCount: sealed && answersReleased ? wrongCount : null,
-        unansweredCount: sealed && answersReleased ? unansweredCount : null,
-        resultCounts:
-          sealed && answersReleased
-            ? {
-                correctCount,
-                totalCount: questions.length,
-                pendingCount,
-                pendingSelfReviewCount: 0,
-                wrongCount,
-                unansweredCount,
-              }
-            : null,
-        answersReleased,
-        startedAt,
-        submittedAt,
-        lastActivityAt: submittedAt || startedAt,
-      });
+      const ledgers = kernelGateway.readLedgerMeta(runRow.id, st.slots.length);
+      const record = studentRecord(actor, runRow, origin, ledgers);
+      if (!params?.status || params.status === record.status) records.push(record);
     }
     const offset = Math.max(0, Number(params?.offset) || 0);
     const limit = Math.min(200, Math.max(1, Number(params?.limit) || 50));
@@ -562,16 +547,8 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
     const byQid = new Map();
     for (const runRow of rows) {
       const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
-      if (!['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase)) continue;
-      const pol = safeJsonParse(runRow.cohort_policy_json, {});
-      const deadlineMs = runRow.deadline_override_ms ?? runRow.cohort_deadline_ms ?? null;
-      const deadlinePassed = Number.isFinite(deadlineMs) && deadlineMs !== null ? Date.now() > deadlineMs : false;
-      const released =
-        st.phase === 'RELEASED' ||
-        pol.disclosure !== 'on_cohort_release' ||
-        runRow.cohort_released === 1 ||
-        deadlinePassed;
-      if (!released) continue;
+      if (st.phase !== 'RELEASED') continue;
+      const settlement = readRunSettlement(db, actor, runRow.id);
 
       const origin = describeRunOrigin(actor.space, runRow);
       const questions = kernelGateway.extractRunQuestions(runRow);
@@ -586,7 +563,9 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
             : `错题重练 · 第 ${origin.attemptNo} 次`;
 
       questions.forEach((q, idx) => {
-        const info = inspectSlotState(runRow, idx, q, ledgers[idx]);
+        const slot = settlement.slots[idx];
+        if (!slot.submitted) return;
+        const info = inspectSlotState(runRow, idx, q, ledgers[idx], slot);
         let bucket = byQid.get(q.id);
         if (!bucket) {
           bucket = { q, origin, rounds: [], pendingCount: 0, latestAnswerText: null, hadWrongOrUnsure: false };
