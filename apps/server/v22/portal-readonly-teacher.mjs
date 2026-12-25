@@ -138,16 +138,8 @@ export function createTeacherReadonlyQueryHandler({ dir, db, projections, uuidMa
 
   function listSharedFiles(actor, isAdminView = false) {
     const isAdmin = Boolean(get('SELECT 1 FROM admin_principals WHERE principal_id=?', actor.id));
-    const files = all(
-      `SELECT e.id, cp.body AS publicBody, cr.body AS restrictedBody
-       FROM entities e
-       JOIN entity_components cp ON cp.space_id=e.space_id AND cp.id=e.id AND cp.slot='public'
-       LEFT JOIN entity_components cr ON cr.space_id=e.space_id AND cr.id=e.id AND cr.slot='restricted'
-       WHERE e.space_id='shared_library' AND e.lifecycle != 'deprecated'
-       ORDER BY e.id`,
-    ).map((r) => {
-      const pub = safeJsonParse(r.publicBody, {});
-      const rest = safeJsonParse(r.restrictedBody, {});
+    const files = loadSpaceEntities(db, 'shared_library').map((r) => {
+      const { publicSlot: pub, restrictedSlot: rest } = r;
       const baseTitle = String(rest?.title || pub?.title || r.id).trim() || r.id;
       const filename = rest?.filename || pub?.filename
         ? String(rest?.filename || pub?.filename)

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { studentStemMd } from '@tutor/md-dsl';
+import { readComponent, readSpaceComponents } from '../../../packages/ownclass-l1/assets.mjs';
 
 const RFC_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -24,6 +25,10 @@ export function createContractUuidMapper(db = null) {
 
   function warmFromDb() {
     if (!db) return;
+    const manifests = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_components'").get()
+      ? db.prepare("SELECT space_id, id FROM entity_components WHERE slot='manifest'").all()
+        .map(({ space_id, id }) => readComponent(db, space_id, id, 'manifest').body)
+      : [];
     const queries = [
       'SELECT id FROM principals',
       'SELECT space_id AS id FROM spaces_v22',
@@ -43,17 +48,8 @@ export function createContractUuidMapper(db = null) {
         // Table may not exist in partial test fixtures
       }
     }
-    try {
-      for (const row of db.prepare('SELECT body FROM entity_components WHERE slot=?').all('manifest')) {
-        const man = safeJsonParse(row?.body, null);
-        if (Array.isArray(man?.items)) {
-          for (const it of man.items) {
-            if (it?.id) toContractUuid(it.id);
-          }
-        }
-      }
-    } catch {
-      // ignore
+    for (const manifest of manifests) {
+      for (const item of manifest.items) toContractUuid(item.id);
     }
   }
 
@@ -208,45 +204,24 @@ export function resolveEntityOrCohortTitle(db, spaceId, entityId, policyJson, fa
     return pol.title.trim();
   }
   if (spaceId && entityId) {
-    const row = db
-      .prepare("SELECT body FROM entity_components WHERE space_id=? AND id=? AND slot='public'")
-      .get(spaceId, String(entityId));
-    const pub = safeJsonParse(row?.body, null);
+    const pub = readComponent(db, spaceId, String(entityId), 'public')?.body;
     const title = String(pub?.title || pub?.name || '').trim();
     if (title.length > 0) return title;
   }
   return String(fallback || entityId || '练习作业');
 }
 
-export function loadSpaceEntities(db, spaceId, { includeDeprecated = false } = {}) {
-  const rows = db
-    .prepare(
-      `SELECT e.id, e.rev, e.lifecycle, e.superseded_by AS supersededBy,
-              cp.body AS publicBody,
-              cr.body AS restrictedBody,
-              cm.body AS manifestBody
-       FROM entities e
-       LEFT JOIN entity_components cp ON cp.space_id=e.space_id AND cp.id=e.id AND cp.slot='public'
-       LEFT JOIN entity_components cr ON cr.space_id=e.space_id AND cr.id=e.id AND cr.slot='restricted'
-       LEFT JOIN entity_components cm ON cm.space_id=e.space_id AND cm.id=e.id AND cm.slot='manifest'
-       WHERE e.space_id=? ${includeDeprecated ? '' : "AND e.lifecycle != 'deprecated'"}
-       ORDER BY e.id`,
-    )
-    .all(spaceId);
-  return rows.map((r) => {
-    const pub = safeJsonParse(r.publicBody, null);
-    const rest = safeJsonParse(r.restrictedBody, null);
-    const man = safeJsonParse(r.manifestBody, null);
+export function loadSpaceEntities(db, spaceId, { includeDeprecated = false, publicOnly = false } = {}) {
+  const rows = readSpaceComponents(db, spaceId, { includeDeprecated });
+  return rows.map(({ id, rev, lifecycle, supersededBy, components }) => {
+    const { public: pub, restricted: rest, manifest } = components;
+    const entity = { id, rev, lifecycle, supersededBy, type: pub.type, title: pub.title ?? null, publicSlot: pub };
+    if (publicOnly) return entity;
     return {
-      id: r.id,
-      rev: r.rev,
-      lifecycle: r.lifecycle,
-      supersededBy: r.supersededBy,
-      type: pub?.type ?? null,
-      title: rest?.title ?? pub?.title ?? r.id,
-      publicSlot: pub,
+      ...entity,
+      title: rest.title ?? pub.title ?? id,
       restrictedSlot: rest,
-      manifestSlot: man,
+      manifestSlot: manifest,
     };
   });
 }

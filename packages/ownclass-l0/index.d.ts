@@ -1,9 +1,7 @@
-export type { ActorOpaqueId, ArtifactRef, ItemId, ItemVersion, NamespaceId, NodeId, ObjectiveId, OperationId, PrincipalId, PublicContentItem, RunId, SlotId, ServerProjectionVersion, VersionedDigest } from './contracts.js';
-export type KernelCommand = Extract<import('./contracts.js').KernelCommand,{kind:'submit_delivery'}>;
-export type ImmutableCausalSkeleton = Readonly<{eventId:string; parentId:string|null; seq:number}>;
-export type RedactablePayload = Readonly<{body:string|null; artifactKeys:readonly string[]}>;
-export interface FieldRegistry {
-  immutable: ImmutableCausalSkeleton;
-  redactable: RedactablePayload;
-}
-export declare const fieldRegistry: Readonly<{immutable:readonly (keyof ImmutableCausalSkeleton)[]; redactable:readonly (keyof RedactablePayload)[]}>
+export type {
+  ActorOpaqueId, ArtifactRef, FieldRegistry, ImmutableCausalSkeleton, ItemId, ItemVersion, KernelCommand,
+  NamespaceId, NodeId, ObjectiveId, OperationId, PrincipalId, PublicContentItem, RedactablePayload,
+  RunId, ServerProjectionVersion, SlotId, VersionedDigest,
+} from './contracts.js';
+
+export declare const fieldRegistry: import('./contracts.js').FieldRegistry;

@@ -374,6 +374,11 @@ function computeMigrationCodeDigest(rootDir = REPO_ROOT) {
   ].sort();
   const scriptFiles = [
     'tests/harness/legacy-migration-fixture.mjs',
+    // L0 入口直接加载这两份契约。仅供类型检查的声明不参与迁移。
+    'packages/ownclass-l0/package.json',
+    'packages/ownclass-l0/registry.js',
+    'packages/ownclass-l0/contracts-ledger.ts',
+    'packages/ownclass-l0/contracts-components.ts',
     ...discoverPackageSqlFiles(rootDir),
     ...migrateScripts,
   ];
