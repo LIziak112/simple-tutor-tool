@@ -70,6 +70,7 @@ function needsInappPolling(task: AiTaskPublic): boolean {
 
 export interface UseFormalQuestionAiControllerOptions {
   readonly runId: string;
+  readonly nodeId: string;
   readonly attemptId: string;
   readonly questionId: string;
   readonly accountId?: string | null | undefined;
@@ -83,7 +84,7 @@ export interface UseFormalQuestionAiControllerOptions {
 }
 
 export function useFormalQuestionAiController({
-  runId, attemptId, questionId, accountId, isActive, locationSearch,
+  runId, nodeId, attemptId, questionId, accountId, isActive, locationSearch,
   draftKey, questionInput, materialSelection, clearDraftForKey, onBeforeCaptureFlush,
 }: UseFormalQuestionAiControllerOptions) {
   const runtime = useOptionalPortalRuntime();
@@ -186,23 +187,33 @@ export function useFormalQuestionAiController({
     }
   }
 
-  function fetchStatusApi(signal?: AbortSignal): Promise<AiStatusData> {
-    if (runtime) return runtime.clients.fetchStudentAiStatusApi(attemptId, questionId, signal);
+  async function fetchStatusApi(signal?: AbortSignal): Promise<AiStatusData> {
+    if (runtime) return aiStatusDataSchema.parse(await runtime.clients.fetchStudentAiStatusApi(attemptId, questionId, signal));
     const params = new URLSearchParams({ attemptId, questionId });
     return callApiData(aiStatusDataSchema, () => fetch(`/api/student/ai/status?${params}`, fetchInit(signal)));
   }
 
-  function listTasksApi(signal?: AbortSignal): Promise<AiTaskListData> {
-    if (runtime) return runtime.clients.listStudentAiTasksApi({ attemptId, questionId }, signal);
-    const params = new URLSearchParams({ attemptId, questionId });
-    return callApiData(aiTaskListDataSchema, () => fetch(`/api/student/ai/tasks?${params}`, fetchInit(signal)));
+  function belongsToQuestion(task: AiTaskPublic): boolean {
+    return task.attemptId === attemptId && task.questionId === questionId;
   }
 
-  function fetchDetailApi(taskId: string, signal?: AbortSignal): Promise<AiTaskDetailData> {
-    if (runtime) return runtime.clients.fetchStudentAiTaskApi(taskId, signal);
-    return callApiData(aiTaskDetailDataSchema, () =>
-      fetch(`/api/student/ai/tasks/${encodeURIComponent(taskId)}`, fetchInit(signal)),
-    );
+  async function listTasksApi(signal?: AbortSignal): Promise<AiTaskListData> {
+    const params = new URLSearchParams({ attemptId, questionId });
+    const list = runtime
+      ? aiTaskListDataSchema.parse(await runtime.clients.listStudentAiTasksApi({ attemptId, questionId }, signal))
+      : await callApiData(aiTaskListDataSchema, () => fetch(`/api/student/ai/tasks?${params}`, fetchInit(signal)));
+    if (!list.tasks.every(belongsToQuestion)) throw new Error('助教记录与当前题目不符。');
+    return list;
+  }
+
+  async function fetchDetailApi(taskId: string, signal?: AbortSignal): Promise<AiTaskDetailData> {
+    const detail = runtime
+      ? aiTaskDetailDataSchema.parse(await runtime.clients.fetchStudentAiTaskApi(taskId, signal))
+      : await callApiData(aiTaskDetailDataSchema, () =>
+        fetch(`/api/student/ai/tasks/${encodeURIComponent(taskId)}`, fetchInit(signal)));
+    if (detail.task.id !== taskId || !belongsToQuestion(detail.task) ||
+      !detail.messages.every(message => message.taskId === taskId)) throw new Error('助教回复与当前题目不符。');
+    return detail;
   }
 
   function createTaskApi(req: AiTaskCreateRequest): Promise<AiTaskPublic> {
@@ -296,7 +307,7 @@ export function useFormalQuestionAiController({
       try {
         const [st, list] = await Promise.all([fetchStatusApi(ac.signal), listTasksApi(ac.signal)]);
         if (ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== scope) return;
-        const validUrlTask = urlAiTask && z.uuid().safeParse(urlAiTask).success ? urlAiTask : null;
+        const validUrlTask = urlAiTask && z.uuid().safeParse(urlAiTask).success && list.tasks.some(task => task.id === urlAiTask) ? urlAiTask : null;
         const nextTaskId = validUrlTask ?? list.tasks[0]?.id ?? null;
         let initialDetail: AiTaskDetailData | null = null;
         let detailLoadErr: unknown = null;
@@ -522,6 +533,7 @@ export function useFormalQuestionAiController({
         const assistantTurns = messages.filter((m) => m.role === 'assistant').length;
         const mutationId = resolveDraftMutationId(`followup:${capturedScope}:${activeTask.id}:${assistantTurns}:${trimmed}`);
         const res = await followupApi(activeTask.id, { question: trimmed, mutationId });
+        if (!mountedRef.current || activeScopeRef.current !== capturedScope || !belongsToQuestion(res.task)) return;
         pendingDraftMutationRef.current = null;
         clearDraftForKey(capturedDraftKey);
         invalidateAiCaches();
@@ -539,6 +551,8 @@ export function useFormalQuestionAiController({
           materials: capturedSelection,
           mutationId,
         });
+        if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
+        if (!belongsToQuestion(created)) throw new Error('助教任务与当前题目不符。');
         pendingDraftMutationRef.current = null;
         clearDraftForKey(capturedDraftKey);
 
@@ -550,7 +564,7 @@ export function useFormalQuestionAiController({
         if (anyMaterialChecked) {
           try {
             const receipt = await captureAndUploadAiQuestionMaterials({
-              runId, questionId: capturedQuestionId, accountId, taskId: created.id,
+              runId, questionId: nodeId, accountId, taskId: created.id,
               selection: capturedSelection, onBeforeCaptureFlush,
             });
             taskWithMaterials = { ...created, materials: [...receipt.materials] };
@@ -567,6 +581,7 @@ export function useFormalQuestionAiController({
           }
         }
 
+        if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
         let autoShareInfo: AiTaskShareData | null = null;
         if (created.channel === 'link' && !materialUploadFailed) {
           try {
@@ -605,9 +620,10 @@ export function useFormalQuestionAiController({
     setErrorMsg(null);
     try {
       const receipt = await captureAndUploadAiQuestionMaterials({
-        runId, questionId, accountId, taskId: activeTask.id,
+        runId, questionId: nodeId, accountId, taskId: activeTask.id,
         selection: failedMaterialCapture.selection, onBeforeCaptureFlush,
       });
+      if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
       let nextTask: AiTaskPublic = { ...activeTask, materials: [...receipt.materials] };
       let nextShare: AiTaskShareData | null = shareInfo;
       if (activeTask.channel === 'link' && !nextShare) {

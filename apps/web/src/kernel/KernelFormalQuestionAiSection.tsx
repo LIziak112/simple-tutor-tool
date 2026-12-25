@@ -1,15 +1,17 @@
 import type { AiMaterialKind, AiPolicyResolution, AiTaskPublic } from '@tutor/contract';
 import { Image as ImageIcon, MessageSquareText, Plus, Send, Settings } from 'lucide-react';
-import { useContext, useId, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useRef, useState } from 'react';
 import { Link, UNSAFE_LocationContext } from 'react-router';
 import { TutorMessageBubble, TutorStatusBanner } from '@/components/patterns/AiTutorPrimitives';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
-import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import { type PortalRuntime, useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { CHANNEL_LABEL } from '@/features/student-ai/AiConnectionCard';
 import { aiTaskStatusLabelOf } from '@/features/student-ai/ai-queue-groups';
 import type { AiQueueAction } from '@/features/student-ai/ai-queue-queries';
 import { InkLightbox } from '@/features/teacher-grading/InkLightbox';
-import { runIdToUuid } from '@/lib/uuid';
+import { z } from 'zod';
+import { Button } from '@/components/ui/button';
+import { isLearningSession, StudentQuestionContext } from './student-run-access';
 import type { AiMaterialSelection } from './capture-ai-question-materials';
 import { KernelAiLinkShareBox } from './KernelAiLinkShareBox';
 import { useFormalQuestionAiController } from './use-formal-question-ai-controller';
@@ -49,7 +51,8 @@ function buildStudentSettingsReturnHref(
 
 export interface KernelFormalQuestionAiSectionProps {
   readonly runId: string;
-  readonly questionId: string;
+  readonly nodeId?: string | undefined;
+  readonly questionId?: string | undefined;
   readonly accountId?: string | null | undefined;
   readonly isActive?: boolean | undefined;
   readonly externalDraft?: { readonly text: string; readonly seq: number } | undefined;
@@ -120,15 +123,78 @@ function materialPngUrl(taskId: string, materialId: string): string {
   return `/api/student/ai/tasks/${encodeURIComponent(taskId)}/materials/${encodeURIComponent(materialId)}.png`;
 }
 
-export function KernelFormalQuestionAiSection({
-  runId,
+const contextIdentity = z.object({ attemptId: z.uuid(), runId: z.string().min(1) });
+
+export function KernelFormalQuestionAiSection(props: KernelFormalQuestionAiSectionProps) {
+  const runtime = useOptionalPortalRuntime();
+  const scope = useContext(StudentQuestionContext);
+  if (props.isActive === false) return null;
+  if (!runtime || !isLearningSession(runtime) || !runtime.subject) {
+    return <p role="alert">请在学习空间打开自己的答卷后使用本题助教。</p>;
+  }
+  const nodeId = props.nodeId;
+  const questionId = nodeId && scope?.runId === props.runId ? scope.questionByNode.get(nodeId) : undefined;
+  if (!nodeId || !questionId || (props.questionId !== undefined && props.questionId !== questionId)) {
+    return <p role="alert">无法确认当前题目，请重新打开答卷后再试。</p>;
+  }
+  return <QuestionAttempt
+    key={JSON.stringify([runtime.portal, runtime.subject.id, props.runId, nodeId, questionId])}
+    {...props} runtime={runtime} accountId={runtime.subject.id} nodeId={nodeId} questionId={questionId}
+  />;
+}
+
+type BoundQuestion = KernelFormalQuestionAiSectionProps & {
+  readonly nodeId: string;
+  readonly questionId: string;
+};
+
+function QuestionAttempt({ runtime, ...props }: BoundQuestion & { readonly runtime: PortalRuntime }) {
+  const [attemptId, setAttemptId] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setFailed(false);
+    setAttemptId(undefined);
+    void (async () => {
+      try {
+        const raw = await runtime.clients.fetchAttemptContextApi(props.runId);
+        if (!current || runtime.signal.aborted) return;
+        const parsed = contextIdentity.safeParse(raw);
+        if (!parsed.success || parsed.data.runId !== props.runId) {
+          setFailed(true);
+          return;
+        }
+        setAttemptId(parsed.data.attemptId);
+      } catch {
+        if (current && !runtime.signal.aborted) setFailed(true);
+      }
+    })();
+    return () => { current = false; };
+  }, [props.runId, reload, runtime.clients, runtime.signal]);
+  function retry() {
+    setAttemptId(undefined);
+    setReload(value => value + 1);
+  }
+  if (failed) return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+      无法核对本次作答，请重试。
+      <Button type="button" variant="outline" onClick={retry}>重试</Button>
+    </div>
+  );
+  if (!attemptId) return <p role="status">正在核对本次作答…</p>;
+  return <AuthorizedQuestion {...props} attemptId={attemptId} retry={retry} />;
+}
+
+function AuthorizedQuestion({
+  runId, nodeId, attemptId, retry,
   questionId,
   accountId,
   isActive = true,
   externalDraft,
   onBeforeCaptureFlush,
   className,
-}: KernelFormalQuestionAiSectionProps) {
+}: BoundQuestion & { readonly attemptId: string; readonly retry: () => void }) {
   const locationCtx = useContext(UNSAFE_LocationContext);
   const hasRouter = locationCtx !== null;
   const runtime = useOptionalPortalRuntime();
@@ -141,7 +207,6 @@ export function KernelFormalQuestionAiSection({
   );
   const locationSearch = useSafeLocationSearch();
   const inputId = useId();
-  const attemptId = runIdToUuid(runId);
 
   const {
     draftKey,
@@ -158,7 +223,7 @@ export function KernelFormalQuestionAiSection({
   });
 
   const ctrl = useFormalQuestionAiController({
-    runId,
+    runId, nodeId,
     attemptId,
     questionId,
     accountId,
@@ -185,6 +250,13 @@ export function KernelFormalQuestionAiSection({
       </div>
     );
   }
+
+  if (ctrl.statusData === null) return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+      无法加载本题助教状态，请重试。
+      <Button type="button" variant="outline" onClick={retry}>重试</Button>
+    </div>
+  );
 
   const { activeTask } = ctrl;
   const promptChips = ctrl.statusData?.completed ? POST_SUBMIT_PROMPT_CHIPS : PRE_SUBMIT_PROMPT_CHIPS;
@@ -238,7 +310,7 @@ export function KernelFormalQuestionAiSection({
           </div>
           <KernelAiLinkShareBox
             runId={runId}
-            questionId={questionId}
+            questionId={nodeId}
             accountId={accountId}
             task={null}
             draftQuestionText={questionInput}
@@ -339,7 +411,7 @@ export function KernelFormalQuestionAiSection({
           {showShareBoxOnActiveTask ? (
             <KernelAiLinkShareBox
               runId={runId}
-              questionId={questionId}
+              questionId={nodeId}
               accountId={accountId}
               task={activeTask}
               draftQuestionText={questionInput}

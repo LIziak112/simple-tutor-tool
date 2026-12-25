@@ -46,6 +46,8 @@ import {
   projectedViewPayloadSchema,
 } from './kernel-view-schema.js';
 
+import { DirectStudentRun, isLearningSession, publicQuestionIds, StudentQuestionContext } from './student-run-access.js';
+
 export {
   isProjectedViewPayload,
   type KernelWorkspaceFrameContext,
@@ -157,7 +159,34 @@ export interface KernelRunPageProps {
   readonly startedAt?: string | undefined;
 }
 
-export function KernelRunPage({
+export function KernelRunPage(props: KernelRunPageProps) {
+  const { runId: routeRunId } = useParams<{ runId: string }>();
+  const runtime = useOptionalPortalRuntime();
+  const runId = props.runIdOverride ?? routeRunId;
+  const key = JSON.stringify([props.portal, runtime?.portal, runtime?.view, runtime?.subject, props.baseUrl, runId]);
+  if (props.portal === 'student') {
+    if (runtime && !isLearningSession(runtime)) {
+      return <p role="alert">请在学习空间登录后查看这份答卷。</p>;
+    }
+    if (isValidRunId(runId) && !props.readOnly && !props.reviewAttemptId && !props.onHostRequestSubmit && !props.isLesson) {
+      return (
+        <DirectStudentRun key={key} runId={runId} baseUrl={props.baseUrl ?? ''}>
+          {access => (
+            <RunContent
+              key={access.phase} {...props} runIdOverride={runId}
+              readOnly={access.phase === 'SUBMITTED_FROZEN' || access.phase === 'RELEASED'}
+              expired={access.phase === 'LOCKED_EXPIRED'}
+            />
+          )}
+        </DirectStudentRun>
+      );
+    }
+  }
+  return <RunContent key={key} {...props} />;
+}
+
+function RunContent({
+  expired = false,
   portal,
   baseUrl = '',
   toolPlacement,
@@ -185,7 +214,7 @@ export function KernelRunPage({
   bottomNoticesSlot,
   feedbackMode,
   startedAt,
-}: KernelRunPageProps) {
+}: KernelRunPageProps & { readonly expired?: boolean }) {
   const { runId: routeRunId } = useParams<{ runId: string }>();
   const runtime = useOptionalPortalRuntime();
   const rawRunId = runIdOverride ?? routeRunId;
@@ -300,6 +329,14 @@ export function KernelRunPage({
         : new Map<string, RunBootstrapData['publicItems'][number]>(),
     [state],
   );
+
+  const studentQuestions = useMemo(() => {
+    if (portal !== 'student' || state.kind !== 'ready') return null;
+    return {
+      runId: state.data.runId,
+      questionByNode: publicQuestionIds(state.data.spec.nodes, state.data.publicItems),
+    };
+  }, [portal, state]);
 
   const effectiveReviewAttemptId =
     reviewAttemptId ??
@@ -481,6 +518,7 @@ export function KernelRunPage({
           <p role="alert" className="font-medium text-destructive">
             加载失败：{state.message}
           </p>
+          <Button type="button" onClick={() => setReload(value => value + 1)}>重试</Button>
           <Button asChild variant="outline" size="sm">
             <Link to={resolvedBackHref}>{backLabel ?? '返回首页'}</Link>
           </Button>
@@ -514,6 +552,10 @@ export function KernelRunPage({
           activeView,
           workspaceLatestServerView,
         ) ?? state.data.initialView;
+      if (state.data.runId !== rawRunId || state.data.initialView.runId !== state.data.runId) {
+        return <p role="alert">打开的答卷与当前作答记录不符，请返回重试。</p>;
+      }
+      const readOnlyWorkspace = Boolean(readOnly || expired || effectiveView.runCompleted || effectiveView.deadlinePassed);
       const hasReadOnlyBottomActions = Boolean(onRedoAttempt || extraBottomActions || bottomNoticesSlot);
       const showBottomClearance = isLesson
         ? false
@@ -560,6 +602,7 @@ export function KernelRunPage({
           : undefined;
 
       return (
+        <StudentQuestionContext.Provider value={studentQuestions}>
         <ResultReviewLocationContext.Provider value={reviewLocation}>
           <div className={showBottomClearance ? 'pb-24' : 'pb-10'}>
             <KernelAttemptWorkspace
@@ -579,7 +622,7 @@ export function KernelRunPage({
               releasedOrderingReferences={state.data.orderingReferences}
               releasedReviews={state.data.historicalReview}
               onCommandComplete={onCommandComplete}
-              readOnly={readOnly}
+              readOnly={readOnlyWorkspace}
               headerTitle={headerTitle}
               headerSubtitle={headerSubtitle}
               backHref={resolvedBackHref}
@@ -594,8 +637,8 @@ export function KernelRunPage({
               resultSummarySlot={effectiveResultSummary}
               resultFilterKey={reviewLocation.reviewScope}
               reviewSupplemental={reviewSupplemental}
-              onSubmitAttempt={onSubmitAttempt}
-              onHostRequestSubmit={onHostRequestSubmit}
+              onSubmitAttempt={readOnlyWorkspace ? undefined : onSubmitAttempt}
+              onHostRequestSubmit={readOnlyWorkspace ? undefined : onHostRequestSubmit}
               hostSubmitting={hostSubmitting}
               onRedoAttempt={onRedoAttempt}
               extraBottomActions={extraBottomActions}
@@ -613,6 +656,7 @@ export function KernelRunPage({
             ) : null}
           </div>
         </ResultReviewLocationContext.Provider>
+        </StudentQuestionContext.Provider>
       );
     }
     default: {

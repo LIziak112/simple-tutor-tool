@@ -1,6 +1,6 @@
 /**
  * 学生端课程单元练习与边学边练运行器（受保护手写祖先容器：零位移缩放滤镜或布局隔离类）：
- * - `/s/courses/:id/units/:unitId` 先展示 KernelCourseUnitLandingView 开卷选配，无宿主或未桩化 `/landing` 自动平滑回退；
+ * - `/s/courses/:id/units/:unitId` 先展示 KernelCourseUnitLandingView 开卷选配，读取失败只提供重试；
  * - 统一收敛至 `KernelAttemptHost` 编排草稿桥接、未答题数确认与交卷后原地切复盘；
  * - `/s/lectures/:id/lesson/run` 开启 `isLesson` 并接入 KernelLessonOutlineFrame 大纲目录。
  */
@@ -29,6 +29,8 @@ import {
   type KernelWorkspaceFrameContext,
   projectedViewPayloadSchema,
 } from "./kernel-view-schema.js";
+
+import { isLearningSession, StudentStartPrompt } from './student-run-access.js';
 
 const LazyKernelAttemptHost = lazy(() =>
   import("./KernelAttemptHost.js").then((m) => ({
@@ -67,6 +69,7 @@ async function readCourseAttempt(
 }
 
 type CourseAttemptState =
+  | { readonly kind: "pre_start" }
   | { readonly kind: "loading" }
   | {
       readonly kind: "landing";
@@ -123,6 +126,7 @@ function KernelCourseRunPage({
   returnLabel,
 }: KernelCourseRunPageProps) {
   useStudentWorkspace();
+  const runtime = useOptionalPortalRuntime();
   const navigate = useNavigate();
   const [state, setState] = useState<CourseAttemptState>({ kind: "loading" });
   const [busy, setBusy] = useState(false);
@@ -136,42 +140,6 @@ function KernelCourseRunPage({
   const actionUrl = (action: "attempt" | "submit" | "redo") =>
     `${endpoint}/${action}${querySuffix}`;
 
-  async function openDirectAttempt(
-    ac: AbortController,
-    customBody?: Record<string, unknown>,
-  ): Promise<void> {
-    const bodyPayload =
-      customBody ?? (usePracticeWorkflow ? workflowStartOptions() : {});
-    try {
-      const response = await fetch(actionUrl("attempt"), {
-        method: "POST",
-        credentials: "include",
-        headers: { "content-type": "application/json", "x-portal": "student" },
-        body: JSON.stringify(bodyPayload),
-        signal: ac.signal,
-      });
-      const parsed = await readCourseAttempt(response);
-      if (!ac.signal.aborted) {
-        const { view, ...attempt } = parsed;
-        setState({
-          kind: "ready",
-          attempt,
-          ...(view ? { latestView: view } : {}),
-        });
-      }
-    } catch (error: unknown) {
-      if (!ac.signal.aborted) {
-        setState({
-          kind: "error",
-          message:
-            error instanceof Error
-              ? error.message
-              : initializationFailureMessage,
-        });
-      }
-    }
-  }
-
   useEffect(() => {
     const ac = new AbortController();
     pageAbortRef.current = ac;
@@ -183,6 +151,10 @@ function KernelCourseRunPage({
     setLandingHeading(null);
     setState({ kind: "loading" });
     setActionError(null);
+    if (runtime && !isLearningSession(runtime)) {
+      setState({ kind: "error", message: "请登录学习空间后再打开练习。" });
+      return () => ac.abort();
+    }
     if (!validIdentity) {
       setState({ kind: "error", message: missingIdentityMessage });
       return () => ac.abort();
@@ -207,15 +179,13 @@ function KernelCourseRunPage({
             });
             return;
           }
-          await openDirectAttempt(ac);
+          setState({ kind: "error", message: "未能读取课程练习，请重试。" });
         } catch {
-          if (!ac.signal.aborted) {
-            await openDirectAttempt(ac);
-          }
+          if (!ac.signal.aborted) setState({ kind: "error", message: "未能读取课程练习，请重试。" });
         }
       })();
     } else {
-      void openDirectAttempt(ac);
+      setState({ kind: "pre_start" });
     }
 
     return () => {
@@ -231,6 +201,7 @@ function KernelCourseRunPage({
     missingIdentityMessage,
     querySuffix,
     reloadSeq,
+    runtime?.portal, runtime?.subject?.id, runtime?.subject?.type, runtime?.view, runtime?.signal,
     unitId,
     usePracticeWorkflow,
     validIdentity,
@@ -249,7 +220,7 @@ function KernelCourseRunPage({
     setActionError(null);
     if (options) lastOptionsRef.current = options;
     try {
-      const baseOpts = options ?? workflowStartOptions();
+      const baseOpts = usePracticeWorkflow ? options ?? workflowStartOptions() : {};
       const payload =
         action === "redo" && latestRunId
           ? { runId: latestRunId, ...baseOpts }
@@ -291,30 +262,18 @@ function KernelCourseRunPage({
     const refreshAc = new AbortController();
     refreshAbortRef.current = refreshAc;
     try {
-      const response = await fetch(actionUrl("attempt"), {
-        method: "POST",
-        credentials: "include",
-        headers: { "content-type": "application/json", "x-portal": "student" },
-        body: JSON.stringify({}),
-        signal: refreshAc.signal,
+      if (state.kind !== "ready") return;
+      const runId = state.attempt.runId;
+      const response = await fetch(`/api/kernel/runs/${encodeURIComponent(runId)}/view`, {
+        method: "GET", credentials: "include", headers: { "x-portal": "student" }, signal: refreshAc.signal,
       });
-      const parsed = await readCourseAttempt(response);
-      if (refreshAc.signal.aborted || pageAc.signal.aborted || actionBusyRef.current) {
-        return;
+      const result = z.object({ ok: z.literal(true), value: projectedViewPayloadSchema }).safeParse(await response.json());
+      if (refreshAc.signal.aborted || pageAc.signal.aborted || actionBusyRef.current) return;
+      if (!response.ok || !result.success || result.data.value.runId !== runId) {
+        throw new Error("未能读取当前答卷，请刷新后重试。");
       }
-      const { view, ...attempt } = parsed;
-      setState((prev) => {
-        const nextView =
-          view ??
-          (prev.kind === "ready" && prev.attempt.runId === attempt.runId
-            ? prev.latestView
-            : undefined);
-        return {
-          kind: "ready",
-          attempt,
-          ...(nextView ? { latestView: nextView } : {}),
-        };
-      });
+      setState(prev => prev.kind === "ready" && prev.attempt.runId === runId
+        ? { ...prev, latestView: result.data.value } : prev);
     } catch (error) {
       if (!refreshAc.signal.aborted && !pageAc.signal.aborted && !actionBusyRef.current) {
         setActionError(
@@ -436,6 +395,9 @@ function KernelCourseRunPage({
           <Skeleton className="h-44 w-full rounded-xl" />
         </div>
       );
+    case "pre_start":
+      return <StudentStartPrompt title={heading} busy={busy} error={actionError}
+        onStart={() => void startFromLanding("attempt")} backHref={returnUrl} backLabel={returnLabel} />;
     case "landing_error":
       return (
         <CourseUnitLandingHttpErrorCard
@@ -500,6 +462,7 @@ function KernelCourseRunPage({
           <div className="font-medium text-destructive" role="alert">
             加载失败：{state.message}
           </div>
+          <Button type="button" onClick={() => setReloadSeq(s => s + 1)}>重试</Button>
           <Button asChild variant="outline" size="sm">
             <Link to={returnUrl}>{returnLabel}</Link>
           </Button>
@@ -570,6 +533,7 @@ function KernelCourseRunPage({
 
 /** 学生端 `/s/lectures/:id/lesson/run` 边学边练运行器。 */
 export function KernelStudentLessonRunPage() {
+  const runtime = useOptionalPortalRuntime();
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const courseId = searchParams.get("courseId");
@@ -583,6 +547,7 @@ export function KernelStudentLessonRunPage() {
       : "/s/lectures";
   return (
     <KernelCourseRunPage
+      key={JSON.stringify([runtime?.portal, runtime?.subject, id, courseId])}
       endpoint={`/api/student/lectures/${encodeURIComponent(id ?? "")}/lesson`}
       querySuffix={querySuffix}
       isLesson
@@ -614,6 +579,7 @@ export function KernelStudentCourseUnitRunPage() {
   const returnUrl = id ? `/s/courses/${encodeURIComponent(id)}` : "/s/courses";
   return (
     <KernelCourseRunPage
+      key={JSON.stringify([runtime?.portal, runtime?.subject, id, unitId])}
       endpoint={`/api/student/courses/${encodeURIComponent(id ?? "")}/units/${encodeURIComponent(unitId ?? "")}`}
       courseId={id}
       unitId={unitId}

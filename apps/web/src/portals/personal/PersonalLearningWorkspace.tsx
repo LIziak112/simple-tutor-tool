@@ -9,7 +9,7 @@ import {
   type StudentCourseItem,
   type StudentUnitLandingData,
 } from "@tutor/contract";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
@@ -29,6 +29,8 @@ import {
 import { KernelLessonOutlineFrame } from "@/kernel/KernelLessonOutlineFrame";
 import { projectedViewPayloadSchema } from "@/kernel/KernelRunPage";
 import { ApiError, callApiData, isAbortReason } from "@/lib/api-response";
+
+import { isLearningSession, StudentStartPrompt } from "@/kernel/student-run-access";
 
 const studentHeaders = { "x-portal": "student" };
 const attemptWithViewSchema = kernelAssignmentAttemptSchema.extend({
@@ -348,7 +350,6 @@ type ResolvedUnitEntryData =
       readonly code: string;
       readonly message: string;
     }
-  | { readonly kind: "auto_start" }
   | { readonly kind: "missing"; readonly message: string };
 
 function CourseEntry({
@@ -366,7 +367,6 @@ function CourseEntry({
   const endpoint = unitEndpoint(courseId, unitId);
   const [run, setRun] = useState<AttemptWithOptionalView>();
   const [lastOptions, setLastOptions] = useState<CourseUnitStartOptionsPayload>();
-  const autoStartTriggeredRef = useRef(false);
 
   const entryQuery = useQuery({
     queryKey: [...studentCoursesKey, "personal-unit-landing", subject?.id, courseId, unitId],
@@ -401,7 +401,7 @@ function CourseEntry({
             message: err.message,
           };
         }
-        return { kind: "auto_start" };
+        throw new Error("未能读取课程练习，请重试。");
       }
     },
   });
@@ -429,14 +429,6 @@ function CourseEntry({
     onSuccess: accept,
   });
 
-  useEffect(() => {
-    if (entryQuery.data?.kind !== "auto_start" || autoStartTriggeredRef.current || run) {
-      return;
-    }
-    autoStartTriggeredRef.current = true;
-    open.mutate({ action: "attempt" });
-  }, [entryQuery.data, open, run]);
-
   const resolvedTitle =
     entryQuery.data?.kind === "landing" ? entryQuery.data.data.title : "课程练习";
 
@@ -460,7 +452,7 @@ function CourseEntry({
     );
   }
 
-  if (entryQuery.isPending || entryQuery.data?.kind === "auto_start") {
+  if (entryQuery.isPending) {
     return (
       <PageShellContainer width="reading" className="space-y-4 py-6">
         <Link to={backHref}>返回课程目录</Link>
@@ -484,6 +476,7 @@ function CourseEntry({
         <p role="alert" className="text-sm text-destructive">
           {entryQuery.error.message}
         </p>
+        <Button type="button" onClick={() => void entryQuery.refetch()}>重试</Button>
       </PageShellContainer>
     );
   }
@@ -531,10 +524,12 @@ function CourseEntry({
 
 export function PersonalCourseUnitPage() {
   const { id = "", unitId = "" } = useParams();
-  const { routes } = usePortalRuntime();
+  const runtime = usePortalRuntime();
+  const { routes } = runtime;
+  if (!isLearningSession(runtime) || runtime.portal !== "personal") return <p role="alert">请在个人学习空间打开课程。</p>;
   return (
     <CourseEntry
-      key={`${id}:${unitId}`}
+      key={JSON.stringify([runtime.subject?.id, id, unitId])}
       courseId={id}
       unitId={unitId}
       backHref={routes.learning(id ? `courses/${encodeURIComponent(id)}` : "courses")}
@@ -573,16 +568,15 @@ function LessonRunSession({
   querySuffix: string;
   backHref: string;
 }) {
-  const { signal: portalSignal, subject } = usePortalRuntime();
+  const { signal: portalSignal } = usePortalRuntime();
   const cache = useQueryClient();
   const endpoint = `/api/student/lectures/${encodeURIComponent(id)}/lesson`;
-  const lessonKey = ["student", "personal-lesson-attempt", subject?.id, id, querySuffix] as const;
-  const lesson = useQuery({
-    queryKey: lessonKey,
-    staleTime: 0,
-    retry: false,
-    queryFn: ({ signal: querySignal }) =>
-      courseAction(endpoint, "attempt", querySignal, undefined, querySuffix),
+  const [attempt, setAttempt] = useState<AttemptWithOptionalView>();
+  const lesson = useMutation({
+    mutationFn: () => courseAction(endpoint, "attempt", portalSignal, undefined, querySuffix),
+    onSuccess: (opened) => {
+      if (!portalSignal.aborted) setAttempt(opened);
+    },
   });
   const submit = useMutation({
     mutationFn: (vars: { readonly runId: string; readonly hostSignal: AbortSignal }) =>
@@ -594,7 +588,8 @@ function LessonRunSession({
         querySuffix,
       ),
     onSuccess: (updated) => {
-      cache.setQueryData(lessonKey, updated);
+      if (portalSignal.aborted) return;
+      setAttempt(updated);
       void cache.invalidateQueries({ queryKey: studentCoursesKey });
       void cache.invalidateQueries({ queryKey: ["student", "records"] });
       void cache.invalidateQueries({ queryKey: ["student", "lesson"] });
@@ -604,24 +599,20 @@ function LessonRunSession({
     mutationFn: (targetRunId: string) =>
       courseAction(endpoint, "redo", portalSignal, targetRunId, querySuffix),
     onSuccess: (updated) => {
-      cache.setQueryData(lessonKey, updated);
+      if (portalSignal.aborted) return;
+      setAttempt(updated);
       void cache.invalidateQueries({ queryKey: studentCoursesKey });
       void cache.invalidateQueries({ queryKey: ["student", "records"] });
       void cache.invalidateQueries({ queryKey: ["student", "lesson"] });
     },
   });
 
-  if (lesson.isPending) {
-    return (
-      <div className="w-full space-y-4 py-8" role="status">
-        <p className="text-sm text-muted-foreground">正在打开边学边练工作区…</p>
-        <Skeleton className="h-32 w-full rounded-xl" />
-        <Skeleton className="h-44 w-full rounded-xl" />
-      </div>
-    );
+  if (!attempt) {
+    return <StudentStartPrompt title="边学边练" busy={lesson.isPending}
+      error={lesson.isError ? "讲练打开失败，请重试。" : null}
+      onStart={() => { if (!lesson.isPending && !portalSignal.aborted) lesson.mutate(); }}
+      backHref={backHref} backLabel="返回讲练概览" />;
   }
-  if (lesson.isError) return <LessonErrorCard message={lesson.error.message} backHref={backHref} />;
-  const attempt = lesson.data;
   const submitted = attempt.submittedAt !== null;
 
   return (
@@ -651,9 +642,6 @@ function LessonRunSession({
         ) : undefined
       }
       adapter={{
-        onBeforeSubmit: () => {
-          void cache.cancelQueries({ queryKey: lessonKey });
-        },
         commitSubmit: !submitted
           ? async ({ runId: targetRunId, signal: hostSignal }) => {
               const updated = await submit.mutateAsync({ runId: targetRunId, hostSignal });
@@ -670,7 +658,7 @@ function LessonRunSession({
               }
             : undefined,
         onCommandComplete: () => {
-          void lesson.refetch();
+          void cache.invalidateQueries({ queryKey: ["student", "records"] });
         },
       }}
     />
@@ -681,12 +669,14 @@ export function PersonalLessonRunPage() {
   useStudentWorkspace();
   const { id = "" } = useParams<{ id: string }>();
   const [search] = useSearchParams();
-  const { routes } = usePortalRuntime();
+  const runtime = usePortalRuntime();
+  const { routes } = runtime;
+  if (!isLearningSession(runtime) || runtime.portal !== "personal") return <p role="alert">请在个人学习空间打开讲练。</p>;
   const courseId = search.get("courseId");
   const querySuffix = courseId ? `?courseId=${encodeURIComponent(courseId)}` : "";
   const backHref = lessonBackHref(routes, id, courseId);
   if (!id) return <LessonErrorCard message="缺少讲义 ID。" backHref={backHref} />;
-  return <LessonRunSession key={`${id}:${querySuffix}`} id={id} querySuffix={querySuffix} backHref={backHref} />;
+  return <LessonRunSession key={JSON.stringify([runtime.subject?.id, id, querySuffix])} id={id} querySuffix={querySuffix} backHref={backHref} />;
 }
 
 function resolveCourseRecordEndpoint(record: StudentAttemptContext) {

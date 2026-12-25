@@ -32,6 +32,7 @@ export interface KernelAiCompanionPanelProps {
   readonly client: OwnClassKernelClient;
   readonly transcriptId: string;
   readonly runId?: string | undefined;
+  readonly nodeId?: string | undefined;
   readonly questionId?: string | undefined;
   readonly accountId?: string | null | undefined;
   readonly isActive?: boolean | undefined;
@@ -56,6 +57,7 @@ export function KernelAiCompanionPanel({
   client,
   transcriptId,
   runId,
+  nodeId,
   questionId,
   accountId,
   isActive = true,
@@ -65,7 +67,7 @@ export function KernelAiCompanionPanel({
   onDisplayModeChange,
   onClose,
 }: KernelAiCompanionPanelProps) {
-  const isFormalQuestionMode = Boolean(runId && questionId);
+  const isFormalQuestionMode = Boolean(runId);
   const hasRouter = useContext(UNSAFE_LocationContext) !== null;
   const [storedDisplayMode, setStoredDisplayMode] =
     useAiCompanionDisplayMode(accountId);
@@ -270,9 +272,10 @@ export function KernelAiCompanionPanel({
         </TutorStatusBanner>
       ) : null}
 
-      {runId && questionId ? (
+      {runId ? (
         <KernelFormalQuestionAiSection
           runId={runId}
+          nodeId={nodeId}
           questionId={questionId}
           accountId={accountId}
           isActive={isActive}
