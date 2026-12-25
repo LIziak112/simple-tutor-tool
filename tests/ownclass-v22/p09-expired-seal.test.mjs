@@ -414,3 +414,37 @@ test('K07 班级已放榜，教师确认后空卷直达公布，仍有手批则�
   await confirm(room, params, 2);
   assert.deepEqual(changed(room, before), []);
 });
+
+test('K07 确认封存中途写入第二张卷失败，整批及回执回滚，原操作号恢复后只生效一次', async t => {
+  const room = await exam(t);
+  const runs = await clockPaper(room, 'batch_rollback', [student, peer]);
+  await begin(room, runs[0]);
+  await write(room, runs[0].runId, 'draft', { type: 'draft', i: 0, layer: 'exam', rev: 0, text: '未交草稿' });
+  t.mock.timers.setTime(cutoff);
+  const params = await preview(room, runs[0].cohortId, [2, 1, 0, 0, 0]);
+  const initial = runs.map(run => paperRecord(room, run));
+  // 仅本测试连接可见。只有另一张卷已经在同一事务内改为封卷才触发，和处理顺序无关。
+  room.svc.db.exec(`CREATE TEMP TRIGGER fail_second_seal BEFORE UPDATE OF state ON oc_runs
+    WHEN NEW.cohort_id='class_batch_rollback' AND json_extract(NEW.state,'$.phase')='SUBMITTED_FROZEN'
+      AND EXISTS (SELECT 1 FROM oc_runs r WHERE r.cohort_id=NEW.cohort_id AND r.id<>NEW.id
+                  AND json_extract(r.state,'$.phase')='SUBMITTED_FROZEN')
+    BEGIN SELECT RAISE(ABORT, 'second seal failed'); END`);
+  try {
+    await rejected(room, params, 'STATE_NOT_ALLOWED');
+    assert.deepEqual(runs.map(run => paperRecord(room, run)), initial);
+  } finally {
+    room.svc.db.exec('DROP TRIGGER temp.fail_second_seal');
+  }
+  assert.equal((await preview(room, params.id, [2, 1, 0, 0, 0])).version, params.version);
+  const receipt = await confirm(room, params, 2);
+  for (const run of runs) {
+    assert.equal(runStatus(room, run).phase, 'SUBMITTED_FROZEN');
+    assert.equal(governance(room, run, 'seal').length, 1);
+    assert.equal(evidence(room.db, run.runId, 'Attempt').length, 0);
+  }
+  assert.equal(governance(room, runs[0], 'freeze_draft').length, 1);
+  assert.equal(governance(room, runs[1], 'freeze_draft').length, 0);
+  const final = snapshot(room.db);
+  assert.deepEqual(await confirm(room, params, 2), receipt);
+  assert.deepEqual(changed(room, final), []);
+});
