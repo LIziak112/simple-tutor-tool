@@ -16,7 +16,9 @@ import { runIdToUuid } from '@/lib/uuid';
 import { createTestRuntime, TestPortalProvider } from '@/test/portal-fixture';
 import { KernelStudentAssignmentAttemptPage } from '../KernelAssignmentPage.js';
 import { KernelAttemptTimerPill } from '../KernelAttemptTimerPill.js';
-import { KernelAttemptWorkspace } from '../KernelAttemptWorkspace.js';
+import { inkDraftVault, resetInkDraftVaultForTest } from '../ink-vault/ink-draft-vault.js';
+import { draftStorageKey } from '../kernel-draft-journal.js';
+import { KernelAttemptWorkspace, resolveValidatedLocalScope } from '../KernelAttemptWorkspace.js';
 import { KernelRunPage } from '../KernelRunPage.js';
 import { KernelStudentAttemptPage } from '../KernelStudentAttemptPage.js';
 
@@ -117,6 +119,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetInkDraftVaultForTest();
   localStorage.clear();
   clearAttemptReadingPositionMemory();
   bindPracticePreferenceAccount(null);
@@ -410,6 +413,116 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     await waitFor(() => expect(onSubmitAttempt).toHaveBeenCalledTimes(1));
     expect(commandLog).toHaveLength(2);
     expect(commandLog[1]).toEqual({ nodeId: Q2, entries: [{ slotId: SLOT_ID, payload: { kind: 'explicit_blank' } }] });
+  });
+
+  function directRun(start: 'NOT_STARTED' | 'LOCKED_EXPIRED' | 'SUBMITTED_FROZEN' | 'RELEASED') {
+    const fixture = buildThreeQuestionFixture({ q3Submitted: start !== 'NOT_STARTED' });
+    const reads: unknown[] = [];
+    const writes: string[] = [];
+    const boots: string[] = [];
+    let extended = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      const phase = extended ? 'IN_PROGRESS' : start;
+      if (path === '/view/interaction') {
+        reads.push([init?.method, JSON.parse(String(init?.body))]);
+        return Response.json({
+          runId: RUN_ID, phase, effectiveReleased: phase === 'RELEASED',
+          allowedCommands: phase === 'NOT_STARTED' ? ['begin'] : extended ? ['attempt'] : [],
+          question: phase === 'NOT_STARTED' ? null : fixture.publicItemsList[0]?.publicPayload,
+        });
+      }
+      if (path === `/api/kernel/runs/${RUN_ID}/bootstrap`) {
+        boots.push(phase);
+        const view = fixture.buildView();
+        const nodes = Object.fromEntries(Object.entries(view.nodes).map(([id, node]) => [id, extended ? node : {
+          ...node, canStartNewAttempt: false, allowedCommands: [],
+        }]));
+        const deadlineRevision = extended ? 2 : 1;
+        return Response.json({ ok: true, value: {
+          runId: RUN_ID, namespaceId: NS_ID, principalId: STU_ID, learnerOpaqueId: 'opq_1', originErasureSeq: 0,
+          spec: fixture.spec, publicItems: fixture.publicItemsList,
+          initialView: {
+            ...view, nodes, deadlineRevision, projectionVersion: { ...view.projectionVersion, deadlineRevision },
+            runCompleted: phase === 'SUBMITTED_FROZEN' || phase === 'RELEASED', deadlinePassed: phase === 'LOCKED_EXPIRED',
+          },
+        } });
+      }
+      if (init?.method && init.method !== 'GET' &&
+        !['/portal/query', '/api/kernel/telemetry'].includes(path)) writes.push(path);
+      if (path.includes('/answer-drafts/')) return Response.json({ ok: true, value: { revision: 0, value: null } });
+      return Response.json({ ok: true, data: { revision: 0, value: null }, value: { items: {} } });
+    }));
+    render(
+      <TestPortalProvider><MemoryRouter initialEntries={['/s/runs/' + RUN_ID]}><Routes>
+        <Route path="/s/runs/:runId" element={
+          <KernelRunPage portal="student" headerTitle="函数练习" backHref="/s/tasks" backLabel="返回练习列表"
+            onSubmitAttempt={async () => { writes.push('交卷'); }} />
+        } />
+        <Route path="/s/tasks" element={<p>我的练习列表</p>} />
+      </Routes></MemoryRouter></TestPortalProvider>,
+    );
+    return { reads, writes, boots, extend: () => { extended = true; } };
+  }
+
+  it('K07 未开场直链明确练习标题并可原路返回，只有一次只读查询', async () => {
+    const page = directRun('NOT_STARTED');
+    expect(await screen.findByRole('button', { name: '开始作答' })).toBeEnabled();
+    expect(page.reads).toEqual([['POST', { run: RUN_ID }]]);
+    expect(page.writes).toEqual([]);
+    expect(page.boots).toEqual([]);
+    expect(screen.queryByText(/第一题题干/)).toBeNull();
+    expect.soft(screen.queryByText('函数练习')).toBeInTheDocument();
+    const back = screen.getByRole('link', { name: '返回练习列表' });
+    expect(back).toHaveAttribute('href', '/s/tasks');
+    fireEvent.click(back);
+    expect(await screen.findByText('我的练习列表')).toBeInTheDocument();
+    expect(page.writes).toEqual([]);
+    expect(page.boots).toEqual([]);
+  });
+
+  it('K07 已有题面的过期卷只读，不误报交卷，刷新后仍需真实延期才可续写原稿', async () => {
+    resetInkDraftVaultForTest();
+    const scope = resolveValidatedLocalScope({ namespaceId: NS_ID, principalId: STU_ID, runId: RUN_ID })!;
+    const key = draftStorageKey(scope, 'scalar', Q2 + ':' + SLOT_ID);
+    await inkDraftVault.ensureHydrated();
+    await inkDraftVault.writeStrict(key, JSON.stringify('17'));
+    const page = directRun('LOCKED_EXPIRED');
+    await screen.findByText(/第二题题干/);
+    expect(screen.getByText(/作答已截止/)).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
+    expect.soft(document.body.textContent).not.toContain('已交卷');
+    fireEvent.click(screen.getByRole('button', { name: '刷新作答状态' }));
+    await waitFor(() => expect(page.reads).toHaveLength(2));
+    expect(await screen.findByRole('button', { name: '刷新作答状态' })).toBeEnabled();
+    expect(screen.getByRole('textbox')).toBeDisabled();
+    expect(page.writes).toEqual([]);
+    expect.soft(inkDraftVault.readSync(key)).toBe(JSON.stringify('17'));
+    page.extend();
+    fireEvent.click(screen.getByRole('button', { name: '刷新作答状态' }));
+    expect(await screen.findByRole('button', { name: '交卷' })).toBeEnabled();
+    expect(screen.queryByText(/作答已截止|已交卷/)).toBeNull();
+    const input = screen.getByRole('textbox');
+    expect(input).toBeEnabled();
+    expect.soft(input).toHaveValue('17');
+    expect(page.reads).toEqual(Array(3).fill(['POST', { run: RUN_ID }]));
+    expect(page.boots).toEqual(['LOCKED_EXPIRED', 'IN_PROGRESS']);
+    expect(page.writes).toEqual([]);
+    fireEvent.change(input, { target: { value: '178' } });
+    expect(input).toHaveValue('178');
+  });
+
+  it.each(['SUBMITTED_FROZEN', 'RELEASED'] as const)('K07 已交卷 %s 仍显示只读结果，不能延期续写', async phase => {
+    const page = directRun(phase);
+    await screen.findByText(/第二题题干/);
+    expect(document.body.textContent).toContain('已交卷');
+    expect(document.body.textContent).toContain('只读');
+    expect(screen.getByRole('textbox')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /刷新作答状态|开始作答|^交卷$/ })).toBeNull();
+    expect(page.reads).toEqual([['POST', { run: RUN_ID }]]);
+    expect(page.boots).toEqual([phase]);
+    expect(page.writes).toEqual([]);
   });
 
   it('直接进入答卷时，首读失败不写入，开场回执丢失后用同一操作号重试', async () => {
