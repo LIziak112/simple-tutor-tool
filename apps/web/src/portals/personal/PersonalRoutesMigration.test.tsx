@@ -120,7 +120,7 @@ const LESSON_RESPONSES: Readonly<Record<string, unknown>> = {
   },
 };
 
-function stubLessonFetch(): string[] {
+function stubLessonFetch(failFirstOpen = false): string[] {
   const calls: string[] = [];
   vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
     const url = new URL(input, "http://localhost");
@@ -133,6 +133,10 @@ function stubLessonFetch(): string[] {
     }
     const lessonPayload = LESSON_RESPONSES[url.pathname];
     if (lessonPayload !== undefined) {
+      if (failFirstOpen && url.pathname.endsWith("/lesson/attempt")) {
+        failFirstOpen = false;
+        throw new TypeError("合成断网");
+      }
       return Response.json({ ok: true, data: lessonPayload });
     }
     const bootstrapMatch = /^\/api\/kernel\/runs\/([^/]+)\/bootstrap$/.exec(url.pathname);
@@ -251,6 +255,9 @@ describe("个人端漏切路由对齐与返回边界（Phase 1.1）", () => {
       "learning",
     );
 
+    const startBtn = await screen.findByRole("button", { name: "开始作答" });
+    expect(calls.filter(call => call.startsWith("POST "))).toEqual([]);
+    fireEvent.click(startBtn);
     const submitBtn = await screen.findByRole("button", { name: "确认交卷" });
     const backLink = await screen.findByRole("link", { name: "返回讲练概览" });
     expect(backLink).toHaveAttribute(
@@ -260,6 +267,7 @@ describe("个人端漏切路由对齐与返回边界（Phase 1.1）", () => {
 
     fireEvent.click(submitBtn);
     await screen.findByText("已交卷，当前为只读结果");
+    expect(screen.queryByRole("button", { name: "确认交卷" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "再做一次" }));
     await waitFor(() =>
@@ -269,6 +277,23 @@ describe("个人端漏切路由对齐与返回边界（Phase 1.1）", () => {
     expect(calls).toContain("POST /api/student/lectures/lec-1/lesson/attempt?courseId=course-9");
     expect(calls).toContain("POST /api/student/lectures/lec-1/lesson/submit?courseId=course-9");
     expect(calls).toContain("POST /api/student/lectures/lec-1/lesson/redo?courseId=course-9");
+    expect(calls.filter(call => call.startsWith("POST /api/student/lectures/"))).toHaveLength(3);
+  });
+
+  it("个人讲练开场断网后等待明确重试，只重发原课程的开场请求", async () => {
+    const calls = stubLessonFetch(true);
+    const target = "POST /api/student/lectures/lec-1/lesson/attempt?courseId=course-9";
+    renderInPersonalPortal("/p/learn/lectures/lec-1/lesson/run?courseId=course-9", "learning");
+    const start = await screen.findByRole("button", { name: "开始作答" });
+    expect(calls.filter(call => call.startsWith("POST "))).toEqual([]);
+    fireEvent.click(start);
+    expect(await screen.findByRole("alert")).toHaveTextContent("讲练打开失败");
+    expect(calls.filter(call => call.startsWith("POST "))).toEqual([target]);
+    expect(calls.some(call => call.endsWith("/bootstrap"))).toBe(false);
+    expect(screen.queryByRole("button", { name: "确认交卷" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("button", { name: "确认交卷" })).toBeEnabled();
+    expect(calls.filter(call => call.startsWith("POST /api/student/lectures/"))).toEqual([target, target]);
   });
 
   it("个人学习端 /p/learn/lectures/:id/lesson/run 无 courseId 时不带查询参数，缺失讲义 ID 时给出回退入口", async () => {
@@ -278,6 +303,9 @@ describe("个人端漏切路由对齐与返回边界（Phase 1.1）", () => {
       "learning",
     );
 
+    const startBtn = await screen.findByRole("button", { name: "开始作答" });
+    expect(calls.filter(call => call.startsWith("POST "))).toEqual([]);
+    fireEvent.click(startBtn);
     await screen.findByRole("button", { name: "确认交卷" });
     const backLink = await screen.findByRole("link", { name: "返回讲练概览" });
     expect(backLink).toHaveAttribute("href", "/p/learn/lectures/lec-plain/lesson");

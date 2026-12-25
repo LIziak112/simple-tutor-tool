@@ -189,7 +189,11 @@ describe("Kernel 与个人端练习反馈偏好联动与讲练隔离边界", () 
       </MemoryRouter>,
     );
 
+    const unitStart = await screen.findByRole("button", { name: "开始作答" });
+    expect(calls).toHaveLength(0);
+    fireEvent.click(unitStart);
     const unitRedo = await screen.findByRole("button", { name: "再做一次" });
+    expect(screen.queryByRole("button", { name: "交卷" })).toBeNull();
     fireEvent.click(unitRedo);
     await waitFor(() => expect(calls).toHaveLength(2));
     expect(calls[0]).toEqual({
@@ -218,7 +222,11 @@ describe("Kernel 与个人端练习反馈偏好联动与讲练隔离边界", () 
       </MemoryRouter>,
     );
 
+    const lessonStart = await screen.findByRole("button", { name: "开始作答" });
+    expect(calls).toHaveLength(0);
+    fireEvent.click(lessonStart);
     const lessonRedo = await screen.findByRole("button", { name: "再做一次" });
+    expect(screen.queryByRole("button", { name: "确认交卷" })).toBeNull();
     fireEvent.click(lessonRedo);
     await waitFor(() => expect(calls).toHaveLength(2));
     expect(calls[0]).toEqual({

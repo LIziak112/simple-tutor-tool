@@ -520,6 +520,7 @@ it('F-05: aborts whole-attempt /submit when pre-submit submit_delivery hits gate
 
 it('F-02 & F-05 across Assignment and Course shells on /s: guards unanswered required questions on manual submit, submits in place without remounting, and remounts on new redo runId', async () => {
   let asgnSubmitted = false;
+  const courseStarts: string[] = [];
   const order: string[] = [];
   const asgnRunA = createFakeRunServer({
     targetRunId: 'run_asgn_a',
@@ -601,6 +602,7 @@ it('F-02 & F-05 across Assignment and Course shells on /s: guards unanswered req
         return Response.json({ ok: true, value: asgnRunB.makeBootstrap() });
       }
       if (url.endsWith(`/api/student/courses/${courseId}/units/unit_1/attempt`)) {
+        courseStarts.push(init?.method ?? 'GET');
         return ok({
           attemptId,
           runId: 'run_course_a',
@@ -684,7 +686,11 @@ it('F-02 & F-05 across Assignment and Course shells on /s: guards unanswered req
       </Routes>
     </MemoryRouter>,
   );
+  const courseStart = await screen.findByRole('button', { name: '开始作答' });
+  expect(courseStarts).toEqual([]);
+  fireEvent.click(courseStart);
   const courseSubmit = await screen.findByRole('button', { name: '交卷' });
+  expect(courseStarts).toEqual(['POST']);
   const courseWorkspaceBefore = courseRender.container.querySelector('[data-slot="kernel-attempt-workspace"]');
   fireEvent.click(courseSubmit);
   await waitFor(() => expect(screen.queryByRole('button', { name: '交卷' })).toBeNull());

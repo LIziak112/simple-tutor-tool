@@ -93,6 +93,7 @@ function strictWrongPracticeStub(init: RequestInit | undefined, sink?: unknown[]
 }
 
 function buildReviewBootstrap(options?: {
+  readonly runCompleted?: boolean;
   readonly releaseQ1?: boolean; readonly releaseQ2?: boolean; readonly q1NodeId?: NodeId;
   readonly q2NodeId?: NodeId; readonly q1ShortId?: string; readonly q2ShortId?: string;
 }) {
@@ -151,7 +152,7 @@ function buildReviewBootstrap(options?: {
   };
 
   const initialView: ProjectedView = {
-    runId: RUN_ID, policyRevision: 1, deadlineRevision: 1, runCompleted: true, deadlinePassed: false,
+    runId: RUN_ID, policyRevision: 1, deadlineRevision: 1, runCompleted: options?.runCompleted ?? true, deadlinePassed: false,
     ...(releaseQ1 || releaseQ2 ? { summary: { summaryBasis: 'objective_only', numerator: 1, denominator: 2, breakdown: { objectiveCorrect: 1, selfAuthoredPassed: 0, pendingEval: 0, postRevealOnly: 0, explicitBlank: 0, unanswered: 0 } } } : {}),
     nodes,
   };
@@ -224,7 +225,7 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
         attemptBodies.push(JSON.parse(String(init.body ?? '{}')));
         return Response.json({ ok: true, data: { attemptId: ATTEMPT_ID, runId: RUN_ID, attemptNo: 2, submittedAt: null, feedbackMode: 'after_attempt', allowPerQuestionFeedback: true, allowedActions: { submit: true, redo: false } } });
       }
-      if (url.pathname === `/api/kernel/runs/${RUN_ID}/bootstrap`) return Response.json(buildReviewBootstrap({ releaseQ1: false, releaseQ2: false }));
+      if (url.pathname === `/api/kernel/runs/${RUN_ID}/bootstrap`) return Response.json(buildReviewBootstrap({ runCompleted: false, releaseQ1: false, releaseQ2: false }));
       return Response.json({ ok: true, data: { revision: 0, value: null, questions: [], tasks: [], nextCursor: null }, value: { items: {} } });
     }));
 
@@ -259,6 +260,7 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
       <Routes><Route path="/p/learn/courses/:id/units/:unitId" element={<PersonalCourseUnitPage />} /></Routes>
     ));
     expect(await screen.findByRole('button', { name: '继续上次作答' })).toBeInTheDocument();
+    expect(attemptBodies).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: '15 分钟' }));
     fireEvent.click(screen.getByRole('button', { name: '继续上次作答' }));
     await waitFor(() => expect(attemptBodies).toHaveLength(2));
@@ -271,10 +273,12 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     rememberLessonScrollPosition(LESSON_RUN_ID, 240);
     expect(readLessonScrollPosition(LESSON_RUN_ID)).toBe(240);
     const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+    const lessonStarts: string[] = [];
 
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), 'http://localhost');
       if (url.pathname.endsWith('/lesson/attempt')) {
+        lessonStarts.push(init?.method ?? 'GET');
         return Response.json({ ok: true, data: { attemptId: ATTEMPT_ID, runId: LESSON_RUN_ID, attemptNo: 1, submittedAt: null, feedbackMode: 'per_question', allowPerQuestionFeedback: true, allowedActions: { submit: true, redo: false } } });
       }
       if (url.pathname === `/api/kernel/runs/${LESSON_RUN_ID}/bootstrap`) return Response.json(buildLessonBootstrap());
@@ -284,7 +288,11 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     const sLesson = renderWithPortalEnv('student', `/s/lectures/${LECTURE_ID}/lesson/run`, (
       <Routes><Route path="/s/lectures/:id/lesson/run" element={<KernelStudentLessonRunPage />} /></Routes>
     ));
+    const studentStart = await screen.findByRole('button', { name: '开始作答' });
+    expect(lessonStarts).toEqual([]);
+    fireEvent.click(studentStart);
     const outlineNav = await screen.findByRole('navigation', { name: '讲练目录' });
+    expect(lessonStarts).toEqual(['POST']);
     expect(within(outlineNav).getByText('第一讲 函数单调性导读')).toBeInTheDocument();
     expect(within(outlineNav).getByText('概念引入')).toBeInTheDocument();
     expect(within(outlineNav).getByText('随堂第 1 题 · 单选')).toBeInTheDocument();
@@ -296,7 +304,11 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     const pLesson = renderWithPortalEnv('personal', `/p/learn/lectures/${LECTURE_ID}/lesson/run`, (
       <Routes><Route path="/p/learn/lectures/:id/lesson/run" element={<PersonalLessonRunPage />} /></Routes>
     ));
+    const personalStart = await screen.findByRole('button', { name: '开始作答' });
+    expect(lessonStarts).toEqual(['POST']);
+    fireEvent.click(personalStart);
     expect(await screen.findByRole('navigation', { name: '讲练目录' })).toBeInTheDocument();
+    expect(lessonStarts).toEqual(['POST', 'POST']);
     expect(pLesson.container.querySelectorAll('[data-slot="attempt-bottom-bar"]')).toHaveLength(0);
     expect(scrollToSpy).toBeDefined();
   });
@@ -426,7 +438,7 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     ));
 
     const summary = await screen.findByLabelText('交卷结果汇总');
-    expect(summary).toHaveTextContent('50%');
+    await waitFor(() => expect(summary).toHaveTextContent('50%'));
     expect(summary).toHaveTextContent('答对 1 / 2 题');
     expect(screen.getByLabelText('各题型模块得分明细')).toHaveTextContent('单选');
     expect(screen.getByText('正确项')).toBeInTheDocument();
