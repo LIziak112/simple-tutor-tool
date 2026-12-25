@@ -603,6 +603,9 @@ describe('Wave 1A — KernelAttemptResultSummary & KernelRunPage (B-M1, B-D9, H1
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/view/interaction')) {
+        return jsonRes({ runId, phase: 'IN_PROGRESS', allowedCommands: ['attempt', 'hint'], effectiveReleased: false });
+      }
       if (url.includes('/bootstrap')) {
         return jsonRes({ ok: true, value: { runId, namespaceId: NS_FIXTURE, principalId: 'stu_1', learnerOpaqueId: 'op_1', originErasureSeq: 1, spec, publicItems: [item], initialView } });
       }

@@ -412,14 +412,122 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(commandLog[1]).toEqual({ nodeId: Q2, entries: [{ slotId: SLOT_ID, payload: { kind: 'explicit_blank' } }] });
   });
 
+  it('直接进入答卷时，首读失败不写入，开场回执丢失后用同一操作号重试', async () => {
+    let reads = 0;
+    const writes: unknown[] = [];
+    const fixture = buildThreeQuestionFixture();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (path === '/view/interaction') {
+        if (++reads === 1) throw new TypeError('状态读取断网');
+        return Response.json({
+          runId: RUN_ID, phase: writes.length ? 'IN_PROGRESS' : 'NOT_STARTED',
+          allowedCommands: [writes.length ? 'attempt' : 'begin'], effectiveReleased: false,
+        });
+      }
+      if (path === '/write') {
+        writes.push(JSON.parse(String(init?.body)));
+        if (writes.length === 1) throw new TypeError('开场回执丢失');
+        return Response.json({ seq: 1, phase: 'IN_PROGRESS' });
+      }
+      if (path === `/api/kernel/runs/${RUN_ID}/bootstrap`) {
+        return Response.json({ ok: true, value: {
+          runId: RUN_ID, namespaceId: NS_ID, principalId: STU_ID, learnerOpaqueId: 'opq_1', originErasureSeq: 0,
+          spec: fixture.spec, publicItems: fixture.publicItemsList, initialView: fixture.buildView(),
+        } });
+      }
+      return Response.json({ ok: true, data: { revision: 0, value: null }, value: { items: {} } });
+    }));
+    render(<TestPortalProvider><MemoryRouter><KernelRunPage portal="student" runIdOverride={RUN_ID} /></MemoryRouter></TestPortalProvider>);
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法读取');
+    expect(writes).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    const start = await screen.findByRole('button', { name: '开始作答' });
+    expect(writes).toEqual([]);
+    fireEvent.click(start);
+    expect(await screen.findByRole('alert')).toHaveTextContent('未能确认');
+    expect(writes).toEqual([{ run: RUN_ID, command: { type: 'begin' }, nonce: expect.any(String) }]);
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await screen.findByText(/第一题题干/);
+    expect(reads).toBe(3);
+    expect(writes).toEqual([writes[0], writes[0]]);
+  });
+
+  it('换卷后丢弃旧卷在途状态，过期卷只在服务端确认延期后恢复作答', async () => {
+    const fixture = buildThreeQuestionFixture();
+    const runtime = createTestRuntime();
+    const previousRun = 'run_previous_direct';
+    let finishPrevious!: (response: Response) => void;
+    const previous = new Promise<Response>(resolve => { finishPrevious = resolve; });
+    const requests: string[] = [];
+    let refreshed = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (path === '/view/interaction') {
+        const { run } = JSON.parse(String(init?.body));
+        requests.push(run);
+        if (run === previousRun) return previous;
+        if (!refreshed) return Response.json({
+          runId: RUN_ID, phase: 'LOCKED_EXPIRED', allowedCommands: [], effectiveReleased: false, question: null,
+        });
+        return Response.json({ runId: RUN_ID, phase: 'IN_PROGRESS', allowedCommands: ['attempt'], effectiveReleased: false });
+      }
+      if (path.endsWith('/bootstrap')) {
+        requests.push(path);
+        return Response.json({ ok: true, value: {
+          runId: RUN_ID, namespaceId: NS_ID, principalId: STU_ID, learnerOpaqueId: 'opq_1', originErasureSeq: 0,
+          spec: fixture.spec, publicItems: fixture.publicItemsList, initialView: fixture.buildView(),
+        } });
+      }
+      if (path === '/write' || path.endsWith('/submit')) requests.push(path);
+      return Response.json({ ok: true, data: { revision: 0, value: null }, value: { items: {} } });
+    }));
+    const page = (runId: string) => (
+      <TestPortalProvider runtime={runtime}><MemoryRouter>
+        <KernelRunPage portal="student" runIdOverride={runId} onSubmitAttempt={async () => { requests.push('提交'); }} />
+      </MemoryRouter></TestPortalProvider>
+    );
+    const mounted = render(page(previousRun));
+    expect(requests).toEqual([previousRun]);
+    mounted.rerender(page(RUN_ID));
+    const refresh = await screen.findByRole('button', { name: '刷新作答状态' });
+    await act(async () => finishPrevious(Response.json({
+      runId: previousRun, phase: 'IN_PROGRESS', allowedCommands: ['attempt'], effectiveReleased: false,
+    })));
+    expect(requests).toEqual([previousRun, RUN_ID]);
+    expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
+    expect(screen.getByText(/作答已截止/)).toBeInTheDocument();
+    refreshed = true;
+    fireEvent.click(refresh);
+    await screen.findByText(/第一题题干/);
+    expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
+    expect(requests).toEqual([previousRun, RUN_ID, RUN_ID, `/api/kernel/runs/${RUN_ID}/bootstrap`]);
+  });
+
   it('④ 纯内核运行页未传 onSubmitAttempt 时隐藏交卷钮，作业页与错题页零双底栏叠压，且限时器到期自动触发一次交卷', async () => {
     const fixture = buildThreeQuestionFixture();
     const assignmentId = '22222222-2222-4222-8222-222222222222';
     const attemptId = '11111111-1111-4111-8111-111111111111';
+    const lifecycle: string[] = [];
+    const writes: unknown[] = [];
 
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/view/interaction') {
+        lifecycle.push('读取状态');
+        expect(JSON.parse(String(init?.body))).toEqual({ run: RUN_ID });
+        return Response.json({
+          runId: RUN_ID, phase: writes.length ? 'IN_PROGRESS' : 'NOT_STARTED',
+          allowedCommands: [writes.length ? 'attempt' : 'begin'], effectiveReleased: false,
+        });
+      }
+      if (url.pathname === '/write') {
+        lifecycle.push('开场');
+        writes.push(JSON.parse(String(init?.body)));
+        return Response.json({ seq: 1, phase: 'IN_PROGRESS' });
+      }
       if (url.pathname === `/api/kernel/runs/${RUN_ID}/bootstrap`) {
+        lifecycle.push('读取题面');
         return Response.json({
           ok: true,
           value: {
@@ -471,7 +579,13 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
         </MemoryRouter>
       </TestPortalProvider>,
     );
+    const start = await screen.findByRole('button', { name: '开始作答' });
+    expect(lifecycle).toEqual(['读取状态']);
+    expect(screen.queryByText(/第一题题干/)).toBeNull();
+    fireEvent.click(start);
     await screen.findByText(/第一题题干/);
+    expect(lifecycle).toEqual(['读取状态', '开场', '读取状态', '读取题面']);
+    expect(writes).toEqual([{ run: RUN_ID, nonce: expect.any(String), command: { type: 'begin' } }]);
     expect(standalone.container.querySelectorAll('[data-slot="attempt-bottom-bar"]')).toHaveLength(1);
     expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
     standalone.unmount();
