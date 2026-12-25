@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { lock, save } from '../../../packages/ownclass-l1/assets.mjs';
 import {
   countEntityQuestions,
@@ -9,6 +10,11 @@ import {
   safeJsonParse,
   sanitizePublicText,
 } from './portal-readonly-util.mjs';
+import { createLearnerProjectionEngine } from './portal-learner-projections.mjs';
+
+const submitRequest = z.strictObject({
+  runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
+});
 
 function distributeEqualWeights(count) {
   const n = Math.max(1, count);
@@ -22,8 +28,6 @@ function slotKindForQuestion(q) {
     ? 'auto'
     : 'manual';
 }
-
-import { createLearnerProjectionEngine } from './portal-learner-projections.mjs';
 
 export function createLearnerWriteHandler({ db, stores, core, projections, uuidMapper, kernelGateway }) {
   const { toContractUuid, fromContractUuid } = uuidMapper;
@@ -39,13 +43,63 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
     writeRunMetaJson,
     buildTeacherAttemptDetail,
     buildPendingMarks,
+    buildStudentContext,
     buildStudentRecords,
     buildStudentWrongQuestions,
     buildStudentNotebook,
   } = lp;
 
+  function latestRun(actor, cohortId, directRunId = null) {
+    const hit = get(
+      `SELECT r.id FROM oc_runs r LEFT JOIN run_order o ON o.rid=r.id
+       WHERE r.space=? AND r.student=? AND (r.cohort_id=? OR r.id=?)
+       ORDER BY o.seq DESC, r.id DESC LIMIT 1`,
+      actor.space, actor.id, cohortId, directRunId,
+    );
+    return hit ? kernelGateway.resolveRunRow(actor.space, hit.id) : null;
+  }
+
+  function matchesPractice(policy, source) {
+    return policy?.sourceType === source.sourceType
+      && fromContractUuid(policy.courseId) === fromContractUuid(source.courseId)
+      && fromContractUuid(policy.lectureId) === fromContractUuid(source.lectureId)
+      && Array.isArray(policy.unitIds) && policy.unitIds.length === 1 && policy.unitIds[0] === source.unitId;
+  }
+
+  function practiceCohortKey(space, source) {
+    const course = fromContractUuid(source.courseId);
+    const lecture = fromContractUuid(source.lectureId);
+    const key = source.sourceType === 'course'
+      ? `prac_crs_${course}_${source.unitId}`
+      : `prac_les_${lecture}_${source.unitId || 'main'}`;
+    const previous = get('SELECT CASE WHEN space_id=? THEN policy_json END AS policy FROM cohort_sessions WHERE cohort_id=?', space, key);
+    if (!previous || matchesPractice(safeJsonParse(previous.policy), source)) return key;
+    // 旧讲义键不含课程。保留已发卷的归属，其他课程另用独立的键。
+    const identity = JSON.stringify([space, source.sourceType, course, lecture, source.unitId]);
+    return 'prac_ctx_' + createHash('sha256').update(identity).digest('hex');
+  }
+
+  function resolveSubmission(actor, source, runId) {
+    const assignment = source.sourceType === 'assignment';
+    const cohortId = assignment ? source.assignmentId : practiceCohortKey(actor.space, source);
+    const row = runId === undefined
+      ? latestRun(actor, cohortId, assignment ? cohortId : null)
+      : kernelGateway.resolveRunRow(actor.space, runId);
+    if (!row || row.student !== actor.id) return null;
+    const policy = safeJsonParse(row.cohort_policy_json);
+    if (assignment) {
+      if (row.cohort_id !== cohortId && row.id !== cohortId) return null;
+      if (row.cohort_id && (!policy || (policy.sourceType ?? 'assignment') !== 'assignment')) return null;
+      return row;
+    }
+    if (row.cohort_id !== cohortId || !matchesPractice(policy, source)) return null;
+    const lineage = get('SELECT parent_entity_id FROM run_lineage WHERE run_id=? AND space_id=? AND principal_id=?',
+      row.id, actor.space, actor.id);
+    return lineage?.parent_entity_id === source.unitId ? row : null;
+  }
+
   function sealStudentRun(actor, runRow) {
-    const asStudent = { space: actor.space, id: runRow.student, role: 'student' };
+    const asStudent = { space: actor.space, id: actor.id, role: 'student' };
     const stBefore = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
     const nowIso = new Date().toISOString();
     if (!['SUBMITTED_FROZEN', 'RELEASED'].includes(stBefore.phase)) {
@@ -98,26 +152,17 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
   function ensurePracticeRun(actor, { sourceType, courseId = null, unitId, lectureId = null, forceNew = false, feedbackMode = 'after_attempt', questionIds = null }) {
     const entities = loadSpaceEntities(db, actor.space, { includeDeprecated: true });
     const entById = new Map(entities.map((e) => [e.id, e]));
-    const cohortKey =
-      sourceType === 'course'
-        ? `prac_crs_${fromContractUuid(courseId)}_${unitId}`
-        : sourceType === 'lesson'
-          ? `prac_les_${fromContractUuid(lectureId)}_${unitId || 'main'}`
-          : `prac_wrong_${randomUUID().slice(0, 12)}`;
+    const source = { sourceType, courseId, unitId, lectureId };
+    const cohortKey = sourceType === 'wrong'
+      ? `prac_wrong_${randomUUID().slice(0, 12)}`
+      : practiceCohortKey(actor.space, source);
 
     if (!forceNew && sourceType !== 'wrong') {
-      const existing = all(
-        `SELECT r.id FROM oc_runs r WHERE r.space=? AND r.student=? AND r.cohort_id=? ORDER BY r.id DESC`,
-        actor.space,
-        actor.id,
-        cohortKey,
-      );
-      if (existing.length > 0) {
-        const latest = kernelGateway.resolveRunRow(actor.space, existing[0].id);
+      const latest = latestRun(actor, cohortKey);
+      if (latest) {
         const st = safeJsonParse(latest.state, {});
         if (st.phase === 'IN_PROGRESS' || st.phase === 'NOT_STARTED' || sourceType === 'lesson') {
-          const started = kernelGateway.ensureRunStarted(latest);
-          return started;
+          return kernelGateway.ensureRunStarted(latest);
         }
       }
     }
@@ -242,24 +287,34 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
       for await (const b of req) chunks.push(b);
       return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
     };
+    const submit = async (source) => {
+      if (!['student', 'personal'].includes(actor.role)) {
+        sendErr(403, 'FORBIDDEN', '只能提交自己的作答');
+        return true;
+      }
+      const body = submitRequest.safeParse(await readJson());
+      const target = body.success && resolveSubmission(actor, source, body.data.runId);
+      if (!target) {
+        sendErr(404, 'NOT_FOUND', '作答记录不存在');
+        return true;
+      }
+      sendOk(buildAttemptPayload(actor, sealStudentRun(actor, target)));
+      return true;
+    };
 
     const asgMatch = /^\/api\/student\/assignments\/([^/]+)\/(session|attempt|submit)$/.exec(pathname);
     if (asgMatch) {
       if (!actor) { sendErr(401, 'UNAUTHORIZED', '请先登录'); return true; }
       const rawCohortOrRun = fromContractUuid(decodeURIComponent(asgMatch[1]));
       const action = asgMatch[2];
-      const runs = all(
-        `SELECT id FROM oc_runs WHERE space=? AND student=? AND (cohort_id=? OR id=?) ORDER BY id DESC`,
-        actor.space,
-        actor.id,
-        rawCohortOrRun,
-        rawCohortOrRun,
-      );
-      if (runs.length === 0) {
+      if (req.method === 'POST' && action === 'submit') {
+        return submit({ sourceType: 'assignment', assignmentId: rawCohortOrRun });
+      }
+      let runRow = latestRun(actor, rawCohortOrRun, rawCohortOrRun);
+      if (!runRow) {
         sendErr(404, 'ASSIGNMENT_NOT_FOUND', '作业不存在或未指派给你');
         return true;
       }
-      let runRow = kernelGateway.resolveRunRow(actor.space, runs[0].id);
       const pol = safeJsonParse(runRow.cohort_policy_json, {});
       const allowedFeedbackModes = pol.allowPerQuestionFeedback ? ['per_question', 'after_attempt'] : ['after_attempt'];
       const title = describeRunOrigin(actor.space, runRow).assignmentTitle || '课程作业';
@@ -296,13 +351,6 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
           runRow = kernelGateway.ensureRunStarted(runRow);
         }
         sendOk(buildAttemptPayload(actor, runRow));
-        return true;
-      }
-      if (req.method === 'POST' && action === 'submit') {
-        const body = await readJson();
-        const targetRow = body?.runId ? (kernelGateway.resolveRunRow(actor.space, body.runId) ?? runRow) : runRow;
-        const sealed = sealStudentRun(actor, targetRow);
-        sendOk(buildAttemptPayload(actor, sealed));
         return true;
       }
     }
@@ -366,11 +414,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         return true;
       }
       if (req.method === 'POST' && action === 'submit') {
-        const body = await readJson();
-        const runRow = body?.runId ? kernelGateway.resolveRunRow(actor.space, body.runId) : ensurePracticeRun(actor, { sourceType: 'course', courseId, unitId });
-        if (!runRow) { sendErr(404, 'NOT_FOUND', '练习不存在'); return true; }
-        sendOk(buildAttemptPayload(actor, sealStudentRun(actor, runRow)));
-        return true;
+        return submit({ sourceType: 'course', courseId, unitId });
       }
     }
 
@@ -380,12 +424,10 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
       const lectureId = decodeURIComponent(lessonMatch[1]);
       const action = lessonMatch[2];
       const unitId = parsedUrl.searchParams.get('unitId') || fromContractUuid(lectureId);
+      const source = { sourceType: 'lesson', courseId: parsedUrl.searchParams.get('courseId'), unitId, lectureId };
       if (req.method === 'POST' && (action === 'attempt' || action === 'redo')) {
         const runRow = ensurePracticeRun(actor, {
-          sourceType: 'lesson',
-          courseId: parsedUrl.searchParams.get('courseId'),
-          unitId,
-          lectureId,
+          ...source,
           forceNew: action === 'redo',
           feedbackMode: 'per_question',
         });
@@ -393,11 +435,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
         return true;
       }
       if (req.method === 'POST' && action === 'submit') {
-        const body = await readJson();
-        const runRow = body?.runId ? kernelGateway.resolveRunRow(actor.space, body.runId) : null;
-        if (!runRow) { sendErr(404, 'NOT_FOUND', '课堂练习不存在'); return true; }
-        sendOk(buildAttemptPayload(actor, sealStudentRun(actor, runRow)));
-        return true;
+        return submit(source);
       }
     }
 
@@ -412,43 +450,22 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
     const ctxMatch = /^\/api\/student\/attempts\/([^/]+)\/(context|review-facts|rubric-reviews)$/.exec(pathname);
     if (req.method === 'GET' && ctxMatch) {
       if (!actor) { sendErr(401, 'UNAUTHORIZED', '请先登录'); return true; }
-      const runRow = kernelGateway.resolveRunRow(actor.space, decodeURIComponent(ctxMatch[1]));
-      if (!runRow || runRow.student !== actor.id) { sendErr(404, 'NOT_FOUND', '作答记录不存在'); return true; }
+      const attemptId = decodeURIComponent(ctxMatch[1]);
       const subResource = ctxMatch[2];
+      if (subResource === 'context') {
+        const context = buildStudentContext(actor, attemptId, { includeQuestionFacts: true });
+        if (!context) { sendErr(404, 'NOT_FOUND', '作答记录不存在'); return true; }
+        sendOk(context);
+        return true;
+      }
+      const runRow = kernelGateway.resolveRunRow(actor.space, attemptId);
+      if (!runRow || runRow.student !== actor.id) { sendErr(404, 'NOT_FOUND', '作答记录不存在'); return true; }
       if (subResource === 'rubric-reviews') {
         sendOk({});
         return true;
       }
       const questions = kernelGateway.extractRunQuestions(runRow);
       const ledgers = kernelGateway.readLedgerMeta(runRow.id, questions.length);
-      if (subResource === 'context') {
-        const rec = buildStudentRecords(actor).records.find((r) => r.runId === runRow.id) ?? {
-          ...describeRunOrigin(actor.space, runRow),
-          attemptId: toContractUuid(runRow.id),
-          runId: runRow.id,
-          status: 'submitted',
-          score: null,
-          pendingCount: 0,
-          answersReleased: true,
-          startedAt: '2026-01-01T00:00:00.000Z',
-          submittedAt: '2026-01-01T00:00:00.000Z',
-        };
-        const questionFacts = questions.map((q, idx) => {
-          const info = inspectSlotState(runRow, idx, q, ledgers[idx]);
-          return {
-            nodeId: `node_${idx}`,
-            questionId: q.id,
-            questionKey: q.id,
-            questionRevisionId: info.responseId,
-            studentFlag: info.studentFlag,
-            changeCount: info.changeCount,
-            ink: info.ink,
-            ...(info.scratchEvidence ? { scratchEvidence: info.scratchEvidence } : {}),
-          };
-        });
-        sendOk({ ...rec, questionFacts });
-        return true;
-      }
       if (subResource === 'review-facts') {
         const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED' });
         const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase);
@@ -551,6 +568,7 @@ export function createLearnerWriteHandler({ db, stores, core, projections, uuidM
     handleLearnerMutateOp,
     buildTeacherAttemptDetail,
     buildPendingMarks,
+    buildStudentContext,
     buildStudentRecords,
     buildStudentWrongQuestions,
     buildStudentNotebook,

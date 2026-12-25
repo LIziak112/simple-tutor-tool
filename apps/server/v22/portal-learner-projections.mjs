@@ -504,6 +504,32 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
     };
   }
 
+  function buildStudentContext(actor, attemptId, { includeQuestionFacts = false } = {}) {
+    if (!['student', 'personal'].includes(actor.role) || typeof attemptId !== 'string') return null;
+    const runRow = kernelGateway.resolveRunRow(actor.space, attemptId);
+    if (!runRow || runRow.student !== actor.id) return null;
+    const state = JSON.parse(runRow.state);
+    if (state.phase === 'NOT_STARTED') return null;
+    const reader = actor.role === 'personal' ? { ...actor, role: 'student' } : actor;
+    const ledgers = kernelGateway.readLedgerMeta(runRow.id, state.slots.length);
+    const record = studentRecord(reader, runRow, describeRunOrigin(actor.space, runRow), ledgers);
+    if (!includeQuestionFacts) return record;
+    const questionFacts = kernelGateway.extractRunQuestions(runRow).map((q, idx) => {
+      const info = inspectSlotState(runRow, idx, q, ledgers[idx]);
+      return {
+        nodeId: `node_${idx}`,
+        questionId: q.id,
+        questionKey: q.id,
+        questionRevisionId: info.responseId,
+        studentFlag: info.studentFlag,
+        changeCount: info.changeCount,
+        ink: info.ink,
+        ...(info.scratchEvidence ? { scratchEvidence: info.scratchEvidence } : {}),
+      };
+    });
+    return { ...record, questionFacts };
+  }
+
   function buildStudentRecords(actor, params = {}) {
     const rows = all(
       `SELECT r.*, c.policy_json AS cohort_policy_json, c.entity_id AS cohort_entity_id
@@ -645,6 +671,7 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
     writeRunMetaJson,
     buildTeacherAttemptDetail,
     buildPendingMarks,
+    buildStudentContext,
     buildStudentRecords,
     buildStudentWrongQuestions,
     buildStudentNotebook,
