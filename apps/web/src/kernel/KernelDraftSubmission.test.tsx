@@ -194,7 +194,20 @@ it('flushes debounced scalar drafts to kernel-draft-journal local storage and aw
   let settled = false;
   const preparing = preparePwaUpdate().then((prepared) => { settled = true; return prepared; });
 
-  await waitFor(() => expect(putStarted).toHaveBeenCalledWith({ expectedRevision: 0, value: 'x = 12' }));
+  try {
+    await waitFor(() => expect(putStarted).toHaveBeenCalledTimes(1));
+    const clientMutationId: unknown = putStarted.mock.calls[0]?.[0]?.clientMutationId;
+    expect(clientMutationId).toMatch(/^\S(?:[\s\S]{0,126}\S)?$/);
+    expect(putStarted.mock.calls).toStrictEqual([[{ expectedRevision: 0, value: 'x = 12', clientMutationId }]]);
+  } catch (error) {
+    resolvePut?.(Response.json({ ok: true, data: { revision: 1, value: 'x = 12' } }));
+    try {
+      (await preparing).release();
+    } finally {
+      viewHandle.unmount();
+    }
+    throw error;
+  }
   expect(settled).toBe(false);
 
   resolvePut?.(Response.json({ ok: true, data: { revision: 1, value: 'x = 12', updatedAt: '2026-12-04T00:00:00.000Z' } }));
