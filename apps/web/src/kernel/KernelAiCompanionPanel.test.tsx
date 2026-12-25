@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OwnClassKernelClient } from '@ownclass/web-sdk';
 import {
   aiTaskCreateRequestSchema,
@@ -15,6 +15,9 @@ import {
   studentAiQueueSummaryKey,
 } from '@/features/student-ai/ai-queue-queries';
 import { runIdToUuid } from '@/lib/uuid';
+import { aiLearningFixture, aiPortalRequest } from '@/test/kernel-ai-learning-fixture';
+import { createTestRuntime, TestPortalProvider } from '@/test/portal-fixture';
+import { StudentQuestionContext } from './student-run-access';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -169,8 +172,10 @@ describe('KernelAiCompanionPanel chat history loading', () => {
 
 describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
   const RUN_ID = 'run_abc_123';
-  const QUESTION_ID = 'node_q1';
-  const ATTEMPT_ID = runIdToUuid(RUN_ID);
+  const QUESTION_ID = 'public_question_algebra';
+  const ATTEMPT_ID = '114a687e-224e-4066-8217-5a42efb8c422';
+  const questions = { node_q1: QUESTION_ID, node_q2: 'public_question_geometry' };
+  const lesson = () => aiLearningFixture({ runId: RUN_ID, attemptId: ATTEMPT_ID, questions });
   const TASK_1_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
   const TASK_2_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
 
@@ -215,11 +220,145 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     expect(runIdToUuid('11111111-1111-4111-8111-111111111111')).toBe(
       '11111111-1111-4111-8111-111111111111',
     );
-    // SHA-256("ownclass:run:run_abc_123") = e8159c6c6137f164bd056414b76e17912db8dc965a1a690bd101340f823618d2 (verified deterministic RFC 4122 format)
-    expect(ATTEMPT_ID).toMatch(
+    // 单独校验旧标识转换。正式助教的作答号由场次上下文提供。
+    expect(runIdToUuid(RUN_ID)).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/,
     );
-    expect(runIdToUuid(RUN_ID)).toBe(ATTEMPT_ID);
+    expect(runIdToUuid(RUN_ID)).toBe('6489d73d-a991-4f89-8090-6944ee6aa209');
+    expect(runIdToUuid(RUN_ID)).not.toBe(ATTEMPT_ID);
+  });
+
+
+  function formalPanel(runId = RUN_ID) {
+    return <KernelAiCompanionPanel client={makeSilentCognitiveClient()} transcriptId="help"
+      runId={runId} nodeId="node_q1" />;
+  }
+
+  function statusResponse(usable: boolean) {
+    const data: AiStatusData = {
+      resolution: usable ? { usable: true, mode: 'open_study', reason: 'teacher_default' }
+        : { usable: false, reason: 'assignment_closed' },
+      completed: !usable, channelDefault: 'mcp', connectionReady: true, firstUseRequired: false,
+      taskSummary: { total: 0, active: 0, unreadReplies: 0 },
+    };
+    return jsonResponse({ ok: true, data });
+  }
+
+  it('原无宿主输入、缺少题面、跨卷题面、重复题号和错误题号都不发出请求', () => {
+    const transport = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', transport);
+    const original = render(<KernelAiCompanionPanel client={makeSilentCognitiveClient()}
+      transcriptId="help" runId={RUN_ID} questionId="node_q1" />);
+    expect(screen.getByRole('alert')).toHaveTextContent('学习空间');
+    original.unmount();
+    const fixture = lesson();
+    const absent = render(<TestPortalProvider runtime={fixture.runtime}>{formalPanel()}</TestPortalProvider>);
+    expect(screen.getByRole('alert')).toHaveTextContent('无法确认当前题目');
+    absent.unmount();
+    const ambiguous = aiLearningFixture({
+      runId: RUN_ID, attemptId: ATTEMPT_ID, questions: { node_q1: QUESTION_ID, node_q2: QUESTION_ID },
+    });
+    const cases = [
+      { binding: { ...fixture.binding, runId: 'run_unrelated' }, questionId: QUESTION_ID },
+      { binding: ambiguous.binding, questionId: QUESTION_ID },
+      { binding: fixture.binding, questionId: 'node_q1' },
+    ];
+    for (const { binding, questionId } of cases) {
+      const view = render(<TestPortalProvider runtime={fixture.runtime}>
+        <StudentQuestionContext.Provider value={binding}>
+          <KernelAiCompanionPanel client={makeSilentCognitiveClient()} transcriptId="help"
+            runId={RUN_ID} nodeId="node_q1" questionId={questionId} />
+        </StudentQuestionContext.Provider>
+      </TestPortalProvider>);
+      expect(screen.getByRole('alert')).toHaveTextContent('无法确认当前题目');
+      view.unmount();
+    }
+    expect(fixture.requests).toEqual([]);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('已关场即使有真实作答身份和已完成标记也不发送伴学任务', async () => {
+    const fixture = lesson();
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const request = aiPortalRequest(input, init);
+      if (request?.op === 'student.aiStatus') return statusResponse(false);
+      if (request?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      throw new Error('不应读写任务');
+    }));
+    render(formalPanel(), { wrapper: fixture.Host });
+    expect(await screen.findByLabelText('本题求助问题')).toBeDisabled();
+    const send = screen.getByRole('button', { name: '发送求助' });
+    expect(send).toBeDisabled();
+    fireEvent.click(send);
+    expect(fixture.requests.map(r => r.op)).toEqual(['student.attemptContext', 'student.aiStatus', 'student.aiTasks']);
+  });
+
+  it('跨卷作答响应或未给出合法尝试号时停止，重试成功后只使用服务端尝试号和公开题号', async () => {
+    const contexts = [
+      { runId: 'run_another', attemptId: ATTEMPT_ID },
+      { runId: RUN_ID },
+      { runId: RUN_ID, attemptId: ATTEMPT_ID },
+    ];
+    const fixture = aiLearningFixture({
+      runId: RUN_ID, attemptId: ATTEMPT_ID, questions,
+      context: async () => jsonResponse({ ok: true, data: contexts.shift() }),
+    });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const request = aiPortalRequest(input, init);
+      if (request?.op === 'student.aiStatus') return statusResponse(true);
+      if (request?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      throw new Error('未授权请求');
+    }));
+    render(formalPanel(), { wrapper: fixture.Host });
+    for (let i = 1; i <= 2; i++) {
+      expect(await screen.findByRole('alert')).toHaveTextContent('无法核对本次作答');
+      expect(fixture.requests).toEqual(Array(i).fill({ op: 'student.attemptContext', params: { attemptId: RUN_ID } }));
+      fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    }
+    expect(await screen.findByLabelText('本题求助问题')).toBeEnabled();
+    expect(fixture.requests.slice(3)).toEqual([
+      { op: 'student.aiStatus', params: { attemptId: ATTEMPT_ID, questionId: QUESTION_ID } },
+      { op: 'student.aiTasks', params: { attemptId: ATTEMPT_ID, questionId: QUESTION_ID } },
+    ]);
+  });
+
+  it('切到另一卷时不采用旧作答身份，切到管理角色时丢弃仍在途的状态和列表', async () => {
+    const previousContext = Promise.withResolvers<Response>();
+    const pendingStatus = Promise.withResolvers<Response>();
+    const old = aiLearningFixture({
+      runId: RUN_ID, attemptId: ATTEMPT_ID, questions, context: () => previousContext.promise,
+    });
+    const next = aiLearningFixture({
+      runId: 'run_next', attemptId: 'b7697ec1-ea13-4cf5-af81-b6229c436b3a', questions,
+    });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const request = aiPortalRequest(input, init);
+      if (request?.op === 'student.aiStatus') return pendingStatus.promise;
+      if (request?.op === 'student.aiTasks') return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+      throw new Error('不应读取旧任务');
+    }));
+    const page = (fixture: ReturnType<typeof lesson>, runtime = fixture.runtime) => (
+      <TestPortalProvider runtime={runtime}>
+        <StudentQuestionContext.Provider value={fixture.binding}>
+          {formalPanel(fixture.binding.runId)}
+        </StudentQuestionContext.Provider>
+      </TestPortalProvider>
+    );
+    const mounted = render(page(old));
+    await waitFor(() => expect(old.requests).toHaveLength(1));
+    mounted.rerender(page(next));
+    await waitFor(() => expect(next.requests).toHaveLength(3));
+    await act(async () => {
+      previousContext.resolve(jsonResponse({ ok: true, data: { runId: RUN_ID, attemptId: ATTEMPT_ID } }));
+    });
+    expect(old.requests.map(r => r.op)).toEqual(['student.attemptContext']);
+    expect(screen.getByText(/正在加载本题助教/)).toBeInTheDocument();
+    const management = createTestRuntime({ portal: 'teacher', view: 'management', subject: { type: 'teacher', id: 't_other' } });
+    mounted.rerender(page(next, management));
+    await act(async () => { pendingStatus.resolve(statusResponse(true)); });
+    expect(screen.getByRole('alert')).toHaveTextContent('学习空间');
+    expect(screen.queryByLabelText('本题求助问题')).toBeNull();
+    expect(next.requests.map(r => r.op)).toEqual(['student.attemptContext', 'student.aiStatus', 'student.aiTasks']);
   });
 
   it('blocks composer when readStudentAiPolicy resolves usable=false on blind/unreleased attempts and emits zero memory requests', async () => {
@@ -233,12 +372,13 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     };
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: blockedStatus });
         }
-        if (url.includes('/api/student/ai/tasks?')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
         }
         throw new Error(`Unexpected URL: ${url}`);
@@ -250,8 +390,10 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
         client={makeSilentCognitiveClient()}
         transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
         runId={RUN_ID}
+        nodeId="node_q1"
         questionId={QUESTION_ID}
       />,
+      { wrapper: lesson().Host },
     );
 
     expect(
@@ -277,6 +419,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     };
     let tasks: AiTaskPublic[] = [];
     let messages: AiMessage[] = [];
+    const replyGate = Promise.withResolvers<void>();
     let detailPolls = 0;
     let openedCalls = 0;
 
@@ -284,14 +427,15 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: openStatus });
         }
-        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({ ok: true, data: { tasks, nextCursor: null } });
         }
-        if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
-          const req = aiTaskCreateRequestSchema.parse(JSON.parse(String(init.body)));
+        if (action?.op === 'student.createAiTask') {
+          const req = aiTaskCreateRequestSchema.parse(action.params);
           expect(req.attemptId).toBe(ATTEMPT_ID);
           expect(req.questionId).toBe(QUESTION_ID);
           expect(req.channel).toBe('inapp');
@@ -308,7 +452,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
           ];
           return jsonResponse({ ok: true, data: created }, 201);
         }
-        if (url === `/api/student/ai/tasks/${TASK_1_ID}` && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_1_ID) {
           detailPolls += 1;
           if (detailPolls >= 2 && tasks[0]?.status === 'created') {
             tasks = [
@@ -331,15 +475,16 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
               },
             ];
           }
+          if (detailPolls === 2) await replyGate.promise;
           return jsonResponse({ ok: true, data: { task: tasks[0], messages, facts: [] } });
         }
-        if (url === `/api/student/ai/tasks/${TASK_1_ID}/opened` && init?.method === 'POST') {
+        if (action?.op === 'student.openAiReply' && action.params.taskId === TASK_1_ID) {
           openedCalls += 1;
           tasks = [{ ...tasks[0]!, replyDeliveredAt: '2026-12-01T10:00:03.000Z' }];
           return jsonResponse({ ok: true, data: tasks[0] });
         }
-        if (url === `/api/student/ai/tasks/${TASK_1_ID}/followup` && init?.method === 'POST') {
-          const req = aiTaskFollowupRequestSchema.parse(JSON.parse(String(init.body)));
+        if (action?.op === 'student.followupAiTask' && action.params.taskId === TASK_1_ID) {
+          const req = aiTaskFollowupRequestSchema.parse(action.params.request);
           tasks = [
             {
               ...tasks[0]!,
@@ -368,42 +513,37 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
     const silentClient = makeSilentCognitiveClient();
 
-    const view = render(
+    const panel = (active: boolean) => (
       <QueryClientProvider client={queryClient}>
         <KernelAiCompanionPanel
           client={silentClient}
           transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
           runId={RUN_ID}
+          nodeId="node_q1"
           questionId={QUESTION_ID}
           readOnly
-          isActive={false}
+          isActive={active}
         />
-      </QueryClientProvider>,
+      </QueryClientProvider>
     );
-
+    const host = lesson();
+    const view = render(panel(false), { wrapper: host.Host });
+    expect(host.requests).toEqual([]);
+    expect(screen.queryByLabelText('本题求助问题')).toBeNull();
+    view.rerender(panel(true));
     const input = await screen.findByLabelText('本题求助问题');
     expect(input).not.toBeDisabled();
     fireEvent.change(input, { target: { value: '怎么合并同类项？' } });
     fireEvent.click(screen.getByRole('button', { name: '发送求助' }));
 
-    expect(
-      await screen.findByText('先合并同类项，再移项求解。'),
-    ).toBeInTheDocument();
-    // Hidden keepAlive surface (isActive=false) must NOT mark unread reply as opened yet
+    // 第二次轮询正在返回回信。切到后台以后，迟到的响应不应被标成已读。
+    await waitFor(() => expect(detailPolls).toBe(2));
+    view.rerender(panel(false));
+    await act(async () => { replyGate.resolve(); });
     expect(openedCalls).toBe(0);
-
-    view.rerender(
-      <QueryClientProvider client={queryClient}>
-        <KernelAiCompanionPanel
-          client={silentClient}
-          transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
-          runId={RUN_ID}
-          questionId={QUESTION_ID}
-          readOnly
-          isActive
-        />
-      </QueryClientProvider>,
-    );
+    expect(screen.queryByText('先合并同类项，再移项求解。')).toBeNull();
+    view.rerender(panel(true));
+    expect(await screen.findByText('先合并同类项，再移项求解。')).toBeInTheDocument();
 
     await waitFor(() => expect(openedCalls).toBe(1));
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: studentAiQueueSummaryKey });
@@ -437,13 +577,14 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: openStatus });
         }
-        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({ ok: true, data: { tasks: [task1, task2], nextCursor: null } });
         }
-        if (url === `/api/student/ai/tasks/${TASK_2_ID}` && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_2_ID) {
           return jsonResponse({
             ok: true,
             data: {
@@ -471,7 +612,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
             },
           });
         }
-        if (url === `/api/student/ai/tasks/${TASK_2_ID}/cancel` && init?.method === 'POST') {
+        if (action?.op === 'student.aiTaskAction' && action.params.taskId === TASK_2_ID && action.params.action === 'cancel') {
           task2 = { ...task2, status: 'cancelled', allowedActions: ['archive'] };
           return jsonResponse({ ok: true, data: task2 });
         }
@@ -485,10 +626,12 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
           client={makeSilentCognitiveClient()}
           transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
           runId={RUN_ID}
+          nodeId="node_q1"
           questionId={QUESTION_ID}
           isActive
         />
       </MemoryRouter>,
+      { wrapper: lesson().Host },
     );
 
     expect(
@@ -521,16 +664,17 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: openStatus });
         }
-        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
         }
-        if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
+        if (action?.op === 'student.createAiTask') {
           return createDeferred.promise;
         }
-        if (url === `/api/student/ai/tasks/${TASK_1_ID}` && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_1_ID) {
           const staleTask = makeTask({ channel: 'mcp', question: '旧题迟到创建的求助任务' });
           return jsonResponse({ ok: true, data: { task: staleTask, messages: [], facts: [] } });
         }
@@ -544,9 +688,10 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
         client={silentClient}
         transcriptId={`run_${RUN_ID}_node_q1`}
         runId={RUN_ID}
-        questionId="node_q1"
+        nodeId="node_q1"
         isActive
       />,
+      { wrapper: lesson().Host },
     );
 
     const input = await screen.findByLabelText('本题求助问题');
@@ -560,7 +705,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
         client={silentClient}
         transcriptId={`run_${RUN_ID}_node_q2`}
         runId={RUN_ID}
-        questionId="node_q2"
+        nodeId="node_q2"
         isActive
       />,
     );
@@ -620,13 +765,14 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.includes('/api/student/ai/status?')) {
+        const action = aiPortalRequest(input, init);
+        if (action?.op === 'student.aiStatus') {
           return jsonResponse({ ok: true, data: openStatus });
         }
-        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTasks') {
           return jsonResponse({ ok: true, data: { tasks: [currentTask], nextCursor: null } });
         }
-        if (url === `/api/student/ai/tasks/${TASK_1_ID}` && (!init?.method || init.method === 'GET')) {
+        if (action?.op === 'student.aiTaskDetail' && action.params.id === TASK_1_ID) {
           if (currentTask.status === 'created') {
             followupPollCount += 1;
             currentTask = { ...currentTask, status: 'dispatching', allowedActions: [] };
@@ -655,8 +801,8 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
             data: { task: currentTask, messages: currentMessages, facts: [] },
           });
         }
-        if (url === `/api/student/ai/tasks/${TASK_1_ID}/followup` && init?.method === 'POST') {
-          const req = aiTaskFollowupRequestSchema.parse(JSON.parse(String(init.body)));
+        if (action?.op === 'student.followupAiTask' && action.params.taskId === TASK_1_ID) {
+          const req = aiTaskFollowupRequestSchema.parse(action.params.request);
           followupMutations.push({ question: req.question, mutationId: req.mutationId });
           if (failFollowupCount > 0) {
             failFollowupCount -= 1;
@@ -688,9 +834,11 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
         client={makeSilentCognitiveClient()}
         transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
         runId={RUN_ID}
+        nodeId="node_q1"
         questionId={QUESTION_ID}
         isActive
       />,
+      { wrapper: lesson().Host },
     );
 
     expect(await screen.findByText('首轮回复：提取二次项系数。')).toBeInTheDocument();
