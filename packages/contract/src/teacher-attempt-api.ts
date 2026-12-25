@@ -481,6 +481,8 @@ export const pendingMarkCardSchema = teacherAttemptSourceSchema.extend({
   slotId: kernelIdField,
   /** Kernel slot verdict target unitId (`auto_${slotId}`) without overwriting source.unitId */
   targetUnitId: z.string().min(1),
+  /** 当前交付的批改版本。旧卡片缺少版本时应刷新后再批改。 */
+  latestCasRevision: z.number().int().nonnegative().optional(),
   /** 作答学生 id */
   studentId: z.uuid(),
   /** 学生姓名（students.displayName 当前值） */

@@ -449,17 +449,25 @@ export function createLearnerProjectionEngine({ db, uuidMapper, kernelGateway })
         const slot = settlement.slots[idx];
         if (!slot.submitted || slot.kind !== 'manual' || slot.bp !== null) return;
         const info = inspectSlotState(runRow, idx, q, ledgers[idx], slot);
+        const page = ledgers[idx].exam.data;
+        const delivery = page?.deliveries?.at(-1);
+        const nodeId = `node_${idx}`;
+        if (!delivery || delivery.runId !== runRow.id || delivery.nodeId !== nodeId ||
+            delivery.entries?.length !== 1 || !delivery.entries[0].slotId) return;
+        const { slotId } = delivery.entries[0];
+        const latestCasRevision = page.manualVerdict == null ? 0 : page.manualVerdict.casRevision;
         marks.push({
           ...origin,
-          id: `${info.deliveryId}:slot_0`,
+          id: `${delivery.factId}:${slotId}`,
           responseId: info.responseId,
           attemptId: toContractUuid(runRow.id),
           runId: runRow.id,
           questionId: q.id,
-          nodeId: `node_${idx}`,
-          deliveryId: info.deliveryId,
-          slotId: 'slot_0',
-          targetUnitId: 'auto_slot_0',
+          nodeId,
+          deliveryId: delivery.factId,
+          slotId,
+          targetUnitId: `auto_${slotId}`,
+          latestCasRevision,
           studentId: studentUuid,
           studentName: String(prof?.display_name || runRow.student),
           type: q.type,
