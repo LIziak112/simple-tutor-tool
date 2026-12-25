@@ -47,6 +47,7 @@ async function twoEditions(t, direct) {
 
 async function submission(room, tag, portal) {
   const run = 'run_' + tag;
+  const before = snapshot(room.reader);
   const page = await room.bootstrap(student, run);
   checkPublic(page.raw);
   const { id, stemMd } = page.publicItems[0].publicPayload;
@@ -55,6 +56,16 @@ async function submission(room, tag, portal) {
   const grader = await room.bootstrap(teacher, run);
   assert.deepEqual(grader.initialView.nodes[nodeId].feedback.assets.referenceAnswer,
     { kind: 'choice', index: tag === 'old' ? 1 : 0 });
+  assert.deepEqual(snapshot(room.reader), before);
+  assert.deepEqual(events(room.reader, run), []);
+  assert.equal(page.initialView.nodes[nodeId].allowedCommands.includes('submit_delivery'), false);
+  const { data: opened } = await room.json(student, '/write', { run, nonce: 'open', command: { type: 'begin' } });
+  assert.equal(opened.phase, 'IN_PROGRESS');
+  const started = await room.bootstrap(student, run);
+  assert.equal(started.initialView.nodes[nodeId].allowedCommands.includes('submit_delivery'), true);
+  assert.deepEqual(started.publicItems, page.publicItems);
+  assert.deepEqual(kinds(events(room.reader, run)), ['Govern']);
+  assert.equal(one(room.reader, run, 'Govern').seq, opened.seq);
   const [, submit] = portalCommands({ runId: run, nodeId, slotId: slots[0].slotId }, '1');
   const path = portal ? '/api/kernel/runs/' + run + '/commands' : '/exam/submit';
   const body = portal ? submit : { run, nonce: submit.operationId, answers: [{ slot: 0, answer: second }], seal: false };
@@ -82,8 +93,11 @@ async function checkGrade(room, { run, path, body, submit, portal, lockId }, bp)
     evaluations: [[bp, [attempt.seq]]], scores: [bp, bp, bp],
   });
   const lock = readLockedComponent(room.reader, lockId);
+  assert.equal(room.reader.prepare('SELECT errata_epoch FROM snapshot_locks WHERE lock_id=?').get(lockId).errata_epoch, 1);
+  assert.equal(view.slots[0].epoch, 0);
   for (const [row, authority, authorityWeight] of [[attempt, 'student', 1], [grades[0], 'deterministic', 5]]) {
-    assert.deepEqual([row.lock_id, row.skeleton.revision, row.skeleton.slot, row.errata_epoch], [lockId, lock.revision, 0, 0]);
+    assert.deepEqual([row.lock_id, row.skeleton.revision, row.skeleton.slot, row.errata_epoch, row.skeleton.errataEpoch],
+      [lockId, lock.revision, 0, 1, 1]);
     assert.deepEqual(row.skeleton.envelope, {
       authority, authorityWeight, exposure: 0, ai: 0, container: 'assignment', outputForm: 'recognition', studentFlag: null,
     });

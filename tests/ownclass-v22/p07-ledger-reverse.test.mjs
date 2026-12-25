@@ -95,18 +95,35 @@ test('P07 手批撤销同号重发及重启后仅返回原收据，页面和裁�
   assert.deepEqual(snapshot(room.db), stored);
 });
 
-test('P07 同一撤销号换成新的有效目标必须冲突，重放旧撤销不影响新批阅', async t => {
+async function changedTarget(t, legacy) {
   const { room, run, mark, revoke } = await verdict(t);
-  const first = await portal(room, revoke, teacher);
-  const next = await portal(room, { ...mark, operationId: 'second_mark', outcome: 'correct' }, teacher);
+  const seen = async () => (await readView(room, run, teacher)).nodes.node_0.feedback.unitVerdicts[0];
+  const initial = await seen();
+  assert.deepEqual([initial.latestCasRevision, initial.winningFactId], [1, revoke.revokedFactId]);
+  const original = legacy ? revoke : { ...revoke, expectedRevision: initial.latestCasRevision };
+  const first = await portal(room, original, teacher);
+  const after = await seen();
+  assert.equal(after.latestCasRevision, 2);
+  const retry = { ...mark, operationId: 'second_mark', outcome: 'correct' };
+  const empty = snapshot(room.db);
+  await portal(room, retry, teacher, 400);
+  assert.deepEqual(snapshot(room.db), empty);
+  const next = await portal(room, { ...retry, expectedRevision: after.latestCasRevision }, teacher);
   assert.notEqual(next.fact.factId, revoke.revokedFactId);
+  const latest = await seen();
+  assert.deepEqual([latest.latestCasRevision, latest.winningFactId], [3, next.fact.factId]);
   const current = snapshot(room.db);
   assert.equal(room.svc.core.inspect(owner, run).slots[0].bp, 10000);
-  const conflict = await portal(room, { ...revoke, revokedFactId: next.fact.factId }, teacher, 409);
+  const changed = { ...revoke, revokedFactId: next.fact.factId };
+  const conflict = await portal(room, legacy ? changed : { ...changed, expectedRevision: latest.latestCasRevision }, teacher, 409);
   assert.equal(conflict.error.code, 'WORKFLOW_MUTATION_CONFLICT');
-  assert.deepEqual((await portal(room, revoke, teacher)).fact, first.fact);
   assert.deepEqual(snapshot(room.db), current);
-});
+  assert.deepEqual((await portal(room, original, teacher)).fact, first.fact);
+  assert.deepEqual(snapshot(room.db), current);
+}
+
+test('P07 同一撤销号换成新的有效目标必须冲突，重放旧撤销不影响新批阅', t => changedTarget(t, true));
+test('P07 按教师所见版本撤销再评分，携新目标与新版重用旧撤销号也必须冲突', t => changedTarget(t, false));
 
 test('P07 两次新写自评都保留锁单和原答的非空概念，旧调用不要求操作号', async t => {
   const room = await classroom(t);

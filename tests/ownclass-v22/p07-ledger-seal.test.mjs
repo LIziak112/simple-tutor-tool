@@ -116,10 +116,11 @@ function checkFirstMark(room, origin, attempt, row) {
   const history = events(room.db, run);
   assert.equal(history[1].seq, attempt);
   assert.equal(history.at(-1).seq, row.seq);
-  assert.equal(row.errata_epoch, 0);
+  assert.equal(row.errata_epoch, 1);
+  assert.equal(history[1].errata_epoch, 1);
   const marks = snapshot(room.db).oc_marks.filter(m => m.run === run);
   assert.deepEqual(marks.map(m => [m.seq, m.slot, m.epoch, m.attempt, m.human]),
-    [[attempt, 0, 0, null, 0], [row.seq, 0, 0, attempt, 1]]);
+    [[attempt, 0, 1, null, 0], [row.seq, 0, 1, attempt, 1]]);
   if (origin === '/write') {
     assert.deepEqual(kinds(history), ['Govern', 'Attempt', 'Govern', 'Govern', 'Evaluate']);
     assert.equal(history[3].seq, ack.seq);
@@ -127,7 +128,7 @@ function checkFirstMark(room, origin, attempt, row) {
     assert.ok(attempt < ack.seq && ack.seq < row.seq);
     // 原生评价保留原文，门户事实由收据和页面共同指向同一笔评价。
     const payload = {
-      body: { type: 'Evaluate', attempt, epoch: 0, i: 0 },
+      body: { type: 'Evaluate', attempt, epoch: 1, i: 0 },
       envelope: { authority: 'teacher', exposure: 0, ai: 0, container: 'assignment' },
     };
     assert.deepEqual({
@@ -164,7 +165,7 @@ async function markPair(room, directFirst, restart, endpoint) {
   const receipt = await first();
   const row = one(room.db, run, 'Evaluate');
   assert.deepEqual([row.actor_role, row.bp, row.skeleton.slot, row.skeleton.errataEpoch, row.skeleton.parentSeqs],
-    ['teacher', 5000, 0, 0, [attempt]]);
+    ['teacher', 5000, 0, 1, [attempt]]);
   const { data } = await room.request(teacher, '/view/interaction', { run });
   assert.deepEqual([data.slots[0].bp, data.slots[0].epoch], [5000, 0]);
   recorded(room, 'grade');
@@ -221,7 +222,7 @@ async function nextRating(room, origin, reanswer) {
     attempt = (await write(room, run, 'b', { type: 'attempt', i: 0, answer: 'b' })).seq;
     const attempts = evidence(room.db, run, 'Attempt');
     assert.deepEqual(attempts.map(a => [a.seq, a.errata_epoch, JSON.parse(a.payload).body.cmd.answer]),
-      [[firstAttempt.seq, 0, 'a'], [attempt, 1, 'b']]);
+      [[firstAttempt.seq, 1, 'a'], [attempt, 1, 'b']]);
     assert.deepEqual(one(room.db, run, 'Evaluate'), first);
     const { manual, winner } = await teacherRating(room, attempt, 1, null);
     pending = [manual, winner.status, winner.winningLane, winner.winningFactId];
@@ -236,7 +237,9 @@ async function nextRating(room, origin, reanswer) {
   assert.deepEqual(rows[0], first);
   const second = rows[1];
   assert.ok(first.seq < ack.seq && ack.seq < second.seq);
-  assert.deepEqual([second.bp, second.errata_epoch, second.skeleton.parentSeqs], [bp, epoch, [attempt]]);
+  assert.deepEqual([second.bp, second.errata_epoch, second.skeleton.errataEpoch, second.skeleton.parentSeqs],
+    [bp, 1, 1, [attempt]]);
+  assert.deepEqual(JSON.parse(second.payload).body, { type: 'Evaluate', attempt, epoch: 1, i: 0 });
   const current = await teacherRating(room, attempt, epoch, bp);
   const committed = snapshot(room.db);
   await room.restart();
@@ -323,8 +326,8 @@ test('P07 自动判分与教师手批即使同号同分同期也不可互相冒�
   const auto = { ...grade, epoch: 1 };
   const first = await write(room, run, nonce, auto, teacher);
   const marks = evidence(room.db, run, 'Evaluate');
-  assert.deepEqual(marks.map(row => [row.actor_role, row.skeleton.errataEpoch, row.bp]),
-    [['deterministic', 0, 10000], ['deterministic', 1, 5000]]);
+  assert.deepEqual(marks.map(row => [row.actor_role, row.errata_epoch, row.skeleton.errataEpoch, row.bp]),
+    [['deterministic', 1, 1, 10000], ['deterministic', 2, 2, 5000]]);
   const committed = snapshot(room.db);
   const manual = { ...request, grades: [{ ...firstMark, epoch: 1 }] };
   conflict((await room.request(teacher, route, manual, 409)).data);

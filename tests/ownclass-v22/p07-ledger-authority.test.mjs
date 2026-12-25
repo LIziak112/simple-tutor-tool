@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readRunMarks, reduce } from '../../packages/ownclass-l3/flow.mjs';
-import { bootstrap, concepts, portalCommands, student, teacher } from './fixtures/p05-service-bench.mjs';
+import { bootstrap, concepts, portalCommands, readView, student, teacher } from './fixtures/p05-service-bench.mjs';
 import { classroom, evidence, one, portal, snapshot, write } from './fixtures/p07-ledger-room.mjs';
 
 const types = [
@@ -27,10 +27,12 @@ for (const [type, value, outputForm, fields] of types) {
       runs: [{ runId, studentId: student, entityId, lockId, cohortId, kinds: [kind] }],
     });
     assert.deepEqual(authored.data.createdRuns, [runId]);
+    const opened = await bootstrap(room, runId);
     const { data } = await room.request(student, '/api/kernel/runs/' + runId + '/bootstrap');
     const { publicItems, spec } = data.value;
     assert.equal(publicItems[0].publicPayload.questionType, type);
     const [{ nodeId, slots }] = spec.nodes;
+    assert.deepEqual(opened, { runId, nodeId, slotId: slots[0].slotId });
     const [hint, submit] = portalCommands({ runId, nodeId, slotId: slots[0].slotId }, value);
     assert.equal(one(room.db, runId, 'Govern').skeleton.envelope.exposure, 0);
     await portal(room, hint);
@@ -187,27 +189,50 @@ test('P07 旧纪元自动回包失效，教师改判胜过新自动分，重放�
     target: { scope: 'slot', deliveryId: delivered.fact.factId, slotId: submit.entries[0].slotId },
     lane: 'manual', outcome: 'partial', rationale: '保留部分得分',
   };
-  await portal(room, change, teacher);
+  const first = await portal(room, change, teacher);
   await write(room, run, 'publish', { type: 'publish' }, teacher);
   const view = async () => (await room.request(teacher, '/view/interaction', { run })).data;
   assert.equal((await view()).score, 5000);
-  await room.request(teacher, '/teacher/errata', {
-    entityId: 'q_auto', runs: [run], slot: 0, nonce: 'new_rules', newAutoBp: 0,
-  });
+  const correction = { entityId: 'q_auto', runs: [run], slot: 0, nonce: 'new_rules' };
+  const locked = () => room.db.prepare("SELECT * FROM snapshot_locks WHERE lock_id='lock_auto'").get();
+  const original = locked();
+  assert.equal(original.errata_epoch, 1);
+  const saved = snapshot(room.db);
+  const changes = () => room.svc.db.prepare('SELECT total_changes() AS n').get().n;
+  const count = changes();
+  await room.request(teacher, '/teacher/errata', { ...correction, newAutoBp: 0 }, 403);
+  assert.equal(changes(), count);
+  assert.deepEqual(snapshot(room.db), saved);
+  assert.deepEqual(locked(), original);
+  const descriptor = { type: 'choice', stemMd: '一加一等于几？', options: ['1', '2'], answers: { kind: 'choice', index: 0 } };
+  const { data } = await room.request(teacher, '/teacher/errata', { ...correction, descriptor });
+  assert.deepEqual(data.results, [{ runId: run, phaseAfterErrata: 'RELEASED', immediateAckPhase: 'RELEASED' }]);
+  assert.deepEqual(locked(), original);
   const late = { type: 'grade', i: 0, epoch: 0, bp: 9700 };
   const before = evidence(room.db, run, 'Evaluate');
   await write(room, run, 'late', late, teacher);
   assert.deepEqual(evidence(room.db, run, 'Evaluate'), before);
-  assert.deepEqual(before.map(e => [e.bp, e.skeleton.errataEpoch]), [[10000, 0], [5000, 0], [0, 1]]);
+  assert.deepEqual(before.map(e => [e.bp, e.errata_epoch, e.skeleton.errataEpoch]), [[10000, 1, 1], [5000, 1, 1], [0, 2, 2]]);
+  const attempt = one(room.db, run, 'Attempt');
+  for (const event of before) {
+    assert.deepEqual([event.lock_id, event.skeleton.revision, event.skeleton.parentSeqs],
+      ['lock_auto', original.rev, [attempt.seq]]);
+  }
   const latest = await view();
   const marks = readRunMarks(room.db, run);
   replay(marks, 1, 5000, true);
+  assert.deepEqual(marks.map(m => [m.epoch, m.errataEpoch]), [[0, 1], [0, 1], [0, 1], [1, 2]]);
   assert.deepEqual([latest.score, latest.needsHumanRecheck, latest.slots[0].bp, latest.slots[0].needsHumanRecheck],
     [5000, true, 5000, true]);
   assert.deepEqual(marks.slice(1).map(m => [m.weight, m.human]), [[5, false], [9, true], [5, false]]);
   assert.deepEqual(before.map(e => e.skeleton.envelope.authorityWeight), [5, 9, 5]);
-  const current = await portal(room, { ...change, operationId: 'confirm', outcome: 'correct' }, teacher);
+  const [seen] = (await readView(room, run, teacher)).nodes[submit.nodeId].feedback.unitVerdicts;
+  assert.deepEqual([seen.latestCasRevision, seen.winningFactId], [1, first.fact.factId]);
+  const current = await portal(room, {
+    ...change, operationId: 'confirm', outcome: 'correct', expectedRevision: seen.latestCasRevision,
+  }, teacher);
   assert.ok(current.fact.factId);
+  assert.equal(current.fact.casRevision, 2);
   const verified = await view();
   assert.deepEqual([verified.score, verified.needsHumanRecheck], [10000, false]);
   replay(readRunMarks(room.db, run), 1, 10000, false);
@@ -221,6 +246,7 @@ test('P07 锁单修订不随重答改变，评分只指向同一槽的最新尝�
   room.create(run);
   const lock = () => room.db.prepare("SELECT rev,errata_epoch FROM snapshot_locks WHERE lock_id='lock_manual'").get();
   const original = lock();
+  assert.equal(original.errata_epoch, 1);
   await write(room, run, 'open', { type: 'begin' });
   const a = await write(room, run, 'a', { type: 'attempt', i: 0, answer: '第一答' });
   const b = await write(room, run, 'b', { type: 'attempt', i: 0, answer: '第二答' });
@@ -232,7 +258,7 @@ test('P07 锁单修订不随重答改变，评分只指向同一槽的最新尝�
   assert.deepEqual(evaluation.skeleton.parentSeqs, [b.seq]);
   const rows = [...evidence(room.db, run, 'Attempt'), evaluation];
   assert.deepEqual(rows.map(e => [e.seq, e.errata_epoch, e.skeleton.errataEpoch, e.skeleton.revision]),
-    [[a.seq, 0, 0, original.rev], [b.seq, 1, 1, original.rev], [evaluation.seq, 1, 1, original.rev]]);
+    [[a.seq, 1, 1, original.rev], [b.seq, 1, 1, original.rev], [evaluation.seq, 1, 1, original.rev]]);
   const marks = readRunMarks(room.db, run);
   assert.deepEqual(marks.map(m => [m.seq, m.epoch]), [[a.seq, 0], [b.seq, 1], [evaluation.seq, 1]]);
   replay(marks, 1, 7400, false);

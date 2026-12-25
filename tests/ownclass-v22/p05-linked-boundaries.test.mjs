@@ -136,10 +136,12 @@ function reanswer(t) {
   const marks = attemptRows(db, 'main');
   const [one, two, score] = marks;
   assert.deepEqual(marks.map((r) => [r.slot, r.epoch, r.attempt, r.human, r.bp]),
-    [[0, 0, null, 0, null], [0, 1, null, 0, null], [0, 1, second.seq, 1, 7500]]);
+    [[0, 1, null, 0, null], [0, 1, null, 0, null], [0, 1, second.seq, 1, 7500]]);
+  assert.deepEqual(flow.readRunMarks(db, 'main').map((m) => [m.seq, m.epoch, m.errataEpoch]),
+    [[first.seq, 0, 1], [second.seq, 1, 1], [score.seq, 1, 1]]);
   assert.deepEqual([one.seq, two.seq], [first.seq, second.seq]);
   assert.ok(score.seq > receipt.seq && receipt.seq > other.seq);
-  assert.deepEqual(JSON.parse(score.payload).body, { type: 'Evaluate', attempt: second.seq, epoch, i: 0 });
+  assert.deepEqual(JSON.parse(score.payload).body, { type: 'Evaluate', attempt: second.seq, epoch: 1, i: 0 });
   assert.deepEqual(attemptRows(db, 'control'), control);
   assert.equal(core.inspect(teacher, 'main').slots[0].bp, 7500);
   assert.equal(core.inspect(teacher, 'control').slots[0].bp, null);
@@ -158,7 +160,7 @@ test('K01 手批重答按第二次尝试批 7500，另一场次同槽和重复�
   assert.equal(after.core.inspect(teacher, 'control').slots[0].bp, null);
 });
 
-test('K01 第二次实际作答的物理纪元及骨架均取当次评分关系纪元', (t) => {
+test('K01 重答只增加协议版本，两次作答的物理纪元与评分关系及骨架一致', (t) => {
   const { marks } = reanswer(t);
   assert.deepEqual(marks.map((r) => [r.errata_epoch, JSON.parse(r.skeleton_json).errataEpoch]),
     marks.map((r) => [r.epoch, r.epoch]));
@@ -361,9 +363,9 @@ test('K01 新接口 重开后只读原生重答和确证评分前驱，不串入
   const { reopen, second, marks, control } = reanswer(t);
   const { db } = reopen();
   const expected = [
-    [marks[0].seq, 'Attempt', 0, [], null],
+    [marks[0].seq, 'Attempt', 1, [], null],
     [second.seq, 'Attempt', 1, [], null],
-    [control[0].seq, 'Attempt', 0, [], null],
+    [control[0].seq, 'Attempt', 1, [], null],
     [marks[2].seq, 'Evaluate', 1, [second.seq], 7500],
   ];
   db.exec('PRAGMA query_only=ON');
@@ -996,10 +998,13 @@ function upgradedRun(t) {
   const { db, core } = active;
   assert.equal(flow.readLinkedEvent(db, 2).sourceVersion, 1);
   assert.equal(flow.readLinkedEvent(db, 2).skeleton.kind, 'Attempt');
+  assert.equal(flow.readLinkedEvent(db, 2).skeleton.errataEpoch, 0);
   assert.deepEqual(core.write(teacher, 'r', 'grade', { type: 'grade', i: 0, epoch: 0, bp: 7500 }),
     { seq: 3, phase: 'IN_PROGRESS' });
   const mark = flow.readLinkedEvent(db, 4);
   assert.deepEqual([mark.sourceVersion, mark.skeleton.parentSeqs, mark.skeleton.bp], [2, [2], 7500]);
+  assert.equal(mark.skeleton.errataEpoch, 1);
+  assert.deepEqual(mark.payload.body, { type: 'Evaluate', attempt: 2, epoch: 1, i: 0 });
   const original = db.prepare('SELECT * FROM causal_events ORDER BY seq').all();
   for (const seq of [2, 4]) kernel.redact(db, original[seq - 1].event_id);
   const opened = active.reopen();
@@ -1013,18 +1018,18 @@ test('K01 跨代场次 v1 尝试经 v2 手批，双擦重启后仍能核前驱�
   const { db, core, mark } = upgradedRun(t);
   const evidence = attemptRows(db, 'r');
   assert.deepEqual(evidence.map((m) => [m.seq, m.slot, m.attempt, m.epoch, m.human, m.bp]),
-    [[2, 0, null, 0, 0, null], [4, 0, 2, 0, 1, 7500]]);
+    [[2, 0, null, 0, 0, null], [4, 0, 2, 1, 1, 7500]]);
   const values = [];
   for (const read of [
     () => flow.readLinkedEvent(db, 4),
-    () => flow.readRunMarks(db, 'r').map((m) => [m.i, m.seq, m.epoch, m.attempt, m.human, m.bp]),
+    () => flow.readRunMarks(db, 'r').map((m) => [m.i, m.seq, m.epoch, m.errataEpoch, m.attempt, m.human, m.bp]),
     () => core.write(student, 'r', 'seal', { type: 'seal' }),
   ]) {
     try { values.push(read()); } catch (error) { values.push(error.message); }
   }
   assert.deepEqual(values, [
     { ...mark, payload: null },
-    [[0, 2, 0, undefined, undefined, undefined], [0, 4, 0, 2, true, 7500]],
+    [[0, 2, 0, 0, undefined, undefined, undefined], [0, 4, 0, 1, 2, true, 7500]],
     { seq: 5, phase: 'SUBMITTED_FROZEN' },
   ]);
   assert.deepEqual(attemptRows(db, 'r'), evidence);
@@ -1107,7 +1112,7 @@ test('K01 缺失评分边的对照 允许无评分边的命令和正式擦除后
   assert.deepEqual(erased.prepare('SELECT * FROM event_links').all(), []);
   assert.deepEqual(erased.prepare('SELECT * FROM oc_marks').all(), []);
   const edges = erased.prepare('SELECT * FROM erased_mark_edges ORDER BY seq').all();
-  assert.deepEqual(edges.map((e) => [e.seq, e.attempt, e.slot, e.epoch, e.human]), [[2, null, 0, 0, 0], [4, 2, 0, 0, 1]]);
+  assert.deepEqual(edges.map((e) => [e.seq, e.attempt, e.slot, e.epoch, e.human]), [[2, null, 0, 0, 0], [4, 2, 0, 1, 1]]);
   assert.deepEqual(flow.readLinkedEvent(erased, 4), { ...mark, payload: null });
   assert.deepEqual(flow.readRunMarks(erased, 'r'), []);
 });
