@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertComponent, lock, readLockSource, save, transaction } from '../packages/ownclass-l1/assets.mjs';
-import { appendImported, buildSkeleton, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../packages/ownclass-l2/kernel.mjs';
+import { appendImported, buildSkeleton, decodeEventJson, DETERMINISTIC_GRADER_ID, DETERMINISTIC_RULE_VERSION } from '../packages/ownclass-l2/kernel.mjs';
 import { reduce } from '../packages/ownclass-l3/flow.mjs';
 import {
   buildQuestionEntityFromDslOrPayload,
@@ -30,6 +30,23 @@ function prep(db, sql) {
 
 function importedEventId(prefix, sourceDb, table, ...primaryKey) {
   return `${prefix}:${sha256Hex(JSON.stringify([sourceDb, table, ...primaryKey]))}`;
+}
+
+function readSourceFact(row, origin) {
+  const body = decodeEventJson(row.fact_json);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('EVENT_SHAPE');
+  if (body.envelopeVersion !== 1 || body.payloadVersion !== 1) throw new Error('SCHEMA_VERSION');
+  if (body.factId !== row.fact_id || body.runId !== row.run_id || body.runSeq !== row.run_seq ||
+      body.kind !== row.kind || (body.nodeId ?? null) !== row.node_id || body.recordedAt !== row.recorded_at ||
+      (row.execution_id !== null && row.execution_id !== body.executionId)) {
+    throw new Error('EVENT_CONFLICT');
+  }
+  if (!origin || origin.kind !== row.kind || origin.node_id !== row.node_id || origin.recorded_at !== row.recorded_at ||
+      body.operationId !== origin.operation_id || (body.attemptId ?? null) !== origin.attempt_id) {
+    throw new Error('EVENT_CONFLICT');
+  }
+  if (!['delivery', 'verdict', 'observation'].includes(body.kind)) throw new Error('EVENT_KIND');
+  return body;
 }
 
 function fastLockSnapshot(wsDb, spaceId, entityId, lockId, weights) {
@@ -161,6 +178,25 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
 
   const tombstonedRunIds = new Set();
 
+  function readRunFacts(run, anchor) {
+    const rows = factsForRun.all(run.run_id);
+    if (!rows.length || anchor.runId === run.run_id) return rows.map(row => readSourceFact(row, row));
+
+    // 复制场次会重编索引中的操作号和尝试号。只用同一主体、同一原始场次和同序号的来源列核对这两项。
+    if (typeof anchor.runId !== 'string' ||
+        tombstones.isRunTombstoned(run.namespace_id, anchor.runId, run.learner_id, run.learner_opaque_id)) {
+      throw new Error('EVENT_CONFLICT');
+    }
+    const source = prep(mainRo, `SELECT f.run_seq, f.kind, f.node_id, f.recorded_at, f.operation_id, f.attempt_id
+      FROM runs r JOIN facts f ON f.run_id = r.run_id
+      WHERE r.run_id=? AND r.run_json=? AND r.namespace_id=? AND r.learner_id=? AND r.learner_opaque_id=?
+        AND r.spec_id=? AND r.spec_version=?`).all(
+      anchor.runId, run.run_json, run.namespace_id, run.learner_id, run.learner_opaque_id, run.spec_id, run.spec_version,
+    );
+    const bySeq = new Map(source.map(row => [row.run_seq, row]));
+    return rows.map(row => readSourceFact(row, bySeq.get(row.run_seq)));
+  }
+
   let runBatch = [];
   const flushRunBatch = (batch) => {
     if (batch.length === 0) return;
@@ -184,7 +220,8 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
 
     const spId = nsToSpaceId.get(runRow.namespace_id) ?? runRow.namespace_id;
     const hla = hlaForRun.get(runRow.run_id) ?? null;
-    const runJson = JSON.parse(runRow.run_json);
+    const runJson = decodeEventJson(runRow.run_json);
+    const facts = readRunFacts(runRow, runJson);
 
     const questionNodes = [];
     for (const node of spec.nodes ?? []) {
@@ -286,15 +323,13 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
     }
 
     const nodeIdxMap = new Map(questionNodes.map((q, idx) => [q.nodeId, idx]));
-    const facts = factsForRun.all(runRow.run_id);
     const subAudit = subAudForRun.get(runRow.namespace_id, runRow.run_id) ?? null;
     const isSubmitted = Boolean(hla?.submitted_at || subAudit || runRow.status === 'settled');
 
     let reviewReleasedByObs = false;
     let runExposure = 0;
-    for (const f of facts) {
-      const fj = JSON.parse(f.fact_json);
-      if (f.kind === 'observation') {
+    for (const fj of facts) {
+      if (fj.kind === 'observation') {
         if (fj.observationType === 'review_toggle' && fj.meta?.reviewReleased === true) reviewReleasedByObs = true;
         if (['hint_viewed', 'answer_revealed', 'reference_revealed'].includes(fj.observationType)) runExposure = Math.max(runExposure, 2);
       }
@@ -304,7 +339,7 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
     const reflectionsBySlot = new Map();
     for (const lm of lmForRun.all(runRow.namespace_id, runRow.run_id)) {
       const slotIdx = nodeIdxMap.get(lm.node_id) ?? 0;
-      const mj = JSON.parse(lm.metadata_json);
+      const mj = decodeEventJson(lm.metadata_json);
       const hUsed = Array.isArray(mj.hints_used) ? mj.hints_used.length : Number(mj.hints_used ?? mj.hintsUsed ?? 0);
       if (hUsed > 0) {
         hintsBySlot.set(slotIdx, hUsed);
@@ -436,12 +471,11 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
     const latestAttemptSeqBySlot = new Map();
     const attemptEpochCounterBySlot = new Map();
 
-    for (const f of facts) {
-      const fj = JSON.parse(f.fact_json);
-      const occurredMs = Date.parse(f.recorded_at);
-      const slotIdx = f.node_id !== null && nodeIdxMap.has(f.node_id) ? nodeIdxMap.get(f.node_id) : 0;
+    for (const fj of facts) {
+      const occurredMs = Date.parse(fj.recordedAt);
+      const slotIdx = nodeIdxMap.get(fj.nodeId) ?? 0;
 
-      if (f.kind === 'delivery') {
+      if (fj.kind === 'delivery') {
         const curEpoch = attemptEpochCounterBySlot.get(slotIdx) ?? 0;
         attemptEpochCounterBySlot.set(slotIdx, curEpoch + 1);
         slotsState[slotIdx].submitted = true;
@@ -459,7 +493,7 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
 
         const skel = buildSkeleton({ kind: 'Attempt', spaceId: spId, slot: slotIdx, errataEpoch: curEpoch, envelope: { authority: 'student', exposure: expLevel, ai: 0, container: hla?.source_type ?? 'assignment', studentFlag: flag } });
         const seq = appendImported(wsDb, {
-          eventId: `mig_att:${f.fact_id}`,
+          eventId: `mig_att:${fj.factId}`,
           lockId,
           conceptIds,
           spaceId: spId,
@@ -472,13 +506,13 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
         prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,NULL,?,0)').run(runRow.run_id, seq, slotIdx, curEpoch);
-        deliverySeqByFactId.set(f.fact_id, { seq, slotIdx, epoch: curEpoch, nodeId: f.node_id, entries: fj.entries });
+        deliverySeqByFactId.set(fj.factId, { seq, slotIdx, epoch: curEpoch, nodeId: fj.nodeId, entries: fj.entries });
         latestAttemptSeqBySlot.set(slotIdx, { seq, epoch: curEpoch });
-        recordMapped('ownclass.db', 'facts', f.fact_id, 'causal_events', String(seq), 'FACT_ATTEMPT');
-      } else if (f.kind === 'verdict') {
+        recordMapped('ownclass.db', 'facts', fj.factId, 'causal_events', String(seq), 'FACT_ATTEMPT');
+      } else if (fj.kind === 'verdict') {
         const delivInfo = deliverySeqByFactId.get(fj.target?.deliveryId);
         if (fj.target?.scope === 'slot' && (
-          !delivInfo || (f.node_id !== null && f.node_id !== delivInfo.nodeId) ||
+          !delivInfo || (fj.nodeId !== undefined && fj.nodeId !== delivInfo.nodeId) ||
           !delivInfo.entries.some((entry) => entry.slotId === fj.target.slotId)
         )) throw new Error('EVENT_CONFLICT');
         const rawRatio = typeof fj.score === 'number' ? fj.score : fj.outcome === 'correct' ? 1 : fj.outcome === 'incorrect' ? 0 : null;
@@ -490,37 +524,37 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
           if (isSelf) {
             const skel = buildSkeleton({ kind: 'EvaluateSelf', spaceId: spId, slot: delivInfo.slotIdx, errataEpoch: delivInfo.epoch, graderId: 'ownclass.student-self-review', ruleVersion: DETERMINISTIC_RULE_VERSION, parentSeqs: [delivInfo.seq], envelope: { authority: 'student', exposure: 2, ai: 0, container: hla?.source_type ?? 'assignment' } });
             const seq = appendImported(wsDb, {
-              eventId: `mig_self:${f.fact_id}`, lockId, spaceId: spId, conceptIds, actorRole: 'student',
+              eventId: `mig_self:${fj.factId}`, lockId, spaceId: spId, conceptIds, actorRole: 'student',
               errataEpoch: delivInfo.epoch, graderId: skel.graderId, ruleVersion: skel.ruleVersion, occurred: occurredMs, bp, skeleton: skel,
               payload: JSON.stringify({ selfReviewBp: bp }),
             });
             prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
             prep(wsDb, 'INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)').run(seq, runRow.run_id, delivInfo.slotIdx, delivInfo.seq, bp);
-            recordMapped('ownclass.db', 'facts', f.fact_id, 'slot_self_reviews', String(seq), 'FACT_SELF_VERDICT');
+            recordMapped('ownclass.db', 'facts', fj.factId, 'slot_self_reviews', String(seq), 'FACT_SELF_VERDICT');
           } else {
             slotsState[delivInfo.slotIdx].bp = bp;
             if (!isSubmitted) slotsState[delivInfo.slotIdx].unlocked = true;
             const skel = buildSkeleton({ kind: 'Evaluate', spaceId: spId, slot: delivInfo.slotIdx, errataEpoch: delivInfo.epoch, graderId: isManual ? 'ownclass.teacher-rubric' : DETERMINISTIC_GRADER_ID, ruleVersion: DETERMINISTIC_RULE_VERSION, parentSeqs: [delivInfo.seq], envelope: { authority: isManual ? 'teacher' : 'system', authorityWeight: isManual ? 9 : 5, exposure: runExposure, ai: 0, container: hla?.source_type ?? 'assignment' } });
             const seq = appendImported(wsDb, {
-              eventId: `mig_eval:${f.fact_id}`, lockId, spaceId: spId, conceptIds, actorRole: isManual ? 'teacher' : 'system',
+              eventId: `mig_eval:${fj.factId}`, lockId, spaceId: spId, conceptIds, actorRole: isManual ? 'teacher' : 'system',
               errataEpoch: delivInfo.epoch, graderId: skel.graderId, ruleVersion: skel.ruleVersion, occurred: occurredMs, bp, skeleton: skel,
               payload: JSON.stringify({ outcome: fj.outcome, diagnostics: fj.diagnosticTags ?? [] }),
             });
             prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
             prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,?,?,?)').run(runRow.run_id, seq, delivInfo.slotIdx, delivInfo.seq, delivInfo.epoch, isManual ? 1 : 0);
-            recordMapped('ownclass.db', 'facts', f.fact_id, 'causal_events', String(seq), 'FACT_VERDICT');
+            recordMapped('ownclass.db', 'facts', fj.factId, 'causal_events', String(seq), 'FACT_VERDICT');
           }
         } else {
-          recordMapped('ownclass.db', 'facts', f.fact_id, 'causal_events', runRow.run_id, 'FACT_PENDING_VERDICT');
+          recordMapped('ownclass.db', 'facts', fj.factId, 'causal_events', runRow.run_id, 'FACT_PENDING_VERDICT');
         }
       } else {
         const skel = buildSkeleton({ kind: fj.observationType === 'review_toggle' ? 'Govern' : 'ObserveAid', spaceId: spId, envelope: { authority: 'system', exposure: runExposure, ai: 0, container: hla?.source_type ?? 'assignment' } });
         const seq = appendImported(wsDb, {
-          eventId: `mig_obs:${f.fact_id}`, lockId, spaceId: spId, conceptIds, actorRole: 'system', occurred: occurredMs, bp: null, skeleton: skel,
+          eventId: `mig_obs:${fj.factId}`, lockId, spaceId: spId, conceptIds, actorRole: 'system', occurred: occurredMs, bp: null, skeleton: skel,
           payload: JSON.stringify({ observationType: fj.observationType }),
         });
         prep(wsDb, 'INSERT INTO event_links(seq,run,actor) VALUES(?,?,?)').run(seq, runRow.run_id, studentPid);
-        recordMapped('ownclass.db', 'facts', f.fact_id, 'causal_events', String(seq), 'FACT_OBSERVATION');
+        recordMapped('ownclass.db', 'facts', fj.factId, 'causal_events', String(seq), 'FACT_OBSERVATION');
       }
     }
 
@@ -541,7 +575,7 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         slotsState[slotIdx].submitted = true;
       }
       if (rr.final_json) {
-        const fj = JSON.parse(rr.final_json);
+        const fj = decodeEventJson(rr.final_json);
         const ratio = typeof fj.scoreRatio === 'number' ? fj.scoreRatio : typeof fj.maxScore === 'number' && fj.maxScore > 0 && typeof fj.score === 'number' ? fj.score / fj.maxScore : typeof fj.score === 'number' && fj.score <= 1 ? fj.score : 1;
         const bp = Math.max(0, Math.min(10000, Math.round(ratio * 10000)));
         slotsState[slotIdx].bp = bp;
@@ -555,7 +589,7 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         prep(wsDb, 'INSERT INTO oc_marks(run,seq,slot,attempt,epoch,human) VALUES(?,?,?,?,?,1)').run(runRow.run_id, eSeq, slotIdx, attInfo.seq, attInfo.epoch);
       }
       if (rr.self_json) {
-        const sj = JSON.parse(rr.self_json);
+        const sj = decodeEventJson(rr.self_json);
         const sBp = Math.max(0, Math.min(10000, Math.round((typeof sj.scoreRatio === 'number' ? sj.scoreRatio : sj.correct === true ? 1 : 0) * 10000)));
         const skeleton = buildSkeleton({
           kind: 'EvaluateSelf', spaceId: spId, slot: slotIdx, errataEpoch: attInfo.epoch,
@@ -728,6 +762,8 @@ export function migrateRunsAndEvidence(ctx, idState, assetState) {
         lock(wsDb, spId, le.lecture_id, spId, lockForEvent, [10000], stores);
       }
       if (lockForEvent) {
+        const payload = decodeEventJson(le.payload_json);
+        if (payload?.lectureId !== undefined && payload.lectureId !== le.lecture_id) throw new Error('EVENT_CONFLICT');
         const seq = appendImported(wsDb, {
           eventId: importedEventId('mig_lec', 'ownclass.db', 'host_lecture_events', le.namespace_id, le.student_id, le.lecture_id, le.event_id),
           lockId: lockForEvent, spaceId: spId, conceptIds: [], actorRole: 'student', occurred: Date.parse(le.recorded_at), bp: null,
@@ -779,7 +815,7 @@ export function migrateCognitiveAndCalibrations(ctx, idState, assetState) {
         continue;
       }
 
-      const parsed = JSON.parse(tr.content_json);
+      const parsed = decodeEventJson(tr.content_json);
       const category = classifyChatTranscript(tr.transcript_id, parsed);
       transcriptSplitCounts[category] += 1;
       const linkedRunId = parsed?.runId ?? parsed?.task?.runId ?? null;
@@ -887,6 +923,8 @@ export function migrateCognitiveAndCalibrations(ctx, idState, assetState) {
         recordQuarantined('ownclass.cognitive.db', 'exploration_trails', `${et.namespace_id}:${et.learner_opaque_id}:${et.trail_id}`, 'ORPHAN_EXPLORATION_TRAIL', et);
         continue;
       }
+      const trail = decodeEventJson(et.trail_json);
+      if (trail?.trailId !== undefined && trail.trailId !== et.trail_id) throw new Error('EVENT_CONFLICT');
       const lockForTr = ensureSpaceLockForPrincipal(spId, pid);
       const seq = appendImported(wsDb, {
         eventId: importedEventId('mig_trail', 'ownclass.cognitive.db', 'exploration_trails', et.namespace_id, et.learner_opaque_id, et.trail_id),

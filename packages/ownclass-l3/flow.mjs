@@ -146,12 +146,20 @@ function resolveMark(event, mark, run, parent) {
   return { sourceVersion, skeleton: { ...skeleton, kind, slot, errataEpoch: epoch, parentSeqs }, payload };
 }
 
+function needsRunMark(event) {
+  const s = event?.skeleton;
+  return s?.kind === 'Evaluate' && s.slot !== null && s.parentSeqs?.length === 1;
+}
+
 export function readLinkedEvent(db, seq) {
   const event = readEvent(db, seq);
   const mark = markAt(db, seq);
   if (!mark) {
     if (event?.sourceVersion < 2 && ['Evaluate', 'EvaluateSelf'].includes(event.skeleton.kind) &&
         event.skeleton.parentSeqs === null) throw new Error('LEGACY_SOURCE');
+    if (needsRunMark(event) && hasTable(db, 'event_links')) {
+      requireMatch(!_prep(db, 'SELECT 1 FROM event_links WHERE seq=? AND run IS NOT NULL').get(seq));
+    }
     return event;
   }
   const run = markRun(db, mark.run);
@@ -165,6 +173,14 @@ export function readLinkedEvent(db, seq) {
 }
 
 export function readRunMarks(db, runId, slot) {
+  // 只沿场次链接核对缺边。命令、自评和单独提交没有正式评分边，不能根据分值推断作答。
+  const unmatched = _prep(db, `SELECT l.seq FROM event_links l
+    LEFT JOIN oc_marks m ON m.seq=l.seq AND m.run=l.run
+    WHERE l.run=? AND m.seq IS NULL`).all(runId);
+  for (const { seq } of unmatched) {
+    const event = readEvent(db, seq);
+    requireMatch(event && (!needsRunMark(event) || (slot !== undefined && event.skeleton.slot !== slot)));
+  }
   const rows = slot === undefined
     ? _prep(db, liveMarks + ' WHERE m.run=? ORDER BY m.seq').all(runId)
     : _prep(db, liveMarks + ' WHERE m.run=? AND m.slot=? ORDER BY m.seq').all(runId, slot);
@@ -205,6 +221,7 @@ export function connect(db) {
     ) STRICT;
     CREATE TABLE IF NOT EXISTS run_order(seq INTEGER PRIMARY KEY AUTOINCREMENT, rid TEXT UNIQUE) STRICT;
     CREATE TABLE IF NOT EXISTS event_links(seq INTEGER PRIMARY KEY, run TEXT, actor TEXT) STRICT;
+    CREATE INDEX IF NOT EXISTS oc_event_links_run ON event_links(run,seq);
     CREATE TABLE IF NOT EXISTS oc_runs(
       id TEXT PRIMARY KEY,
       space TEXT,

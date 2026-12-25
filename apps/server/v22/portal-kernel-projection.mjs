@@ -2,8 +2,8 @@ import { studentAnswerFromScalar } from '@tutor/contract';
 import { createHash, randomUUID } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { evaluateDeterministicSlot, append, buildSkeleton } from '../../../packages/ownclass-l2/kernel.mjs';
-import { transaction } from '../../../packages/ownclass-l1/assets.mjs';
-import { loadSpaceEntities, resolveIsoTimestamp, safeJsonParse, sanitizePublicText } from './portal-readonly-util.mjs';
+import { readEntityComponents, readLockedComponent, readSpaceComponents, transaction } from '../../../packages/ownclass-l1/assets.mjs';
+import { resolveIsoTimestamp, safeJsonParse, sanitizePublicText } from './portal-readonly-util.mjs';
 
 const sha256Hex = (val) => createHash('sha256').update(val).digest('hex');
 
@@ -123,7 +123,7 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
 
   function resolveRunRow(spaceId, rawOrUuid) {
     const direct = get(
-      `SELECT r.*, l.public AS lock_public, l.restricted AS lock_restricted, l.weights AS lock_weights,
+      `SELECT r.*, l.weights AS lock_weights,
               c.policy_json AS cohort_policy_json, c.released AS cohort_released, c.deadline_ms AS cohort_deadline_ms, c.entity_id AS cohort_entity_id
        FROM oc_runs r
        JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
@@ -136,7 +136,7 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
     const mapped = fromContractUuid(String(rawOrUuid || ''));
     if (mapped && mapped !== rawOrUuid) {
       const hit = get(
-        `SELECT r.*, l.public AS lock_public, l.restricted AS lock_restricted, l.weights AS lock_weights,
+        `SELECT r.*, l.weights AS lock_weights,
                 c.policy_json AS cohort_policy_json, c.released AS cohort_released, c.deadline_ms AS cohort_deadline_ms, c.entity_id AS cohort_entity_id
          FROM oc_runs r
          JOIN snapshot_locks l ON l.lock_id = r.lock AND l.space_id = r.space
@@ -151,8 +151,9 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
   }
 
   function extractRunQuestions(runRow) {
-    const pub = safeJsonParse(runRow.lock_public, {});
-    const rest = safeJsonParse(runRow.lock_restricted, {});
+    const locked = readLockedComponent(db, runRow.lock);
+    if (!locked) throw new Error('EVENT_CONFLICT');
+    const { public: pub, restricted: rest } = locked;
     const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
     if (Array.isArray(rest?.questions) && rest.questions.length > 0) {
       return rest.questions.map((q, idx) => ({
@@ -171,22 +172,25 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
         slotKind: st.slots?.[idx]?.kind || 'manual',
       }));
     }
-    const entities = loadSpaceEntities(db, runRow.space, { includeDeprecated: true });
-    const entById = new Map(entities.map((e) => [e.id, e]));
     const targetKey = safeJsonParse(runRow.target, [])[2] || runRow.cohort_entity_id;
-    const parentEnt = entById.get(targetKey);
-    const items = parentEnt?.manifestSlot?.items ?? [];
+    // 只展开场次所在空间的母实体清单。跨空间锁中的子题编号可能与本地无关题目同名。
+    const parent = typeof targetKey === 'string' ? readEntityComponents(db, runRow.space, targetKey) : null;
+    const items = parent?.manifest?.items ?? [];
     if (items.length > 0 && items.length === st.slots.length) {
+      const ids = items.map((it) => it.entityId).filter((id) => typeof id === 'string');
+      const children = readSpaceComponents(db, runRow.space, { includeDeprecated: true, ids });
+      const byId = new Map(children.map(({ id, components }) => [id, components]));
       return items.map((it, idx) => {
-        const qe = entById.get(it.entityId);
-        const qr = qe?.restrictedSlot ?? {};
-        const qp = qe?.publicSlot ?? {};
+        const qe = byId.get(it.entityId);
+        const qr = qe?.restricted ?? {};
+        const qp = qe?.public ?? {};
+        const title = qe ? qr.title ?? qp.title ?? it.entityId : null;
         return {
-          id: String(qr.questionLocalId || qe?.id || it.entityId || `q_${idx + 1}`),
+          id: String(qr.questionLocalId || it.entityId || `q_${idx + 1}`),
           unitId: String(qr.unitId || targetKey || 'unit_default'),
           type: normalizeKernelType(qr.type || qp.type),
-          stemMd: String(qr.stemMd || qp.stemMd || qe?.title || `第 ${idx + 1} 题`),
-          publicStemMd: sanitizePublicText(String(qp.stemMd || qr.stemMd || qe?.title || `第 ${idx + 1} 题`), `第 ${idx + 1} 题`),
+          stemMd: String(qr.stemMd || qp.stemMd || title || `第 ${idx + 1} 题`),
+          publicStemMd: sanitizePublicText(String(qp.stemMd || qr.stemMd || title || `第 ${idx + 1} 题`), `第 ${idx + 1} 题`),
           options: Array.isArray(qr.options ?? qp.options)
             ? (qr.options ?? qp.options).map((o) => (typeof o === 'string' ? o : String(o?.text ?? '')))
             : undefined,
@@ -228,10 +232,9 @@ export function createKernelProjectionEngine({ db, stores, core, projections, uu
     return out;
   }
 
-  function buildRunSpecAndView(actor, runRow, portalRole = 'student') {
+  function buildRunSpecAndView(actor, runRow, portalRole = 'student', questions = extractRunQuestions(runRow)) {
     const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
     const pol = safeJsonParse(runRow.cohort_policy_json, {});
-    const questions = extractRunQuestions(runRow);
     const ledgers = readLedgerMeta(runRow.id, questions.length);
     const isTeacherView = portalRole === 'teacher' && (actor.role === 'teacher' || actor.role === 'personal');
     const sealed = st.phase === 'SUBMITTED_FROZEN' || st.phase === 'RELEASED';

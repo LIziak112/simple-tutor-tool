@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { fieldRegistry } from '../ownclass-l0/registry.js';
-import { authorityWeights, deliveryEntries, studentAnswer } from '../ownclass-l0/contracts-ledger.ts';
+import { authorityWeights, deliveryEntries, inkArtifact, studentAnswer } from '../ownclass-l0/contracts-ledger.ts';
 
 const { events } = fieldRegistry;
 const current = events.Event.versions[2].immutable;
@@ -76,8 +76,16 @@ function decode(raw, code = 'EVENT_SHAPE') {
   return value;
 }
 
-export function assertDeliveryEntries(entries) {
+export function decodeEventJson(raw) {
+  return decode(raw);
+}
+
+export function assertDeliveryEntries(entries, companionInk) {
   checkInput(entries);
+  if (companionInk !== undefined) {
+    checkInput(companionInk);
+    validate(inkArtifact, companionInk);
+  }
   return validate(deliveryEntries, entries);
 }
 
@@ -299,12 +307,14 @@ function reconcilePayload(s, payload, version, imported) {
   }
 }
 
-function reconcileImportedReview(s, payload, imported) {
+function reconcileImportedReview(s, payload, imported, version) {
   const reflection = s.eventId.startsWith('mig_ref:');
   const rubric = /^mig_rub_(self|final):/.exec(s.eventId);
   const score = payload?.scoreRatio;
   const note = s.kind === 'Synthesize' && payload && Object.hasOwn(payload, 'note');
-  if (!reflection && !rubric && score === undefined && !note) return;
+  // decodePayload 已按 Synthesize 的封闭声明核实完整六字段和类型。
+  const fullReflection = s.kind === 'Synthesize' && payload && Object.hasOwn(payload, 'sealedAt');
+  if (!reflection && !rubric && score === undefined && !note && !fullReflection) return;
   agree(imported && s.spaceId && s.recordedAt === s.occurredAt && s.slot !== null && !s.conceptIds.length);
   const env = s.envelope;
   if (reflection) {
@@ -313,7 +323,13 @@ function reconcileImportedReview(s, payload, imported) {
     agree(s.kind === 'Synthesize' && s.actorRole === 'student' && s.errataEpoch === 0);
     agree(env?.container === 'reflection' && env.authorityWeight === authorityWeights.student &&
       env.ai === 0 && env.exposure === 2 && env.studentFlag === null);
-    agree(payload === null || note || Object.hasOwn(payload, 'noteText'));
+    agree(payload === null || note || Object.hasOwn(payload, 'noteText') || fullReflection);
+    if (fullReflection && payload.sealedAt !== null) {
+      const sealedAt = Date.parse(payload.sealedAt);
+      if (!Number.isSafeInteger(sealedAt)) fail();
+      // v1 一律记录迁入观察时间。v2 已封存的反思以原封存时刻为准。
+      if (version === 2) agree(s.occurredAt === sealedAt);
+    }
     return;
   }
   agree(rubric && /^[a-zA-Z0-9._:-]+:[a-zA-Z0-9._:-]+$/.test(s.eventId.slice(rubric[0].length)));
@@ -447,7 +463,7 @@ export function eventView(fields, { version, lock, seq, recordedAt, pairedSeq, i
   }
   reconcilePayload(s, payload, version, imported);
   checkFacts(s, version);
-  reconcileImportedReview(s, payload, imported);
+  reconcileImportedReview(s, payload, imported, version);
   reconcileTranscript(s, payload, version, imported, source);
   return { sourceVersion: version, skeleton: s, payload };
 }

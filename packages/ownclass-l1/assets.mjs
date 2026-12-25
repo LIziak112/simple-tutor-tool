@@ -199,8 +199,18 @@ const legacyEntities = entityTable(lifecycleFields);
 const upgradedEntities = entityTable(lifecycleFields + 'component_schema_version INTEGER NOT NULL DEFAULT 0 CHECK(component_schema_version IN (0,2)),');
 const currentEntities = entityTable(lifecycleFields + 'component_schema_version INTEGER NOT NULL DEFAULT 2 CHECK(component_schema_version = 2),');
 
+// 仅复用本连接的固定查询语句。每次都重读表定义和正文，包括事务内的变更。
+const componentReads = new WeakMap();
+
+function prepareComponentRead(db, sql) {
+  if (!componentReads.has(db)) componentReads.set(db, new Map());
+  const statements = componentReads.get(db);
+  if (!statements.has(sql)) statements.set(sql, db.prepare(sql));
+  return statements.get(sql);
+}
+
 function componentLayout(db) {
-  const tables = db.prepare("SELECT name,sql FROM sqlite_schema WHERE name IN ('entities','entity_components')").all();
+  const tables = prepareComponentRead(db, "SELECT name,sql FROM sqlite_schema WHERE name IN ('entities','entity_components')").all();
   if (!tables.length) return null;
   const ddl = Object.fromEntries(tables.map(({ name, sql }) => [name, ddlTokens(sql)]));
   const dual = ddl.entity_components === dualSlots;
@@ -362,6 +372,39 @@ export function validateManifest(manifest) {
 
 const validators = new WeakMap();
 
+function componentVariants(schema) {
+  return schema.anyOf && Object.keys(schema).length === 1 ? schema.anyOf.flatMap(componentVariants) : [schema];
+}
+
+function compileComponent(schema) {
+  const groups = new Map();
+  if (schema.anyOf) {
+    // 只按声明中必填的 type 分组。同一类型的所有分支仍共同校验，不能丢掉任何外层约束。
+    for (const variant of componentVariants(schema)) {
+      const tag = variant.properties?.type;
+      const types = tag?.enum ?? [tag?.const];
+      if (variant.type !== 'object' || !variant.required?.includes('type') ||
+          !types.every((type) => typeof type === 'string')) {
+        groups.clear();
+        break;
+      }
+      for (const type of types) {
+        if (!groups.has(type)) groups.set(type, []);
+        groups.get(type).push(variant);
+      }
+    }
+  }
+  if (!groups.size) {
+    const validator = z.fromJSONSchema(schema);
+    return (body) => validator.safeParse(body).success;
+  }
+  const byType = new Map();
+  for (const [type, variants] of groups) {
+    byType.set(type, z.fromJSONSchema(variants.length === 1 ? variants[0] : { anyOf: variants }));
+  }
+  return (body) => byType.get(body?.type)?.safeParse(body).success;
+}
+
 function componentVersions(slot) {
   if (typeof slot !== 'string' || !Object.hasOwn(fieldRegistry.components, slot)) throw new Error('COMPONENT_SLOT');
   return fieldRegistry.components[slot].versions;
@@ -390,14 +433,14 @@ export function assertComponent(slot, body, sourceVersion = 2) {
   const versions = componentVersions(slot);
   if (!Number.isInteger(sourceVersion) || !Object.hasOwn(versions, sourceVersion)) throw new Error('SCHEMA_VERSION');
   const schema = versions[sourceVersion].body;
-  if (!validators.has(schema)) validators.set(schema, z.fromJSONSchema(schema));
+  if (!validators.has(schema)) validators.set(schema, compileComponent(schema));
   assertJsonData(body);
   if (slot === 'restricted') {
     checkRubric(body?.rubric);
     if (body?.manifest !== undefined) validateManifest(body.manifest);
   }
   if (slot === 'manifest') validateManifest(body);
-  if (!validators.get(schema).safeParse(body).success) throw new Error('COMPONENT_SHAPE');
+  if (!validators.get(schema)(body)) throw new Error('COMPONENT_SHAPE');
   if (slot === 'public') assertNoForbiddenPublicKeys(body);
   return body;
 }
@@ -425,24 +468,23 @@ function decodeSlots(rows, sourceVersion) {
 
 const projectOriginalPair = (q) => projectPublic(q, true);
 
-function verifyRevision(revision, slots, projections) {
+function verifyRevision(revision, slots, allowOriginalPair) {
   const pub = slots.get('public');
   const restricted = slots.get('restricted');
+  // 95461de0 扩展了公开投影，却保留了旧库的双槽表。两代原文都要逐字节匹配。
+  const projections = allowOriginalPair ? [projectOriginalPair, projectPublic] : [projectPublic];
   if (createHash('sha256').update(restricted.raw).digest('hex') !== revision ||
       !projections.some((project) => JSON.stringify(project(restricted.body)) === pub.raw)) {
     throw new Error('REVISION_MISMATCH');
   }
 }
 
-function readComponents(db, space, id, layout = componentLayout(db)) {
-  if (!layout) return null;
-  const rows = db.prepare(`
-    WITH target(space_id,id) AS (VALUES (?,?))
-    SELECT e.rev, ${layout.versioned ? 'e.component_schema_version' : '0'} AS sourceVersion, c.slot, c.body, ${validBody}
-    FROM target LEFT JOIN entities e USING(space_id,id) LEFT JOIN entity_components c USING(space_id,id)
-  `).all(space, id);
+function componentColumns(layout) {
+  return `e.rev, ${layout.versioned ? 'e.component_schema_version' : '0'} AS sourceVersion, c.slot, c.body, ${validBody}`;
+}
+
+function decodeEntity(rows, layout) {
   const { rev: revision, sourceVersion } = rows[0];
-  if (revision === null && rows[0].slot === null) return null;
   if (revision === null || rows[0].slot === null) throw new Error('COMPONENT_SHAPE');
   if (sourceVersion !== 2 && !(sourceVersion === 0 && layout.legacy)) throw new Error('SCHEMA_VERSION');
   const slots = decodeSlots(rows, sourceVersion);
@@ -450,8 +492,19 @@ function readComponents(db, space, id, layout = componentLayout(db)) {
   if (!isDeepStrictEqual(slots.get('restricted').body.manifest, slots.get('manifest')?.body)) {
     throw new Error('COMPONENT_SHAPE');
   }
-  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual ? [projectOriginalPair] : [projectPublic]);
+  verifyRevision(revision, slots, sourceVersion === 0 && layout.dual);
   return { revision, sourceVersion, slots };
+}
+
+function readComponents(db, space, id, layout = componentLayout(db)) {
+  if (!layout) return null;
+  const rows = prepareComponentRead(db, `
+    WITH target(space_id,id) AS (VALUES (?,?))
+    SELECT ${componentColumns(layout)}
+    FROM target LEFT JOIN entities e USING(space_id,id) LEFT JOIN entity_components c USING(space_id,id)
+  `).all(space, id);
+  if (rows[0].rev === null && rows[0].slot === null) return null;
+  return decodeEntity(rows, layout);
 }
 
 export function readComponent(db, space, id, slot) {
@@ -465,14 +518,47 @@ export function readComponent(db, space, id, slot) {
   };
 }
 
-export function readEntityComponents(db, space, id) {
-  const entity = readComponents(db, space, id);
-  if (!entity) return null;
+function componentBodies(entity) {
   return {
     public: entity.slots.get('public').body,
     restricted: entity.slots.get('restricted').body,
     manifest: entity.slots.get('manifest')?.body ?? null,
   };
+}
+
+export function readEntityComponents(db, space, id) {
+  const entity = readComponents(db, space, id);
+  return entity ? componentBodies(entity) : null;
+}
+
+export function readSpaceComponents(db, space, { includeDeprecated = false, ids } = {}) {
+  const params = [space];
+  if (ids !== undefined) {
+    if (!Array.isArray(ids)) throw new TypeError('INVALID_ENTITY_IDS');
+    const selected = new Set();
+    for (const id of ids) {
+      if (typeof id !== 'string') throw new TypeError('INVALID_ENTITY_IDS');
+      selected.add(id);
+    }
+    if (!selected.size) return [];
+    params.push(JSON.stringify([...selected]));
+  }
+  const layout = componentLayout(db);
+  if (!layout) throw new Error('LEGACY_SOURCE');
+  // 左连接保留缺槽的实体，目录和单条读取走同一套校验。
+  const rows = prepareComponentRead(db, `
+    SELECT e.id, e.lifecycle, e.superseded_by AS supersededBy, ${componentColumns(layout)}
+    FROM entities e LEFT JOIN entity_components c USING(space_id,id)
+    WHERE e.space_id=? ${includeDeprecated ? '' : "AND e.lifecycle != 'deprecated'"}
+      ${ids === undefined ? '' : 'AND e.id IN (SELECT value FROM json_each(?))'}
+    ORDER BY e.id
+  `).all(...params);
+  const grouped = Map.groupBy(rows, (row) => row.id);
+  return Array.from(grouped.values(), (group) => {
+    const { id, rev, lifecycle, supersededBy } = group[0];
+    const components = componentBodies(decodeEntity(group, layout));
+    return { id, rev, lifecycle, supersededBy, components };
+  });
 }
 
 export function readLockSource(db, space, id) {
@@ -484,7 +570,7 @@ export function readLockSource(db, space, id) {
 }
 
 export function readLockedComponent(db, lockId) {
-  const rows = db.prepare(`
+  const rows = prepareComponentRead(db, `
     WITH locked AS (SELECT rev,public,restricted FROM snapshot_locks WHERE lock_id=?),
     slots AS (
       SELECT rev,'public' AS slot,public AS body FROM locked
@@ -496,9 +582,8 @@ export function readLockedComponent(db, lockId) {
   const revision = rows[0].rev;
   const slots = decodeSlots(rows, fieldRegistry.version);
   // 锁没有独立版本。只有原双槽表可能同时留有最早的精简投影和升级后的完整投影。
-  const ddl = db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='entity_components'").get()?.sql;
-  const projections = ddl && ddlTokens(ddl) === dualSlots ? [projectOriginalPair, projectPublic] : [projectPublic];
-  verifyRevision(revision, slots, projections);
+  const ddl = prepareComponentRead(db, "SELECT sql FROM sqlite_schema WHERE type='table' AND name='entity_components'").get()?.sql;
+  verifyRevision(revision, slots, ddl && ddlTokens(ddl) === dualSlots);
   return { revision, public: slots.get('public').body, restricted: slots.get('restricted').body };
 }
 

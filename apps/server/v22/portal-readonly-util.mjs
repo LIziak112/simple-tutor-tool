@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { studentStemMd } from '@tutor/md-dsl';
-import { readComponent, readEntityComponents } from '../../../packages/ownclass-l1/assets.mjs';
+import { readComponent, readSpaceComponents } from '../../../packages/ownclass-l1/assets.mjs';
 
 const RFC_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -212,21 +212,14 @@ export function resolveEntityOrCohortTitle(db, spaceId, entityId, policyJson, fa
 }
 
 export function loadSpaceEntities(db, spaceId, { includeDeprecated = false, publicOnly = false } = {}) {
-  const rows = db
-    .prepare(
-      `SELECT e.id, e.rev, e.lifecycle, e.superseded_by AS supersededBy
-       FROM entities e
-       WHERE e.space_id=? ${includeDeprecated ? '' : "AND e.lifecycle != 'deprecated'"}
-       ORDER BY e.id`,
-    )
-    .all(spaceId);
-  return rows.map((r) => {
-    const { public: pub, restricted: rest, manifest } = readEntityComponents(db, spaceId, r.id);
-    const entity = { ...r, type: pub.type, title: pub.title ?? null, publicSlot: pub };
+  const rows = readSpaceComponents(db, spaceId, { includeDeprecated });
+  return rows.map(({ id, rev, lifecycle, supersededBy, components }) => {
+    const { public: pub, restricted: rest, manifest } = components;
+    const entity = { id, rev, lifecycle, supersededBy, type: pub.type, title: pub.title ?? null, publicSlot: pub };
     if (publicOnly) return entity;
     return {
       ...entity,
-      title: rest.title ?? pub.title ?? r.id,
+      title: rest.title ?? pub.title ?? id,
       restrictedSlot: rest,
       manifestSlot: manifest,
     };

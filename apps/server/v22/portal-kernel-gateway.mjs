@@ -68,9 +68,10 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
     return { runRow, isTeacher, originErasureSeq: tomb.originErasureSeq };
   }
 
-  function ensureRunStarted(runRow) {
+  function ensureRunStarted(runRow, questions) {
     const st = safeJsonParse(runRow.state, { phase: 'NOT_STARTED', slots: [] });
     if (st.phase === 'NOT_STARTED') {
+      if (!questions) extractRunQuestions(runRow);
       core.write({ space: runRow.space, id: runRow.student, role: 'student' }, runRow.id, `auto_begin:${runRow.id}`, { type: 'begin' });
       return resolveRunRow(runRow.space, runRow.id);
     }
@@ -215,8 +216,9 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
       const mode = bootMatch[2];
       const auth = authorizeRun(res, actor, rawRunId, portalHeader);
       if (!auth) return true;
-      const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow) : auth.runRow;
-      const built = buildRunSpecAndView(actor, activeRow, auth.isTeacher ? 'teacher' : 'student');
+      const questions = extractRunQuestions(auth.runRow);
+      const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow, questions) : auth.runRow;
+      const built = buildRunSpecAndView(actor, activeRow, auth.isTeacher ? 'teacher' : 'student', questions);
       if (mode === 'view') {
         sendKernelOk(res, built.view);
         return true;
@@ -319,30 +321,30 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
         }
         const st = safeJsonParse(auth.runRow.state, { phase: 'NOT_STARTED', slots: [] });
         // 自动开场会先落一条事实。已开场的请求沿用原封卷和收据检查顺序。
-        const openingEntries = st.phase === 'NOT_STARTED' ? assertDeliveryEntries(command.entries) : null;
-        const activeRow = ensureRunStarted(auth.runRow);
+        const openingEntries = st.phase === 'NOT_STARTED' ? assertDeliveryEntries(command.entries, command.companionInk) : null;
         if (['SUBMITTED_FROZEN', 'RELEASED'].includes(st.phase)) {
           sendKernelError(res, 409, 'STATE_NOT_ALLOWED', '该练习已交卷封存', false);
           return true;
         }
         const slotIdx = parseSlotIndex(command.nodeId);
-        const questions = extractRunQuestions(activeRow);
+        const questions = extractRunQuestions(auth.runRow);
         if (slotIdx < 0 || slotIdx >= questions.length) {
           sendKernelError(res, 400, 'VALIDATION_FAILED', '无效的题目节点', false);
           return true;
         }
+        const activeRow = ensureRunStarted(auth.runRow, questions);
         const opId = String(command.operationId || `op_${randomUUID()}`);
         const curPage = readJsonPage(activeRow.id, slotIdx, 'exam');
         const curObj = curPage.data && typeof curPage.data === 'object' ? curPage.data : {};
         const prevDeliveries = Array.isArray(curObj.deliveries) ? curObj.deliveries : [];
         const existingDel = prevDeliveries.find((d) => d.operationId === opId);
         if (existingDel) {
-          const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, activeRow.id), 'student');
+          const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, activeRow.id), 'student', questions);
           sendKernelOk(res, { fact: existingDel, view: built.view });
           return true;
         }
 
-        const entries = openingEntries ?? assertDeliveryEntries(command.entries);
+        const entries = openingEntries ?? assertDeliveryEntries(command.entries, command.companionInk);
         const firstPayload = entries[0]?.payload ?? { kind: 'explicit_blank' };
         let answerForEval = null;
         if (firstPayload.kind === 'scalar') answerForEval = firstPayload.value;
@@ -397,13 +399,14 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
         });
         projections.drainFacets();
         const refreshedRow = resolveRunRow(actor.space, activeRow.id);
-        const built = buildRunSpecAndView(actor, refreshedRow, 'student');
+        const built = buildRunSpecAndView(actor, refreshedRow, 'student', questions);
         sendKernelOk(res, { fact: deliveryFact, view: built.view });
         return true;
       }
 
       if (kind === 'record_observation') {
-        const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow) : auth.runRow;
+        const questions = extractRunQuestions(auth.runRow);
+        const activeRow = !auth.isTeacher ? ensureRunStarted(auth.runRow, questions) : auth.runRow;
         const st = safeJsonParse(activeRow.state, { phase: 'NOT_STARTED', slots: [] });
         if (st.phase === 'IN_PROGRESS' && (command.observationType === 'hint' || command.observationType === 'reveal')) {
           core.write(
@@ -419,7 +422,7 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
           observationType: command.observationType || 'hint',
           recordedAt: new Date().toISOString(),
         };
-        const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, activeRow.id), auth.isTeacher ? 'teacher' : 'student');
+        const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, activeRow.id), auth.isTeacher ? 'teacher' : 'student', questions);
         sendKernelOk(res, { fact, view: built.view });
         return true;
       }
@@ -454,7 +457,7 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
 
           const receipt = applyTeacherSlotVerdict({ runRow, asTeacher, slotIdx, bp, rationale, opId, questions });
           const refreshed = resolveRunRow(actor.space, runRow.id);
-          const built = buildRunSpecAndView(actor, refreshed, 'teacher');
+          const built = buildRunSpecAndView(actor, refreshed, 'teacher', questions);
           sendKernelOk(res, { fact: receipt, view: built.view });
           return true;
         }
@@ -475,7 +478,7 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
           }
           const receipt = revokeTeacherSlotVerdict({ runRow, hitSlot, questions });
           const refreshed = resolveRunRow(actor.space, runRow.id);
-          const built = buildRunSpecAndView(actor, refreshed, 'teacher');
+          const built = buildRunSpecAndView(actor, refreshed, 'teacher', questions);
           sendKernelOk(res, { fact: receipt, view: built.view });
           return true;
         }
@@ -486,11 +489,12 @@ export function createKernelGateway({ db, stores, core, projections, uuidMapper 
           sendKernelError(res, 403, 'UNAUTHORIZED', '仅教师可调整发布控制', false);
           return true;
         }
+        const questions = extractRunQuestions(auth.runRow);
         if (command.patch?.reviewReleased && auth.runRow.cohort_id) {
           core.publishCohort({ space: actor.space, id: actor.id, role: 'teacher' }, auth.runRow.cohort_id, String(command.operationId || randomUUID()));
         }
         projections.drainFacets();
-        const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, auth.runRow.id), 'teacher');
+        const built = buildRunSpecAndView(actor, resolveRunRow(actor.space, auth.runRow.id), 'teacher', questions);
         sendKernelOk(res, { fact: { factId: `ovr_${randomUUID().slice(0, 12)}` }, view: built.view });
         return true;
       }

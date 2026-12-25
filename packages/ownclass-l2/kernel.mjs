@@ -4,7 +4,7 @@ import { fieldRegistry } from '../ownclass-l0/registry.js';
 import { assertSubmissionAnswer, buildSkeleton, eventView, prepareWrite, storedFields } from './event-contracts.mjs';
 import { assets, ensureL1Columns, prepareComponentSchema, readLockedComponent, transaction } from '../ownclass-l1/assets.mjs';
 
-export { assertDeliveryEntries, buildSkeleton } from './event-contracts.mjs';
+export { assertDeliveryEntries, buildSkeleton, decodeEventJson } from './event-contracts.mjs';
 export { compileSlots, deprecateEntity, linkEdge, lock, save, validateManifest } from '../ownclass-l1/assets.mjs';
 
 assertValidatorCoverage();
@@ -232,6 +232,27 @@ function pairedSubmission(db, fields) {
   return pair.seq;
 }
 
+const nativeEventId = /^evt:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+// 已落盘的评分保留原前驱。旧通用事件擦除后仍是未知动作，不能拿来追加新评分。
+function storedGradeOfErasedEvent(event, parent) {
+  const { skeleton: s, payload } = event;
+  const p = parent.skeleton;
+  if (s.seq === null || s.kind !== 'Evaluate' || p.parentSeqs !== null || p.slot !== null || p.bp !== null) return false;
+  if (event.sourceVersion < 2) return true;
+  if (s.actorRole !== 'teacher' || !s.envelope || s.ruleVersion !== DETERMINISTIC_RULE_VERSION) return false;
+  if (s.slot === null) {
+    // eventView 已核对 review 配对查询所得的真实序号和骨架前驱。
+    return parent.sourceVersion === 0 && /^submit:[a-zA-Z0-9_-]{1,128}$/.test(p.eventId) &&
+      s.eventId === 'review:' + p.eventId && s.graderId === 'ownclass.teacher-rubric' &&
+      (payload === null || Array.isArray(payload.points));
+  }
+  // 原生场次只读保存在骨架中的明确引用，槽和场次仍由 L3 根据同序号评分边核验。
+  return nativeEventId.test(p.eventId) && nativeEventId.test(s.eventId) &&
+    (s.graderId === 'ownclass.teacher-rubric' || s.graderId === DETERMINISTIC_GRADER_ID) &&
+    (payload === null || payload.body?.attempt === p.seq);
+}
+
 function checkParents(db, event) {
   const { skeleton: s } = event;
   for (const parentSeq of s.parentSeqs ?? []) {
@@ -247,9 +268,8 @@ function checkParents(db, event) {
       if (p.errataEpoch !== s.errataEpoch || p.actorRole !== 'student' || p.recordedAt !== p.occurredAt ||
           (!linked && !/^mig_att:.+$/.test(p.eventId))) throw new Error('EVENT_CONFLICT');
     }
-    // 旧通用事件的正文已擦时，评分关系须由 L3 核验。L2 不据空字段猜测尝试。
     const unknown = parent.sourceVersion < 2 && p.kind === 'Event' && parent.payload === null;
-    if (unknown && event.sourceVersion < 2) continue;
+    if (unknown && storedGradeOfErasedEvent(event, parent)) continue;
     if (p.kind !== 'Attempt' || p.slot !== s.slot) throw new Error('EVENT_CONFLICT');
   }
 }

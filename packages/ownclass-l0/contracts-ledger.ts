@@ -79,8 +79,11 @@ const refFields = {
   contentHash: digest, sourceRef,
 };
 const refKeys = ['schemaVersion', 'artifactId', 'revision', 'driverId', 'driverVersion', 'contentHash', 'mimeType'] as const;
+export const inkArtifact = shape({
+  ...refFields, driverId: literal('ownclass.ink'), mimeType: literal('application/vnd.ownclass.ink+json+gzip'),
+}, refKeys);
 const artifact = either(
-  shape({ ...refFields, driverId: literal('ownclass.ink'), mimeType: literal('application/vnd.ownclass.ink+json+gzip') }, refKeys),
+  inkArtifact,
   shape({ ...refFields, driverId: literal('ownclass.annotation'), mimeType: literal('application/vnd.ownclass.annotation+json') }, refKeys),
 );
 const scalar = either(text, numeric, bool, array(text));
