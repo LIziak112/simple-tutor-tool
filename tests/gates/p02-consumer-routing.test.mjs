@@ -10,6 +10,7 @@ import {
   buildChangedDagNodes, buildFullDagNodes, collectChangedFiles, executeDag,
   loadExternalTestInputGlobs, planChangedVerification, resolveE2eContract,
 } from '../../scripts/run-verify-pipeline.mjs';
+import { gateTests } from './fixtures/p02-test-inventory.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const ink = 'tests/e2e/kernel-ink-pad-and-frontend-decoupling.test.mjs';
@@ -18,6 +19,8 @@ const driver = 'packages/ownclass-plugins/src/drivers/ink-artifact-driver.ts';
 const kit = 'packages/kits/ink-kit/src/index.ts';
 const cli = 'specs/statechart/cli.mjs';
 const kernel = 'packages/ownclass-l2/kernel.mjs';
+const loader = 'specs/statechart/live-ts-loader.mjs';
+const command = ['--disable-warning=ExperimentalWarning', '--experimental-transform-types', cli, '--regression'];
 
 async function changed(files, slice) {
   const opts = { cwd: repo, files, slice, concurrency: 4, bail: false };
@@ -118,8 +121,41 @@ test('Q02 单改 L1 或共享包时，构建后的单元池仍执行状态图回
   }
 });
 
+test('Q02 改动状态图加载器时，增量门禁只补一次读取它的调度测试', async (t) => {
+  const consumer = 'tests/gates/p02-consumer-routing.test.mjs';
+  const model = 'specs/verify-models.mjs';
+  const all = gateTests(repo);
+  const cases = [
+    [['specs/statechart/engine.mjs'], []],
+    [[loader], [consumer]],
+    [[loader, model], [consumer, 'tests/gates/p03-mutant-behavior.test.mjs']],
+    [[loader, 'scripts/run-verify-pipeline.mjs'], all],
+  ];
+  for (const slice of [false, true]) {
+    for (const [files, expected] of cases) {
+      await t.test((slice ? '--slice ' : '普通 ') + files.join(' + '), async () => {
+        const { plan, nodes } = await changed(files, slice);
+        const runs = (id) => nodes.filter((node) => node.id === id);
+        assert.ok(plan.runStatechart && plan.runModels && plan.runUnit);
+        assert.deepEqual(runs('gate:statechart').map((node) => node.args),
+          [command.map((arg) => arg === cli ? join(repo, cli) : arg)]);
+        assert.deepEqual(runs('gate:models').map((node) => node.args), [[join(repo, model)]]);
+        assert.deepEqual(runs('test:unit:nobuild').map((node) => node.args[0]), [join(repo, 'scripts/run-unit-nobuild.mjs')]);
+        for (const id of ['gate:statechart', 'gate:models', 'test:unit:nobuild', 'test:gates']) {
+          for (const node of runs(id)) {
+            assert.equal(node.cmd, process.execPath);
+            assert.deepEqual(node.deps, ['fast-build']);
+          }
+        }
+        assert.equal(plan.runTestGates, expected.length > 0);
+        if (plan.runTestGates) assert.deepEqual((plan.gateFiles ?? all).toSorted(), expected);
+        assert.deepEqual(runs('test:gates').map((node) => node.args), expected.length ? [['--test', ...expected]] : []);
+      });
+    }
+  }
+});
+
 test('Q02 状态图在冷构建完成后运行，失败时跳过旧产物，重试时读取新产物', async (t) => {
-  const command = ['--disable-warning=ExperimentalWarning', '--experimental-transform-types', cli, '--regression'];
   const { scripts } = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'));
   assert.equal(scripts['gate:statechart'], ['node', ...command].join(' '));
   for (const mode of ['全量', '普通', '--slice']) {
@@ -133,7 +169,6 @@ test('Q02 状态图在冷构建完成后运行，失败时跳过旧产物，重�
       write('package.json', '{"type":"module"}');
       write('tests/gates/probe.test.mjs', '');
       // 只用正式加载器和调度器，临时 CLI 从共享包读出实际命中的构建代号。
-      const loader = 'specs/statechart/live-ts-loader.mjs';
       write(loader, readFileSync(join(repo, loader)));
       write(cli, [
         "import { appendFileSync } from 'node:fs';",
