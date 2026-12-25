@@ -6,9 +6,10 @@ import { afterCommit } from '../ownclass-l1/transaction.mjs';
 import { assertEventMatch, createMarkReader } from './marks.mjs';
 import { conflict, createReceipts, digest, installReceipts } from './receipts.mjs';
 import { evidenceWriter, exposureFor, lockedQuestions, recordObservation } from './evidence.mjs';
-import { deliveryFact, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
+import { deliveryFact, frozenDrafts, gradeDelivery, prepareDelivery, readPage, writePage } from './delivery.mjs';
 import { createGradeBatch, createVerdictWriter, followsManualGrade } from './grading.mjs';
-import { start, step } from './run.mjs';
+import { releaseIfReady, start, step } from './run.mjs';
+import { createSettlementReader } from './settlement.mjs';
 
 const ok = (x) => {
   if (!x) throw new Error('INVALID_OR_DENIED');
@@ -31,7 +32,7 @@ export const DEFAULT_COHORT_POLICY = Object.freeze({
   workspaceFreeze: 'freeze_exam_on_seal',
 });
 
-export function reduce(weights, epochs, events, sealed) {
+export function reduce(weights, epochs, events, sealed, includeSlots = false) {
   ok(weights.every((w) => Number.isInteger(w) && w >= 0) && weights.reduce((a, b) => a + b, 0) === 10000);
   const all = new Map();
   for (const e of events) {
@@ -39,17 +40,20 @@ export function reduce(weights, epochs, events, sealed) {
     ok(!all.has(e.seq) || isDeepStrictEqual(all.get(e.seq), e));
     all.set(e.seq, e);
   }
-  const sorted = [...all.values()].sort((a, b) => a.seq - b.seq);
+  const bySlot = weights.map(() => []);
+  for (const e of [...all.values()].sort((a, b) => a.seq - b.seq)) bySlot[e.i].push(e);
+  const decisions = includeSlots ? weights.map(() => null) : null;
   let count = 0;
   let total = 0;
   let pending = false;
   let needs_human_recheck = false;
   for (const [i, w] of weights.entries()) {
-    const list = sorted.filter((e) => e.i === i);
+    const list = bySlot[i];
     const attempt = list.findLast((e) => e.attempt === undefined);
     if (!attempt) continue;
     count += 1;
     const frontier = new Map();
+    const channels = {};
     for (const e of list) {
       if (e.attempt !== attempt.seq) continue;
       ok(
@@ -61,6 +65,10 @@ export function reduce(weights, epochs, events, sealed) {
           e.epoch <= epochs[i],
       );
       if (!e.human && e.epoch < epochs[i]) continue;
+      if (includeSlots) {
+        const lane = e.human ? 'human' : 'auto';
+        if (!channels[lane] || e.weight >= channels[lane].weight) channels[lane] = e;
+      }
       for (const id of e.overrides ?? []) {
         const old = all.get(id);
         ok(id < e.seq && old?.attempt === attempt.seq && old.i === i);
@@ -69,6 +77,7 @@ export function reduce(weights, epochs, events, sealed) {
       frontier.set(e.seq, e);
     }
     const win = [...frontier.values()].sort((a, b) => b.weight - a.weight || b.seq - a.seq)[0];
+    if (includeSlots) decisions[i] = { attempt, win, ...channels };
     if (!win) {
       pending = true;
       continue;
@@ -84,10 +93,13 @@ export function reduce(weights, epochs, events, sealed) {
       : pending
         ? 'PENDING_EVAL'
         : 'EVALUATED';
-  return { status, score: status === 'EVALUATED' ? Math.round(total / 10000) : null, needs_human_recheck };
+  const result = { status, score: status === 'EVALUATED' ? Math.round(total / 10000) : null, needs_human_recheck };
+  return includeSlots ? { ...result, decisions } : result;
 }
 
-const { readLinkedEvent, readRunMarks, latestAttempt } = createMarkReader(_prep);
+const marks = createMarkReader(_prep);
+const { readLinkedEvent, readRunMarks, latestAttempt } = marks;
+export const { readRunSettlement, computeRunArbitration } = createSettlementReader(_prep, marks, reduce);
 export { readLinkedEvent, readRunMarks };
 
 export function connect(db, { deferDrain = false } = {}) {
@@ -508,12 +520,8 @@ export function connect(db, { deferDrain = false } = {}) {
     }
     if (type === 'seal' && prev.phase !== state.phase) {
       const questions = lockedQuestions(db, row);
-      for (const [slot, s] of state.slots.entries()) {
-        if (s.submitted) continue;
-        const attempt = record(actor, row, state, 'Attempt', {
-          slot, epoch: s.epoch, question: questions[slot], body: { type: 'Attempt', slot, ...freeze(slot) },
-        });
-        run('INSERT INTO oc_marks VALUES(?,?,?,NULL,?,0)', id, attempt, slot, s.epoch);
+      for (const draft of frozenDrafts(state.slots, freeze)) {
+        record(actor, row, state, 'Govern', { ...draft, question: questions[draft.slot] });
       }
     }
     const evaluated = type === 'confirm' || (type === 'grade' && prev.slots[i].bp === null && state.slots[i].bp !== null);
@@ -707,7 +715,8 @@ export function connect(db, { deferDrain = false } = {}) {
         });
         run('INSERT INTO slot_self_reviews(event_seq,run_id,slot,attempt_seq,bp) VALUES(?,?,?,?,?)', eventSeq, id, slot, parent.seq, bp);
         afterCommit(db, afterWrite);
-        return { ack: { eventSeq, attemptSeq: parent.seq, scoreSelf: bp, scoreAuto: state.slots[slot].kind === 'manual' ? null : state.slots[slot].bp } };
+        const scoreAuto = readRunSettlement(db, actor, id).slots[slot].scoreAuto ?? null;
+        return { ack: { eventSeq, attemptSeq: parent.seq, scoreSelf: bp, scoreAuto } };
       }).ack;
     });
   }
@@ -793,17 +802,15 @@ export function connect(db, { deferDrain = false } = {}) {
     const { slot: i, target, bp, epoch } = input;
     const cmd = { type: 'grade', i, epoch, bp };
     if (origin === 'write') return commitNativeVerdict(actor, row, token, cmd);
+    ok(row.state.slots[i].submitted);
     const verdict = writeVerdict(actor, row, token, input, origin);
     const state = structuredClone(row.state);
     const slot = state.slots[i];
     const seq = addMark(actor, row, state, cmd, true, verdict.payload);
-    Object.assign(slot, { bp, submitted: true, needs_human_recheck: false });
+    Object.assign(slot, { bp, needs_human_recheck: false });
     if (target && (row.policy.disclosure !== 'on_cohort_release' || row.cohort_released === 1)) state.published = true;
     const events = [];
-    if (state.phase === 'SUBMITTED_FROZEN' && state.published && state.slots.every(s => Number.isInteger(s.bp))) {
-      state.phase = 'RELEASED';
-      events.push('Govern.RunReleased');
-    }
+    releaseIfReady(state, events);
     saveState(actor, row, { state, events }, readRunMarks(db, id));
     notify(row, 'confirm', state, events);
     return { ack: { seq, phase: state.phase }, epoch, ...verdict.receipt };

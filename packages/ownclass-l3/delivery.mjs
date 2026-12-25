@@ -20,7 +20,7 @@ export function prepareDelivery(question, item) {
   let answer = item.answer;
   if (item.entries !== undefined) {
     if (!payload) throw new Error('INVALID_OR_DENIED');
-    answer = payload.kind === 'scalar' ? payload.value : payload.kind === 'artifact_ref' ? '[ink:' + payload.ref.artifactId + ']' : '';
+    answer = payload.kind === 'scalar' ? payload.value : payload.kind === 'artifact_ref' ? '[ink:' + payload.ref.artifactId + ']' : null;
   }
   if (answer === undefined) throw new Error('INVALID_OR_DENIED');
   assertSubmissionAnswer(answer);
@@ -40,6 +40,16 @@ export function gradeDelivery({ question, parsed, answer }) {
   if (!question || (!question.answers && !Object.hasOwn(question, 'answer'))) return null;
   const result = evaluateSlotOrShorthand(question, question.type ? parsed ?? undefined : answer);
   return result.bp === null ? null : result;
+}
+
+export function* frozenDrafts(slots, readPages) {
+  for (const [slot, { submitted, epoch }] of slots.entries()) {
+    if (submitted) continue;
+    const { snapshot, round } = readPages(slot);
+    if (!snapshot.rev && !round.rev) continue;
+    const cmd = { type: 'freeze_draft', i: slot, epoch };
+    yield { slot, epoch, body: { cmd, snapshot, round } };
+  }
 }
 
 export function deliveryFact(row, item, operationId, sequence, exposure) {

@@ -48,7 +48,7 @@ function resolveMark(event, mark, run, parent) {
 
 function needsRunMark(event) {
   const s = event?.skeleton;
-  return s?.kind === 'Evaluate' && s.slot !== null && s.parentSeqs?.length === 1;
+  return s?.slot != null && (s.kind === 'Attempt' || (s.kind === 'Evaluate' && s.parentSeqs?.length === 1));
 }
 
 // 与写命令共用连接上的预编译语句，不缓存场次数据或校验结果。
@@ -93,36 +93,44 @@ export function createMarkReader(prepare) {
     return resolveMark(event, mark, run, parent);
   }
 
-  function readRunMarks(db, runId, slot) {
+  function readRunEvidence(db, runId, slot) {
     // 只沿场次链接核对缺边。命令、自评和单独提交没有正式评分边，不能根据分值推断作答。
+    const selfReviews = [];
     const unmatched = prepare(db, `SELECT l.seq FROM event_links l
       LEFT JOIN oc_marks m ON m.seq=l.seq AND m.run=l.run
       WHERE l.run=? AND m.seq IS NULL`).all(runId);
     for (const { seq } of unmatched) {
       const event = readEvent(db, seq);
       assertEventMatch(event && (!needsRunMark(event) || (slot !== undefined && event.skeleton.slot !== slot)));
+      if (event.skeleton.kind === 'EvaluateSelf') selfReviews.push(event.skeleton);
     }
     const rows = slot === undefined
       ? prepare(db, liveMarks + ' WHERE m.run=? ORDER BY m.seq').all(runId)
       : prepare(db, liveMarks + ' WHERE m.run=? AND m.slot=? ORDER BY m.seq').all(runId, slot);
-    if (!rows.length) return [];
+    if (!rows.length) return { marks: [], selfReviews };
     const run = markRun(db, runId);
     const attempts = new Map();
     const hasErased = hasTable(db, 'erased_mark_edges');
-    return rows.map((mark) => {
+    const marks = rows.map((mark) => {
       const { seq, attempt, epoch, human } = mark;
       if (hasErased) assertEventMatch(!prepare(db, 'SELECT 1 FROM erased_mark_edges WHERE seq=?').get(seq));
-      const { skeleton } = resolveMark(readEvent(db, seq), mark, run, attempts.get(attempt));
+      const { skeleton, payload } = resolveMark(readEvent(db, seq), mark, run, attempts.get(attempt));
       const i = skeleton.slot;
       if (attempt === null) {
         attempts.set(seq, skeleton);
-        return { i, seq, epoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope };
+        const explicitBlank = payload?.body?.cmd?.answer === null || payload?.entries?.[0]?.payload?.kind === 'explicit_blank';
+        return { i, seq, epoch, occurredAt: skeleton.occurredAt, envelope: skeleton.envelope, explicitBlank };
       }
       // 早期规则判分沿用了教师调用身份。旧记录按判分器恢复其真实权重。
       const source = human ? 'teacher' : 'deterministic';
       const weight = skeleton.envelope?.authority === source ? skeleton.envelope.authorityWeight : authorityWeights[source];
       return { i, seq, attempt, epoch, human: Boolean(human), weight, bp: skeleton.bp };
     });
+    return { marks, selfReviews };
+  }
+
+  function readRunMarks(db, runId, slot) {
+    return readRunEvidence(db, runId, slot).marks;
   }
 
   function latestAttempt(db, row, i) {
@@ -133,5 +141,5 @@ export function createMarkReader(prepare) {
     return parent;
   }
 
-  return { readLinkedEvent, readRunMarks, latestAttempt };
+  return { readLinkedEvent, readRunMarks, readRunEvidence, latestAttempt };
 }

@@ -506,8 +506,7 @@ function verifyV22Rule31(mutant = 'none') {
       releasedCount: 0,
       unpublishedCount: 0,
       extendedAfterPublish: false,
-      staleReleasedWithNullAuto: false,
-      manualErrataChecked: false,
+      invalidSubmission: false,
       lostManualRecheck: false,
     },
   ];
@@ -522,7 +521,11 @@ function verifyV22Rule31(mutant = 'none') {
         extendedAfterPublish: true,
       };
     }
-    const { state: nextRun, events } = v22Step(s.run, cmd);
+    const { state: nextRun, events, dispatch } = v22Step(s.run, cmd);
+    if (mutant === 'seal_forges_attempt' && cmd.type === 'seal') nextRun.slots[0].submitted = true;
+    if (mutant === 'missing_slot_blocks_release' && nextRun.phase === 'RELEASED' && nextRun.slots.some(x => !x.submitted)) {
+      nextRun.phase = 'SUBMITTED_FROZEN';
+    }
     if (mutant === 'errata_auto_keeps_released_stale_score_bug' && cmd.type === 'errata' && cmd.i === 0 && s.run.phase === 'RELEASED') {
       nextRun.phase = 'RELEASED';
       const idx = events.indexOf('Govern.RunUnpublished');
@@ -539,8 +542,9 @@ function verifyV22Rule31(mutant = 'none') {
       releasedCount: nextReleasedCount,
       unpublishedCount: nextUnpublishedCount,
       extendedAfterPublish: s.extendedAfterPublish || (cmd.type === 'extend' && s.run.published && nextRun.phase === 'IN_PROGRESS'),
-      staleReleasedWithNullAuto: nextRun.phase === 'RELEASED' && nextRun.slots.some((sl) => sl.bp === null),
-      manualErrataChecked: s.manualErrataChecked || manualErrataHit,
+      invalidSubmission: nextRun.slots.some((slot, i) =>
+        Boolean(slot.submitted) !== (Boolean(s.run.slots[i].submitted) || (cmd.type === 'attempt' && cmd.i === i))) ||
+        dispatch.some(({ i }) => !nextRun.slots[i].submitted),
       lostManualRecheck: s.lostManualRecheck || (manualErrataHit && !nextRun.slots[1].needs_human_recheck),
     };
   }
@@ -572,10 +576,10 @@ function verifyV22Rule31(mutant = 'none') {
         out.push({ action: 'publish_cohort', next: applyStep(s, { type: 'publish' }) });
       }
       if (p !== 'NOT_STARTED') {
-        if (s0.bp === null && s0.epoch <= 1) {
+        if (s0.submitted && s0.bp === null && s0.epoch <= 1) {
           out.push({ action: `grade(auto,ep=${s0.epoch})`, next: applyStep(s, { type: 'grade', i: 0, epoch: s0.epoch, bp: 10000 }) });
         }
-        if (s1.bp === null && s1.epoch <= 1) {
+        if (s1.submitted && s1.bp === null && s1.epoch <= 1) {
           out.push({ action: `grade(manual,ep=${s1.epoch})`, next: applyStep(s, { type: 'grade', i: 1, epoch: s1.epoch, bp: 8000 }) });
         }
         if (s1.needs_human_recheck) {
@@ -596,8 +600,18 @@ function verifyV22Rule31(mutant = 'none') {
       if (s.extendedAfterPublish) {
         return 'V22-3.1 VIOLATION: LOCKED_EXPIRED extended back to IN_PROGRESS after cohort answers were published';
       }
-      if (s.staleReleasedWithNullAuto || (s.run.phase === 'RELEASED' && (!s.run.published || s.run.slots.some((x) => x.bp === null)))) {
+      if (s.invalidSubmission || s.run.slots.some(x => !x.submitted && (x.bp !== null || x.unlocked))) {
+        return 'V22-3.1 VIOLATION: 未作答槽被记录为提交、派发判分或解锁';
+      }
+      const pending = s.run.slots.some(x => x.submitted && x.bp === null);
+      if (s.run.phase === 'RELEASED' && (!s.run.published || pending)) {
         return 'V22-3.1 VIOLATION: Run remained RELEASED while ungraded/invalidated slot existed';
+      }
+      if (s.run.phase === 'SUBMITTED_FROZEN' && s.run.published && !pending) {
+        return 'V22-3.1 VIOLATION: 封卷后没有待评的真实提交，发布时却未放榜';
+      }
+      if (s.releasedCount - s.unpublishedCount !== Number(s.run.phase === 'RELEASED')) {
+        return 'V22-3.1 VIOLATION: 放榜和撤榜事件与场次阶段不一致';
       }
       if (s.lostManualRecheck) {
         return 'V22-3.1 VIOLATION: errata on graded manual slot failed to set needs_human_recheck=true';
@@ -884,7 +898,8 @@ if (import.meta.main) {
     [
       verifyV22Rule31,
       'V22-3.1',
-      ['allow_extend_after_publish_bug', 'errata_auto_keeps_released_stale_score_bug', 'manual_errata_drops_needs_recheck_bug'],
+      ['allow_extend_after_publish_bug', 'errata_auto_keeps_released_stale_score_bug', 'manual_errata_drops_needs_recheck_bug',
+        'seal_forges_attempt', 'missing_slot_blocks_release'],
     ],
     [
       verifyV22Rule32,

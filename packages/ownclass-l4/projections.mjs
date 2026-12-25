@@ -1,6 +1,6 @@
 import { readEntityComponents, readLockedComponent } from '../ownclass-l1/assets.mjs';
 import { createDeterministicZipAsync } from '../ownclass-l1/zip.mjs';
-import { readLinkedEvent, readRunMarks, reduce } from '../ownclass-l3/flow.mjs';
+import { computeRunArbitration, readLinkedEvent } from '../ownclass-l3/flow.mjs';
 import { classifyRetrievalContext } from './classifier.mjs';
 
 const ok = (x, code = 'INVALID_OR_DENIED') => {
@@ -19,20 +19,6 @@ function _prep(db, sql) {
 function parseEntityTarget(targetJson) {
   const [spaceId, principalId, targetKey] = JSON.parse(targetJson);
   return { spaceId, principalId, targetKey };
-}
-
-function computeRunArbitration(db, runRow) {
-  const state = JSON.parse(runRow.state);
-  const weights = JSON.parse(runRow.weights);
-  const sealed = ['SUBMITTED_FROZEN', 'RELEASED'].includes(state.phase);
-  const evaluations = readRunMarks(db, runRow.id);
-  const summary = reduce(
-    weights,
-    state.slots.map((s) => s.epoch),
-    evaluations,
-    sealed,
-  );
-  return { state, weights, summary, attemptAnchor: evaluations.findLast((m) => m.attempt === undefined) };
 }
 
 export function attachProjections(db, core, { deferDrain = false } = {}) {
@@ -108,8 +94,8 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
     const timeline = [];
     for (const r of releasedRuns) {
       const { summary, attemptAnchor } = computeRunArbitration(db, r);
-      if (summary.status !== 'EVALUATED' || summary.score === null) continue;
-      const env = attemptAnchor?.envelope;
+      if (summary.status !== 'EVALUATED' || summary.score === null || !attemptAnchor) continue;
+      const env = attemptAnchor.envelope;
       ok(env?.exposure != null && env.ai != null && env.container != null, 'LEGACY_SOURCE');
       const runEventSeqs = all('SELECT seq FROM event_links WHERE run=? ORDER BY seq', r.id).map((x) => x.seq);
       timeline.push({
@@ -351,7 +337,7 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
       runId,
     );
     ok(row && (isTeacher || row.student === actor.id));
-    const { state, weights, summary } = computeRunArbitration(db, row);
+    const { state, slots: decisions, summary } = computeRunArbitration(db, row);
     const effectiveReleased = state.phase === 'RELEASED';
     const allowedCommands = isTeacher
       ? ['expire', 'extend', 'grade', 'confirm', 'publish', 'errata']
@@ -376,7 +362,7 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
 
     const locked = readLockedComponent(db, row.lock);
     const questionPayload = isTeacher || effectiveReleased ? locked.restricted : locked.public;
-    const slots = state.slots.map((s, slotIdx) => {
+    const slots = decisions.map((s, slotIdx) => {
       const meta = core.readDraftMeta(actor, runId, slotIdx);
       const layers = {};
       if (!isTeacher && row.student === actor.id) {
@@ -387,12 +373,12 @@ export function attachProjections(db, core, { deferDrain = false } = {}) {
       return {
         slot: slotIdx,
         kind: s.kind,
-        weightBp: weights[slotIdx],
-        unlocked: s.unlocked,
-        submitted: Boolean(s.submitted),
+        weightBp: s.weightBp,
+        unlocked: state.slots[slotIdx].unlocked,
+        submitted: s.submitted,
         draftMeta: meta,
         ...(isTeacher || effectiveReleased
-          ? { bp: s.bp, epoch: s.epoch, needsHumanRecheck: s.needs_human_recheck }
+          ? { bp: s.bp, epoch: s.epoch, needsHumanRecheck: s.needsHumanRecheck }
           : {}),
         ...(!isTeacher ? { workspaceLayers: layers } : {}),
       };
