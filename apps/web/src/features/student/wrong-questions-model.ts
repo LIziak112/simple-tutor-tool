@@ -11,6 +11,11 @@ import { DISPLAY_TZ } from "@/lib/time";
 dayjs.extend(utc);
 dayjs.extend(timezone);
 
+/** 局部题号只在所属单元内唯一，分组方式和最新作答都不改变题目身份。 */
+export function wrongQuestionKey(question: WrongQuestionCard): string {
+  return JSON.stringify([question.originUnitId, question.questionId]);
+}
+
 export const WRONG_DAYS_OPTIONS = [7, 30, 90] as const;
 export const WRONG_DAYS_LABELS: Record<
   (typeof WRONG_DAYS_OPTIONS)[number],

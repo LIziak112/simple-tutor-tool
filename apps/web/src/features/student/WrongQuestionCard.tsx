@@ -52,7 +52,7 @@ export function WrongQuestionRow({
         ? {
             role: "checkbox",
             "aria-checked": selection.checked,
-            "aria-label": `选择题目 ${question.questionId}`,
+            "aria-label": `选择题目 ${question.questionId} ${question.originUnitTitle ?? ""}`.trim(),
           }
         : { "aria-expanded": expanded })}
       onClick={onToggle}

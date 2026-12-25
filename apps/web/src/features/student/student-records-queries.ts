@@ -37,19 +37,20 @@ export const studentWrongQuestionsKey = (params: WrongQuestionsParams) =>
   ["student", "wrong-questions", params] as const;
 
 /**
- * 错题本（D11：(学生, 题目) 跨来源聚合）。2026-10 轮次史改版后页面统一拉
- * **全量形态**（includeResolved=true）一次，tab 归属/分组/攻克标准全部本地
- * 计算（待复习/已攻克从 rounds 按学生自选标准算，见 wrong-mastery.ts）；
- * knowledge/includeResolved 服务端参数保留兼容（存量深链可用），本端新代码
- * 只消费全量形态。
+ * 首页和错题本共用完整题单。新版重进时核对最新放榜状态，旧版保留原缓存时长。
  */
 export function useStudentWrongQuestions(params: WrongQuestionsParams) {
-  const { fetchStudentWrongQuestionsApi } = usePortalClients();
+  const { fetchStudentWrongQuestionsApi, wrongQuestionResolution } =
+    usePortalClients();
+  const server = wrongQuestionResolution === "server";
 
-  return useQuery({
+  const query = useQuery({
     queryKey: studentWrongQuestionsKey(params),
     queryFn: () => fetchStudentWrongQuestionsApi(params),
-    staleTime: 15_000,
-    refetchOnWindowFocus: false,
+    staleTime: server ? 0 : 15_000,
+    refetchOnWindowFocus: server,
+    ...(server ? { retry: false, gcTime: 0 } : {}),
   });
+  // 撤榜或请求失败后，保留在缓存中的旧答案不能继续展示或用于组卷。
+  return server && query.isRefetchError ? { ...query, data: undefined } : query;
 }

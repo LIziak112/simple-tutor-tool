@@ -1,8 +1,7 @@
 import type { WrongQuestionCard } from "@tutor/contract";
 
 /**
- * 错题本攻克标准（2026-10 产品决策，与用户确认）：
- * - 学生自选，存**本设备 localStorage**（服务端不下发判定规则）；
+ * 新版首页和错题本按服务端逐题判定分区。旧版保留本机偏好和轮次规则。
  * - 宽松（lenient）= 做对 1 次即攻克（最后一轮 correct）；
  * - 严格（strict，默认）= 连续 2 次做对才攻克（最后两轮都 correct 且轮次 ≥2；
  *   两次在不同练习中——一次练习一题只答一次，天然满足，页面文案写清即可；
@@ -14,6 +13,7 @@ import type { WrongQuestionCard } from "@tutor/contract";
 
 /** 攻克标准 */
 export type WrongMasteryStandard = "strict" | "lenient";
+export type WrongMasteryMode = WrongMasteryStandard | "server";
 
 /** localStorage 键（错题本攻克标准，本设备） */
 export const WRONG_MASTERY_STORAGE_KEY = "tutor.wrong-mastery-standard";
@@ -73,13 +73,14 @@ export function isConquered(
 
 /** 按攻克标准分流（待复习 / 已攻克）；组内顺序保持入参顺序（页面自行排序） */
 export function splitByMastery(
-  questions: WrongQuestionCard[],
-  standard: WrongMasteryStandard,
+  questions: readonly WrongQuestionCard[],
+  standard: WrongMasteryMode,
 ): { pending: WrongQuestionCard[]; conquered: WrongQuestionCard[] } {
   const pending: WrongQuestionCard[] = [];
   const conquered: WrongQuestionCard[] = [];
   for (const question of questions) {
-    if (isConquered(question, standard)) conquered.push(question);
+    const resolved = standard === "server" ? question.resolved : isConquered(question, standard);
+    if (resolved) conquered.push(question);
     else pending.push(question);
   }
   return { pending, conquered };

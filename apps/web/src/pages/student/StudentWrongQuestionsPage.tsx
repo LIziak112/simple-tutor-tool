@@ -18,7 +18,8 @@ import {
 } from "@/features/student/student-ui";
 import { useWrongBookFilterState } from "@/features/student/use-wrong-book-filter-state";
 import { useWrongPracticeLauncher } from "@/features/student/use-wrong-practice-launcher";
-import type { WrongMasteryStandard } from "@/features/student/wrong-mastery";
+import type { WrongMasteryMode, WrongMasteryStandard } from "@/features/student/wrong-mastery";
+import { wrongQuestionKey } from "@/features/student/wrong-questions-model";
 import {
   groupCountLabel,
   WrongCourseSelect,
@@ -31,10 +32,10 @@ import {
   WrongSelectionBar,
   WrongTabSwitch,
 } from "@/features/student/wrong-questions-ui";
+import { UI_COPY } from "@/lib/copy";
 
 function groupIdOf(key: string): string {
-  const encoded = encodeURIComponent(key).replace(/[^a-zA-Z0-9]/g, "");
-  return `wrong-group-${encoded === "" ? "unknown" : encoded}`;
+  return `wrong-group-${encodeURIComponent(key)}`;
 }
 
 function WrongSkeleton() {
@@ -64,7 +65,7 @@ function WrongEmpty({
   onClearAllFilters,
 }: {
   tab: "pending" | "conquered";
-  standard: WrongMasteryStandard;
+  standard: WrongMasteryMode;
   hasAnyQuestion: boolean;
   courseFilterActive: boolean;
   compositeFilterActive: boolean;
@@ -111,17 +112,19 @@ function WrongEmpty({
       />
     );
   }
+  const pending = tab === "pending";
+  const description = standard === "server"
+    ? pending ? UI_COPY.wrongBook.emptyPending : UI_COPY.wrongBook.guidance
+    : pending
+      ? `按当前攻克标准（${standardText}），做错的题达标后就移进「已攻克」。`
+      : `按当前攻克标准（${standardText}）还没有攻克的错题；可以把标准调成「做对 1 次」试试，或再去练习里做对一次。`;
   return (
     <StudentEmptyState
-      icon={tab === "pending" ? <PartyPopper /> : <Trophy />}
+      icon={pending ? <PartyPopper /> : <Trophy />}
       title={
         tab === "pending" ? "当前没有需要复习的错题" : "还没有攻克过的错题"
       }
-      description={
-        tab === "pending"
-          ? `按当前攻克标准（${standardText}），做错的题达标后就移进「已攻克」。`
-          : `按当前攻克标准（${standardText}）还没有攻克的错题；可以把标准调成「做对 1 次」试试，或再去练习里做对一次。`
-      }
+      description={description}
     />
   );
 }
@@ -208,7 +211,11 @@ export default function StudentWrongQuestionsPage() {
         icon={<BookX />}
         title="错题本"
         titleId="wrong-title"
-        description="按掌握度标准实时切分待复习与已攻克；做对的题不会删除，随时可回来翻看。"
+        description={
+          filter.standard === "server"
+            ? UI_COPY.wrongBook.summary
+            : "按掌握度标准实时切分待复习与已攻克；做对的题不会删除，随时可回来翻看。"
+        }
         actions={
           !filter.selecting && (
             <div className="flex flex-wrap items-center gap-2">
@@ -268,10 +275,16 @@ export default function StudentWrongQuestionsPage() {
           onClearAll={filter.clearAllFilters}
         />
 
-        <MasteryStandardPicker
-          standard={filter.standard}
-          onChange={filter.changeStandard}
-        />
+        {filter.standard === "server" ? (
+          <p className="border-t border-[var(--border-hairline)] pt-2.5 text-sm text-muted-foreground">
+            {UI_COPY.wrongBook.guidance}
+          </p>
+        ) : (
+          <MasteryStandardPicker
+            standard={filter.standard}
+            onChange={filter.changeStandard}
+          />
+        )}
 
         {filter.state.group === "knowledge" && (
           <p className="text-xs text-muted-foreground">
@@ -306,7 +319,13 @@ export default function StudentWrongQuestionsPage() {
         </div>
       )}
 
-      {launcher.isError && (
+      {launcher.ambiguous && (
+        <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
+          {UI_COPY.wrongBook.ambiguous}
+        </p>
+      )}
+
+      {launcher.isError && !launcher.ambiguous && listQuery.data && (
         <div
           role="alert"
           className="flex flex-col items-start gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--status-danger-bg)]/35 p-4"
@@ -380,13 +399,11 @@ export default function StudentWrongQuestionsPage() {
                     <WrongGroupSelectAll
                       count={group.questions.length}
                       allSelected={group.questions.every((question) =>
-                        filter.selectedIds.has(question.questionId),
+                        filter.selectedIds.has(wrongQuestionKey(question)),
                       )}
                       onToggle={() =>
                         filter.toggleSelectedIds(
-                          group.questions.map(
-                            (question) => question.questionId,
-                          ),
+                          group.questions.map(wrongQuestionKey),
                         )
                       }
                     />
@@ -408,14 +425,15 @@ export default function StudentWrongQuestionsPage() {
                 </div>
                 <ul className="flex flex-col gap-2">
                   {group.questions.map((question) => {
-                    const checked = filter.selectedIds.has(question.questionId);
+                    const key = wrongQuestionKey(question);
+                    const checked = filter.selectedIds.has(key);
                     const expanded =
                       !filter.selecting &&
-                      filter.expandedId === question.questionId;
-                    const singleScope = `single:${question.questionId}`;
+                      filter.expandedId === key;
+                    const singleScope = `single:${key}`;
                     return (
                       <li
-                        key={question.questionId}
+                        key={key}
                         className="flex flex-col gap-2"
                       >
                         <WrongQuestionRow
@@ -423,13 +441,10 @@ export default function StudentWrongQuestionsPage() {
                           expanded={expanded}
                           onToggle={
                             filter.selecting
-                              ? () =>
-                                  filter.toggleSelectedIds([
-                                    question.questionId,
-                                  ])
+                              ? () => filter.toggleSelectedIds([key])
                               : () =>
                                   filter.setExpandedId(
-                                    expanded ? null : question.questionId,
+                                    expanded ? null : key,
                                   )
                           }
                           selection={filter.selecting ? { checked } : undefined}
@@ -467,7 +482,7 @@ export default function StudentWrongQuestionsPage() {
           loading={launcher.practiceScope === "selection"}
           onToggleSelectAllVisible={() =>
             filter.toggleSelectedIds(
-              filter.tabQuestions.map((question) => question.questionId),
+              filter.tabQuestions.map(wrongQuestionKey),
             )
           }
           onPractice={launcher.practiceSelected}

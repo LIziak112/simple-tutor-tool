@@ -128,6 +128,12 @@ export const UI_COPY = {
     subjectFilterGroupLabel: "学科筛选",
     statusFilterGroupLabel: "课程状态筛选",
   },
+  wrongBook: {
+    summary: "复习进度随已公布的作答更新，已攻克的题也可以随时回看。",
+    guidance: "看过提示后做对的题仍需复习。请试着不看提示独立作答。",
+    emptyPending: "所有已公布的错题都已移入「已攻克」，可以随时回看。",
+    ambiguous: "这些题在不同单元里有相同题号，暂时无法准确组卷。请先选择其他题目。",
+  },
   assignmentSeal: {
     open: "结束延期窗口",
     confirm: "确认封存",

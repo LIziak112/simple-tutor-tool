@@ -6,7 +6,7 @@ import {
   filterAssignmentList,
   parseAssignmentListUrl,
 } from "./assignment-list-filters";
-import { isConquered, type WrongMasteryStandard } from "./wrong-mastery";
+import { splitByMastery, type WrongMasteryMode } from "./wrong-mastery";
 
 export interface StudentWrongCounts {
   readonly total: number;
@@ -19,7 +19,7 @@ export interface StudentTodayFocusInput {
   readonly assignmentsEnabled: boolean;
   readonly assignments?: readonly StudentAssignment[] | undefined;
   readonly wrongQuestions?: readonly WrongQuestionCard[] | undefined;
-  readonly masteryStandard: WrongMasteryStandard;
+  readonly masteryStandard: WrongMasteryMode;
 }
 
 export interface StudentTodayFocus {
@@ -55,13 +55,11 @@ export function selectStudentTodayFocus(
   const wrongCounts: StudentWrongCounts | null =
     input.wrongQuestions !== undefined
       ? (() => {
-          const pending = input.wrongQuestions.filter(
-            (question) => !isConquered(question, input.masteryStandard),
-          ).length;
+          const { pending, conquered } = splitByMastery(input.wrongQuestions, input.masteryStandard);
           return {
             total: input.wrongQuestions.length,
-            pending,
-            conquered: input.wrongQuestions.length - pending,
+            pending: pending.length,
+            conquered: conquered.length,
           };
         })()
       : null;

@@ -173,7 +173,10 @@ export default function StudentHomePage() {
   });
   const coursesQuery = useStudentCourses();
   const wrongQuery = useStudentWrongQuestions({ includeResolved: true });
-  const masteryStandard = useMemo(() => loadWrongMasteryStandard(), []);
+  const masteryStandard = useMemo(
+    () => runtime?.clients.wrongQuestionResolution ?? loadWrongMasteryStandard(),
+    [runtime?.clients.wrongQuestionResolution],
+  );
 
   const studentId =
     me.data?.id ??

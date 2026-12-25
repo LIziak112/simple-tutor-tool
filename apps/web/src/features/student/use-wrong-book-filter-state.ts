@@ -1,10 +1,12 @@
 import type { WrongQuestionCard } from "@tutor/contract";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
+import { usePortalClients } from "@/features/runtime/portal-runtime";
 import {
   loadWrongMasteryStandard,
   saveWrongMasteryStandard,
   splitByMastery,
+  type WrongMasteryMode,
   type WrongMasteryStandard,
 } from "./wrong-mastery";
 import {
@@ -15,12 +17,13 @@ import {
   type WrongQuestionGroup,
   type WrongQuestionsUrlState,
   wrongKnowledgeOptions,
+  wrongQuestionKey,
   wrongQuestionsUrlQuery,
 } from "./wrong-questions-model";
 
 export interface WrongBookFilterState {
   readonly state: WrongQuestionsUrlState;
-  readonly standard: WrongMasteryStandard;
+  readonly standard: WrongMasteryMode;
   readonly expandedId: string | null;
   readonly setExpandedId: (id: string | null) => void;
   readonly selecting: boolean;
@@ -56,9 +59,8 @@ export function useWrongBookFilterState(
     () => parseWrongQuestionsUrl(searchParams),
     [searchParams],
   );
-  const [standard, setStandard] = useState<WrongMasteryStandard>(() =>
-    loadWrongMasteryStandard(),
-  );
+  const [localStandard, setStandard] = useState(loadWrongMasteryStandard);
+  const standard = usePortalClients().wrongQuestionResolution ?? localStandard;
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -101,11 +103,11 @@ export function useWrongBookFilterState(
   }, []);
 
   const selectedCount = questions.reduce(
-    (count, question) => count + (selectedIds.has(question.questionId) ? 1 : 0),
+    (count, question) => count + (selectedIds.has(wrongQuestionKey(question)) ? 1 : 0),
     0,
   );
   const visibleSelectedCount = tabQuestions.filter((question) =>
-    selectedIds.has(question.questionId),
+    selectedIds.has(wrongQuestionKey(question)),
   ).length;
   const allVisibleSelected =
     tabQuestions.length > 0 && visibleSelectedCount === tabQuestions.length;

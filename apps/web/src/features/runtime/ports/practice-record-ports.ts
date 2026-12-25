@@ -58,6 +58,7 @@ export interface LearningSourcePorts {
 }
 
 export interface LearnerRecordsPorts {
+  readonly wrongQuestionResolution?: "server";
   fetchStudentRecordsApi(
     params: StudentRecordsParams,
   ): Promise<StudentRecordsData>;

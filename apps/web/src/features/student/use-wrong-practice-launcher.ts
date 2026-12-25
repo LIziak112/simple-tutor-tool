@@ -9,7 +9,7 @@ import {
   usePortalRoutes,
 } from "@/features/runtime/portal-runtime";
 import { useReplayableCreate } from "@/lib/use-replayable-create";
-import type { WrongGroupMode } from "./wrong-questions-model";
+import { type WrongGroupMode, wrongQuestionKey } from "./wrong-questions-model";
 
 export interface WrongPracticeLaunchResult {
   readonly id?: string | null | undefined;
@@ -60,11 +60,12 @@ export function useWrongPracticeLauncher({
   tabQuestions,
   selectedIds,
 }: UseWrongPracticeLauncherParams) {
-  const { startWrongPracticeApi } = usePortalClients();
+  const { startWrongPracticeApi, wrongQuestionResolution } = usePortalClients();
   const routes = usePortalRoutes();
   const navigate = useNavigate();
 
   const [practiceScope, setPracticeScope] = useState<string | null>(null);
+  const [ambiguous, setAmbiguous] = useState(false);
   const createPractice = useReplayableCreate();
   const lastPracticeRef = useRef<PracticeInput | null>(null);
   const practiceInFlight = useRef(false);
@@ -99,6 +100,20 @@ export function useWrongPracticeLauncher({
 
   const submitPractice = (input: PracticeInput) => {
     if (practiceInFlight.current) return;
+    if (wrongQuestionResolution === "server") {
+      // 组卷接口只收题号。筛选后的视图可能隐藏另一单元的同号题。
+      const requested = new Set(input.ids);
+      const seen = new Set<string>();
+      for (const { questionId } of questions) {
+        if (!requested.has(questionId)) continue;
+        if (seen.has(questionId)) {
+          setAmbiguous(true);
+          return;
+        }
+        seen.add(questionId);
+      }
+      setAmbiguous(false);
+    }
     practiceInFlight.current = true;
     practice.mutate(input);
   };
@@ -159,13 +174,13 @@ export function useWrongPracticeLauncher({
 
   const practiceSelected = () => {
     const inList = tabQuestions.filter((question) =>
-      selectedIds.has(question.questionId),
+      selectedIds.has(wrongQuestionKey(question)),
     );
-    const inListIds = new Set(inList.map((question) => question.questionId));
+    const inListIds = new Set(inList.map(wrongQuestionKey));
     const outOfList = questions.filter(
       (question) =>
-        selectedIds.has(question.questionId) &&
-        !inListIds.has(question.questionId),
+        selectedIds.has(wrongQuestionKey(question)) &&
+        !inListIds.has(wrongQuestionKey(question)),
     );
     practiceQuestions("selection", [...inList, ...outOfList], null);
   };
@@ -177,6 +192,7 @@ export function useWrongPracticeLauncher({
 
   return {
     practiceScope,
+    ambiguous,
     isError: practice.isError,
     error: practice.error,
     canRetryLast: lastPracticeRef.current !== null,

@@ -1,6 +1,7 @@
 import {
   assignmentSealPreviewRequestSchema,
   assignmentSealPreviewSchema,
+  wrongQuestionsDataSchema,
 } from "@tutor/contract";
 import type { ZodType } from "zod";
 import { z } from "zod";
@@ -246,12 +247,9 @@ export function createV22PortalQueryOverrides(
         "student.records",
         (params ?? {}) as Record<string, unknown>,
       ) as ReturnType<ClientServices["fetchStudentRecordsApi"]>,
+    wrongQuestionResolution: "server",
     fetchStudentWrongQuestionsApi: (params) =>
-      queryV22(
-        looseRecordSchema,
-        "student.wrongQuestions",
-        (params ?? {}) as Record<string, unknown>,
-      ) as ReturnType<ClientServices["fetchStudentWrongQuestionsApi"]>,
+      queryV22(wrongQuestionsDataSchema, "student.wrongQuestions", params),
     fetchAttemptContextApi: (attemptId) =>
       queryV22(looseRecordSchema, "student.attemptContext", {
         attemptId,
