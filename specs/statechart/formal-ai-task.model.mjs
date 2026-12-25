@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { verifyAndCompileStatechart } from './engine.mjs';
 import { importRepoModule } from './live-ts-loader.mjs';
 import { formalAiInvariants, formalAiView } from './formal-ai-task.view.mjs';
@@ -114,63 +115,81 @@ export async function runFormalAiModelCheck(opts = {}) {
   try {
     v22Svc = await v22ServerMod.listen(v22Dir, { trustProxy: false });
     const v22Db = v22Svc.stores.workspace;
-    v22KernelMod.save(v22Db, 'LIB', 'q_v22_1', {
-      type: 'fill',
-      stemMd: '解方程 $2x + 1 = 5$',
-      answers: { kind: 'fill', blanks: [['2']] },
-    });
-    v22KernelMod.lock(v22Db, 'LIB', 'q_v22_1', 'SP_AI', 'LOCK_AI_1', [10000]);
-    v22Svc.core.create({ space: 'SP_AI', id: 'tch_v22', role: 'teacher' }, 'RUN_AI_1', 'stu_v22', 'LOCK_AI_1', 'q_v22_1', ['auto']);
-    await v22Svc.enroll('stu_v22', 'SP_AI', 'student', 'global-stu-pw', 'local-stu-cred');
+    const teacher = { space: 'SP_AI', id: 'tch_v22', role: 'teacher' };
+    const student = { space: 'SP_AI', id: 'stu_v22', role: 'student' };
+    const question = { type: 'fill', stemMd: '解方程 $2x + 1 = 5$' };
+    v22KernelMod.save(v22Db, 'LIB', 'q_v22_1', { ...question, answers: { kind: 'fill', blanks: [['2']] } });
+    v22KernelMod.lock(v22Db, 'LIB', 'q_v22_1', student.space, 'LOCK_AI_1', [10000]);
+    await v22Svc.enroll(student.id, student.space, student.role, 'global-stu-pw', 'local-stu-cred');
     const v22LoginRes = await fetch(`${v22Svc.url}/session`, {
       method: 'POST',
-      body: JSON.stringify({ id: 'stu_v22', space: 'SP_AI', password: 'global-stu-pw', credential: 'local-stu-cred' }),
+      body: JSON.stringify({ id: student.id, space: student.space, password: 'global-stu-pw', credential: 'local-stu-cred' }),
     });
     const v22Cookie = (v22LoginRes.headers.get('set-cookie') ?? '').split(';')[0];
-    await fetch(`${v22Svc.url}/write`, {
-      method: 'POST',
-      headers: { cookie: v22Cookie },
-      body: JSON.stringify({ run: 'RUN_AI_1', nonce: 'init_begin', command: { type: 'begin' } }),
+    if (v22LoginRes.status !== 200 || !v22Cookie) throw new Error('AI 样本的学生未能登录');
+    const post = (route, body) => fetch(`${v22Svc.url}/${route}`, {
+      method: 'POST', headers: { cookie: v22Cookie }, body: JSON.stringify(body),
     });
+    async function begin(run, options) {
+      v22Svc.core.create(teacher, run, student.id, 'LOCK_AI_1', 'q_v22_1', ['auto'], options);
+      const response = await post('write', { run, nonce: `begin_${run}`, command: { type: 'begin' } });
+      if (response.status !== 200) throw new Error(`场次 ${run} 未能开始，状态码 ${response.status}`);
+    }
+    await begin('RUN_AI_1');
+    let openRunStarted = false;
+
+    function proposalSnapshot() {
+      const facts = Object.fromEntries([
+        'causal_events', 'entities', 'knowledge_edges', 'oc_marks', 'event_links', 'oc_runs', 'oc_pages',
+        'oc_commands', 'participant_draft_meta', 'oc_views', 'cohort_sessions', 'cognitive_records_v22',
+      ].map(table => [table, v22Db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]));
+      const proposals = v22Db.prepare('SELECT * FROM staging_proposals_v22 ORDER BY rowid').all().map(row => ({ ...row }));
+      const { count, writes } = v22Db.prepare('SELECT count(*) AS count, total_changes() AS writes FROM staging_proposals').get();
+      return { facts, proposals, count, writes };
+    }
 
     async function verifyV22StagingProposalIsolation(tag) {
-      const countTable = (tbl) => v22Db.prepare(`SELECT count(*) AS n FROM ${tbl}`).get().n;
-      const beforeFacts = {
-        events: countTable('causal_events'),
-        entities: countTable('entities'),
-        edges: countTable('knowledge_edges'),
-        marks: countTable('oc_marks'),
-        staging: countTable('staging_proposals'),
-      };
-      const aiRes = await fetch(`${v22Svc.url}/ai`, {
-        method: 'POST',
-        headers: { cookie: v22Cookie },
-        body: JSON.stringify({ run: 'RUN_AI_1', suggestion: `AI生成评分细则与变式题提案:${tag}` }),
-      });
-      if (aiRes.status !== 200) {
-        return `POST /ai 返回非预期状态码 ${aiRes.status}`;
+      const suggestion = `AI生成评分细则与变式题提案:${tag}`;
+      const closed = v22Svc.core.runAccess(student, 'RUN_AI_1');
+      if (closed.phase !== 'IN_PROGRESS' || !isDeepStrictEqual(closed.ai.companion, { usable: false, reason: 'assignment_closed' })) {
+        return '未配置伴学的进行中场次应拒绝 AI 提案';
       }
+      const prior = proposalSnapshot();
+      const denied = await post('ai', { run: 'RUN_AI_1', suggestion });
+      if (denied.status !== 403 || (await denied.text()) !== '') {
+        return `未授权场次 POST /ai 应返回空的 403 响应，实际状态码 ${denied.status}`;
+      }
+      if (!isDeepStrictEqual(proposalSnapshot(), prior)) {
+        return '未授权场次拒绝 AI 提案时仍写入了数据';
+      }
+
+      // 同一学生和题锁，仅对新场次明确开放伴学。
+      const run = 'RUN_AI_OPEN';
+      if (!openRunStarted) {
+        v22Svc.core.createCohort(teacher, 'OPEN_AI', 'LOCK_AI_1', 'q_v22_1', { aiAssistance: 'open', aiPolicyMode: 'open_study' });
+        await begin(run, { cohortId: 'OPEN_AI' });
+        openRunStarted = true;
+      }
+      const open = v22Svc.core.runAccess(student, run);
+      if (open.phase !== 'IN_PROGRESS' || !isDeepStrictEqual(open.ai.companion, { usable: true, mode: 'open_study', reason: 'assignment_override' })) {
+        return '教师明确开放的进行中场次应允许伴学';
+      }
+      const before = proposalSnapshot();
+      const aiRes = await post('ai', { run, suggestion });
+      if (aiRes.status !== 200) return `开放场次 POST /ai 返回非预期状态码 ${aiRes.status}`;
       const aiPayload = await aiRes.json();
-      if (JSON.stringify(aiPayload).includes('"2"')) {
-        return 'POST /ai 响应泄露了保密槽标准答案';
+      const key = aiPayload?.key;
+      if (typeof key !== 'string' || !key || !isDeepStrictEqual(aiPayload, { key, context: { question } }) ||
+          JSON.stringify(aiPayload).includes('"2"')) {
+        return '开放场次 POST /ai 应仅返回提案编号和公开题面，严禁泄露保密槽标准答案';
       }
-      const afterFacts = {
-        events: countTable('causal_events'),
-        entities: countTable('entities'),
-        edges: countTable('knowledge_edges'),
-        marks: countTable('oc_marks'),
-        staging: countTable('staging_proposals'),
-      };
-      if (afterFacts.staging !== beforeFacts.staging + 1) {
-        return `AI 生成物未写入 staging_proposals 暂存池 (before=${beforeFacts.staging}, after=${afterFacts.staging})`;
+      const after = proposalSnapshot();
+      const expected = { key, id: student.id, space: student.space, run, suggestion };
+      if (after.count !== before.count + 1 || !isDeepStrictEqual(after.proposals, [...before.proposals, expected])) {
+        return `AI 生成物应仅新增一条对应的 staging_proposals 暂存记录 (before=${before.count}, after=${after.count})`;
       }
-      if (
-        afterFacts.events !== beforeFacts.events ||
-        afterFacts.entities !== beforeFacts.entities ||
-        afterFacts.edges !== beforeFacts.edges ||
-        afterFacts.marks !== beforeFacts.marks
-      ) {
-        return `AI 生成物未经人类确认直写了事实/实体表 (events:${beforeFacts.events}->${afterFacts.events}, entities:${beforeFacts.entities}->${afterFacts.entities}, edges:${beforeFacts.edges}->${afterFacts.edges}, marks:${beforeFacts.marks}->${afterFacts.marks})`;
+      if (after.writes !== before.writes + 1 || !isDeepStrictEqual(after.facts, before.facts)) {
+        return 'AI 提案暂存时改写了事实、实体或其他数据';
       }
       return null;
     }
@@ -261,7 +280,7 @@ export async function runFormalAiModelCheck(opts = {}) {
     return await verifyAndCompileStatechart({
       name: 'formal-ai-task',
       coveredFiles: FORMAL_AI_COVERED_FILES,
-      boundsNoteCn: '单学习者单题下穷举 inapp / mcp / link 三通道、两阶段页内发送与中断恢复、10 分钟租约超时、最多 2 轮对话、待发提问编辑、1 次显式重试、open_study -> guided_only 策略收紧及 v2.2 AI 生成物必进 staging_proposals 禁直写事实交错',
+      boundsNoteCn: '单学习者单题下穷举 inapp / mcp / link 三通道、两阶段页内发送与中断恢复、10 分钟租约超时、最多 2 轮对话、待发提问编辑、1 次显式重试、open_study -> guided_only 策略收紧。v2.2 同人同锁下，未授权场次拒绝且零写入，明确开放的场次只新增一条 staging_proposals 提案，严禁直写事实或泄露答案',
       initialStates: async () => {
         const starts = [];
         for (const [idx, ch] of ['inapp', 'mcp', 'link'].entries()) {
