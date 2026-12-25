@@ -497,7 +497,33 @@ const studentAssignmentListOkSchema = apiOkExtend(
   studentAssignmentListDataSchema,
 );
 
+// 教师结束延期窗口时按每位学生的最新轮次计数，过期未开始的人数已包含在可封存人数内。
+export const assignmentSealPreviewRequestSchema = z.strictObject({
+  id: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
+});
+const assignmentSealVersion = z.string().regex(/^[a-f0-9]{64}$/);
+export const assignmentSealPreviewSchema = assignmentSealPreviewRequestSchema.extend({
+  version: assignmentSealVersion,
+  eligibleCount: z.int().nonnegative(),
+  unstartedCount: z.int().nonnegative(),
+  extendedCount: z.int().nonnegative(),
+  sealedCount: z.int().nonnegative(),
+  openCount: z.int().nonnegative(),
+}).refine((preview) => preview.unstartedCount <= preview.eligibleCount);
+export const sealExpiredAssignmentRequestSchema = assignmentSealPreviewRequestSchema.extend({
+  version: assignmentSealVersion,
+  clientMutationId: z.string().min(1).max(128).refine((value) => value === value.trim()),
+});
+export const sealExpiredAssignmentReceiptSchema = sealExpiredAssignmentRequestSchema.extend({
+  sealedCount: z.int().positive(),
+});
+
 // ---------- 推断类型导出 ----------
+
+export type AssignmentSealPreviewRequest = z.infer<typeof assignmentSealPreviewRequestSchema>;
+export type AssignmentSealPreview = z.infer<typeof assignmentSealPreviewSchema>;
+export type SealExpiredAssignmentRequest = z.infer<typeof sealExpiredAssignmentRequestSchema>;
+export type SealExpiredAssignmentReceipt = z.infer<typeof sealExpiredAssignmentReceiptSchema>;
 
 export type AssignmentStatus = z.infer<typeof assignmentStatusSchema>;
 type AssignmentAnswerRelease = z.infer<
