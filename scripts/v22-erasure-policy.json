@@ -78,6 +78,7 @@
     "workspace.sessions_v22.space_id": { "action": "PURGE_ROWS", "reason": "撤销该主体和空间内的会话。" },
     "workspace.slot_reflections.run_id": { "action": "PURGE_ROWS", "reason": "随场次清除反思和错因笔记。" },
     "workspace.slot_self_reviews.run_id": { "action": "PURGE_ROWS", "reason": "随场次清除个人自评关联。" },
+    "workspace.snapshot_lock_items.entity_id": { "action": "PURGE_ROWS", "reason": "按 lock_id 关联父锁所属空间，随父锁清除卷面与子题的修订绑定。撤销来源或删除单份作答不影响其他空间的独立副本和仍在使用的锁。" },
     "workspace.snapshot_locks.space_id": { "action": "PURGE_ROWS", "reason": "按空间清除专属快照，不因个别作答被删而影响其他历史成绩。" },
     "workspace.space_member_profiles.space_id": { "action": "PURGE_ROWS", "reason": "清除指定空间的成员资料。" },
     "workspace.space_member_profiles.principal_id": { "action": "PURGE_ROWS", "reason": "清除指定空间的成员资料。" },

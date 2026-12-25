@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { gradingPolicyOf, questionTypeSchema } from '@tutor/contract';
 
 export const lockItemsSchema = `
 CREATE TABLE IF NOT EXISTS snapshot_lock_items(
@@ -65,7 +66,11 @@ export function paperManifest(body, weights) {
 
 export function assertPaperChild(body, question, index) {
   if (body.type === 'course') return;
-  if (!question.answers) throw new Error('INVALID_MANIFEST_QUESTION');
+  // 允许只有解题过程、没有标准答案的手批题。讲义和目录不能充当试题。
+  if (!questionTypeSchema.safeParse(question.type).success ||
+      (question.answers === undefined && gradingPolicyOf(question) !== 'manual_only')) {
+    throw new Error('INVALID_MANIFEST_QUESTION');
+  }
   assertRubric(question);
   const embedded = body.questions?.[index];
   if (embedded) {
