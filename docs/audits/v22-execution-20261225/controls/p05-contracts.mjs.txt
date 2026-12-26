@@ -1,0 +1,91 @@
+// 取自正式写端和旧端公开结构。期望值不从待测注册表读取。
+export const kinds = [
+  'Event', 'Attempt', 'ObserveAid', 'Govern', 'Evaluate', 'EvaluateSelf',
+  'Synthesize', 'Calibrate', 'Consume', 'Govern.RunReleased', 'Govern.RunUnpublished',
+];
+
+export const immutableColumns = [
+  'seq', 'event_id', 'lock_id', 'event_space', 'actor_role', 'errata_epoch', 'grader_id',
+  'rule_version', 'concept_ids', 'occurred_at', 'recorded_at', 'bp', 'skeleton_json',
+];
+
+export const question = {
+  type: 'fill', stemMd: '2+2=?', blankCount: 1, answers: { kind: 'fill', blanks: [['4']] },
+};
+
+// v3 讲义事件的 payload_json 存整条 lecture_visible。探索轨迹存的是校验后的 trail_json。
+export const lecture = {
+  type: 'lecture_visible', clientTs: 1700000000100, lectureId: 'lesson1', viewId: 'view1',
+};
+export const trail = {
+  trailId: 'tr_1', state: 'RUNNING', maxLoopVisitsPerNode: 3,
+  entries: [{ runId: 'run1', nodeId: 'n1', skillVersion: '1.0.0', checkpointDigest: 'sha' }],
+};
+
+export function sample(kind, attemptSeq) {
+  const student = { authority: 'student', exposure: 0, ai: 0, container: 'assignment' };
+  const teacher = { ...student, authority: 'teacher' };
+  const body = (data, envelope = student) => ({ body: data, envelope });
+  switch (kind) {
+    case 'Event':
+      return { payload: 'private' };
+    case 'Attempt':
+      return {
+        slot: 0, envelope: student,
+        payload: body({
+          cmd: { type: 'attempt', i: 0, answer: '学生原答' }, dispatch: [],
+          snapshot: { rev: 2, text: '私有笔迹' }, round: { rev: 0, text: '' },
+        }),
+      };
+    case 'ObserveAid':
+      return {
+        envelope: { ...student, exposure: 2 },
+        payload: body({ cmd: { type: 'hint' }, dispatch: [] }, { ...student, exposure: 2 }),
+      };
+    case 'Govern':
+      return { envelope: student, payload: body({ cmd: { type: 'begin' }, dispatch: [] }) };
+    case 'Evaluate':
+      return {
+        slot: 0, envelope: teacher, graderId: 'ownclass.teacher-rubric', ruleVersion: '2.2.0',
+        parentSeqs: [attemptSeq], bp: 0,
+        payload: body({ type: 'Evaluate', attempt: attemptSeq, epoch: 0, i: 0 }, teacher),
+      };
+    case 'EvaluateSelf':
+      return {
+        slot: 0, envelope: { ...student, exposure: 2 },
+        graderId: 'ownclass.student-self-review', ruleVersion: 'v2.2.0',
+        parentSeqs: [attemptSeq], bp: 6100, payload: { selfReviewBp: 6100, slot: 0 },
+      };
+    case 'Synthesize':
+      return {
+        slot: 0, envelope: { ...student, exposure: 2, container: 'reflection' },
+        payload: { stuckAt: '移项', errorCause: '漏写负号', noteText: '复查第二步' },
+      };
+    case 'Calibrate':
+      return {
+        envelope: { ...student, container: 'calibration' },
+        payload: { targetKey: 'q1', action: 'shelved', targetEventSeq: null },
+      };
+    case 'Consume':
+      return { envelope: { ...student, container: 'lecture' }, payload: structuredClone(lecture) };
+    case 'Govern.RunReleased':
+      return {
+        envelope: teacher, bp: 0, graderId: 'ownclass.deterministic-v22', ruleVersion: '2.2.0',
+        payload: body({ type: kind, id: 'run1' }, teacher),
+      };
+    case 'Govern.RunUnpublished':
+      return { slot: 0, envelope: teacher, payload: body({ type: kind, id: 'run1' }, teacher) };
+    default:
+      throw new Error('没有该种类的独立样本');
+  }
+}
+
+export function writeInput(buildSkeleton, kind, data) {
+  const { payload, bp = null, graderId = null, ruleVersion = null, envelope, ...fields } = data;
+  return {
+    eventId: 'probe-' + kind, lockId: 'lock1', spaceId: 'space1', actorRole: envelope?.authority ?? 'system',
+    occurred: 1700000000123, conceptIds: [], bp, errataEpoch: 0, graderId, ruleVersion,
+    skeleton: buildSkeleton({ kind, spaceId: 'space1', graderId, ruleVersion, ...fields, ...(envelope ? { envelope } : {}) }),
+    payload: typeof payload === 'string' ? payload : JSON.stringify(payload),
+  };
+}

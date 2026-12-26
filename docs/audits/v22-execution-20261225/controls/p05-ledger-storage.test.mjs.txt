@@ -1,0 +1,243 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { openStores } from '../../packages/authority-store/v22/storage.mjs';
+import {
+  append, buildSkeleton, install, lock, pending, redact, result, review, save, submit,
+} from '../../packages/ownclass-l2/kernel.mjs';
+import { immutableColumns, kinds, question, sample, trail, writeInput } from './fixtures/p05-contracts.mjs';
+
+const student = { role: 'student', space: 'space1', id: 'stu1' };
+const teacher = { role: 'teacher', space: 'space1', id: 'teach1' };
+
+function openLedger(t, prepare) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oc-p05-ledger-')));
+  let stores;
+  t.after(() => {
+    try { stores?.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  stores = openStores(dir);
+  const db = stores.workspace;
+  if (prepare) prepare(db);
+  install(db);
+  if (!prepare) {
+    save(db, 'space1', 'q1', structuredClone(question));
+    lock(db, 'space1', 'q1', 'space1', 'lock1', [10000], stores);
+  }
+  return {
+    db,
+    reopen() {
+      stores.close();
+      stores = openStores(dir);
+      install(stores.workspace);
+      return stores.workspace;
+    },
+  };
+}
+
+function rows(db) {
+  return db.prepare('SELECT * FROM causal_events ORDER BY seq').all();
+}
+
+function permanentDigest(db) {
+  const names = immutableColumns.flatMap((name) => ['typeof(' + name + ')', name]);
+  const values = db.prepare('SELECT ' + names.join(',') + ' FROM causal_events ORDER BY seq').all();
+  return createHash('sha256').update(JSON.stringify(values.map((row) => names.map((key) => [key, row[key]])))).digest('hex');
+}
+
+function assertGateClosed(db) {
+  const gate = db.prepare('SELECT opened,active_erase_op_id FROM _erasure_gate WHERE id=1').get();
+  assert.equal(gate.opened, 0);
+  assert.equal(gate.active_erase_op_id, null);
+}
+
+function writeSeries(db) {
+  const samples = [];
+  let attemptSeq;
+  for (const kind of [...kinds, 'Consume']) {
+    const data = sample(kind, attemptSeq);
+    const exploration = kind === 'Consume' && samples.length === kinds.length;
+    if (exploration) {
+      data.envelope.container = 'exploration';
+      data.payload = structuredClone(trail);
+    }
+    const input = writeInput(buildSkeleton, kind, structuredClone(data));
+    if (exploration) input.eventId = 'probe-trail';
+    input.conceptIds = ['c2', 'c1', 'c2'];
+    const start = Date.now();
+    const seq = append(db, input);
+    const end = Date.now();
+    assert.equal(seq, samples.length + 1);
+    if (kind === 'Attempt') attemptSeq = seq;
+    samples.push({ kind, data, seq, start, end, eventId: exploration ? 'probe-trail' : 'probe-' + kind });
+  }
+  return samples;
+}
+
+test('K01 十一种事件及两类 Consume 落原始列，重开后保持时间、概念、前驱和可擦域', (t) => {
+  const { db, reopen } = openLedger(t);
+  const samples = writeSeries(db);
+  const records = rows(db);
+  assert.equal(records.length, 12);
+  assert.deepEqual(db.prepare('PRAGMA table_xinfo(causal_events)').all().map((c) => c.name).sort(),
+    [...immutableColumns, 'payload'].sort());
+  for (const { kind, data, seq, eventId, start, end } of samples) {
+    const row = records[seq - 1];
+    const skeleton = JSON.parse(row.skeleton_json);
+    assert.deepEqual([row.seq, row.event_id, row.lock_id, row.event_space, row.actor_role],
+      [seq, eventId, 'lock1', 'space1', data.envelope?.authority ?? 'system']);
+    assert.deepEqual([row.errata_epoch, row.grader_id, row.rule_version, row.bp],
+      [0, data.graderId ?? null, data.ruleVersion ?? null, data.bp ?? null]);
+    assert.equal(row.concept_ids, '["c1","c2"]');
+    assert.equal(row.occurred_at, 1700000000123);
+    assert.ok(Number.isSafeInteger(row.recorded_at) && row.recorded_at >= start && row.recorded_at <= end);
+    assert.deepEqual([skeleton.kind, skeleton.spaceId, skeleton.slot, skeleton.parentSeqs],
+      [kind, 'space1', data.slot ?? null, data.parentSeqs ?? []]);
+    assert.deepEqual([skeleton.errataEpoch, skeleton.graderId, skeleton.ruleVersion],
+      [0, data.graderId ?? null, data.ruleVersion ?? null]);
+    if (data.envelope) {
+      assert.deepEqual(skeleton.envelope, {
+        ...data.envelope, authorityWeight: data.envelope.authority === 'teacher' ? 9 : 1,
+        outputForm: 'constructed', studentFlag: null,
+      });
+    }
+    assert.doesNotMatch(row.skeleton_json, /学生原答|私有笔迹|漏写负号|复查第二步|private/);
+    assert.deepEqual(kind === 'Event' ? row.payload : JSON.parse(row.payload), data.payload);
+  }
+  assert.deepEqual(rows(reopen()), records);
+});
+
+test('K01 无场次的空答、待批、零分和满分可区分，擦一方不改其他人的行或永久列', (t) => {
+  const { db, reopen } = openLedger(t);
+  const other = { ...student, id: 'stu2' };
+  assert.equal(submit(db, student, 'empty', 'lock1', undefined), null);
+  assert.equal(result(db, student, 'empty'), null);
+  assert.equal(rows(db)[0].payload, '{}');
+  assert.deepEqual(pending(db, teacher), [{ id: 'empty', lockId: 'lock1', weights: [10000], answer: undefined }]);
+  assert.equal(review(db, teacher, 'empty', [0]), 0);
+  assert.equal(result(db, student, 'empty'), 0);
+  assert.equal(submit(db, other, 'peer', 'lock1', { kind: 'fill', values: ['4'] }), null);
+  assert.equal(review(db, teacher, 'peer', [10000]), 10000);
+  assert.deepEqual(pending(db, teacher), []);
+  const before = rows(db);
+  assert.deepEqual(JSON.parse(before[1].skeleton_json).parentSeqs, [before[0].seq]);
+  assert.deepEqual(JSON.parse(before[1].payload), { points: [0], teacher: 'teach1' });
+  const digest = permanentDigest(db);
+  assert.throws(() => redact(db, 'submit:empty', () => { throw new Error('STOP_ERASE'); }), /^Error: STOP_ERASE$/);
+  assertGateClosed(db);
+  assert.deepEqual(rows(db), before);
+  for (const id of ['submit:empty', 'review:submit:empty']) redact(db, id);
+  assertGateClosed(db);
+  const after = reopen();
+  assert.equal(permanentDigest(after), digest);
+  assert.deepEqual(rows(after), before.map((row, index) => index < 2 ? { ...row, payload: null } : row));
+  assert.equal(result(after, student, 'empty'), 0);
+  assert.equal(result(after, other, 'peer'), 10000);
+  assert.throws(() => result(after, other, 'empty'), /DENIED/);
+});
+
+test('K01 擦除门开启时仍禁止逐列改写、删除或覆盖，失败后载荷和门状态均复原', (t) => {
+  const { db } = openLedger(t);
+  lock(db, 'space1', 'q1', 'space1', 'lock2', [10000]);
+  append(db, writeInput(buildSkeleton, 'Attempt', sample('Attempt')));
+  const before = rows(db);
+  const changes = {
+    seq: 8, event_id: 'swapped', lock_id: 'lock2', event_space: 'space2', actor_role: 'teacher',
+    errata_epoch: 1, grader_id: 'other', rule_version: 'v3', concept_ids: '["extra"]',
+    occurred_at: 1, recorded_at: 2, bp: 0, skeleton_json: '{}', payload: 'replaced',
+  };
+  assert.deepEqual(Object.keys(changes), [...immutableColumns, 'payload']);
+  for (const [key, value] of Object.entries(changes)) {
+    assert.throws(() => redact(db, 'probe-Attempt', () => {
+      assert.equal(rows(db)[0].payload, null);
+      db.prepare('UPDATE causal_events SET ' + key + '=? WHERE seq=1').run(value);
+    }), /IMMUTABLE/, key);
+    assertGateClosed(db);
+    assert.deepEqual(rows(db), before);
+  }
+  assert.throws(() => db.exec('UPDATE causal_events SET payload=NULL'), /IMMUTABLE/);
+  assert.throws(() => db.exec('DELETE FROM causal_events'), /APPEND_ONLY/);
+  assert.throws(() => db.exec('INSERT OR REPLACE INTO causal_events SELECT * FROM causal_events'), /APPEND_ONLY/);
+  assert.deepEqual(rows(db), before);
+});
+
+function withPayload(alter) {
+  return (x) => {
+    const payload = JSON.parse(x.payload);
+    alter(payload);
+    x.payload = JSON.stringify(payload);
+  };
+}
+
+const conflict = /^EVENT_CONFLICT\b/;
+const shape = /^EVENT_SHAPE\b/;
+const version = /^SCHEMA_VERSION\b/;
+const badKey = /^(SKELETON_PII_FORBIDDEN|EVENT_SHAPE)\b/;
+
+// 与 tests/gates/p02-v22-storage.test.mjs 的坏行注入分开。先构造合法输入，变更后直接交给 append。
+for (const [title, kind, alter, reason] of [
+  ['未登记的 NewObservation', 'Event', (x) => { x.skeleton.kind = 'NewObservation'; }, /^EVENT_KIND\b/],
+  ['未知模式号', 'Attempt', (x) => { x.skeleton.schemaVersion = 99; }, version],
+  ['删除模式号', 'Attempt', (x) => { delete x.skeleton.schemaVersion; }, version],
+  ['以空骨架冒充旧版', 'Attempt', (x) => { x.skeleton = {}; }, version],
+  ['调用方指定序号', 'Attempt', (x) => { x.seq = 50; }, shape],
+  ['调用方指定入库时间', 'Attempt', (x) => { x.recordedAt = 90; }, shape],
+  ['顶层未登记键', 'Attempt', (x) => { x.futureField = true; }, badKey],
+  ['骨架顶层带个人身份', 'Attempt', (x) => { x.skeleton.actor_id = 'sta'; }, /^SKELETON_PII_FORBIDDEN\b/],
+  ['信封带原答', 'Attempt', (x) => { x.skeleton.envelope.answer = '学生原答'; }, /^SKELETON_PII_FORBIDDEN\b/],
+  ['骨架信封的未知深层键', 'Attempt', (x) => { x.skeleton.envelope.container = { path: '私人文档' }; }, badKey],
+  ['空缺必需槽字段', 'Attempt', (x) => { delete x.skeleton.slot; }, shape],
+  ['现场水位越界', 'Attempt', (x) => { x.skeleton.envelope.exposure = 4; }, shape],
+  ['非有限权重', 'Attempt', (x) => { x.skeleton.envelope.authorityWeight = Infinity; }, shape],
+  ['非安全发生时间', 'Attempt', (x) => { x.occurred = 2 ** 53; }, shape],
+  ['概念中夹带身份路径', 'Attempt', (x) => { x.conceptIds = ['stu/1']; }, /^CONCEPT\b/],
+  ['物理空间与骨架冲突', 'Attempt', (x) => { x.skeleton.spaceId = 'space2'; }, conflict],
+  ['空间与锁冲突', 'Attempt', (x) => { x.skeleton.spaceId = x.spaceId = 'space2'; }, conflict],
+  ['纪元冲突', 'Attempt', (x) => { x.errataEpoch = 2; }, conflict],
+  ['判分器冲突', 'Evaluate', (x) => { x.graderId = 'ownclass.deterministic-v22'; }, conflict],
+  ['规则版本冲突', 'EvaluateSelf', (x) => { x.ruleVersion = '2.2.0'; }, conflict],
+  ['评分与自评正文冲突', 'EvaluateSelf', (x) => { x.bp = 5800; }, conflict],
+  ['前驱不存在', 'EvaluateSelf', (x) => { x.skeleton.parentSeqs = [999]; }, conflict],
+  ['前驱槽不符', 'Evaluate', (x) => {
+    x.skeleton.slot = 1;
+    withPayload((p) => { p.body.i = 1; })(x);
+  }, conflict],
+  ['信封与正文冲突', 'Attempt', withPayload((p) => { p.envelope.exposure = 2; }), conflict],
+  ['无法解码的正文', 'Attempt', (x) => { x.payload = '{'; }, shape],
+  ['未登记的正文键', 'Attempt', withPayload((p) => { p.future = 1; }), shape],
+  ['作答快照夹带未知键', 'Attempt', withPayload((p) => { p.body.snapshot.layer = 3; }), shape],
+  ['作答命令里嵌入未知结构', 'Attempt', withPayload((p) => { p.body.cmd.answer = { invented: true }; }), shape],
+  ['用任意对象代替讲义事件', 'Consume', (x) => { x.payload = '{"invented":1}'; }, shape],
+  ['把纪元移到可擦域', 'Synthesize', withPayload((p) => { p.errataEpoch = 0; }), shape],
+  ['提示事件冒充作答', 'ObserveAid', withPayload((p) => { p.body.cmd.type = 'attempt'; }), shape],
+  ['派发中夹带额外信息', 'Govern', withPayload((p) => {
+    p.body.dispatch.push({ i: 0, epoch: 0, extra: true });
+  }), shape],
+  ['放榜正文写成撤榜', 'Govern.RunReleased', withPayload((p) => { p.body.type = 'Govern.RunUnpublished'; }), shape],
+  ['撤榜缺少场次标识', 'Govern.RunUnpublished', withPayload((p) => { delete p.body.id; }), shape],
+  ['未登记的校准动作', 'Calibrate', withPayload((p) => { p.action = 'invented'; }), shape],
+]) {
+  test('K01 append 无副作用地拒绝' + title + '，还原后写入成功', (t) => {
+    const { db } = openLedger(t);
+    const seed = writeInput(buildSkeleton, 'Attempt', sample('Attempt'));
+    seed.eventId = 'first';
+    const seq = append(db, seed);
+    const original = writeInput(buildSkeleton, kind, sample(kind, seq));
+    const before = rows(db);
+    const changed = structuredClone(original);
+    alter(changed);
+    let rejection;
+    try { append(db, changed); } catch (error) { rejection = error; }
+    const count = db.prepare('SELECT COUNT(*) AS n FROM causal_events').get().n;
+    assert.equal(count, before.length, '拒绝后不得新增事件，实际新增 ' + (count - before.length) + ' 条');
+    assert.deepEqual(rows(db), before);
+    assertGateClosed(db);
+    assert.match(rejection?.message ?? '', reason);
+    assert.equal(append(db, original), seq + 1);
+    assert.deepEqual(rows(db).slice(0, 1), before);
+    assert.equal(rows(db)[1].event_id, original.eventId);
+  });
+}

@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildSkeleton } from '../../packages/ownclass-l2/kernel.mjs';
+
+// 按 portal-routes.mjs 的自评入口写入，只有正式前驱序号随样本变化。
+function selfReview() {
+  return {
+    kind: 'EvaluateSelf',
+    spaceId: 'space1',
+    slot: 0,
+    errataEpoch: 0,
+    graderId: 'ownclass.student-self-review',
+    ruleVersion: 'v2.2.0',
+    parentSeqs: [3],
+    envelope: { authority: 'student', exposure: 2, ai: 0, container: 'assignment' },
+  };
+}
+
+test('K01 骨架保留自评前驱、零号槽、规则版本和已披露水位', () => {
+  const skel = buildSkeleton(selfReview());
+  assert.equal(skel.kind, 'EvaluateSelf');
+  assert.equal(skel.slot, 0);
+  assert.equal(skel.errataEpoch, 0);
+  assert.equal(skel.ruleVersion, 'v2.2.0');
+  assert.deepEqual(skel.parentSeqs, [3]);
+  assert.deepEqual(skel.envelope, {
+    authority: 'student', authorityWeight: 1, exposure: 2, ai: 0, container: 'assignment',
+    outputForm: 'constructed', studentFlag: null,
+  });
+});
+
+for (const [title, alter, reason] of [
+  ['未登记种类', (x) => { x.kind = 'NewObservation'; }, /^EVENT_KIND\b/],
+  ['未登记的额外字段', (x) => { x.futureField = 1; }, /^(EVENT_SHAPE|SKELETON_PII_FORBIDDEN)\b/],
+  ['顶层作答原文', (x) => { x.answer = '学生原答'; }, /^(EVENT_SHAPE|SKELETON_PII_FORBIDDEN)\b/],
+  ['现场信封夹带作答', (x) => { x.envelope.answer = '学生原答'; }, /^SKELETON_PII_FORBIDDEN\b/],
+  ['前驱列表中夹入字符串', (x) => { x.parentSeqs.push('4'); }, /^EVENT_SHAPE\b/],
+  ['把前驱序号写成零', (x) => { x.parentSeqs = [0]; }, /^EVENT_SHAPE\b/],
+  ['把前驱数组写成单值', (x) => { x.parentSeqs = 3; }, /^EVENT_SHAPE\b/],
+  ['槽位里夹带自由对象', (x) => { x.slot = { note: '个人批注' }; }, /^(EVENT_SHAPE|SKELETON_PII_FORBIDDEN)\b/],
+  ['把披露水位写成文本', (x) => { x.envelope.exposure = '2'; }, /^EVENT_SHAPE\b/],
+  ['把权重写成文本', (x) => { x.envelope.authorityWeight = '9'; }, /^EVENT_SHAPE\b/],
+  ['非法存疑标记', (x) => { x.envelope.studentFlag = '未登记'; }, /^EVENT_SHAPE\b/],
+]) {
+  test('K01 构造骨架时拒绝' + title, () => {
+    const input = selfReview();
+    alter(input);
+    assert.throws(() => buildSkeleton(input), { message: reason }, title);
+    assert.deepEqual(buildSkeleton(selfReview()).parentSeqs, [3]);
+  });
+}
